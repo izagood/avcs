@@ -171,3 +171,39 @@ jobs:
           node --experimental-strip-types $GITHUB_WORKSPACE/src/cli.ts push http://127.0.0.1:8431
           cd $GITHUB_WORKSPACE
           AVCS_CONFORMANCE_URL=http://127.0.0.1:8431 npm run conformance
+
+  rust:
+    # Rust 코어(crates/). TS 와 같은 `.avcs` 를 읽고 쓰는지는 마지막 단계가 잰다 — 한쪽이 쓴
+    # 저장소를 다른 쪽이 읽고, 같은 입력의 파일이 바이트까지 같은지 본다(test/cross).
+    # 도구 버전은 고정한다: 새 clippy 가 코드와 무관한 PR 을 빨갛게 만들지 않게.
+    name: rust (fmt, clippy, test, cross round-trip)
+    runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: 1.98.1
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test
+        run: cargo test --workspace --locked
+      - name: Docs
+        run: cargo doc --workspace --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.x'
+          cache: npm
+      - run: npm ci
+      - name: Cross round-trip (TS ↔ Rust)
+        run: npm run cross
+      # Cargo.toml 이 선언한 최소 버전(rust-version)에서도 컴파일되는지.
+      - name: Minimum supported Rust version
+        run: |
+          rustup toolchain install 1.88 --profile minimal
+          cargo +1.88 check --workspace --locked
