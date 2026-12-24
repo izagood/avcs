@@ -27,6 +27,8 @@ pub(crate) struct Graph<'a> {
     pub ops: Vec<&'a Operation>,
     /// The dependencies present in this set.
     deps: Vec<Vec<usize>>,
+    /// How many operations and dependencies there are.
+    edges: usize,
     /// One bit per operation, `stride` words per row: the transitive ancestors.
     ancestors: Vec<u64>,
     stride: usize,
@@ -59,6 +61,7 @@ impl<'a> Graph<'a> {
             stride,
             rank: vec![0; ops.len()],
             ranked: Vec::with_capacity(ops.len()),
+            edges: ops.len() + deps.iter().map(Vec::len).sum::<usize>(),
             ops,
             deps,
         };
@@ -142,15 +145,15 @@ impl<'a> Graph<'a> {
     /// For each of `from`, whether some member of `to` was built on it without having been built
     /// on a member of `between` that was itself built on it.
     pub fn reached_directly(&self, from: &[usize], between: &[usize], to: &[usize]) -> Vec<bool> {
-        let pairs = from.len().saturating_mul(between.len());
-        if pairs.saturating_mul(to.len()) <= self.ops.len() {
-            let apart = |a, b| {
-                !between
-                    .iter()
-                    .any(|&z| self.descends(z, a) && self.descends(b, z))
-            };
-            let reached = |&a| to.iter().any(|&b| self.descends(b, a) && apart(a, b));
-            return from.iter().map(reached).collect();
+        // Looked up in the ancestors, or followed along the dependencies: whichever is less work.
+        let steps = [
+            (from.len(), between.len() + to.len()),
+            (between.len() * (1 + from.len() / 64), to.len()),
+        ];
+        let lookups = steps.iter().map(|(a, b)| a.saturating_mul(*b));
+        let passes = from.len().div_ceil(64 * WORDS);
+        if lookups.fold(0, usize::saturating_add) <= passes.saturating_mul(self.edges) {
+            return self.reached_among(from, between, to);
         }
         let mut out = Vec::with_capacity(from.len());
         for part in from.chunks(64 * WORDS) {
@@ -158,6 +161,32 @@ impl<'a> Graph<'a> {
             out.extend((0..part.len()).map(|n| has(&reached, n)));
         }
         out
+    }
+
+    /// [`reached_directly`](Self::reached_directly) by looking at pairs only.
+    fn reached_among(&self, from: &[usize], between: &[usize], to: &[usize]) -> Vec<bool> {
+        // One bit for each of `from` that `op` was built on.
+        let below = |op: usize| {
+            let mut bits = vec![0; from.len().div_ceil(64)];
+            for (n, &a) in from.iter().enumerate() {
+                bits[n / 64] |= u64::from(self.descends(op, a)) << (n % 64);
+            }
+            bits
+        };
+        let between: Vec<_> = between.iter().map(|&z| (z, below(z))).collect();
+        let mut reached = vec![0; from.len().div_ceil(64)];
+        for &b in to {
+            let mut direct: Vec<u64> = below(b);
+            for (_, indirect) in between.iter().filter(|(z, _)| self.descends(b, *z)) {
+                for (d, i) in direct.iter_mut().zip(indirect) {
+                    *d &= !i;
+                }
+            }
+            for (r, d) in reached.iter_mut().zip(direct) {
+                *r |= d;
+            }
+        }
+        (0..from.len()).map(|n| has(&reached, n)).collect()
     }
 
     /// [`reached_directly`](Self::reached_directly) for as many of `from` as a [`Row`] has bits,
@@ -312,11 +341,15 @@ mod tests {
                 })
                 .collect();
             assert_eq!(g.reached_directly(from, between, to), expected);
-            // Few enough to be looked at one by one.
-            let few = [&from[..2], &between[..between.len().min(2)], &to[..2]];
-            let one_by_one = g.reached_directly(few[0], few[1], few[2]);
-            let row = g.reached_from(few[0], few[1], few[2]);
-            assert_eq!(one_by_one, [has(&row, 0), has(&row, 1)]);
+            // Either way.
+            assert_eq!(g.reached_among(from, between, to), expected);
+            let rows = from
+                .chunks(64 * WORDS)
+                .map(|part| (part.len(), g.reached_from(part, between, to)));
+            let along: Vec<bool> = rows
+                .flat_map(|(n, row)| (0..n).map(move |i| has(&row, i)))
+                .collect();
+            assert_eq!(along, expected);
         }
     }
 }

@@ -31,8 +31,11 @@ pub enum Limit {
     MergedBytes,
     /// Bytes of the contents read to apply edits, counted each time.
     ReadBytes,
-    /// Bytes of the contents of files with concurrent edits, as the text a conflict may quote.
+    /// Bytes of the contents of files with concurrent edits, as the text a conflict may quote,
+    /// and of the lists of who changed what.
     ConflictBytes,
+    /// Edits looked at to settle lines that a later one changes too, counted for each place.
+    SettledEdits,
 }
 
 impl Limit {
@@ -47,6 +50,7 @@ impl Limit {
             Limit::MergedBytes => "merged_bytes",
             Limit::ReadBytes => "read_bytes",
             Limit::ConflictBytes => "conflict_bytes",
+            Limit::SettledEdits => "settled_edits",
         }
     }
 
@@ -61,6 +65,7 @@ impl Limit {
             Limit::MergedBytes => 256 << 20,
             Limit::ReadBytes => 16 << 30,
             Limit::ConflictBytes => 256 << 20,
+            Limit::SettledEdits => 100_000_000,
         }
     }
 }
@@ -70,6 +75,8 @@ pub(crate) struct Meter<'a> {
     max: &'a dyn Fn(Limit) -> u64,
     compared: Cell<u64>,
     read: Cell<u64>,
+    quoted: Cell<u64>,
+    settled: Cell<u64>,
 }
 
 /// What the limits need to know about a content.
@@ -124,6 +131,8 @@ impl<'a> Meter<'a> {
             max,
             compared: Cell::new(0),
             read: Cell::new(0),
+            quoted: Cell::new(0),
+            settled: Cell::new(0),
         }
     }
 
@@ -135,17 +144,36 @@ impl<'a> Meter<'a> {
         Ok(())
     }
 
+    fn add(&self, sum: &Cell<u64>, more: u64, limit: Limit) -> Result<(), ReduceError> {
+        sum.set(sum.get().saturating_add(more));
+        self.check(limit, sum.get())
+    }
+
     /// Account for comparing files of `a` and `b` lines, before doing it.
     pub fn compare(&self, a: usize, b: usize) -> Result<(), ReduceError> {
         let cost = (a as u64).saturating_mul(b as u64);
-        self.compared.set(self.compared.get().saturating_add(cost));
-        self.check(Limit::ComparedLines, self.compared.get())
+        self.add(&self.compared, cost, Limit::ComparedLines)
     }
 
     /// Account for reading `bytes` of content, before doing it.
     pub fn read(&self, bytes: usize) -> Result<(), ReduceError> {
-        self.read.set(self.read.get().saturating_add(bytes as u64));
-        self.check(Limit::ReadBytes, self.read.get())
+        self.add(&self.read, bytes as u64, Limit::ReadBytes)
+    }
+
+    /// Account for `bytes` of a list of conflicts.
+    pub fn quote(&self, bytes: u64) -> Result<(), ReduceError> {
+        self.add(&self.quoted, bytes, Limit::ConflictBytes)
+    }
+
+    /// Account for looking at `edits` to settle one place, before doing it.
+    pub fn settle(&self, edits: usize) -> Result<(), ReduceError> {
+        self.add(&self.settled, edits as u64, Limit::SettledEdits)
+    }
+
+    /// Check the concurrent edits `ops` of one file, whatever they call it.
+    pub fn check_file(&self, shapes: &Shapes, g: &Graph, ops: &[usize]) -> Result<(), ReduceError> {
+        self.check(Limit::ConcurrentEdits, ops.len() as u64)?;
+        self.check(Limit::LinesTimesEdits, lines_times_edits(shapes, g, ops))
     }
 
     /// Check what can be told from the contents alone.
@@ -169,18 +197,22 @@ impl<'a> Meter<'a> {
         for edits in files.values() {
             let heads = g.heads(edits);
             most = most.max(heads.len() as u64);
-            // Files that are too long are not merged by line, however many edits they have.
-            let lines: Vec<u64> = heads
-                .iter()
-                .map(|&i| lines_of(shapes, g.ops[i]))
-                .filter(|n| *n <= MAX_LINES as u64)
-                .collect();
-            let longest = lines.iter().max().copied().unwrap_or(0);
-            largest = largest.max(longest * lines.len() as u64);
+            largest = largest.max(lines_times_edits(shapes, g, &heads));
         }
         self.check(Limit::ConcurrentEdits, most)?;
         self.check(Limit::LinesTimesEdits, largest)
     }
+}
+
+/// The lines of the longest of these edits, for each of them. Files that are too long are not
+/// merged by line, however many edits they have.
+fn lines_times_edits(shapes: &Shapes, g: &Graph, edits: &[usize]) -> u64 {
+    let lines: Vec<u64> = edits
+        .iter()
+        .map(|&i| lines_of(shapes, g.ops[i]))
+        .filter(|n| *n <= MAX_LINES as u64)
+        .collect();
+    lines.iter().max().copied().unwrap_or(0) * lines.len() as u64
 }
 
 /// The lines of the longer side of an edit.
@@ -307,10 +339,15 @@ mod tests {
             ("b", "Y\n2"),
             ("c", "1\nZ"),
         ]);
-        for limit in [Limit::ComparedLines, Limit::ReadBytes, Limit::ConflictBytes] {
+        for limit in [
+            Limit::ComparedLines,
+            Limit::ReadBytes,
+            Limit::ConflictBytes,
+            Limit::SettledEdits,
+        ] {
             let refused = |max| run(&edits(&["a", "b", "c"]), &blobs, limit, max).is_err();
-            let most = (0..200).take_while(|max| refused(*max)).count();
-            assert!((1..200).contains(&most), "{limit:?}: {most}");
+            let most = (0..2_000).take_while(|max| refused(*max)).count();
+            assert!((1..2_000).contains(&most), "{limit:?}: {most}");
         }
     }
 
@@ -348,7 +385,9 @@ mod tests {
         // a character that is cut short.
         blobs.insert("raw".into(), b"\xff\xfe\n2\xe2\x82".to_vec());
         let ops = edits(&["a", "raw", "raw", "a", "raw"]);
-        assert_limit(&ops, &blobs, Limit::ConflictBytes, 3 + 3 + 11);
+        // One region with two options, and five edits behind them.
+        let listed = 128 + 2 * 256 + 5 * 8;
+        assert_limit(&ops, &blobs, Limit::ConflictBytes, 3 + 3 + 11 + listed);
         let quoted = String::from_utf8_lossy(&blobs["raw"]).len();
         assert_eq!(quoted, 11);
     }
@@ -359,6 +398,63 @@ mod tests {
         let mut ops = edits(&["a", "b"]);
         ops[1].causal_deps = vec!["o0".into()];
         assert_limit(&ops, &blobs, Limit::ConcurrentEdits, 1);
+    }
+
+    #[test]
+    fn edits_that_meet_in_one_file_are_concurrent_whatever_they_call_it() {
+        let blobs = contents(&[("base", "1\n2"), ("a", "X\n2"), ("b", "1\nY")]);
+        let mut ops = edits(&["a", "b", "a", "b"]);
+        for (i, op) in ops.iter_mut().enumerate() {
+            op.body.path = Some(format!("f{}", i % 2));
+        }
+        assert_limit(&ops, &blobs, Limit::ConcurrentEdits, 2);
+        assert_limit(&ops, &blobs, Limit::LinesTimesEdits, 4);
+        // Somebody who saw none of them moves both files to one place, one after the other.
+        for (i, deps) in [(0, vec![]), (1, vec!["m0".to_owned()])] {
+            let mut op = ops[0].clone();
+            op.oid = Some(format!("m{i}"));
+            op.lamport = 10 + i;
+            op.causal_deps = deps;
+            op.body.kind = OperationKind::RenameFile;
+            op.body.from_path = Some(format!("f{i}"));
+            op.body.path = Some("f".into());
+            op.body.blob_oid = None;
+            op.body.base_blob_oid = None;
+            ops.push(op);
+        }
+        assert_limit(&ops, &blobs, Limit::ConcurrentEdits, 4);
+        assert_limit(&ops, &blobs, Limit::LinesTimesEdits, 8);
+    }
+
+    #[test]
+    fn edits_looked_at_to_settle_a_place_count() {
+        let blobs = contents(&[
+            ("base", "1\n2\n3"),
+            ("a", "X\n2\n3"),
+            ("b", "Y\n2\nY"),
+            ("c", "Z\n2\nZ"),
+        ]);
+        // What the first changed is looked up once: 8. The second meets it in one place. The
+        // third meets both in two places, and has to look up the second.
+        assert_limit(
+            &edits(&["a", "b", "c"]),
+            &blobs,
+            Limit::SettledEdits,
+            (8 + 1) + (8 + 2 + 2),
+        );
+        assert_limit(&edits(&["a", "b"]), &blobs, Limit::SettledEdits, 8 + 1);
+
+        // What was looked up holds for one base only.
+        let mut ops = edits(&["a", "b", "c"]);
+        ops[2].body.base_blob_oid = Some("b".into());
+        assert_limit(&ops, &blobs, Limit::SettledEdits, (8 + 1) + (2 * 8 + 2));
+        // And not for a content that is missing, because it can still turn up.
+        assert_limit(
+            &edits(&["gone", "a", "b"]),
+            &blobs,
+            Limit::SettledEdits,
+            (8 + 1) + (2 * 8 + 2),
+        );
     }
 
     #[test]
