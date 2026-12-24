@@ -104,8 +104,11 @@ impl Batch<'_> {
     /// Write everything that was staged. If a stored copy became unreadable since it was staged,
     /// the rest is written all the same before [`StoreError::Unreadable`] is returned.
     pub fn commit(self) -> Result<(), StoreError> {
-        let unreadable = self.store.put_prepared(&self.objects)?;
+        let puts = self.store.put_prepared(&self.objects, || ())?;
         self.store.append_entity_index_many(&self.index)?;
-        unreadable.map_or(Ok(()), |oid| Err(StoreError::Unreadable(oid)))
+        match puts.into_iter().find(|p| p.unreadable) {
+            Some(p) => Err(StoreError::Unreadable(p.oid)),
+            None => Ok(()),
+        }
     }
 }

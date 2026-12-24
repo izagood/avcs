@@ -704,9 +704,21 @@ fn a_damaged_membership_is_replaced_only_by_one_the_root_signed() {
     fs::write(shard.join(format!("{oid}.json")), [0xff]).unwrap();
     let plain = signed(&body, None);
     assert!(matches!(g.store.put(&plain), Err(StoreError::Unreadable(o)) if o == oid));
-    let put = &g.store.put_many(&[plain]).unwrap()[0];
+    let put = &g.store.put_many(std::slice::from_ref(&plain)).unwrap()[0];
     assert!(put.existed && put.unreadable);
     assert!(matches!(g.store.get(&oid), Err(StoreError::Corrupt { .. })));
+
+    // It can be read once one of the copies is good, in the same chunk or a later one.
+    for between in [0, 200] {
+        fs::write(shard.join(format!("{oid}.json")), [0xff]).unwrap();
+        let mut objects = vec![plain.clone()];
+        objects.extend((0..between).map(|n| signed(&membership("x", &n.to_string(), ADMIN), None)));
+        objects.extend([signed(&body, Some(&g.root)), plain.clone()]);
+        let puts = g.store.put_many(&objects).unwrap();
+        assert!(puts.iter().all(|p| !p.unreadable));
+        assert!(g.store.get(&oid).unwrap().get("sig").is_some());
+    }
+    fs::write(shard.join(format!("{oid}.json")), [0xff]).unwrap();
     g.put(&body, Some(&g.root));
     assert!(g.store.get(&oid).unwrap().get("sig").is_some());
 }

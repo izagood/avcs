@@ -70,12 +70,13 @@ impl LockGuard {
     /// Whether the lock is still this guard's. A process suspended for longer than `stale` may
     /// have lost it to a waiter.
     pub fn is_held(&self) -> bool {
-        self.owner.holds(&self.owner.last())
+        self.owner.is_held()
     }
 
-    /// Refresh the stamp, and tell whether the lock is still this guard's.
+    /// Refresh the stamp, and tell whether that was done. If not, the lock may still be this
+    /// guard's, but it expires no later than before; see [`is_held`](Self::is_held).
     pub fn renew(&self) -> bool {
-        self.owner.renew()
+        self.owner.renew(stamp)
     }
 }
 
@@ -95,17 +96,29 @@ impl Owner {
         fs::read_to_string(self.dir.join("owner")).is_ok_and(|now| now == last)
     }
 
-    /// Stamp the lock again unless somebody else has it by now. If only the writing fails, the
-    /// old stamp stands and the lock is still held.
-    fn renew(&self) -> bool {
+    fn is_held(&self) -> bool {
+        self.holds(&self.last())
+    }
+
+    /// Stamp the lock again unless somebody else has it by now, and tell whether that was done.
+    fn renew(&self, stamp: impl FnOnce(&Path) -> io::Result<String>) -> bool {
         let mut last = self.last();
         if !self.holds(&last) {
             return false;
         }
-        if let Ok(new) = stamp(&self.dir) {
-            *last = new;
+        match stamp(&self.dir) {
+            Ok(new) => {
+                *last = new;
+                true
+            }
+            Err(_) => false,
         }
-        true
+    }
+
+    /// [`renew`](Self::renew), and tell whether to go on doing so: if only the writing failed,
+    /// the old stamp stands and the next attempt may work.
+    fn keep(&self, stamp: impl FnOnce(&Path) -> io::Result<String>) -> bool {
+        self.renew(stamp) || self.is_held()
     }
 }
 
@@ -198,7 +211,9 @@ pub fn acquire(locks_dir: &Path, name: &str, opts: &LockOptions) -> Result<LockG
         let (stop, stopped) = mpsc::channel();
         let owner = Arc::clone(&owner);
         let thread = thread::spawn(move || {
-            while stopped.recv_timeout(every) == Err(RecvTimeoutError::Timeout) && owner.renew() {}
+            while stopped.recv_timeout(every) == Err(RecvTimeoutError::Timeout) && owner.keep(stamp)
+            {
+            }
         });
         (stop, thread)
     });
@@ -237,6 +252,20 @@ mod tests {
         assert!(!dir.exists());
         claim(&dir, stamp).unwrap();
         assert!(dir.join("owner").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_lock_that_could_not_be_refreshed_says_so_and_is_kept() {
+        let dir = std::env::temp_dir().join(format!("avcs-rs-renew-{}", std::process::id()));
+        let guard = acquire(&dir, "l", &LockOptions::default()).unwrap();
+        let refuse = |_: &Path| Err(io::Error::from(ErrorKind::PermissionDenied));
+        assert!(!guard.owner.renew(refuse));
+        assert!(guard.is_held() && guard.owner.keep(refuse));
+        assert!(guard.renew() && guard.is_held());
+        fs::write(guard.owner.dir.join("owner"), "1:1000").unwrap();
+        assert!(!guard.renew() && !guard.owner.keep(stamp));
+        drop(guard);
         fs::remove_dir_all(dir).unwrap();
     }
 }
