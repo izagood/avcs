@@ -993,6 +993,73 @@ fn fsck_completes_the_object_log_at_its_end() {
 }
 
 #[test]
+fn files_that_a_killed_writer_left_are_removed() {
+    let t = Scratch::new();
+    let s = t.store();
+    let blob = s
+        .put(&obj(r#"{"type":"blob","data":"eA==","encoding":"base64"}"#))
+        .unwrap();
+    s.set_ref("a/b", &blob).unwrap();
+    s.write_aux("snapshot/main.cbor", b"x").unwrap();
+    s.pack().unwrap();
+    fs::create_dir_all(s.root().join("shared/tool")).unwrap();
+    let object = object_file(&s, &blob);
+    let beside = |file: &Path, end: &str| {
+        let name = file.file_name().unwrap().to_str().unwrap();
+        file.with_file_name(format!("{name}{end}"))
+    };
+    let left: Vec<PathBuf> = [
+        object.clone(),
+        s.root().join("refs/a%2Fb"),
+        s.root().join("HEAD"),
+        s.root().join("objlog"),
+        s.root().join("snapshot/main.cbor"),
+        s.root().join("pack-0.idx"),
+    ]
+    .iter()
+    .flat_map(|f| [beside(f, ".tmp-12-3"), beside(f, ".tmp.new-12-3")])
+    .collect();
+    for file in &left {
+        fs::write(file, "left").unwrap();
+    }
+    // Not from this store.
+    let foreign = [
+        s.root().join("shared/tool/x.tmp-1-2"),
+        s.root().join("locks/x.tmp-1-2"),
+        s.root().join("notes.tmp"),
+    ];
+    for file in &foreign {
+        fs::write(file, "x").unwrap();
+    }
+    assert_eq!(s.list_refs().unwrap().len(), 1);
+    let hour = Duration::from_secs(3600);
+    assert_eq!(s.remove_leftovers(hour).unwrap(), 0);
+    let old = std::time::SystemTime::now() - 2 * hour;
+    let file = fs::File::options().write(true).open(&left[0]).unwrap();
+    file.set_modified(old).unwrap();
+    assert_eq!(s.remove_leftovers(hour).unwrap(), 1);
+    assert!(!left[0].exists());
+    assert_eq!(s.remove_leftovers(Duration::ZERO).unwrap(), left.len() - 1);
+    assert!(left.iter().all(|f| !f.exists()));
+    assert!(foreign.iter().all(|f| f.exists()));
+    assert_eq!(s.get_head().unwrap(), "main");
+    assert_eq!(s.get_ref("a/b").unwrap(), Some(blob.clone()));
+    assert!(s.get(&blob).is_ok() && s.fsck(false).unwrap().ok());
+
+    // So nothing that is meant to stay may be named like that.
+    for name in ["x.tmp-1-2", "a/x.tmp.new-1-2"] {
+        assert!(matches!(
+            s.set_ref(name, &blob),
+            Err(StoreError::Invalid(_))
+        ));
+        assert!(matches!(
+            s.write_aux(name, b""),
+            Err(StoreError::Invalid(_))
+        ));
+    }
+}
+
+#[test]
 fn hidden_files_among_the_objects_are_passed_over() {
     let t = Scratch::new();
     let s = t.store();
