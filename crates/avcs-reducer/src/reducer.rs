@@ -12,6 +12,7 @@ use serde::Serialize;
 
 use crate::cmp_utf16;
 use crate::graph::{Graph, oid};
+use crate::limits::{Limit, Meter};
 use crate::policy::{Evaluation, evaluate_op, owners_for};
 use crate::regions::{Projection, project};
 
@@ -50,6 +51,16 @@ pub enum ReduceError {
         oid: String,
         /// Its kind.
         kind: String,
+    },
+    /// The input is more than one reduction takes on.
+    #[error("too many {}: {actual}, at most {max}", limit.name())]
+    LimitExceeded {
+        /// What there is too much of.
+        limit: Limit,
+        /// The most that is allowed.
+        max: u64,
+        /// How much there is, as far as it was counted.
+        actual: u64,
     },
     /// A value has no canonical form.
     #[error(transparent)]
@@ -300,6 +311,7 @@ pub(crate) struct Run<'a> {
     pub input: ReduceInput<'a>,
     pub g: Graph<'a>,
     pub evaluator: Evaluator<'a>,
+    pub meter: Meter<'a>,
     pub status: Vec<OperationStatus>,
     pub conflicts: Vec<Conflict>,
     pub auto_decisions: Vec<AutoDecision>,
@@ -307,11 +319,15 @@ pub(crate) struct Run<'a> {
 }
 
 impl<'a> Run<'a> {
-    pub fn new(input: ReduceInput<'a>) -> Result<Self, ReduceError> {
+    pub fn new(input: ReduceInput<'a>, meter: Meter<'a>) -> Result<Self, ReduceError> {
+        meter.check(Limit::Operations, input.ops.len() as u64)?;
+        meter.check_contents(&input)?;
         let g = Graph::new(input.ops);
+        meter.check_edits(&input, &g)?;
         let mut run = Run {
             input,
             evaluator: Evaluator::new(input),
+            meter,
             status: vec![OperationStatus::Proposed; g.ops.len()],
             conflicts: Vec::new(),
             auto_decisions: Vec::new(),
@@ -575,7 +591,7 @@ impl<'a> Run<'a> {
     }
 
     pub fn finish(self) -> Result<Reduction, ReduceError> {
-        let Projection { tree, synth, .. } = project(&self, &self.with_status(self.input.project));
+        let Projection { tree, synth, .. } = project(&self, &self.with_status(self.input.project))?;
         let accepted = self.with_status(&[OperationStatus::Accepted]);
         let head_ops = self.oids(&self.g.heads(&accepted));
         let oids = (0..self.status.len()).map(|i| self.oid(i));
@@ -613,5 +629,5 @@ fn tree_hash(tree: &BTreeMap<String, String>) -> Result<String, CoreError> {
 /// Overlapping concurrent edits are settled in the tree but not reported; use
 /// [`materialize`](crate::materialize) for a complete list of conflicts.
 pub fn reduce(input: ReduceInput) -> Result<Reduction, ReduceError> {
-    Run::new(input)?.finish()
+    Run::new(input, Meter::new(&Limit::max))?.finish()
 }

@@ -7,11 +7,13 @@
 
 mod aliases;
 mod graph;
+mod limits;
 pub mod merge3;
 pub mod policy;
 mod reducer;
 mod regions;
 
+pub use limits::Limit;
 pub use reducer::{
     AutoDecision, Conflict, ConflictKind, ConflictOption, OptionScore, ReduceError, ReduceInput,
     Reduction, RegionSpan, conflict_id_for, keys_of, reduce,

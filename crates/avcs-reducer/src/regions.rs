@@ -1,5 +1,6 @@
 //! Applying operations to the tree, and settling the lines that concurrent edits contend for.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -11,8 +12,9 @@ use serde::Serialize;
 use crate::aliases::Aliases;
 use crate::cmp_utf16;
 use crate::graph::oid;
+use crate::limits::{Limit, Meter};
 use crate::merge3::{
-    ConflictRegion, OnConflict, dedup_in_order, diff_hunks, merge3, whole_file_region,
+    ConflictRegion, OnConflict, dedup_in_order, diff_hunks, merge3_metered, whole_file_region,
 };
 use crate::reducer::{
     AutoDecision, Conflict, ConflictKind, ConflictOption, OptionScore, ReduceError, ReduceInput,
@@ -107,6 +109,8 @@ pub(crate) struct Projection<'a> {
     pub tree: BTreeMap<String, String>,
     /// Merged files, by oid: those in the tree, and those an operation names.
     pub synth: HashMap<String, Synth>,
+    /// The size of `synth`.
+    synth_bytes: u64,
     /// The oids that the projected operations name. Any of them may still be read.
     named: HashSet<&'a str>,
 }
@@ -122,9 +126,13 @@ impl Projection<'_> {
     /// Set the content of `path` to the result of a merge.
     fn put_merged(&mut self, path: String, content: Vec<u8>) {
         let oid = synth_oid(&content);
-        let new = || Synth {
-            content,
-            holders: 0,
+        let size = &mut self.synth_bytes;
+        let new = || {
+            *size += content.len() as u64;
+            Synth {
+                content,
+                holders: 0,
+            }
         };
         self.synth.entry(oid.clone()).or_insert_with(new).holders += 1;
         self.put(path, oid);
@@ -146,6 +154,7 @@ impl Projection<'_> {
         if let Some(s) = self.synth.get_mut(oid) {
             s.holders -= 1;
             if s.holders == 0 {
+                self.synth_bytes -= s.content.len() as u64;
                 self.synth.remove(oid);
             }
         }
@@ -167,11 +176,15 @@ impl<'a> SpanMemo<'a> {
     /// Spans kept before starting over, about 16 MB.
     const MAX_SIZE: usize = 1 << 20;
 
-    fn get(&mut self, pair: [Option<&'a str>; 2], diff: impl FnOnce() -> Spans) -> Spans {
+    fn get(
+        &mut self,
+        pair: [Option<&'a str>; 2],
+        diff: impl FnOnce() -> Result<Spans, ReduceError>,
+    ) -> Result<Spans, ReduceError> {
         if let Some(known) = self.spans.get(&pair) {
-            return known.clone();
+            return Ok(known.clone());
         }
-        let spans = diff();
+        let spans = diff()?;
         // An entry without spans takes space too.
         let size = spans.len() + 8;
         if self.size + size > Self::MAX_SIZE {
@@ -179,7 +192,7 @@ impl<'a> SpanMemo<'a> {
         }
         self.size += size;
         self.spans.insert(pair, spans.clone());
-        spans
+        Ok(spans)
     }
 }
 
@@ -188,7 +201,10 @@ fn synth_oid(content: &[u8]) -> String {
 }
 
 /// Replay `projected` (ascending indices) into a tree.
-pub(crate) fn project<'a>(run: &Run<'a>, projected: &[usize]) -> Projection<'a> {
+pub(crate) fn project<'a>(
+    run: &Run<'a>,
+    projected: &[usize],
+) -> Result<Projection<'a>, ReduceError> {
     let g = &run.g;
     let aliases = Aliases::new(g, projected);
     let names = |i: &usize| {
@@ -198,6 +214,7 @@ pub(crate) fn project<'a>(run: &Run<'a>, projected: &[usize]) -> Projection<'a> 
     let mut p = Projection {
         tree: BTreeMap::new(),
         synth: HashMap::new(),
+        synth_bytes: 0,
         named: projected
             .iter()
             .flat_map(names)
@@ -224,7 +241,7 @@ pub(crate) fn project<'a>(run: &Run<'a>, projected: &[usize]) -> Projection<'a> 
             OperationKind::EditFile => {
                 if let (Some(path), Some(blob)) = (path, blob) {
                     let path = at(&path);
-                    edit(run, &mut p, &mut trail, &mut memo, i, path, &blob);
+                    edit(run, &mut p, &mut trail, &mut memo, i, path, &blob)?;
                 }
             }
             OperationKind::DeleteFile => {
@@ -253,7 +270,7 @@ pub(crate) fn project<'a>(run: &Run<'a>, projected: &[usize]) -> Projection<'a> 
             OperationKind::Note | OperationKind::Other(_) => {}
         }
     }
-    p
+    Ok(p)
 }
 
 /// Apply the change of operation `i` on top of what `path` already holds.
@@ -265,7 +282,7 @@ fn edit<'a>(
     i: usize,
     path: String,
     blob: &str,
-) {
+) -> Result<(), ReduceError> {
     let find = |oid: &str| {
         let merged = p.synth.get(oid).map(|s| &s.content);
         merged.or_else(|| run.input.blobs.get(oid))
@@ -282,7 +299,7 @@ fn edit<'a>(
     let (merged, made_of) = if [base, new, current].into_iter().any(is_binary) {
         // Bytes cannot be merged by line. What is there stays.
         if held.is_some() {
-            return;
+            return Ok(());
         }
         (new.to_vec(), vec![i])
     } else {
@@ -292,52 +309,61 @@ fn edit<'a>(
         let mut spans: HashMap<usize, Spans> = HashMap::new();
         let arbitrate = |region: &ConflictRegion| {
             if incumbents.is_empty() {
-                return None;
+                return Ok(None);
             }
             // Side 0 is everything applied so far. Only operations that themselves changed
             // the contended lines speak for it; otherwise a trusted edit elsewhere in the
             // file would defend an untrusted one here.
             let (start, end) = (region.base_start, region.base_end);
-            let mut touches = |op: usize| {
-                let spans = spans.entry(op).or_insert_with(|| {
-                    let op: &'a Operation = run.g.ops[op];
-                    let blob = present(&op.body.blob_oid);
-                    memo.get([base_oid, blob], || {
-                        let text = String::from_utf8_lossy(blob.map_or(&[], content));
-                        let lines: Vec<&str> = text.split('\n').collect();
-                        let hunks = diff_hunks(&base_lines, &lines);
-                        hunks.iter().map(|h| (h.start, h.end)).collect()
-                    })
-                });
-                spans.iter().any(|&(s, e)| {
+            let mut hit: Vec<usize> = Vec::new();
+            for &incumbent in &incumbents {
+                let spans = match spans.entry(incumbent) {
+                    Entry::Occupied(known) => known.into_mut(),
+                    Entry::Vacant(new) => {
+                        let op: &'a Operation = run.g.ops[incumbent];
+                        let blob = present(&op.body.blob_oid);
+                        new.insert(memo.get([base_oid, blob], || {
+                            let text = String::from_utf8_lossy(blob.map_or(&[], content));
+                            let lines: Vec<&str> = text.split('\n').collect();
+                            run.meter.compare(base_lines.len(), lines.len())?;
+                            let hunks = diff_hunks(&base_lines, &lines);
+                            Ok(hunks.iter().map(|h| (h.start, h.end)).collect())
+                        })?)
+                    }
+                };
+                let touches = spans.iter().any(|&(s, e)| {
                     if s == e {
                         s >= start && s <= end
                     } else {
                         s < end && e > start
                     }
-                })
-            };
-            let mut hit: Vec<usize> = incumbents.iter().copied().filter(|&o| touches(o)).collect();
+                });
+                if touches {
+                    hit.push(incumbent);
+                }
+            }
             if hit.is_empty() {
                 hit = incumbents.clone();
             }
             let ops_of = |side: usize| if side == 0 { hit.clone() } else { vec![i] };
-            judge(run, region, ops_of).map(|v| v.option)
+            Ok(judge(run, region, ops_of).map(|v| v.option))
         };
         let sides = [
             String::from_utf8_lossy(current),
             String::from_utf8_lossy(new),
         ];
         let sides = [sides[0].as_ref(), sides[1].as_ref()];
-        let m = merge3(&base, &sides, OnConflict::First, arbitrate);
+        let compare = |a, b| run.meter.compare(a, b);
+        let m = merge3_metered(&base, &sides, OnConflict::First, arbitrate, compare)?;
         (m.merged.into_bytes(), [incumbents, vec![i]].concat())
     };
     p.put_merged(path.clone(), merged);
     trail.insert(path, made_of);
+    run.meter.check(Limit::MergedBytes, p.synth_bytes)
 }
 
 /// Find the files whose accepted concurrent edits overlap, comparing all of them at once.
-fn file_conflicts(run: &Run) -> Vec<(FileConflict, Vec<usize>)> {
+fn file_conflicts(run: &Run) -> Result<Vec<(FileConflict, Vec<usize>)>, ReduceError> {
     let accepted = run.with_status(&[OperationStatus::Accepted]);
     let aliases = Aliases::new(&run.g, &accepted);
     // By resolved path: two edits can reach one file under its old and its new name.
@@ -391,7 +417,8 @@ fn file_conflicts(run: &Run) -> Vec<(FileConflict, Vec<usize>)> {
                 &distinct,
             )]
         } else {
-            merge3(&base, &variants, OnConflict::Base, |_| None).conflicts
+            let compare = |a, b| run.meter.compare(a, b);
+            merge3_metered(&base, &variants, OnConflict::Base, |_| Ok(None), compare)?.conflicts
         };
         if !regions.is_empty() {
             let conflict = FileConflict {
@@ -403,7 +430,7 @@ fn file_conflicts(run: &Run) -> Vec<(FileConflict, Vec<usize>)> {
             out.push((conflict, ops));
         }
     }
-    out
+    Ok(out)
 }
 
 /// Reduce operations to a tree and report every conflict, including edits that overlap.
@@ -411,9 +438,16 @@ fn file_conflicts(run: &Run) -> Vec<(FileConflict, Vec<usize>)> {
 /// Lines that policy can award are recorded as decisions. The rest are conflicts: the tree
 /// holds a deterministic choice for them, and a person has to confirm or change it.
 pub fn materialize(input: ReduceInput) -> Result<(Reduction, Vec<FileConflict>), ReduceError> {
-    let mut run = Run::new(input)?;
+    materialize_within(input, &Limit::max)
+}
+
+pub(crate) fn materialize_within(
+    input: ReduceInput,
+    max: &dyn Fn(Limit) -> u64,
+) -> Result<(Reduction, Vec<FileConflict>), ReduceError> {
+    let mut run = Run::new(input, Meter::new(max))?;
     let mut open = Vec::new();
-    for (mut fc, ops) in file_conflicts(&run) {
+    for (mut fc, ops) in file_conflicts(&run)? {
         let key = format!("file:{}", fc.file);
         let mut seen = HashSet::new();
         let mut undecided = Vec::new();
