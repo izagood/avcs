@@ -159,17 +159,32 @@ Branches become **views**, commits become **checkpoints**, tags become **release
 
 Requires **Node ≥ 22.6** — AVCS runs TypeScript directly via type stripping, so there is **no build step and zero runtime dependencies**.
 
-AVCS is published on npm as [`@izagood/avcs`](https://www.npmjs.com/package/@izagood/avcs). Install it globally to get the `avcs` command on your `PATH`:
+AVCS is installed from source. The bundled `install.sh` clones the repo and puts an `avcs` command on your `PATH` that points back at the checkout:
 
 ```bash
-npm install -g @izagood/avcs
+curl -fsSL https://raw.githubusercontent.com/izagood/avcs/main/install.sh | bash
+avcs version
 ```
 
-Or run it without installing, straight from the registry:
+That clones to `~/.local/share/avcs` (override with `--dir`/`AVCS_HOME`) and writes the launcher to `~/.local/bin` (override with `--bin-dir <dir>` or `AVCS_BIN_DIR`). If `~/.local/bin` isn't on your `PATH` yet, the installer prints the line to add. Already have a clone? Run the installer from inside it instead:
 
 ```bash
-npx @izagood/avcs version
+git clone https://github.com/izagood/avcs.git && cd avcs
+./install.sh
 ```
+
+Other options:
+
+```bash
+./install.sh --bin-dir /usr/local/bin   # system-wide (may need sudo)
+./install.sh --name avcs-dev            # install under a different command name
+./install.sh --dir ~/src/avcs --ref v0.51.0   # when piped from curl: clone dir + tag/branch to install
+./uninstall.sh                          # remove the launcher (data is left intact)
+```
+
+To upgrade, re-run the one-liner, or `git pull` in a clone you made yourself. If `node` isn't on your `PATH` at runtime, point the launcher at one with `AVCS_NODE=/path/to/node`.
+
+The CLI needs nothing else. The **MCP server** additionally needs the MCP SDK, which `npm ci` in the checkout installs — see [Connect agents](#connect-agents-mcp).
 
 ### Your first five minutes (no server, no git required)
 
@@ -262,9 +277,10 @@ format, lifetime and scope belong to the server — see [docs/26](docs/26-hub-pr
 
 ### Connect agents (MCP)
 
-Agents drive AVCS through its MCP server. Once `avcs` is installed, register it with the Claude Code CLI:
+Agents drive AVCS through its MCP server. Once `avcs` is installed, add the MCP SDK to the checkout and register the server with the Claude Code CLI:
 
 ```bash
+npm ci --prefix ~/.local/share/avcs   # the checkout `avcs` runs from; repeat after an upgrade
 avcs mcp install            # runs `claude mcp add avcs -- avcs mcp` for you (scope: user)
 claude mcp list             # confirm "avcs" is Connected
 ```
@@ -274,8 +290,6 @@ claude mcp list             # confirm "avcs" is Connected
 ```bash
 claude mcp add avcs -- avcs mcp
 ```
-
-The MCP SDK ships as an optionalDependency, so a normal install includes it; no extra step needed.
 
 Every tool answers compactly by default — pretty-printing is an opt-in `verbose` flag on the
 call, because whitespace an agent never reads is still whitespace it pays for.
@@ -296,42 +310,13 @@ avcs.sync.land       { by }                 # push + checkpoint + integrate → 
 claude mcp add avcs -- avcs mcp --profile core
 ```
 
-To upgrade later, re-run `npm install -g @izagood/avcs@latest`; to remove it, `npm uninstall -g @izagood/avcs` (your repo data is left intact).
-
-### Install from source
-
-Prefer to track the latest `main`, or hack on AVCS itself? The bundled `install.sh` clones the repo and wires up an `avcs` launcher that points back at the checkout, so updating is just `git pull` — no reinstall needed.
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/izagood/avcs/main/install.sh | bash
-```
-
-That one-liner clones the repo to `~/.local/share/avcs` (override with `--dir`/`AVCS_HOME`) and installs an `avcs` launcher to `~/.local/bin`. Re-running it updates the checkout in place. Already have a clone? Run the installer from inside it instead:
-
-```bash
-git clone https://github.com/izagood/avcs.git && cd avcs
-./install.sh
-```
-
-The launcher lands in `~/.local/bin` (override with `--bin-dir <dir>` or `AVCS_BIN_DIR`). If `~/.local/bin` isn't on your `PATH` yet, the installer prints the line to add.
-
-Other install-from-source options:
-
-```bash
-./install.sh --bin-dir /usr/local/bin   # system-wide (may need sudo)
-./install.sh --name avcs-dev            # install under a different command name
-./install.sh --dir ~/src/avcs --ref v1  # one-liner mode: clone dir + ref to install
-./uninstall.sh                          # remove the launcher (data is left intact)
-```
-
-If `node` isn't on your `PATH` at runtime, point the launcher at one with `AVCS_NODE=/path/to/node`.
-
 ## Use as a library (`@izagood/avcs`)
 
-A hosting server (e.g. avcshub) can depend on the AVCS core as a versioned package. Development and tests run the raw `.ts` via type stripping, but `npm publish` ships a `tsc`-compiled `dist/` (JS + type declarations via `tsconfig.build.json`), so consumers import it with no build tooling of their own.
+A hosting server (e.g. avcshub) can depend on the AVCS core as a package. Development and tests run the raw `.ts` via type stripping; a consumer imports the `tsc`-compiled `dist/` (JS + type declarations via `tsconfig.build.json`), so build the checkout first and depend on it by path:
 
 ```bash
-npm install @izagood/avcs
+(cd /path/to/avcs && npm ci && npm run build)
+npm install /path/to/avcs
 ```
 
 ```ts
@@ -344,8 +329,6 @@ const hub = await startHub({ repoDir: "./data", port: 8080, gated: true });
 ```
 
 Entry points: `.` (root barrel) · `./hub` · `./hub/client` · `./store` · `./identity` · `./types`.
-
-Releasing: bump `package.json`'s `version` in a PR and merge it to `main` — `.github/workflows/release.yml` detects the new version, runs `npm publish` (with provenance), tags the commit `vX.Y.Z`, and cuts a GitHub Release. The publish steps are guarded by a registry check, so package.json edits that don't change the version are no-ops. Every PR also runs a release dry run (`npm run build` + `npm pack --dry-run`) in CI to catch packaging regressions before merge. Requires an `NPM_TOKEN` repository secret with publish rights to the `@izagood` scope.
 
 ## Build your own server
 
@@ -433,12 +416,12 @@ node --experimental-strip-types src/cli.ts status
 node --experimental-strip-types src/cli.ts conflicts
 node --experimental-strip-types src/cli.ts log
 
-# Agent-facing MCP server (`avcs mcp` once installed; ships the SDK as an optionalDependency)
-npm install
+# Agent-facing MCP server (`avcs mcp` once installed; needs the MCP SDK, which npm ci installs)
+npm ci
 AVCS_REPO=$(pwd) npm run mcp      # = node --experimental-strip-types src/mcp/server.ts
 ```
 
-> Type checking (`tsc --noEmit`) needs `npm install`; the runtime itself has no dependencies.
+> Type checking (`tsc --noEmit`) needs `npm ci`; the CLI itself has no dependencies.
 
 ## Code map
 

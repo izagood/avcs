@@ -8,7 +8,8 @@ oids are shortened for readability.
 ## Setup (once)
 
 ```bash
-npm install -g @izagood/avcs
+curl -fsSL https://raw.githubusercontent.com/izagood/avcs/main/install.sh | bash
+npm ci --prefix ~/.local/share/avcs   # the MCP SDK the server needs
 avcs mcp install          # = `claude mcp add avcs -- avcs mcp` (scope: user)
 ```
 
@@ -43,18 +44,20 @@ same command. The server is a **stdio** server; `type` is the transport, not the
 
 `command` is resolved on the `PATH` **of the process that spawns the server**, which for a
 desktop app or a background runner is often not your shell's `PATH`. If `avcs` is not
-installed there, either install it (`npm install -g @izagood/avcs@0.51.0`, the same version as the `npx` form) or let `npx` fetch a
-pinned version so every agent host runs the same build:
+on it, give the absolute path of the launcher `install.sh` wrote:
 
 ```json
-"avcs": { "type": "stdio", "command": "npx", "args": ["-y", "@izagood/avcs@0.51.0", "mcp", "--profile", "core"] }
+"avcs": { "type": "stdio", "command": "/home/you/.local/bin/avcs", "args": ["mcp", "--profile", "core"] }
 ```
+
+The launcher needs `node` too; if that is also missing from the spawning process's `PATH`,
+it falls back to the `node` it was installed with, or to `AVCS_NODE` when set in `env`.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `Executable not found in $PATH` | `avcs` is not installed on the spawning process's `PATH` | install globally, or use the `npx` form above |
+| `Executable not found in $PATH` | `avcs` is not installed on the spawning process's `PATH` | give `command` the launcher's absolute path, as above |
 | server connects but tools act on the wrong repo | no `AVCS_REPO` and the client's cwd is not the repo | set `AVCS_REPO` |
-| `@modelcontextprotocol/sdk is not installed` | installed with `--omit=optional` | reinstall without it |
+| `@modelcontextprotocol/sdk is not installed` | the checkout has no `node_modules`, or was installed with `--omit=optional` or `--omit=dev` | run `npm ci` in the checkout `avcs` runs from |
 
 Check from the same host: `avcs version` must print the version you expect, and
 `claude mcp list` (or your client's equivalent) must show `avcs` as connected.

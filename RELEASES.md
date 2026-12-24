@@ -11,13 +11,12 @@ particular every change to the **reduce/merge algorithm** or the **operation for
   that **adds/removes/renames an `OperationKind`** or object field, is **breaking** for
   consumers that persist materialized state. It MUST be at least a **minor** bump
   (pre-1.0) — never a patch — and MUST appear here with a migration note.
-- **The release automation derives the level from the commit SUBJECT** (`.github/workflows/release.yml`):
-  `fix:`/`perf:` → patch, `feat:` → minor, `<type>!:` or `BREAKING CHANGE` → minor. So a
-  determinism-affecting change committed as a plain `fix:` gets released as a **patch**, which
-  this section forbids. Such a change MUST carry `!` in its subject (`fix(merge)!: …`) or set
-  `package.json#version` above the latest tag in the PR (the workflow's manual-override path).
-  Learned the hard way: v0.48.1 shipped a `treeHash`-changing fix as a patch because its
-  subject was `fix(merge):` — see the v0.49.0 entry.
+- **Releases are not automated.** Nothing is published to npm, tagged, or cut as a GitHub
+  Release on merge, and `package.json#version` stays at the last released version. A
+  determinism-affecting change MUST still carry `!` in its commit subject
+  (`fix(merge)!: …`) and an entry under *Unreleased* below, so the next release can pick
+  its level from the record. Learned the hard way: v0.48.1 shipped a `treeHash`-changing
+  fix as a patch because its subject was `fix(merge):` — see the v0.49.0 entry.
 - The merge algorithm carries its own identity: `MERGE3_VERSION` (in `src/merge/merge3.ts`)
   flows into `MATERIALIZER_VERSION` (in `src/reducer/policy.ts`), which is stamped into
   every materialize result (`materializerVersion`) and surfaced by the hub `/` endpoint.

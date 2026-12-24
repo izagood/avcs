@@ -1,5 +1,5 @@
 node_modules/
-# Published build artifact — produced by `npm run build`, emitted fresh in CI on release
+# Build output — produced by `npm run build`
 dist/
 *.log
 .DS_Store

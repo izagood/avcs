@@ -39,7 +39,7 @@ body:
     id: version
     attributes:
       label: AVCS version
-      description: Output of `avcs version` (or the commit / npm version you're on).
+      description: Output of `avcs version` (or the commit you're on).
       placeholder: "e.g. 0.2.0"
     validations:
       required: true

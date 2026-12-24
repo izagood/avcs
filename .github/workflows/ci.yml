@@ -115,8 +115,8 @@ jobs:
           AVCS_CONFORMANCE_BIN: node --experimental-strip-types src/cli.ts
           AVCS_CONFORMANCE_BIN_ARGS: serve {dir} --port {port} --quiet
 
-  release-dry-run:
-    name: release dry run (build + pack)
+  build:
+    name: build (tsc → dist)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -131,19 +131,9 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      # Mirror the release build so packaging regressions surface at PR time.
-      # (typecheck + test are covered by the `test` job above.) We use
-      # `npm pack --dry-run` rather than `npm publish --dry-run`: pack reports the
-      # exact tarball contents a real release would ship — exercising the same
-      # `files`/`exports`/ignore rules — without contacting the registry. A
-      # publish dry run would additionally fail with "cannot publish over previously
-      # published versions" on every PR that doesn't bump the version, which is not
-      # a packaging error and must not block PRs.
+      # typecheck + test run the raw .ts; this is the only job that emits dist/.
       - name: Build
         run: npm run build
-
-      - name: Pack (verify the release tarball contents)
-        run: npm pack --dry-run
 
   conformance-python-example:
     # examples/server.py 가 살아 있는 적합 구현으로 남는지 지킨다: 벡터 자기검증 →
