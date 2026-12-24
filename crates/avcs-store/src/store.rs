@@ -13,7 +13,7 @@ use avcs_core::{
 use crate::StoreError;
 use crate::error::AtPath;
 use crate::fsio::{Durability, mkdir, names, read_opt};
-use crate::lock::LockOptions;
+use crate::lock::{COPIES, LockOptions};
 use crate::logs::op_log_line;
 use crate::membership::endorsement;
 use crate::pack::PackIndex;
@@ -30,6 +30,7 @@ pub struct ObjectStore {
     pub(crate) disk: Durability,
     pub(crate) packs: Mutex<Option<PackIndex>>,
     pub(crate) roots: Vec<PublicKey>,
+    pub(crate) copies: LockOptions,
 }
 
 /// The outcome of storing one object.
@@ -62,6 +63,7 @@ impl ObjectStore {
             disk: Durability::from_env(),
             packs: Mutex::new(None),
             roots: Vec::new(),
+            copies: COPIES,
         }
     }
 
@@ -137,7 +139,8 @@ impl ObjectStore {
     }
 
     /// Store an object and return its oid. Storing the same content again is a no-op, except
-    /// that a membership signed by a root key replaces a copy that is not.
+    /// that a membership signed by a root key replaces a copy that is not, and that a copy
+    /// which can no longer be read is written again.
     pub fn put(&self, obj: &Value) -> Result<String, StoreError> {
         let p = Self::prepare(obj)?;
         let oid = p.oid.clone();
@@ -181,12 +184,15 @@ impl ObjectStore {
         if !self.has(&p.oid)? {
             return Ok(false);
         }
-        if !p.is_membership() {
-            return Ok(true);
-        }
         match self.get(&p.oid) {
             Ok(old) => Ok(!self.supersedes(p, &old)),
-            Err(StoreError::Corrupt { .. }) => Ok(!self.supersedes(p, &Value::Null)),
+            // A damaged copy is replaced. A damaged membership may have been one a root signed,
+            // so only another of those takes its place.
+            Err(StoreError::Corrupt { .. }) => {
+                Ok(p.is_membership() && !self.supersedes(p, &Value::Null))
+            }
+            // Deleted since it was found.
+            Err(StoreError::NotFound(_)) => Ok(false),
             Err(e) => Err(e),
         }
     }
@@ -196,7 +202,7 @@ impl ObjectStore {
     fn write_chunk(&self, chunk: &[&Prepared]) -> Result<Vec<Put>, StoreError> {
         // Choosing between copies is a read and a write; `pack` moves copies in between.
         let _lock = if chunk.iter().any(|p| p.is_membership()) {
-            Some(self.lock("pack", &LockOptions::default())?)
+            Some(self.lock_copies()?)
         } else {
             None
         };

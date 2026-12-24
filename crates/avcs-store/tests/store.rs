@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use avcs_core::identity::{Keypair, PublicKey};
 use avcs_core::{Value, base64, compute_oid, identity};
@@ -641,12 +641,71 @@ fn locks_exclude_time_out_and_are_reclaimed() {
     drop(held);
     drop(acquire(&t.0, "line:feature/x", &short).unwrap());
 
-    // A crashed holder: an old stamp is reclaimed, a missing one is not.
+    // A crashed holder: an old stamp is reclaimed. Without one it may still be acquiring.
     fs::create_dir(t.0.join("dead.lock")).unwrap();
     assert!(acquire(&t.0, "dead", &short).is_err());
     fs::write(t.0.join("dead.lock/owner"), "1:1000").unwrap();
     drop(acquire(&t.0, "dead", &short).unwrap());
     assert!(!t.0.join("dead.lock").exists());
+}
+
+#[test]
+fn a_lock_without_a_stamp_is_reclaimed_once_it_is_old() {
+    let t = Scratch::new();
+    let opts = LockOptions {
+        max_wait: Duration::from_secs(20),
+        stale: Duration::from_millis(300),
+        heartbeat: None,
+    };
+    for stamp in [None, Some(""), Some("1:")] {
+        let dir = t.0.join("dead.lock");
+        fs::create_dir(&dir).unwrap();
+        if let Some(stamp) = stamp {
+            fs::write(dir.join("owner"), stamp).unwrap();
+        }
+        let start = Instant::now();
+        drop(acquire(&t.0, "dead", &opts).unwrap());
+        assert!(start.elapsed() >= Duration::from_millis(200), "not at once");
+        assert!(!dir.exists());
+    }
+}
+
+#[test]
+fn a_damaged_copy_is_written_again_when_the_object_comes_again() {
+    for write in WRITERS {
+        for packed in [false, true] {
+            let t = Scratch::new();
+            let s = t.store();
+            let oid = s.put(&op(1)).unwrap();
+            let file = if packed {
+                s.pack().unwrap();
+                s.root().join("packs/pack-0.pack")
+            } else {
+                let shard = s.root().join("objects").join(&oid[10..12]);
+                shard.join(format!("{oid}.json"))
+            };
+            let len = fs::metadata(&file).unwrap().len() as usize;
+            fs::write(&file, vec![0xff; len]).unwrap();
+            assert!(matches!(s.get(&oid), Err(StoreError::Corrupt { .. })));
+            write(&s, &[op(1)]);
+            assert_eq!(s.get(&oid).unwrap().get("lamport"), op(1).get("lamport"));
+            assert_eq!(s.read_obj_log().unwrap(), [oid]);
+            assert!(s.fsck(false).unwrap().ok());
+        }
+    }
+}
+
+#[test]
+fn a_damaged_membership_is_replaced_only_by_one_the_root_signed() {
+    let g = Governed::new();
+    let body = membership("human:a", &keypair().public_key, REVOKED);
+    let oid = g.put(&body, Some(&g.root));
+    let shard = g.store.root().join("objects").join(&oid[11..13]);
+    fs::write(shard.join(format!("{oid}.json")), [0xff]).unwrap();
+    g.put(&body, None);
+    assert!(matches!(g.store.get(&oid), Err(StoreError::Corrupt { .. })));
+    g.put(&body, Some(&g.root));
+    assert!(g.store.get(&oid).unwrap().get("sig").is_some());
 }
 
 #[test]

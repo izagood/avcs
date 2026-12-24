@@ -73,13 +73,27 @@ fn stamp(dir: &Path) -> io::Result<()> {
     fs::rename(tmp, dir.join("owner"))
 }
 
-/// Only a readable stamp that is genuinely old counts. A missing or garbled one means the
-/// holder is still acquiring.
+/// Create the lock directory and stamp it. If it cannot be stamped, do not leave it behind.
+fn claim(dir: &Path, stamp: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
+    fs::create_dir(dir)?;
+    stamp(dir).inspect_err(|_| {
+        let _ = fs::remove_dir_all(dir);
+    })
+}
+
+/// Whether the holder is gone. Without a readable stamp the age of the directory counts: its
+/// holder is either still acquiring or never got to write one.
 fn is_stale(dir: &Path, stale: Duration) -> bool {
-    fs::read_to_string(dir.join("owner"))
+    let stamped = fs::read_to_string(dir.join("owner"))
         .ok()
         .and_then(|s| s.split(':').nth(1)?.trim().parse::<u128>().ok())
-        .is_some_and(|ts| ts > 0 && now_ms().saturating_sub(ts) > stale.as_millis())
+        .filter(|ts| *ts > 0);
+    if let Some(ts) = stamped {
+        return now_ms().saturating_sub(ts) > stale.as_millis();
+    }
+    fs::metadata(dir)
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > stale))
 }
 
 /// Acquire the lock `name` under `locks_dir`, waiting for another holder if need be.
@@ -87,7 +101,7 @@ pub fn acquire(locks_dir: &Path, name: &str, opts: &LockOptions) -> Result<LockG
     let dir = locks_dir.join(format!("{}.lock", encode_segment(name)));
     let start = Instant::now();
     loop {
-        match fs::create_dir(&dir).and_then(|()| stamp(&dir)) {
+        match claim(&dir, stamp) {
             Ok(()) => break,
             Err(e) if e.kind() == ErrorKind::NotFound => mkdir(locks_dir)?,
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
@@ -125,5 +139,34 @@ impl ObjectStore {
     /// Acquire one of this store's named locks.
     pub fn lock(&self, name: &str, opts: &LockOptions) -> Result<LockGuard, StoreError> {
         acquire(&self.root.join("locks"), name, opts)
+    }
+
+    /// Keep other processes from moving or choosing between copies of an object. The work can
+    /// take long in a large store, so the lock is kept fresh.
+    pub(crate) fn lock_copies(&self) -> Result<LockGuard, StoreError> {
+        self.lock("pack", &self.copies)
+    }
+}
+
+/// How [`ObjectStore::lock_copies`] holds its lock.
+pub(crate) const COPIES: LockOptions = LockOptions {
+    max_wait: Duration::from_secs(10),
+    stale: Duration::from_secs(30),
+    heartbeat: Some(Duration::from_secs(5)),
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lock_that_could_not_be_stamped_is_not_left_behind() {
+        let dir = std::env::temp_dir().join(format!("avcs-rs-claim-{}", std::process::id()));
+        let refuse = |_: &Path| Err(io::Error::from(ErrorKind::PermissionDenied));
+        assert!(claim(&dir, refuse).is_err());
+        assert!(!dir.exists());
+        claim(&dir, stamp).unwrap();
+        assert!(dir.join("owner").exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

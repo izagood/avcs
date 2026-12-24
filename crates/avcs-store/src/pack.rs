@@ -7,8 +7,7 @@ use std::path::PathBuf;
 use std::sync::{MutexGuard, PoisonError};
 
 use crate::error::AtPath;
-use crate::fsio::{mkdir, names, read_text};
-use crate::lock::LockOptions;
+use crate::fsio::{mkdir, names, read_opt, read_text};
 use crate::{ObjectStore, StoreError};
 
 #[derive(Debug, Clone)]
@@ -91,7 +90,13 @@ impl ObjectStore {
     /// Fold every loose non-blob object into a new packfile; returns how many. Blobs stay
     /// loose so that redaction can always overwrite their bytes in place.
     pub fn pack(&self) -> Result<usize, StoreError> {
-        let _lock = self.lock("pack", &LockOptions::default())?;
+        self.pack_then(|| ())
+    }
+
+    /// [`pack`](Self::pack), calling `written` between writing the pack and removing the loose
+    /// copies.
+    fn pack_then(&self, written: impl FnOnce()) -> Result<usize, StoreError> {
+        let _lock = self.lock_copies()?;
         let mut oids = self.loose_oids()?;
         oids.retain(|o| !o.starts_with("blob_"));
         oids.sort();
@@ -99,10 +104,13 @@ impl ObjectStore {
             return Ok(0);
         }
         let (mut data, mut index) = (Vec::new(), String::new());
+        let mut packed = Vec::with_capacity(oids.len());
         for oid in &oids {
             let raw = self.read_raw(oid)?;
             index.push_str(&format!("{oid} {} {}\n", data.len(), raw.len()));
+            let start = data.len();
             data.extend(raw);
+            packed.push((oid, start..data.len()));
         }
         let dir = self.root.join("packs");
         mkdir(&dir)?;
@@ -113,13 +121,119 @@ impl ObjectStore {
             .write_atomic(&dir.join(format!("pack-{n}.pack")), &data)?;
         self.disk
             .write_atomic(&dir.join(format!("pack-{n}.idx")), index.as_bytes())?;
-        for oid in &oids {
+        written();
+        for (oid, range) in packed {
             let path = self.path_for(oid)?;
+            // Only what is in the pack may go. Anything else stays and shadows it.
+            if read_opt(&path)?.is_none_or(|loose| loose != data[range]) {
+                continue;
+            }
             match fs::remove_file(&path) {
                 Err(e) if e.kind() != ErrorKind::NotFound => return Err(e).at(path),
                 _ => {}
             }
         }
         Ok(oids.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::thread;
+    use std::time::Duration;
+
+    use avcs_core::identity::{Keypair, PublicKey, generate_keypair, sign_message};
+    use avcs_core::{Value, compute_oid};
+
+    use super::*;
+    use crate::lock::LockOptions;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let name = format!("avcs-rs-pack-{name}-{}", std::process::id());
+            Self(std::env::temp_dir().join(name))
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn open(dir: &Path, root: &Keypair) -> ObjectStore {
+        let root = PublicKey::from_pem(&root.public_key).unwrap();
+        let mut store = ObjectStore::new(dir).with_roots([root]);
+        store.copies = LockOptions {
+            max_wait: Duration::from_secs(20),
+            stale: Duration::from_millis(500),
+            heartbeat: Some(Duration::from_millis(50)),
+        };
+        store.init().unwrap();
+        store
+    }
+
+    /// A membership without a signature, and the same one signed by `root`.
+    fn copies(root: &Keypair) -> (Value, Value) {
+        let json = r#"{"type":"membership","actorId":"a","publicKey":"k","revokedAt":"t"}"#;
+        let plain = Value::from_json(json).unwrap();
+        let mut signed = plain.clone();
+        if let Value::Obj(m) = &mut signed {
+            let oid = compute_oid("membership", m).unwrap();
+            let sig = sign_message(&root.private_key, &oid).unwrap();
+            let sig = Value::from_json(&format!(r#"{{"sig":"{sig}"}}"#)).unwrap();
+            m.insert("sig".into(), sig);
+        }
+        (plain, signed)
+    }
+
+    #[test]
+    fn a_copy_that_is_not_in_the_pack_is_kept() {
+        let (dir, root) = (Scratch::new("kept"), generate_keypair().unwrap());
+        let (a, b) = (open(&dir.0, &root), open(&dir.0, &root));
+        let (plain, signed) = copies(&root);
+        let oid = a.put(&plain).unwrap();
+        let packed = a.pack_then(|| {
+            fs::remove_dir_all(a.root().join("locks/pack.lock")).unwrap();
+            b.put(&signed).unwrap();
+        });
+        assert_eq!(packed.unwrap(), 1);
+        for store in [&a, &b] {
+            assert_eq!(store.get(&oid).unwrap().get("sig"), signed.get("sig"));
+        }
+        a.pack().unwrap();
+        assert_eq!(a.get(&oid).unwrap().get("sig"), signed.get("sig"));
+        assert!(!a.path_for(&oid).unwrap().exists());
+    }
+
+    #[test]
+    fn a_membership_waits_for_a_pack_that_takes_long() {
+        let (dir, root) = (Scratch::new("waits"), generate_keypair().unwrap());
+        let (a, b) = (open(&dir.0, &root), open(&dir.0, &root));
+        let (plain, signed) = copies(&root);
+        let oid = a.put(&plain).unwrap();
+        thread::scope(|scope| {
+            let mut writer = None;
+            a.pack_then(|| {
+                let put = scope.spawn(|| b.put(&signed).unwrap());
+                thread::sleep(b.copies.stale * 3);
+                assert!(!put.is_finished());
+                writer = Some(put);
+            })
+            .unwrap();
+            assert_eq!(writer.unwrap().join().unwrap(), oid);
+        });
+        assert_eq!(a.get(&oid).unwrap().get("sig"), signed.get("sig"));
+    }
+
+    #[test]
+    fn the_lock_on_copies_is_refreshed_well_before_it_expires() {
+        let opts = ObjectStore::new("unused").copies;
+        assert!(opts.heartbeat.is_some_and(|every| every * 3 <= opts.stale));
+        // Other processes judge the lock by the default.
+        assert!(opts.stale <= LockOptions::default().stale);
     }
 }
