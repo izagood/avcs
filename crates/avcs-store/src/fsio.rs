@@ -107,6 +107,26 @@ pub(crate) struct Staged {
 }
 
 impl Staged {
+    /// Put the file in place where there is none. Returns `false`, and leaves what is there, if
+    /// there is one by now.
+    pub(crate) fn publish_new(self) -> Result<bool, StoreError> {
+        self.publish_new_by(|tmp, path| fs::hard_link(tmp, path))
+    }
+
+    /// [`publish_new`](Self::publish_new), given the step that fails if the target exists. Where
+    /// a filesystem has no hard links, looking first and renaming is the closest there is.
+    fn publish_new_by(
+        self,
+        link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    ) -> Result<bool, StoreError> {
+        match link(&self.tmp, &self.path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
+            Err(_) if is_taken(&self.path) => Ok(false),
+            Err(_) => self.publish().map(|()| true),
+        }
+    }
+
     /// Put the file in place with a single rename.
     pub(crate) fn publish(self) -> Result<(), StoreError> {
         fs::rename(&self.tmp, &self.path).at(&self.path)
@@ -118,6 +138,11 @@ impl Drop for Staged {
         // Already gone once published.
         let _ = fs::remove_file(&self.tmp);
     }
+}
+
+/// Whether there is anything at `path`, even a link to nowhere.
+pub(crate) fn is_taken(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
 }
 
 /// Create a directory and its parents.
@@ -171,4 +196,35 @@ pub(crate) fn decode_segment(file: &str) -> String {
     file.replace("%2F", "/")
         .replace("%5C", "\\")
         .replace("%25", "%")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_file_never_replaces_one_that_is_there() {
+        let dir = std::env::temp_dir().join(format!("avcs-rs-fsio-{}", std::process::id()));
+        mkdir(&dir).unwrap();
+        let path = dir.join("f");
+        let disk = Durability { fsync: false };
+        let no_links = |_: &Path, _: &Path| Err(ErrorKind::Unsupported.into());
+        for links in [true, false] {
+            let put = |data: &str| {
+                let staged = disk.stage(&path, data.as_bytes()).unwrap();
+                match links {
+                    true => staged.publish_new().unwrap(),
+                    false => staged.publish_new_by(no_links).unwrap(),
+                }
+            };
+            assert!(put("first"));
+            assert!(!put("second"));
+            assert_eq!(fs::read(&path).unwrap(), b"first");
+            let mut left = names(&dir, false).unwrap();
+            left.retain(|name| !name.starts_with('.'));
+            assert_eq!(left, ["f"], "no temporary file is left");
+            fs::remove_file(&path).unwrap();
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

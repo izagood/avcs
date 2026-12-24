@@ -57,8 +57,8 @@ pub struct Redactions {
     /// Redactions left out because the stored copy is not signed by the admin it names. Their
     /// blobs are as they were: with their content, evicted earlier, or missing.
     ///
-    /// `admins` tells whether anybody is an admin. If a membership or a root key is added, get
-    /// these redactions again from where they came from: another copy of the same redaction may
+    /// `admins` tells whether anybody is an admin. If a membership or a root key is added, or the
+    /// key that signed the stored copy is revoked, get these redactions again from where they came from: another copy of the same redaction may
     /// have been signed by an admin, and it is stored in place of this one once that can be
     /// checked.
     pub refused: Vec<String>,
