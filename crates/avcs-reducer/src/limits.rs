@@ -25,7 +25,8 @@ pub enum Limit {
     TotalLines,
     /// Lines of one file times its concurrent edits.
     LinesTimesEdits,
-    /// Lines compared: the product of the two line counts, over all comparisons.
+    /// Lines compared, over all comparisons. Each counts the lines of both files, 16 for itself
+    /// and one for every 256 pairs of lines.
     ComparedLines,
     /// Bytes of merged files held at one time.
     MergedBytes,
@@ -61,7 +62,7 @@ impl Limit {
             Limit::ConcurrentEdits => 200,
             Limit::TotalLines => 100_000_000,
             Limit::LinesTimesEdits => 500_000,
-            Limit::ComparedLines => 10_000_000_000,
+            Limit::ComparedLines => 100_000_000,
             Limit::MergedBytes => 256 << 20,
             Limit::ReadBytes => 16 << 30,
             Limit::ConflictBytes => 256 << 20,
@@ -151,7 +152,8 @@ impl<'a> Meter<'a> {
 
     /// Account for comparing files of `a` and `b` lines, before doing it.
     pub fn compare(&self, a: usize, b: usize) -> Result<(), ReduceError> {
-        let cost = (a as u64).saturating_mul(b as u64);
+        let (a, b) = (a as u64, b as u64);
+        let cost = a.saturating_mul(b) / 256 + a + b + 16;
         self.add(&self.compared, cost, Limit::ComparedLines)
     }
 
@@ -312,8 +314,8 @@ mod tests {
             (Limit::ConcurrentEdits, 3),
             (Limit::TotalLines, 12),
             (Limit::LinesTimesEdits, 9),
-            // 3x3 lines: once per edit to look for conflicts, then 1 + 2 + 2 to merge them.
-            (Limit::ComparedLines, 8 * 9),
+            // 3 + 3 lines: once per edit to look for conflicts, then 1 + 2 + 2 to merge them.
+            (Limit::ComparedLines, 8 * (6 + 16)),
             // Only the latest merge is held, not the ones it replaced.
             (Limit::MergedBytes, 5),
             // Base, edit and current file: 3 x 5 bytes each time.
@@ -327,8 +329,19 @@ mod tests {
     #[test]
     fn comparisons_made_to_settle_a_conflict_count() {
         let blobs = contents(&[("base", "1\n2"), ("a", "X\n2"), ("b", "Y\n2")]);
-        // 2x2 lines: 2 to look for conflicts, 1 + 2 to merge, 1 to see who changed the line.
-        assert_limit(&edits(&["a", "b"]), &blobs, Limit::ComparedLines, 6 * 4);
+        // 2 + 2 lines: 2 to look for conflicts, 1 + 2 to merge, 1 to see who changed the line.
+        let actual = 6 * (4 + 16);
+        assert_limit(&edits(&["a", "b"]), &blobs, Limit::ComparedLines, actual);
+    }
+
+    #[test]
+    fn pairs_of_lines_count_too_once_there_are_many() {
+        let long = |last: &str| "x\n".repeat(99) + last;
+        let (base, a, b) = (long("0"), long("1"), long("2"));
+        let blobs = contents(&[("base", &base), ("a", &a), ("b", &b)]);
+        // 100 x 100 pairs make 39.
+        let actual = 6 * (200 + 16 + 39);
+        assert_limit(&edits(&["a", "b"]), &blobs, Limit::ComparedLines, actual);
     }
 
     #[test]
@@ -369,12 +382,12 @@ mod tests {
     #[test]
     fn comparisons_count_for_every_edit_also_when_contents_are_shared() {
         let blobs = contents(&[("base", "1\n2"), ("a", "X\n2")]);
-        // 2x2 lines: 3 to look for conflicts, 1 + 2 + 2 to merge.
+        // 2 + 2 lines: 3 to look for conflicts, 1 + 2 + 2 to merge.
         assert_limit(
             &edits(&["a", "a", "a"]),
             &blobs,
             Limit::ComparedLines,
-            8 * 4,
+            8 * (4 + 16),
         );
     }
 
