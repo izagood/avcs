@@ -263,6 +263,97 @@ fn render_span<'a: 'h, 'h>(
     out
 }
 
+/// The lengths of the longest common subsequences of every tail of `x` and every tail of `y`.
+///
+/// Along a row the length grows by one or not at all, so a row is one bit per column, and a
+/// word of them is worked out at a time (Hyyrö 2004). The full table of lengths would take
+/// gigabytes at [`MAX_LINES`].
+struct LcsTable {
+    columns: usize,
+    /// Words in a row.
+    stride: usize,
+    /// Row by row from the empty tail of `x`. Bit `k` is clear where the length grows on taking
+    /// in the line of `y` that is `k` lines before its last.
+    rows: Vec<u64>,
+    lines: usize,
+}
+
+impl LcsTable {
+    /// `x` and `y` are lines as numbers below `distinct`.
+    fn new(x: &[usize], y: &[usize], distinct: usize) -> Self {
+        let (n, m) = (x.len(), y.len());
+        let stride = m.div_ceil(64);
+        // Where each line is found in `y`. One that is found often gets a row of bits, so that
+        // no line takes more than a row to look up; there are at most 64 of those.
+        let mut found: Vec<Vec<usize>> = vec![Vec::new(); distinct];
+        for (k, line) in y.iter().rev().enumerate() {
+            found[*line].push(k);
+        }
+        let bits = |at: &[usize], row: &mut [u64]| {
+            for k in at {
+                row[k / 64] |= 1 << (k % 64);
+            }
+        };
+        let often: HashMap<usize, Vec<u64>> = found
+            .iter()
+            .enumerate()
+            .filter(|(_, at)| at.len() > stride)
+            .map(|(line, at)| {
+                let mut row = vec![0; stride];
+                bits(at, &mut row);
+                (line, row)
+            })
+            .collect();
+
+        let mut rows = Vec::with_capacity((n + 1) * stride);
+        rows.resize(stride, u64::MAX);
+        let mut scratch = vec![0u64; stride];
+        for line in x.iter().rev() {
+            let last = rows.len() - stride;
+            let at = &found[*line];
+            if at.is_empty() {
+                rows.extend_from_within(last..);
+                continue;
+            }
+            let matches = often.get(line).unwrap_or_else(|| {
+                bits(at, &mut scratch);
+                &scratch
+            });
+            let mut carry = false;
+            for (w, matches) in matches.iter().enumerate() {
+                let row = rows[last + w];
+                let hit = row & matches;
+                let (sum, over) = row.overflowing_add(hit);
+                let (sum, over_again) = sum.overflowing_add(u64::from(carry));
+                carry = over || over_again;
+                rows.push(sum | (row & !matches));
+            }
+            for k in at.iter().take(stride) {
+                scratch[k / 64] = 0;
+            }
+        }
+        Self {
+            columns: m,
+            stride,
+            rows,
+            lines: n,
+        }
+    }
+
+    /// The length for `x[i..]` and `y[j..]`.
+    fn lcs(&self, i: usize, j: usize) -> u32 {
+        let start = (self.lines - i) * self.stride;
+        let taken = self.columns - j;
+        let (whole, rest) = (taken / 64, taken % 64);
+        let row = &self.rows[start..start + self.stride];
+        let full: u32 = row[..whole].iter().map(|w| w.count_zeros()).sum();
+        match rest {
+            0 => full,
+            _ => full + (!row[whole] & ((1 << rest) - 1)).count_ones(),
+        }
+    }
+}
+
 /// The changed segments that turn `a` into `b`, by longest common subsequence.
 ///
 /// Which of several equally long subsequences is chosen decides the hunks and so the merged
@@ -283,26 +374,7 @@ pub fn diff_hunks<'b>(a: &[&str], b: &[&'b str]) -> Vec<Hunk<'b>> {
     }
     let (xi, yi) = numbers.split_at(n);
 
-    // Two rows of lengths and one bit per cell for the way back. The full table of lengths
-    // would take gigabytes at MAX_LINES.
-    let stride = m.div_ceil(64);
-    let mut delete_first = vec![0u64; n * stride];
-    let mut below = vec![0u32; m + 1];
-    let mut row = vec![0u32; m + 1];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            let (del, ins) = (below[j], row[j + 1]);
-            if del >= ins {
-                delete_first[i * stride + j / 64] |= 1 << (j % 64);
-            }
-            row[j] = if xi[i] == yi[j] {
-                below[j + 1] + 1
-            } else {
-                del.max(ins)
-            };
-        }
-        std::mem::swap(&mut below, &mut row);
-    }
+    let table = LcsTable::new(xi, yi, ids.len());
 
     let mut hunks = Vec::new();
     let mut open: Option<Hunk<'b>> = None;
@@ -319,7 +391,8 @@ pub fn diff_hunks<'b>(a: &[&str], b: &[&'b str]) -> Vec<Hunk<'b>> {
             end: skip + i,
             lines: Vec::new(),
         });
-        let delete = j == m || (i < n && delete_first[i * stride + j / 64] >> (j % 64) & 1 == 1);
+        // On a tie, delete.
+        let delete = j == m || (i < n && table.lcs(i + 1, j) >= table.lcs(i, j + 1));
         if delete {
             i += 1;
             h.end = skip + i;
@@ -344,4 +417,50 @@ pub(crate) fn dedup_in_order<T: Eq + std::hash::Hash + Copy>(
 ) -> Vec<T> {
     let mut seen = HashSet::new();
     it.filter(|x| seen.insert(*x)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The lengths by definition, one cell at a time.
+    fn lengths(x: &[usize], y: &[usize]) -> Vec<Vec<u32>> {
+        let mut table = vec![vec![0; y.len() + 1]; x.len() + 1];
+        for i in (0..x.len()).rev() {
+            for j in (0..y.len()).rev() {
+                table[i][j] = match x[i] == y[j] {
+                    true => table[i + 1][j + 1] + 1,
+                    false => table[i + 1][j].max(table[i][j + 1]),
+                };
+            }
+        }
+        table
+    }
+
+    #[test]
+    fn a_table_of_bits_holds_the_lengths() {
+        let mut seed = 7u64;
+        let mut next = |below: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % below
+        };
+        // Around the size of a word, from lines that are all alike to hardly any that are.
+        for size in [1, 2, 5, 63, 64, 65, 127, 128, 129, 200] {
+            for distinct in [1, 2, 3, 10, 70, 300] {
+                for _ in 0..6 {
+                    let (n, m) = (next(size + 1), next(3) + size - 1);
+                    let x: Vec<usize> = (0..n).map(|_| next(distinct)).collect();
+                    let y: Vec<usize> = (0..m).map(|_| next(distinct)).collect();
+                    let table = LcsTable::new(&x, &y, distinct);
+                    for (i, row) in lengths(&x, &y).iter().enumerate() {
+                        for (j, length) in row.iter().enumerate() {
+                            assert_eq!(table.lcs(i, j), *length, "{x:?} {y:?} at {i}, {j}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
