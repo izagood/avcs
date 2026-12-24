@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use avcs_core::Value;
 
 use crate::logs::{OpLogReader, dedup, op_meta};
-use crate::store::Prepared;
+use crate::store::{Prepared, Standing};
 use crate::{ObjectStore, OpLogEntry, StoreError};
 
 /// Writes staged in memory and flushed together by [`commit`](Batch::commit).
@@ -31,7 +31,8 @@ impl ObjectStore {
 }
 
 impl Batch<'_> {
-    /// Stage an object and return its oid.
+    /// Stage an object and return its oid. Fails with [`StoreError::Unreadable`] where
+    /// [`ObjectStore::put`] does.
     pub fn put(&mut self, obj: &Value) -> Result<String, StoreError> {
         let p = ObjectStore::prepare(obj)?;
         let oid = p.oid.clone();
@@ -39,9 +40,15 @@ impl Batch<'_> {
             if self.store.supersedes(&p, &self.objects[i].value) {
                 self.objects[i] = p;
             }
-        } else if !self.store.is_settled(&p)? {
-            self.at.insert(oid.clone(), self.objects.len());
-            self.objects.push(p);
+        } else {
+            match self.store.standing(&p)? {
+                Standing::Wanted => {
+                    self.at.insert(oid.clone(), self.objects.len());
+                    self.objects.push(p);
+                }
+                Standing::Settled => {}
+                Standing::Unreadable => return Err(StoreError::Unreadable(oid)),
+            }
         }
         Ok(oid)
     }
@@ -94,9 +101,11 @@ impl Batch<'_> {
         ))
     }
 
-    /// Write everything that was staged.
+    /// Write everything that was staged. If a stored copy became unreadable since it was staged,
+    /// the rest is written all the same before [`StoreError::Unreadable`] is returned.
     pub fn commit(self) -> Result<(), StoreError> {
-        self.store.put_prepared(&self.objects)?;
-        self.store.append_entity_index_many(&self.index)
+        let unreadable = self.store.put_prepared(&self.objects)?;
+        self.store.append_entity_index_many(&self.index)?;
+        unreadable.map_or(Ok(()), |oid| Err(StoreError::Unreadable(oid)))
     }
 }

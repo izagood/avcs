@@ -13,7 +13,7 @@ use avcs_core::{
 use crate::StoreError;
 use crate::error::AtPath;
 use crate::fsio::{Durability, mkdir, names, read_opt};
-use crate::lock::{COPIES, LockGuard, LockOptions};
+use crate::lock::{COPIES, LockOptions};
 use crate::logs::op_log_line;
 use crate::membership::endorsement;
 use crate::pack::PackIndex;
@@ -40,6 +40,21 @@ pub struct Put {
     pub oid: String,
     /// It was already stored (or repeated within the same call), so it was not logged again.
     pub existed: bool,
+    /// The stored copy cannot be read and was left as it is, so the object is still missing.
+    /// This is so for a blob that a redaction or an undo names, or might name because the
+    /// record cannot be read, and for a membership when the new copy has no root signature.
+    ///
+    /// Nothing repairs this by itself: what was there may have been the mark of an eviction, and
+    /// writing the blob would undo that. A person decides:
+    ///
+    /// - A record that cannot be read comes first. Store it again, then the blob.
+    /// - If the blob was evicted rightly, it stays away. [`apply_redactions`] marks a redacted
+    ///   one again.
+    /// - If not, [`delete_object`](ObjectStore::delete_object) it and store it again.
+    /// - A membership is replaced by a copy that a root signed.
+    ///
+    /// [`apply_redactions`]: crate::redaction::apply_redactions
+    pub unreadable: bool,
 }
 
 /// An object checked, addressed and encoded, ready to write.
@@ -49,13 +64,70 @@ pub(crate) struct Prepared {
     pub(crate) value: Value,
 }
 
-/// What storing a chunk comes down to.
+/// How an object compares with what is stored under its oid.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Standing {
+    /// It has to be written.
+    Wanted,
+    /// It has nothing to add.
+    Settled,
+    /// What is stored cannot be read, but this may not take its place.
+    Unreadable,
+}
+
+/// An object to store, and its place in the chunk.
+type Item<'a> = (usize, &'a Prepared);
+
+/// What storing some objects comes down to.
 struct Choice<'a> {
-    results: Vec<Put>,
+    results: Vec<(usize, Put)>,
     /// What to write, where, and as which bytes.
     fresh: Vec<(&'a Prepared, PathBuf, Vec<u8>)>,
     /// What the logs do not mention yet.
-    logged: Vec<&'a Prepared>,
+    logged: Vec<Item<'a>>,
+}
+
+/// What became of a chunk so far.
+struct Progress<'a> {
+    results: Vec<Option<Put>>,
+    logged: Vec<Item<'a>>,
+    /// Directories with new entries.
+    shards: HashSet<PathBuf>,
+}
+
+impl<'a> Progress<'a> {
+    /// Take over the outcome for the objects that `done` accepts.
+    fn record(&mut self, choice: Choice<'a>, done: impl Fn(&str) -> bool) {
+        for (at, put) in choice.results {
+            if done(&put.oid) {
+                self.results[at] = Some(put);
+            }
+        }
+        let logged = choice.logged.into_iter();
+        self.logged.extend(logged.filter(|(_, p)| done(&p.oid)));
+    }
+}
+
+/// Run `f` on parts of `items` at the same time.
+fn in_parallel<T: Sync, R: Send>(
+    items: &[T],
+    f: impl Fn(&T) -> Result<R, StoreError> + Sync,
+) -> Result<Vec<R>, StoreError> {
+    let f = &f;
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = items
+            .chunks(items.len().div_ceil(PARALLEL).max(1))
+            .map(|part| scope.spawn(move || part.iter().map(f).collect::<Result<Vec<_>, _>>()))
+            .collect();
+        let mut out = Vec::with_capacity(items.len());
+        for w in workers {
+            out.extend(
+                w.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?,
+            );
+        }
+        Ok(out)
+    })
 }
 
 impl Prepared {
@@ -150,15 +222,19 @@ impl ObjectStore {
     /// Store an object and return its oid. Storing the same content again is a no-op, except
     /// that a membership signed by a root key replaces a copy that is not, and that a copy
     /// which can no longer be read is written again. A blob that a redaction or an undo names is
-    /// left as it is: what was there may have been the mark of its eviction.
+    /// left as it is: what was there may have been the mark of its eviction. If the object cannot
+    /// be read after all this, the error is [`StoreError::Unreadable`]; [`Put::unreadable`] tells
+    /// what to do then.
     pub fn put(&self, obj: &Value) -> Result<String, StoreError> {
         let p = Self::prepare(obj)?;
-        let oid = p.oid.clone();
-        self.write_chunk(&[&p])?;
-        Ok(oid)
+        match self.write_chunk(&[&p])?.into_iter().any(|r| r.unreadable) {
+            true => Err(StoreError::Unreadable(p.oid)),
+            false => Ok(p.oid),
+        }
     }
 
-    /// Store many objects, sharing the cost of making them durable.
+    /// Store many objects, sharing the cost of making them durable. One that stays unreadable
+    /// does not keep the others from being stored, so check [`Put::unreadable`].
     pub fn put_many(&self, objects: &[Value]) -> Result<Vec<Put>, StoreError> {
         let mut out = Vec::with_capacity(objects.len());
         for chunk in objects.chunks(CHUNK) {
@@ -171,11 +247,14 @@ impl ObjectStore {
         Ok(out)
     }
 
-    pub(crate) fn put_prepared(&self, objects: &[Prepared]) -> Result<(), StoreError> {
+    /// Store all of `objects`, and return the first that stays unreadable.
+    pub(crate) fn put_prepared(&self, objects: &[Prepared]) -> Result<Option<String>, StoreError> {
+        let mut unreadable = None;
         for chunk in objects.chunks(CHUNK) {
-            self.write_chunk(&chunk.iter().collect::<Vec<_>>())?;
+            let puts = self.write_chunk(&chunk.iter().collect::<Vec<_>>())?;
+            unreadable = unreadable.or(puts.into_iter().find(|p| p.unreadable).map(|p| p.oid));
         }
-        Ok(())
+        Ok(unreadable)
     }
 
     /// Whether `new` should take the place of `old`, a copy with the same oid. A signature is
@@ -189,23 +268,26 @@ impl ObjectStore {
             }
     }
 
-    /// Whether `p` has nothing to add to what is stored.
-    pub(crate) fn is_settled(&self, p: &Prepared) -> Result<bool, StoreError> {
+    /// Compare `p` with what is stored.
+    pub(crate) fn standing(&self, p: &Prepared) -> Result<Standing, StoreError> {
+        let wanted_if = |wanted, otherwise| if wanted { Standing::Wanted } else { otherwise };
         if !self.has(&p.oid)? {
-            return Ok(false);
+            return Ok(Standing::Wanted);
         }
         match self.get(&p.oid) {
-            Ok(old) => Ok(!self.supersedes(p, &old)),
+            Ok(old) => Ok(wanted_if(self.supersedes(p, &old), Standing::Settled)),
             // A damaged copy is replaced. A damaged membership may have been one a root signed,
             // so only another of those takes its place.
-            Err(StoreError::Corrupt { .. }) if p.is_membership() => {
-                Ok(!self.supersedes(p, &Value::Null))
-            }
             Err(StoreError::Corrupt { .. }) => {
-                Ok(p.value.str_field("type") == Some("blob") && self.may_be_evicted(&p.oid)?)
+                let replace = match p.value.str_field("type") {
+                    Some("membership") => self.supersedes(p, &Value::Null),
+                    Some("blob") => !self.may_be_evicted(&p.oid)?,
+                    _ => true,
+                };
+                Ok(wanted_if(replace, Standing::Unreadable))
             }
             // Deleted since it was found.
-            Err(StoreError::NotFound(_)) => Ok(false),
+            Err(StoreError::NotFound(_)) => Ok(Standing::Wanted),
             Err(e) => Err(e),
         }
     }
@@ -234,30 +316,42 @@ impl ObjectStore {
         Ok(false)
     }
 
-    /// Compare a chunk with what is stored.
-    fn choose<'a>(&self, chunk: &[&'a Prepared]) -> Result<Choice<'a>, StoreError> {
-        let mut results = Vec::with_capacity(chunk.len());
+    /// Compare objects with what is stored.
+    fn choose<'a>(&self, items: &[Item<'a>]) -> Result<Choice<'a>, StoreError> {
+        let mut results = Vec::with_capacity(items.len());
         let mut fresh: Vec<(&Prepared, PathBuf, Vec<u8>)> = Vec::new();
-        let mut logged: Vec<&Prepared> = Vec::new();
-        let mut at: HashMap<&str, usize> = HashMap::new();
-        for &p in chunk {
+        let mut logged = Vec::new();
+        let mut staged: HashMap<&str, usize> = HashMap::new();
+        for &(at, p) in items {
             let path = self.path_for(&p.oid)?;
-            let staged = at.get(p.oid.as_str()).copied();
-            let existed = staged.is_some() || self.has(&p.oid)?;
-            results.push(Put {
-                oid: p.oid.clone(),
-                existed,
-            });
-            if let Some(i) = staged {
+            let again = staged.get(p.oid.as_str()).copied();
+            let existed = again.is_some() || self.has(&p.oid)?;
+            let mut unreadable = false;
+            if let Some(i) = again {
                 if self.supersedes(p, &fresh[i].0.value) {
                     fresh[i] = (p, path, encode_cbor(&p.value)?);
                 }
-            } else if !existed || !self.is_settled(p)? {
-                at.insert(&p.oid, fresh.len());
-                fresh.push((p, path, encode_cbor(&p.value)?));
+            } else {
+                let standing = match existed {
+                    true => self.standing(p)?,
+                    false => Standing::Wanted,
+                };
+                if standing == Standing::Wanted {
+                    staged.insert(&p.oid, fresh.len());
+                    fresh.push((p, path, encode_cbor(&p.value)?));
+                }
+                unreadable = standing == Standing::Unreadable;
             }
+            results.push((
+                at,
+                Put {
+                    oid: p.oid.clone(),
+                    existed,
+                    unreadable,
+                },
+            ));
             if !existed {
-                logged.push(p);
+                logged.push((at, p));
             }
         }
         Ok(Choice {
@@ -273,71 +367,104 @@ impl ObjectStore {
         self.write_chunk_then(chunk, || ())
     }
 
-    /// [`write_chunk`](Self::write_chunk), calling `chosen` between choosing what to write and
-    /// writing it.
+    /// [`write_chunk`](Self::write_chunk), calling `ready` each time a membership is about to be
+    /// put in place.
     pub(crate) fn write_chunk_then(
         &self,
         chunk: &[&Prepared],
-        mut chosen: impl FnMut(),
+        ready: impl FnMut(),
     ) -> Result<Vec<Put>, StoreError> {
-        // Choosing between copies is a read and a write; `pack` moves copies in between.
-        let locked = chunk.iter().any(|p| p.is_membership());
-        let (
-            _lock,
-            Choice {
-                results,
-                fresh,
-                logged,
-            },
-        ) = loop {
-            let lock = locked.then(|| self.lock_copies()).transpose()?;
-            let choice = self.choose(chunk)?;
-            if choice.fresh.is_empty() {
-                return Ok(choice.results);
-            }
-            chosen();
-            // Whoever took the lock meanwhile may have stored a better copy.
-            if lock.as_ref().is_none_or(LockGuard::renew) {
-                break (lock, choice);
-            }
+        let items = chunk.iter().copied().enumerate();
+        let (members, others): (Vec<Item>, Vec<Item>) = items.partition(|i| i.1.is_membership());
+        let mut progress = Progress {
+            results: vec![None; chunk.len()],
+            logged: Vec::new(),
+            shards: HashSet::new(),
         };
 
-        let shards: HashSet<&Path> = fresh.iter().filter_map(|(_, p, _)| p.parent()).collect();
-        for s in &shards {
-            mkdir(s)?;
-        }
-        std::thread::scope(|scope| {
-            let workers: Vec<_> = fresh
-                .chunks(fresh.len().div_ceil(PARALLEL))
-                .map(|part| {
-                    scope.spawn(move || {
-                        part.iter()
-                            .try_for_each(|(_, path, bytes)| self.disk.replace(path, bytes))
-                    })
-                })
-                .collect();
-            workers.into_iter().try_for_each(|w| {
-                w.join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-            })
+        let choice = self.choose(&others)?;
+        self.make_shards(&choice, &mut progress)?;
+        in_parallel(&choice.fresh, |(_, path, bytes)| {
+            self.disk.replace(path, bytes)
         })?;
-        for s in &shards {
+        progress.record(choice, |_| true);
+        // If this fails, what was written before still has to reach the logs: coming again, it
+        // would count as logged.
+        let written = match members.is_empty() {
+            true => Ok(()),
+            false => self.write_members(members, &mut progress, ready),
+        };
+        for s in &progress.shards {
             self.disk.sync_dir(s)?;
         }
 
+        let mut logged = progress.logged;
+        logged.sort_unstable_by_key(|(at, _)| *at);
         let ops: String = logged
             .iter()
-            .filter(|p| p.value.str_field("type") == Some("operation"))
-            .map(|p| op_log_line(&p.oid, &p.value))
+            .filter(|(_, p)| p.value.str_field("type") == Some("operation"))
+            .map(|(_, p)| op_log_line(&p.oid, &p.value))
             .collect();
         if !ops.is_empty() {
             self.disk.append(&self.root.join("oplog"), &ops)?;
         }
-        let all: String = logged.iter().map(|p| format!("{}\n", p.oid)).collect();
+        let all: String = logged.iter().map(|(_, p)| format!("{}\n", p.oid)).collect();
         if !all.is_empty() {
             self.disk.append(&self.root.join("objlog"), &all)?;
         }
-        Ok(results)
+        written?;
+        Ok(progress.results.into_iter().flatten().collect())
+    }
+
+    /// Write the memberships of a chunk. Choosing between copies is a read and a write, and
+    /// `pack` moves copies in between, so it takes the lock; and as others may take the lock
+    /// from a process that was suspended, each copy goes in place right after a look at it.
+    fn write_members<'a>(
+        &self,
+        mut members: Vec<Item<'a>>,
+        progress: &mut Progress<'a>,
+        mut ready: impl FnMut(),
+    ) -> Result<(), StoreError> {
+        loop {
+            let lock = self.lock_copies()?;
+            let choice = self.choose(&members)?;
+            self.make_shards(&choice, progress)?;
+            let staged = in_parallel(&choice.fresh, |(_, path, bytes)| {
+                self.disk.stage(path, bytes)
+            })?;
+            let (mut published, mut result) = (0, Ok(()));
+            for file in staged {
+                ready();
+                if !lock.renew() {
+                    break;
+                }
+                result = file.publish();
+                if result.is_err() {
+                    break;
+                }
+                published += 1;
+            }
+            // Whoever took the lock meanwhile may have stored better copies of the rest.
+            let rest: HashSet<&str> = choice.fresh[published..]
+                .iter()
+                .map(|(p, ..)| p.oid.as_str())
+                .collect();
+            progress.record(choice, |oid| !rest.contains(oid));
+            if rest.is_empty() || result.is_err() {
+                return result;
+            }
+            members.retain(|(_, p)| rest.contains(p.oid.as_str()));
+        }
+    }
+
+    /// Create the directories that `choice` writes to.
+    fn make_shards(&self, choice: &Choice, progress: &mut Progress) -> Result<(), StoreError> {
+        for dir in choice.fresh.iter().filter_map(|(_, path, _)| path.parent()) {
+            if progress.shards.insert(dir.to_owned()) {
+                mkdir(dir)?;
+            }
+        }
+        Ok(())
     }
 
     /// Replace the content stored at `oid` with content that does not hash to it. The one
@@ -354,7 +481,8 @@ impl ObjectStore {
             .write_atomic(&path, &encode_cbor(&with_oid(map.clone(), oid))?)
     }
 
-    /// Delete a loose object. For garbage collection of unreachable objects only.
+    /// Delete a loose object: garbage collection of an unreachable one, or a copy that cannot be
+    /// read and that a person decided to replace (see [`Put::unreadable`]).
     pub fn delete_object(&self, oid: &str) -> Result<(), StoreError> {
         let path = self.path_for(oid)?;
         match fs::remove_file(&path) {

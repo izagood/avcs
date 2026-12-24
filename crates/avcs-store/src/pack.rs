@@ -174,6 +174,7 @@ mod tests {
 
     use super::*;
     use crate::lock::LockOptions;
+    use crate::store::Prepared;
 
     struct Scratch(PathBuf);
 
@@ -213,10 +214,16 @@ mod tests {
         fs::remove_dir_all(store.root().join("locks/pack.lock")).unwrap();
     }
 
-    /// A membership without a signature, and the same one signed by `root`.
     fn copies(root: &Keypair) -> (Value, Value) {
-        let json = r#"{"type":"membership","actorId":"a","publicKey":"k","revokedAt":"t"}"#;
-        let plain = Value::from_json(json).unwrap();
+        copies_for("a", root)
+    }
+
+    /// A membership of `actor` without a signature, and the same one signed by `root`.
+    fn copies_for(actor: &str, root: &Keypair) -> (Value, Value) {
+        let json = format!(
+            r#"{{"type":"membership","actorId":"{actor}","publicKey":"k","revokedAt":"t"}}"#
+        );
+        let plain = Value::from_json(&json).unwrap();
         let mut signed = plain.clone();
         if let Value::Obj(m) = &mut signed {
             let oid = compute_oid("membership", m).unwrap();
@@ -311,6 +318,80 @@ mod tests {
         assert_eq!(rounds, 1, "nothing is left to write");
         assert_eq!(a.get(&p.oid).unwrap().get("sig"), signed.get("sig"));
         assert_eq!(a.read_obj_log().unwrap(), [p.oid]);
+    }
+
+    fn operation(n: u32) -> Value {
+        Value::from_json(&format!(r#"{{"type":"operation","lamport":{n}}}"#)).unwrap()
+    }
+
+    #[test]
+    fn memberships_go_in_place_last_and_each_under_the_lock() {
+        // Losing the lock before the first, the second or the third of them.
+        for lost_at in 1..=3 {
+            let dir = Scratch::new(&format!("each-{lost_at}"));
+            let root = generate_keypair().unwrap();
+            let (a, b) = (open_quiet(&dir.0, &root), open(&dir.0, &root));
+            let members = ["x", "y", "z"].map(|actor| copies_for(actor, &root));
+            let mut chunk: Vec<Prepared> = Vec::new();
+            for (n, (plain, _)) in members.iter().enumerate() {
+                chunk.push(ObjectStore::prepare(plain).unwrap());
+                chunk.push(ObjectStore::prepare(&operation(n as u32)).unwrap());
+            }
+            let oids: Vec<String> = chunk.iter().map(|p| p.oid.clone()).collect();
+            let mut looks = 0;
+            let puts = a.write_chunk_then(&chunk.iter().collect::<Vec<_>>(), || {
+                looks += 1;
+                for op in oids.iter().filter(|o| o.starts_with("operation")) {
+                    assert!(a.has(op).unwrap());
+                }
+                if looks == lost_at {
+                    lose_lock(&a);
+                    // The last one gets a better copy.
+                    b.put(&members[2].1).unwrap();
+                }
+            });
+            // Asked again only about the ones not in place yet, and not about the last.
+            assert_eq!(looks, 3);
+            let puts = puts.unwrap();
+            assert_eq!(puts.iter().map(|p| p.oid.clone()).collect::<Vec<_>>(), oids);
+            let existed: Vec<bool> = puts.iter().map(|p| p.existed).collect();
+            assert_eq!(existed, [false, false, false, false, true, false]);
+            let sig = |i: usize| a.get(&oids[i]).unwrap().get("sig").cloned();
+            assert_eq!((sig(0), sig(2)), (None, None));
+            assert_eq!(sig(4).as_ref(), members[2].1.get("sig"));
+            // One line each, whoever wrote it.
+            let log = fs::read_to_string(a.root().join("objlog")).unwrap();
+            let mut logged: Vec<&str> = log.lines().collect();
+            logged.sort();
+            let mut all = oids.clone();
+            all.sort();
+            assert_eq!(logged, all);
+            // Nothing half-written stays behind.
+            for shard in names(&a.objects_dir(), true).unwrap() {
+                for file in names(&a.objects_dir().join(shard), false).unwrap() {
+                    assert!(file.ends_with(".json"), "{file}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_was_written_is_logged_even_if_the_lock_is_not_to_be_had() {
+        let (dir, root) = (Scratch::new("busy"), generate_keypair().unwrap());
+        let (mut a, b) = (open(&dir.0, &root), open(&dir.0, &root));
+        a.copies.max_wait = Duration::from_millis(50);
+        let held = b.lock_copies().unwrap();
+        let (plain, _) = copies(&root);
+        let chunk = [operation(1), plain];
+        assert!(matches!(
+            a.put_many(&chunk),
+            Err(StoreError::LockTimeout(_))
+        ));
+        assert_eq!(a.read_op_log().unwrap().len(), 1);
+        drop(held);
+        let puts = a.put_many(&chunk).unwrap();
+        assert_eq!((puts[0].existed, puts[1].existed), (true, false));
+        assert_eq!(a.read_obj_log().unwrap().len(), 2);
     }
 
     #[test]
