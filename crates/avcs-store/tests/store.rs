@@ -107,17 +107,39 @@ fn oids_and_types_cannot_escape_the_store() {
 }
 
 #[test]
-fn a_redaction_aimed_outside_the_blobs_is_ignored() {
+fn a_redaction_whose_target_is_not_a_blob_oid_is_skipped_and_the_rest_apply() {
     let t = Scratch::new();
     let s = t.store();
     let victim = s.put(&op(1)).unwrap();
-    for target in ["blob_../../../escaped", victim.as_str()] {
+    let blob = r#"{"type":"blob","data":"c2VjcmV0","encoding":"base64"}"#;
+    let blob = s.put(&obj(blob)).unwrap();
+    let hex = "0123456789abcdef0123456789abcdef";
+    let targets = [
+        "blob_../../../escaped".to_owned(),
+        victim,
+        "a".repeat(300),
+        format!("blob_{}", "a".repeat(300)),
+        format!("blob_{}", &hex[1..]),
+        format!("blob_{hex}0"),
+        format!("blob_{}", hex.to_uppercase()),
+        format!("blob_{}g", &hex[1..]),
+        format!("blob_{hex}\\n"),
+        format!(" blob_{hex}"),
+        "blob_".to_owned(),
+        String::new(),
+        blob.clone(),
+    ];
+    for target in &targets {
         s.put(&obj(&format!(
             r#"{{"type":"redaction","blobOid":"{target}","reason":"r","by":"x"}}"#
         )))
         .unwrap();
     }
-    assert_eq!(apply_redactions(&s).unwrap(), 0);
+    let before = files_under(&t.0);
+    assert_eq!(apply_redactions(&s).unwrap(), 1);
+    assert_eq!(files_under(&t.0), before, "nothing but the blob is written");
+    let kept = s.get(&blob).unwrap();
+    assert_eq!(kept.get("redacted").and_then(Value::as_bool), Some(true));
     assert!(s.fsck(false).unwrap().ok());
 }
 
