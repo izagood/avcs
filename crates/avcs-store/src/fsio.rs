@@ -1,0 +1,145 @@
+//! Durable file primitives.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::StoreError;
+use crate::error::AtPath;
+
+/// Makes temp names unique across every store this process has open.
+static TMP: AtomicU64 = AtomicU64::new(0);
+
+/// Whether writes wait for the disk. `AVCS_NO_FSYNC=1` trades durability for bulk speed.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Durability {
+    fsync: bool,
+}
+
+impl Durability {
+    pub(crate) fn from_env() -> Self {
+        Self {
+            fsync: std::env::var_os("AVCS_NO_FSYNC").is_none_or(|v| v != "1"),
+        }
+    }
+
+    /// Replace `path` atomically, without yet persisting the directory entry: a reader sees
+    /// the old file or the complete new one, never a torn write.
+    pub(crate) fn replace(self, path: &Path, data: &[u8]) -> Result<(), StoreError> {
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(format!(
+            ".tmp-{}-{}",
+            std::process::id(),
+            TMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        let tmp = PathBuf::from(tmp);
+        let mut f = File::create(&tmp).at(&tmp)?;
+        f.write_all(data).at(&tmp)?;
+        if self.fsync {
+            f.sync_all().at(&tmp)?;
+        }
+        drop(f);
+        fs::rename(&tmp, path).at(path)
+    }
+
+    /// [`replace`](Self::replace), then persist the directory entry.
+    pub(crate) fn write_atomic(self, path: &Path, data: &[u8]) -> Result<(), StoreError> {
+        self.replace(path, data)?;
+        self.sync_parent(path)
+    }
+
+    /// Append and persist.
+    pub(crate) fn append(self, path: &Path, data: &str) -> Result<(), StoreError> {
+        let mut f = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)
+            .at(path)?;
+        // One write call: O_APPEND keeps concurrent writers from interleaving records.
+        f.write_all(data.as_bytes()).at(path)?;
+        if self.fsync {
+            f.sync_all().at(path)?;
+        }
+        self.sync_parent(path)
+    }
+
+    fn sync_parent(self, path: &Path) -> Result<(), StoreError> {
+        path.parent().map_or(Ok(()), |dir| self.sync_dir(dir))
+    }
+
+    /// Persist a directory's entries. Platforms that refuse to fsync a directory rely on the
+    /// ordering of the rename itself, so those refusals are not errors.
+    pub(crate) fn sync_dir(self, dir: &Path) -> Result<(), StoreError> {
+        if !self.fsync {
+            return Ok(());
+        }
+        match File::open(dir).and_then(|d| d.sync_all()) {
+            Err(e)
+                if !matches!(
+                    e.kind(),
+                    ErrorKind::IsADirectory
+                        | ErrorKind::PermissionDenied
+                        | ErrorKind::InvalidInput
+                        | ErrorKind::NotFound
+                ) =>
+            {
+                Err(e).at(dir)
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Create a directory and its parents.
+pub(crate) fn mkdir(dir: &Path) -> Result<(), StoreError> {
+    fs::create_dir_all(dir).at(dir)
+}
+
+/// Read a file, or `None` if it does not exist.
+pub(crate) fn read_opt(path: &Path) -> Result<Option<Vec<u8>>, StoreError> {
+    match fs::read(path) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).at(path),
+    }
+}
+
+/// Read a file as text (invalid UTF-8 replaced, as Node does); a missing file is empty.
+pub(crate) fn read_text(path: &Path) -> Result<String, StoreError> {
+    Ok(read_opt(path)?.map_or_else(String::new, |b| String::from_utf8_lossy(&b).into_owned()))
+}
+
+/// Entry names in a directory, sorted; a missing directory is empty.
+pub(crate) fn names(dir: &Path, want_dirs: bool) -> Result<Vec<String>, StoreError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).at(dir),
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry.at(dir)?;
+        if entry.file_type().at(entry.path())?.is_dir() == want_dirs {
+            // Names this store writes are always UTF-8; anything else is not ours.
+            out.extend(entry.file_name().into_string());
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Percent-encode a name that must stay a single path segment. `%` goes first, so that
+/// `a/b` and the literal `a%2Fb` remain distinct.
+pub(crate) fn encode_segment(name: &str) -> String {
+    name.replace('%', "%25")
+        .replace('/', "%2F")
+        .replace('\\', "%5C")
+}
+
+/// Inverse of [`encode_segment`].
+pub(crate) fn decode_segment(file: &str) -> String {
+    file.replace("%2F", "/")
+        .replace("%5C", "\\")
+        .replace("%25", "%")
+}

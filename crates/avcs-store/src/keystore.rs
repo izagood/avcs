@@ -1,0 +1,149 @@
+//! The machine-level private keystore: `<config home>/private/<actor id>.json`.
+//!
+//! Plain JSON, as in `src/api/keystore.ts`; protection is the file mode (0600 inside a 0700
+//! directory).
+
+use std::fmt;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::StoreError;
+use crate::error::AtPath;
+use crate::fsio::{names, read_opt};
+
+/// A key file.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyFile {
+    /// The actor this key signs as. Empty if the file does not say.
+    #[serde(default)]
+    pub actor_id: String,
+    /// PKCS#8 PEM.
+    pub private_key: String,
+    /// `human`, `ai_agent` or `ci_bot`; absent in older files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_kind: Option<String>,
+}
+
+impl fmt::Debug for KeyFile {
+    /// Leaves the private key out, so a key cannot leak through a log line.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeyFile")
+            .field("actor_id", &self.actor_id)
+            .field("actor_kind", &self.actor_kind)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The config home: `$AVCS_CONFIG_HOME`, else `$XDG_CONFIG_HOME/avcs`, else `~/.avcs`.
+pub fn config_home() -> Result<PathBuf, StoreError> {
+    let var = |k| std::env::var_os(k).filter(|v| !v.is_empty());
+    if let Some(p) = var("AVCS_CONFIG_HOME") {
+        return Ok(p.into());
+    }
+    if let Some(p) = var("XDG_CONFIG_HOME") {
+        return Ok(Path::new(&p).join("avcs"));
+    }
+    std::env::home_dir()
+        .map(|h| h.join(".avcs"))
+        .ok_or_else(|| StoreError::Invalid("no home directory; set AVCS_CONFIG_HOME".into()))
+}
+
+/// A keystore under an explicit config home, so that tests cannot reach the real one.
+#[derive(Debug, Clone)]
+pub struct Keystore {
+    home: PathBuf,
+}
+
+impl Keystore {
+    /// The keystore under `home`, usually [`config_home`].
+    pub fn new(home: impl Into<PathBuf>) -> Self {
+        Self { home: home.into() }
+    }
+
+    fn dir(&self) -> PathBuf {
+        self.home.join("private")
+    }
+
+    fn path(&self, actor_id: &str) -> Result<PathBuf, StoreError> {
+        let bad = actor_id.is_empty()
+            || actor_id == "."
+            || actor_id == ".."
+            || actor_id.starts_with('-')
+            || actor_id.contains(['/', '\\', '\0']);
+        if bad {
+            return Err(StoreError::Invalid(format!(
+                "invalid actor id for a key file: {actor_id:?} — it must be a single path segment"
+            )));
+        }
+        Ok(self.dir().join(format!("{actor_id}.json")))
+    }
+
+    /// Write a key file, readable by its owner only; returns its path.
+    pub fn save(&self, key: &KeyFile) -> Result<PathBuf, StoreError> {
+        let path = self.path(&key.actor_id)?;
+        let dir = self.dir();
+        create_private_dir(&dir).at(&dir)?;
+        for d in [&self.home, &dir] {
+            // May be someone else's directory (a shared $XDG_CONFIG_HOME); the mode of the
+            // file itself still protects the key.
+            let _ = set_mode(d, 0o700);
+        }
+        let json = serde_json::to_vec(key).map_err(|e| StoreError::Invalid(e.to_string()))?;
+        let mut open = fs::OpenOptions::new();
+        open.write(true).create(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+        let mut f = open.open(&path).at(&path)?;
+        // The mode above applies only to a new file; tighten an existing one before the key
+        // goes in, not after.
+        set_mode(&path, 0o600).at(&path)?;
+        f.set_len(0).at(&path)?;
+        f.write_all(&json).at(&path)?;
+        Ok(path)
+    }
+
+    /// The key held for `actor_id`. A file that cannot be parsed counts as absent: both mean
+    /// "cannot sign".
+    pub fn load(&self, actor_id: &str) -> Result<Option<KeyFile>, StoreError> {
+        Ok(read_opt(&self.path(actor_id)?)?
+            .and_then(|raw| serde_json::from_slice::<KeyFile>(&raw).ok())
+            .filter(|k| !k.private_key.is_empty()))
+    }
+
+    /// Actor ids this machine can sign as. Never key material.
+    pub fn list(&self) -> Result<Vec<String>, StoreError> {
+        Ok(names(&self.dir(), false)?
+            .iter()
+            .filter_map(|f| f.strip_suffix(".json").map(str::to_owned))
+            .collect())
+    }
+}
+
+#[cfg(unix)]
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+fn set_mode(_: &Path, _: u32) -> std::io::Result<()> {
+    Ok(())
+}

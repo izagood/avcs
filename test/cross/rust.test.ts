@@ -1,0 +1,394 @@
+// TS ↔ Rust 교차 왕복 — 두 구현이 같은 `.avcs` 를 읽고 쓰는지 잰다.
+//
+// 형식이 같다는 주장은 문서가 아니라 여기서 지켜진다: 한쪽이 쓴 저장소를 다른 쪽이 읽고,
+// 같은 입력으로 만든 두 저장소의 파일이 바이트까지 같은지 본다. Rust 쪽은
+// crates/avcs-store/examples/xcheck.rs 를 한 줄 JSON 으로 부른다.
+//
+//   npm run cross        (cargo 가 있어야 한다)
+import { test, after } from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
+import { Buffer } from "node:buffer";
+import { assertInteropSafe, canonicalize, computeOid } from "../../src/core/canonical.ts";
+import { decodeCbor, encodeCbor } from "../../src/core/cbor.ts";
+import { generateKeypair, publicKeyFromPrivate, signMessage, verifyMessage } from "../../src/core/identity.ts";
+import { ObjectStore } from "../../src/store/objectStore.ts";
+import { applyRedactions } from "../../src/store/applyRedactions.ts";
+import { listMachineKeys, loadMachineKey, saveMachineKey } from "../../src/api/keystore.ts";
+import { Repo } from "../../src/api/repo.ts";
+import type { Actor, AnyObject } from "../../src/objects/types.ts";
+
+type Json = Record<string, unknown>;
+
+// ── Rust 쪽 ─────────────────────────────────────────────────────────────────
+const BIN = process.env.AVCS_XCHECK_BIN ?? fileURLToPath(new URL("../../target/debug/examples/xcheck", import.meta.url));
+const child = spawn(BIN, { stdio: ["pipe", "pipe", "inherit"] });
+/** 줄은 `\n` 으로만 가른다 — node:readline 은 U+2028 도 줄바꿈으로 쳐서 답이 쪼개진다. */
+async function* linesOf(input: AsyncIterable<Buffer>): AsyncGenerator<string> {
+  let rest = Buffer.alloc(0);
+  for await (const chunk of input) {
+    rest = Buffer.concat([rest, chunk]);
+    for (let i; (i = rest.indexOf(10)) >= 0; rest = rest.subarray(i + 1)) yield rest.toString("utf8", 0, i);
+  }
+}
+const answers = linesOf(child.stdout);
+let queue: Promise<unknown> = Promise.resolve();
+/** 요청 하나를 보내고 답 한 줄을 받는다. 답은 순서대로 오므로 부름을 줄 세운다. */
+function rust<T = unknown>(cmd: string, args: Json = {}): Promise<T> {
+  const next = queue.then(async () => {
+    child.stdin.write(`${JSON.stringify({ cmd, ...args })}\n`);
+    const line = await answers.next();
+    if (line.done) throw new Error("xcheck 가 죽었다");
+    const { ok, err } = JSON.parse(line.value) as { ok: T; err?: string };
+    if (err !== undefined) throw new Error(`rust: ${err}`);
+    return ok;
+  });
+  queue = next.catch(() => undefined);
+  return next;
+}
+
+const scratch = await mkdtemp(join(tmpdir(), "avcs-cross-"));
+let dirs = 0;
+async function newDir(): Promise<string> {
+  const d = join(scratch, String(dirs++));
+  await mkdir(d);
+  return d;
+}
+after(async () => {
+  child.stdin.end();
+  await rm(scratch, { recursive: true, force: true });
+});
+
+// ── 도구 ────────────────────────────────────────────────────────────────────
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => { a |= 0; a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+}
+
+const TEXT = ["", "a", "Z", "_c", "10", "é", "e\u0301", "가", "\uE000", "\uFFFD", "😀", "𠀀", "\b\f\n\r\t", "\u0001\u001f\u007f", "\"\\/", "\u2028", "custom:deploy"];
+const NUMBERS = [0, 1, -1, 23, 24, 255, 256, 65535, 65536, 2 ** 32 - 1, 2 ** 32, 2 ** 53 - 1, -(2 ** 53 - 1), 2 ** 53, 0.1, -1.5, 1e21, 1.5e300, 1e-6, 1e-7, 5e-324, 123456789.125];
+
+function randomValue(rng: () => number, depth: number): unknown {
+  const pick = <T,>(xs: T[]): T => xs[Math.floor(rng() * xs.length)]!;
+  const r = rng();
+  if (depth === 0 || r < 0.5) {
+    if (r < 0.05) return null;
+    if (r < 0.1) return rng() < 0.5;
+    if (r < 0.2) return pick(NUMBERS);
+    if (r < 0.3) {
+      // 임의 비트의 배정도 — 지수·자릿수를 고르게 훑는다
+      const b = Buffer.alloc(8);
+      for (let i = 0; i < 8; i++) b[i] = Math.floor(rng() * 256);
+      const n = b.readDoubleBE(0);
+      return Number.isFinite(n) ? n : 0;
+    }
+    return pick(TEXT) + (rng() < 0.3 ? pick(TEXT) : "");
+  }
+  const n = Math.floor(rng() * 5);
+  if (r < 0.7) return Array.from({ length: n }, () => randomValue(rng, depth - 1));
+  return Object.fromEntries(Array.from({ length: n }, () => [pick(TEXT) + pick(TEXT), randomValue(rng, depth - 1)]));
+}
+
+const hasAstralKey = (v: unknown): boolean =>
+  typeof v === "object" && v !== null &&
+  (Array.isArray(v) ? v.some(hasAstralKey) : Object.entries(v).some(([k, x]) => /[\u{10000}-\u{10FFFF}]/u.test(k) || hasAstralKey(x)));
+
+async function files(root: string, dir = root): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  for (const e of await readdir(dir, { withFileTypes: true })) {
+    const p = join(dir, e.name);
+    if (e.isDirectory()) for (const [k, v] of await files(root, p)) out.set(k, v);
+    else out.set(relative(root, p), (await readFile(p)).toString("hex"));
+  }
+  return new Map([...out].sort(([a], [b]) => (a < b ? -1 : 1)));
+}
+
+/** 저장소에서 읽히는 것 전부 — Rust 의 `dump` 와 같은 모양. */
+async function dump(dir: string, keys: string[]): Promise<Json> {
+  const s = new ObjectStore(dir);
+  const objects: Json = {};
+  for await (const o of s.list()) objects[o.oid as string] = o;
+  const index: Json = {};
+  for (const k of keys) index[k] = await s.readEntityIndex(k);
+  return {
+    objects, index,
+    oplog: await s.readOpLogEntries(), objlog: await s.readObjLog(),
+    refs: Object.fromEntries(await s.listRefs()), head: await s.getHead(),
+  };
+}
+
+const actor: Actor = { kind: "ai_agent", id: "ai:a", model: "m", name: "이름", email: "a@example.com" };
+const at = "2026-01-01T00:00:00.000Z";
+const T = "0".repeat(64);
+/** 20 가지 타입을 하나 이상씩 — 선택 필드는 채운 것과 비운 것을 섞는다. */
+const SAMPLES = [
+  { type: "blob", data: "aGk=", encoding: "base64" },
+  { type: "blob", data: "", encoding: "base64", chunked: true, chunks: ["blob_ab"] },
+  { type: "intent", title: "제목 🚀", owner: "human:h", kind: "feature", priority: "normal", constraints: ["c"], constraintKinds: ["require_tests"], successCriteria: [], allowedScopes: ["file:src/*"], createdAt: at },
+  { type: "session", intentOid: "intent_ab", actor, baseViewOid: null, summary: "s\b\f\u0001", openedEntities: [], toolCalls: ["t"], startedAt: at },
+  { type: "operation", sessionOid: "session_ab", intentOid: "intent_ab", actor, target: { entityKind: "file", entityId: "a.ts" }, body: { kind: "put_file", path: "a.ts", blobOid: "blob_ab" }, causalDeps: [], declaredPurpose: "p", lamport: 1, createdAt: at },
+  { type: "operation", sessionOid: "session_ab", intentOid: "intent_ab", actor, target: { entityKind: "file", entityId: "b.ts" }, body: { kind: "rename_file", path: "b.ts", fromPath: "a.ts" }, causalDeps: ["operation_ab"], declaredPurpose: "q", effects: { reads: ["file:a"], changesBehavior: true }, lamport: 2, createdAt: at, confidence: 1, line: "feature/%\t줄", workspace: "ws\n1", derivedFrom: "operation_cd", coAuthors: [{ kind: "human", id: "human:h" }], private: false },
+  { type: "evidence", forOps: ["operation_ab"], kind: "custom:deploy", result: "pass", command: "x", producedBy: actor, createdAt: at, treeHash: T, fromUntrustedRunner: true },
+  { type: "decision", conflictId: "c", chosenOps: ["operation_ab"], rejectedOps: [], reason: "r", decidedBy: actor, createdAt: at, futurePolicy: "f" },
+  { type: "checkpoint", viewOid: "view_ab", headOps: [], treeHash: T, policyOid: "policy_ab", materializerVersion: "1", evidence: { "custom:가": "pass", unit_test: "fail" }, evidenceBinding: { unit_test: "bound" }, status: "draft", summary: "", createdAt: at },
+  { type: "view", name: "main", baseViewOid: null, query: { includeStatuses: ["accepted"], excludeOps: ["operation_ab"], line: "v1" }, createdAt: at },
+  { type: "policy", version: "1", actorTrust: ["ai_agent", "ci_bot", "human"], rules: [{ name: "n", when: { opKind: "note", onConflict: true }, effect: { type: "priority", weight: -5 } }, { name: "e", when: {}, effect: { type: "require_evidence", evidence: "lint", result: "pass" } }, { name: "h", when: {}, effect: { type: "require_human" } }, { name: "a", when: {}, effect: { type: "prefer_actor", kind: "human" } }], requireSignedEvidence: true, owners: [{ scope: "file:*", owners: ["human:h"] }], createdAt: at },
+  { type: "lease", intentOid: "intent_ab", sessionOid: "session_ab", actor, writeScopes: ["file:a"], mode: "exclusive", acquiredAt: at, expiresAt: at, releasedAt: at },
+  { type: "release", checkpointOid: "checkpoint_ab", treeHash: T, sbom: { bomFormat: "CycloneDX", specVersion: "1.5", components: [{ type: "file", name: "a", hash: T }] }, artifacts: [{ type: "npm_tarball", ref: "r" }], evidence: {}, signedBy: ["human:h"], status: "released", version: "1.0.0", supportStatus: "supported", createdAt: at },
+  { type: "line", name: "v1", baseLine: null, forkCheckpointOid: null, createdAt: at },
+  { type: "protection", view: "main", requiredApprovals: 1, requireOwnerApproval: false, requiredChecks: ["unit_test", "custom:x"], finalizeRole: "maintainer", requireSignedOps: false, requireUpToDate: true, allowForcePush: false, integration: { evidenceMode: "fresh", carryApprovals: true, reserveTtlMs: 1000 }, createdAt: at },
+  { type: "integration", view: "main", ticketId: "t", submittedCheckpoint: "checkpoint_ab", baseHead: null, verdict: "conflict", conflictKeys: ["file:a"], by: "hub", createdAt: at },
+  { type: "promotion", ops: ["operation_ab"], by: "human:h", createdAt: at },
+  { type: "undo", view: "main", ops: [], viewOid: "view_ab", purged: ["blob_cd"], by: "human:h", createdAt: at },
+  { type: "approval", checkpointOid: "checkpoint_ab", by: "human:h", verdict: "approve", createdAt: at },
+  { type: "override", view: "main", waiveChecks: ["lint"], reason: "r", by: "human:h", expiresAt: at, createdAt: at },
+  { type: "membership", actorId: "human:h", publicKey: "k", role: "reader", scopes: [], issuedBy: "root", createdAt: at, revokedAt: at },
+  { type: "redaction", blobOid: "blob_cd", sha256: T, length: 3, reason: "r", by: "human:h", createdAt: at, sig: { keyId: "k", alg: "ed25519", sig: "AA==" } },
+] as unknown as AnyObject[];
+
+const KEYS = ["file:a.ts", "file:한글", "없는 키"];
+
+/** 같은 순서로 같은 것을 쓴다 — `who` 만 다르다. */
+async function fill(dir: string, who: "ts" | "rust"): Promise<void> {
+  const s = new ObjectStore(dir);
+  const ts = who === "ts";
+  const [first, ...rest] = SAMPLES;
+  if (ts) await s.init(); else await rust("init", { dir });
+  const oid = ts ? await s.put(first!) : await rust<string>("put", { dir, object: first });
+  if (ts) await s.putMany([...rest, first!]); else await rust("putMany", { dir, objects: [...rest, first] });
+  for (const key of [KEYS[0]!, KEYS[1]!, KEYS[0]!])
+    if (ts) await s.appendEntityIndex(key, oid); else await rust("index", { dir, key, oid });
+  for (const name of ["main", "line:feature/x", "a%2Fb", "w\\x"])
+    if (ts) await s.setRef(name, oid); else await rust("setRef", { dir, name, oid });
+  if (ts) await s.setHead("feature/x"); else await rust("setHead", { dir, name: "feature/x" });
+}
+
+// ── 코덱 ────────────────────────────────────────────────────────────────────
+test("무작위 값의 정규 JSON·CBOR·관문 판정이 두 구현에서 같다", async () => {
+  const rng = mulberry32(20261224);
+  let safe = 0;
+  for (let i = 0; i < 4000; i++) {
+    const value = randomValue(rng, 4);
+    const r = await rust<{ canonical: string; cbor: string; safe: boolean }>("codec", { value });
+    const label = JSON.stringify(value);
+    let tsSafe = true;
+    try { assertInteropSafe(value); } catch { tsSafe = false; }
+    assert.equal(r.safe, tsSafe, `관문 판정: ${label}`);
+    if (tsSafe) safe++;
+    // astral 키는 관문이 막는다 — 막히는 값에서만 두 정렬(UTF-16·코드포인트)이 갈린다.
+    if (!hasAstralKey(value)) assert.equal(r.canonical, canonicalize(value), label);
+    const cbor = encodeCbor(value).toString("hex");
+    assert.equal(r.cbor, cbor, label);
+    assert.deepEqual(await rust("decode", { hex: cbor }), decodeCbor(Buffer.from(cbor, "hex")), label);
+  }
+  assert.ok(safe > 500 && safe < 3900, `통과·거부가 섞여야 잰 것이 있다 (통과 ${safe})`);
+});
+
+test("망가진 CBOR 은 두 구현이 똑같이 읽거나 똑같이 거부한다", async () => {
+  const rng = mulberry32(7);
+  let read = 0;
+  for (let i = 0; i < 4000; i++) {
+    const bytes = Buffer.from(encodeCbor(SAMPLES[i % SAMPLES.length]));
+    for (let n = 1 + Math.floor(rng() * 2); n > 0; n--) bytes[Math.floor(rng() * bytes.length)] = Math.floor(rng() * 256);
+    const cut = rng() < 0.2 ? bytes.subarray(0, Math.floor(rng() * bytes.length)) : bytes;
+    let want: unknown;
+    try { want = { v: JSON.parse(JSON.stringify(decodeCbor(cut))) }; } catch { want = null; }
+    const got = await rust("decode", { hex: cut.toString("hex") }).then((v) => ({ v }), () => null);
+    assert.deepEqual(got, want, cut.toString("hex"));
+    if (want) read++;
+  }
+  assert.ok(read > 100, `읽히는 것도 있어야 한다 (${read})`);
+});
+
+// ── 저장소 ──────────────────────────────────────────────────────────────────
+test("TS 가 쓴 저장소를 Rust 가, Rust 가 쓴 저장소를 TS 가 똑같이 읽는다 — 파일도 바이트까지 같다", async () => {
+  const [a, b] = [await newDir(), await newDir()];
+  await fill(a, "ts");
+  await fill(b, "rust");
+  const want = await dump(a, KEYS);
+  assert.equal(Object.keys(want.objects as Json).length, SAMPLES.length);
+  assert.equal(new Set(SAMPLES.map((o) => o.type)).size, 20, "모든 오브젝트 타입을 덮어야 한다");
+  assert.deepEqual(await rust("dump", { dir: a, keys: KEYS }), want, "TS 가 쓴 것 → Rust");
+  assert.deepEqual(await dump(b, KEYS), want, "Rust 가 쓴 것 → TS");
+  assert.deepEqual(await files(b), await files(a), "같은 입력이면 저장소 파일이 바이트까지 같다");
+  for (const dir of [a, b]) {
+    assert.ok((await new ObjectStore(dir).fsck()).ok);
+    assert.equal((await rust<{ ok: boolean }>("fsck", { dir })).ok, true);
+    assert.deepEqual(await rust("typedMismatches", { dir }), [], "타입으로 읽었다 되돌려도 내용이 같다");
+  }
+});
+
+test("한 저장소를 번갈아 쓰고, 어느 쪽이 묶은 팩도 서로 읽는다", async () => {
+  const dir = await newDir();
+  const s = new ObjectStore(dir);
+  await s.init();
+  await s.putMany(SAMPLES.slice(0, 8));
+  await rust("batch", { dir, objects: SAMPLES.slice(4, 14) });
+  assert.ok((await s.pack()).packed > 0);
+  await rust("putMany", { dir, objects: SAMPLES.slice(14) });
+  assert.ok(await rust<number>("pack", { dir }) > 0);
+  const want = await dump(dir, []);
+  assert.equal(Object.keys(want.objects as Json).length, SAMPLES.length);
+  assert.deepEqual(await rust("dump", { dir }), want);
+  assert.ok((await new ObjectStore(dir).fsck()).ok);
+  assert.equal((await rust<{ ok: boolean }>("fsck", { dir })).ok, true);
+
+  // 같은 저장소를 각자 묶어도 팩 파일이 같다
+  const [a, b] = [await newDir(), await newDir()];
+  await fill(a, "ts");
+  await cp(a, b, { recursive: true });
+  await new ObjectStore(a).pack();
+  await rust("pack", { dir: b });
+  assert.deepEqual(await files(b), await files(a));
+});
+
+test("옛 형식 — JSON 오브젝트, 맨 oid 로그 줄, 관문 이전의 부동소수", async () => {
+  const dir = await newDir();
+  const s = new ObjectStore(dir);
+  await s.init();
+  const old = { ...SAMPLES[5]!, confidence: 0.85 } as AnyObject;
+  const oid = computeOid(old.type, old as unknown as Json);
+  const shard = join(dir, ".avcs", "objects", oid.slice(10, 12));
+  await mkdir(shard, { recursive: true });
+  await writeFile(join(shard, `${oid}.json`), JSON.stringify({ ...old, oid }));
+  await writeFile(join(dir, ".avcs", "oplog"), `${oid}\n`);
+  assert.deepEqual(await rust("dump", { dir }), await dump(dir, []));
+  assert.equal((await rust<{ ok: boolean }>("fsck", { dir })).ok, true, "0.85 가 JS 표기로 해시돼야 한다");
+  assert.deepEqual(await rust("typedMismatches", { dir }), []);
+});
+
+test("손상을 두 구현이 같은 자리에서 찾고, 로그 재구축 결과도 같다", async () => {
+  const a = await newDir();
+  await fill(a, "ts");
+  const oids = (await new ObjectStore(a).listOids()).sort();
+  const file = (oid: string): string => join(a, ".avcs", "objects", oid.slice(oid.indexOf("_") + 1).slice(0, 2), `${oid}.json`);
+  await writeFile(file(oids[0]!), Buffer.from([0xa1]));
+  await writeFile(file(oids[1]!), await readFile(file(oids[2]!)));
+  await writeFile(file(oids[3]!), "");
+  const ts = await new ObjectStore(a).fsck();
+  const rs = await rust<{ corrupt: { oid: string }[]; objectsChecked: number }>("fsck", { dir: a });
+  assert.deepEqual(rs.corrupt.map((c) => c.oid).sort(), oids.slice(0, 2).concat(oids[3]!).sort());
+  assert.deepEqual(ts.corrupt.map((c) => c.oid).sort(), rs.corrupt.map((c) => c.oid).sort());
+  assert.equal(rs.objectsChecked, ts.objectsChecked);
+
+  const [b, c] = [await newDir(), await newDir()];
+  await fill(b, "ts");
+  await rm(join(b, ".avcs", "oplog"));
+  await cp(b, c, { recursive: true });
+  await new ObjectStore(b).fsck({ rebuild: true });
+  await rust("fsck", { dir: c, rebuild: true });
+  assert.deepEqual(await files(c), await files(b));
+});
+
+test("redaction 을 적용한 결과가 같다 — 거버넌스가 있을 때와 없을 때", async () => {
+  const [admin, mallory] = [generateKeypair(), generateKeypair()];
+  for (const governed of [false, true]) {
+    const a = await newDir();
+    const s = new ObjectStore(a);
+    await s.init();
+    const blobs: string[] = [];
+    for (const data of ["c2VjcmV0", "b3RoZXI=", "a2VlcA=="]) blobs.push(await s.put({ type: "blob", data, encoding: "base64" }));
+    if (governed) await s.put({ type: "membership", actorId: "human:a", publicKey: admin.publicKey, role: "admin", issuedBy: "root", createdAt: at });
+    const targets = [[blobs[0]!, admin], [blobs[1]!, mallory], [`blob_${"f".repeat(32)}`, admin]] as const;
+    for (const [blobOid, key] of targets) {
+      const red = { type: "redaction", blobOid, sha256: T, length: 1, reason: "유출", by: "human:a", createdAt: at } as const;
+      const sig = signMessage(key.privateKey, computeOid("redaction", red as unknown as Json));
+      await s.put({ ...red, sig: { keyId: "human:a", alg: "ed25519", sig } });
+    }
+    const b = await newDir();
+    await cp(a, b, { recursive: true });
+    const n = await applyRedactions(s);
+    assert.equal(n, governed ? 2 : 3);
+    assert.equal(await rust("redact", { dir: b }), n);
+    assert.deepEqual(await files(b), await files(a));
+    assert.equal(await rust("redact", { dir: a }), 0, "상대가 이미 적용한 것은 다시 하지 않는다");
+  }
+});
+
+test("잠금은 두 구현 사이에서도 서로를 막는다", async () => {
+  const dir = await newDir();
+  const s = new ObjectStore(dir);
+  await s.init();
+  const counter = join(dir, "counter");
+  await writeFile(counter, "0");
+  const times = 60;
+  const other = rust("increment", { dir, times });
+  for (let i = 0; i < times; i++) {
+    await s.withLock("a/b", async () => {
+      const n = Number(await readFile(counter, "utf8"));
+      await new Promise((r) => setTimeout(r, 1));
+      await writeFile(counter, String(n + 1));
+    });
+  }
+  await other;
+  assert.equal(await readFile(counter, "utf8"), String(2 * times), "잃어버린 갱신이 있으면 잠금이 겹친 것이다");
+});
+
+test("포인터 파일(.avcs)이 같은 저장소를 가리킨다", async () => {
+  const dir = await newDir();
+  await new ObjectStore(join(dir, "main")).init();
+  for (const [name, text] of [["rel", "avcsdir: ../main/.avcs\n"], ["abs", `# c\r\navcsdir:\t${join(dir, "main", ".avcs")} \r\n`], ["bad", "nothing here"]]) {
+    const linked = join(dir, name!);
+    await mkdir(join(linked, "deep"), { recursive: true });
+    await writeFile(join(linked, ".avcs"), text!);
+    assert.equal(await rust("storeDir", { dir: linked }), ObjectStore.resolveStoreDir(linked), name);
+    assert.equal(await rust("root", { dir: join(linked, "deep") }), ObjectStore.findRepoRoot(join(linked, "deep")), name);
+  }
+});
+
+test("TS CLI 계층이 만든 실제 저장소를 Rust 가 검사하고 전부 타입으로 읽는다", async () => {
+  const dir = await newDir();
+  const repo = await Repo.init(dir);
+  await writeFile(join(dir, "a.txt"), "하나\n둘\n");
+  await repo.commitWorkingTree(dir, { message: "seed", actor });
+  await writeFile(join(dir, "a.txt"), "하나\n셋\n");
+  await repo.commitWorkingTree(dir, { message: "edit", actor });
+  const r = await rust<{ ok: boolean; objectsChecked: number }>("fsck", { dir });
+  assert.ok(r.ok && r.objectsChecked >= 6, JSON.stringify(r));
+  assert.deepEqual(await rust("typedMismatches", { dir }), []);
+  assert.deepEqual(await rust("dump", { dir }), JSON.parse(JSON.stringify(await dump(dir, []))));
+});
+
+// ── 신원 ────────────────────────────────────────────────────────────────────
+test("서명과 키가 서로 통하고, 이상한 입력에도 검증 판정이 같다", async () => {
+  const [a, b] = [generateKeypair(), await rust<{ publicKey: string; privateKey: string }>("keygen")];
+  for (const { publicKey, privateKey } of [a, b]) {
+    const sig = signMessage(privateKey, "operation_ab 한글");
+    assert.equal(await rust("sign", { privateKey, message: "operation_ab 한글" }), sig);
+    assert.equal(await rust("publicKey", { privateKey }), publicKeyFromPrivate(privateKey));
+    assert.equal(publicKeyFromPrivate(privateKey), publicKey);
+  }
+  const message = "operation_ab";
+  const sig = signMessage(a.privateKey, message);
+  const raw = Buffer.from(sig, "base64");
+  const highS = Buffer.from(raw); // S 에 군 위수 L 을 더한 것 — 같은 서명의 다른 표기라 거부돼야 한다
+  let carry = 0n;
+  const L = 2n ** 252n + 27742317777372353535851937790883648493n;
+  for (let i = 0, l = L; i < 32; i++, l >>= 8n) { const x = BigInt(raw[32 + i]!) + (l & 255n) + carry; highS[32 + i] = Number(x & 255n); carry = x >> 8n; }
+  const sigs = [sig, sig.replace(/=+$/, ""), sig.replaceAll("+", "-").replaceAll("/", "_"), ` ${sig.slice(0, 40)}\n${sig.slice(40)} `, `${sig.slice(0, 9)}*${sig.slice(9)}`, `${sig}AAAA`, `${sig}=`, `=${sig}`, `${sig.slice(0, 20)}=${sig.slice(20)}`, sig.slice(4), "", "가나다", highS.toString("base64"), Buffer.alloc(64).toString("base64")];
+  const small = Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), Buffer.from([1, ...new Array(31).fill(0)])]).toString("base64");
+  const pems = [a.publicKey, b.publicKey, a.publicKey.trimEnd(), a.publicKey.replaceAll("\n", "\r\n"), "", a.privateKey, `-----BEGIN PUBLIC KEY-----\n${small}\n-----END PUBLIC KEY-----\n`];
+  let valid = 0;
+  for (const publicKey of pems) for (const s of sigs) {
+    const want = verifyMessage(publicKey, message, s);
+    if (want) valid++;
+    assert.equal(await rust("verify", { publicKey, message, sig: s }), want, JSON.stringify({ publicKey, s }));
+  }
+  assert.ok(valid >= 4, `검증되는 조합이 있어야 한다 (${valid})`);
+});
+
+test("키 파일을 서로 읽는다", async () => {
+  const home = await newDir();
+  const [a, b] = [generateKeypair().privateKey, generateKeypair().privateKey];
+  await saveMachineKey({ actorId: "human:ts", privateKey: a, actorKind: "human" }, home);
+  const path = await rust<string>("saveKey", { home, key: { actorId: "ci:rs", privateKey: b, actorKind: "ci_bot" } });
+  assert.equal(await loadMachineKey("ci:rs", home), b);
+  assert.deepEqual(await rust("loadKey", { home, actorId: "human:ts" }), { actorId: "human:ts", privateKey: a, actorKind: "human" });
+  assert.deepEqual(await rust("listKeys", { home }), await listMachineKeys(home));
+  assert.equal(await readFile(path, "utf8"), JSON.stringify({ actorId: "ci:rs", privateKey: b, actorKind: "ci_bot" }));
+  if (process.platform !== "win32") assert.equal((await stat(path)).mode & 0o777, 0o600);
+});
