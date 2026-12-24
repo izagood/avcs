@@ -5,10 +5,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
+use avcs_core::identity::{Keypair, PublicKey};
 use avcs_core::{Value, base64, compute_oid, identity};
 use avcs_store::keystore::{KeyFile, Keystore};
 use avcs_store::lock::{LockOptions, acquire};
-use avcs_store::redaction::apply_redactions;
+use avcs_store::membership::Governance;
+use avcs_store::redaction::{Redactions, apply_redactions};
 use avcs_store::{ObjectStore, StoreError, find_repo_root, resolve_store_dir};
 
 /// A scratch directory removed at the end of the test.
@@ -136,54 +138,237 @@ fn a_redaction_whose_target_is_not_a_blob_oid_is_skipped_and_the_rest_apply() {
         .unwrap();
     }
     let before = files_under(&t.0);
-    assert_eq!(apply_redactions(&s).unwrap(), 1);
+    let r = apply_redactions(&s, &[]).unwrap();
+    assert_eq!((r.applied, r.refused.len()), (1, 0));
+    assert_eq!(r.admins.governance, Governance::Ungoverned);
     assert_eq!(files_under(&t.0), before, "nothing but the blob is written");
     let kept = s.get(&blob).unwrap();
     assert_eq!(kept.get("redacted").and_then(Value::as_bool), Some(true));
     assert!(s.fsck(false).unwrap().ok());
 }
 
-#[test]
-fn governed_redactions_need_an_admin_signature() {
-    let t = Scratch::new();
-    let s = t.store();
-    let admin = identity::generate_keypair().unwrap();
-    let blob = s
-        .put(&obj(
-            r#"{"type":"blob","data":"c2VjcmV0","encoding":"base64"}"#,
-        ))
-        .unwrap();
-    let pem = admin.public_key.replace('\n', "\\n");
-    s.put(&obj(&format!(
-        r#"{{"type":"membership","actorId":"human:a","publicKey":"{pem}","role":"admin","issuedBy":"r","createdAt":"t"}}"#
-    )))
-    .unwrap();
-    let red = |reason: &str, key: Option<&str>| {
-        let mut m = obj(&format!(
-            r#"{{"type":"redaction","blobOid":"{blob}","reason":"{reason}","by":"human:a"}}"#
-        ));
-        let oid = compute_oid("redaction", m.as_obj().unwrap()).unwrap();
-        if let (Some(k), Value::Obj(m)) = (key, &mut m) {
-            let sig = identity::sign_message(k, &oid).unwrap();
-            m.insert(
-                "sig".into(),
-                obj(&format!(
-                    r#"{{"keyId":"human:a","alg":"ed25519","sig":"{sig}"}}"#
-                )),
-            );
+/// A store with one blob, and the means to sign memberships and redactions of that blob.
+struct Governed {
+    store: ObjectStore,
+    blob: String,
+    root: Keypair,
+    _dir: Scratch,
+}
+
+impl Governed {
+    fn new() -> Self {
+        let dir = Scratch::new();
+        let store = dir.store();
+        let blob = store
+            .put(&obj(
+                r#"{"type":"blob","data":"c2VjcmV0","encoding":"base64"}"#,
+            ))
+            .unwrap();
+        Self {
+            store,
+            blob,
+            root: keypair(),
+            _dir: dir,
         }
-        s.put(&m).unwrap();
+    }
+
+    /// Store `body`, signed by `signer` if there is one; returns its oid.
+    fn put(&self, body: &str, signer: Option<&Keypair>) -> String {
+        let mut v = obj(body);
+        if let (Some(k), Value::Obj(m)) = (signer, &mut v) {
+            let kind = m["type"].as_str().unwrap().to_owned();
+            let sig = identity::sign_message(&k.private_key, &compute_oid(&kind, m).unwrap());
+            let sig = format!(
+                r#"{{"keyId":"k","alg":"ed25519","sig":"{}"}}"#,
+                sig.unwrap()
+            );
+            m.insert("sig".into(), obj(&sig));
+        }
+        self.store.put(&v).unwrap()
+    }
+
+    /// Store a membership of `actor`; `rest` holds its role and any further fields.
+    fn member(&self, actor: &str, key: &Keypair, rest: &str, signer: Option<&Keypair>) -> String {
+        let pem = key.public_key.replace('\n', "\\n");
+        self.put(
+            &format!(
+                r#"{{"type":"membership","actorId":"{actor}","publicKey":"{pem}","issuedBy":"r",{rest}}}"#
+            ),
+            signer,
+        )
+    }
+
+    fn redaction(&self, reason: &str, by: &str, signer: Option<&Keypair>) -> String {
+        let blob = &self.blob;
+        self.put(
+            &format!(
+                r#"{{"type":"redaction","blobOid":"{blob}","reason":"{reason}","by":"{by}"}}"#
+            ),
+            signer,
+        )
+    }
+
+    fn apply(&self) -> Redactions {
+        let root = PublicKey::from_pem(&self.root.public_key).unwrap();
+        apply_redactions(&self.store, &[root]).unwrap()
+    }
+
+    fn content(&self) -> Vec<u8> {
+        let blob = self.store.get(&self.blob).unwrap();
+        base64::decode_lenient(blob.str_field("data").unwrap())
+    }
+}
+
+fn keypair() -> Keypair {
+    identity::generate_keypair().unwrap()
+}
+
+const ADMIN: &str = r#""role":"admin","createdAt":"2026-01-02""#;
+const REVOKED: &str = r#""role":"admin","createdAt":"2026-01-02","revokedAt":"2026-01-03""#;
+
+#[test]
+fn an_admin_vouched_for_by_the_root_can_redact() {
+    let g = Governed::new();
+    let (admin, other) = (keypair(), keypair());
+    g.member("human:a", &admin, ADMIN, Some(&g.root));
+    let refused = [
+        g.redaction("unsigned", "human:a", None),
+        g.redaction("wrong key", "human:a", Some(&other)),
+        g.redaction("wrong name", "human:b", Some(&admin)),
+        g.redaction("root is no admin", "r", Some(&g.root)),
+    ];
+    let r = g.apply();
+    assert_eq!((r.applied, r.refused.len()), (0, refused.len()));
+    assert!(refused.iter().all(|o| r.refused.contains(o)));
+    assert_eq!(g.content(), b"secret");
+
+    g.redaction("leak", "human:a", Some(&admin));
+    let r = g.apply();
+    assert_eq!(r.applied, 1);
+    assert_eq!(r.admins.governance, Governance::Rooted);
+    assert!(!r.admins.is_empty() && r.admins.unverified.is_empty());
+    assert_eq!(g.apply().applied, 0, "idempotent");
+    assert_eq!(g.content(), b"[REDACTED: leak]");
+    assert!(g.store.fsck(false).unwrap().ok());
+}
+
+#[test]
+fn a_membership_the_root_did_not_sign_makes_no_admin() {
+    let g = Governed::new();
+    let (admin, other) = (keypair(), keypair());
+    g.member("human:a", &admin, ADMIN, Some(&g.root));
+    let mut unverified = vec![
+        g.member("human:b", &other, ADMIN, None),
+        g.member("human:c", &other, ADMIN, Some(&other)),
+        g.member("human:d", &other, ADMIN, Some(&admin)),
+        // Claims the name of a real admin.
+        g.member("human:a", &other, ADMIN, Some(&other)),
+    ];
+    // Signed by the root, but not as an admin.
+    g.member("human:e", &other, r#""role":"maintainer""#, Some(&g.root));
+    for by in ["human:a", "human:b", "human:c", "human:d", "human:e"] {
+        g.redaction("forged", by, Some(&other));
+    }
+    let mut r = g.apply();
+    assert_eq!((r.applied, r.refused.len()), (0, 5));
+    unverified.sort();
+    r.admins.unverified.sort();
+    assert_eq!(r.admins.unverified, unverified);
+
+    g.redaction("leak", "human:a", Some(&admin));
+    assert_eq!(g.apply().applied, 1, "the real admin still counts");
+}
+
+#[test]
+fn a_membership_changed_after_signing_makes_no_admin() {
+    let g = Governed::new();
+    let member = keypair();
+    let oid = g.member("human:a", &member, r#""role":"reader""#, Some(&g.root));
+    let Value::Obj(mut m) = g.store.get(&oid).unwrap() else {
+        panic!("an object");
     };
-    let mallory = identity::generate_keypair().unwrap();
-    red("unsigned", None);
-    red("forged", Some(&mallory.private_key));
-    assert_eq!(apply_redactions(&s).unwrap(), 0);
-    red("leak", Some(&admin.private_key));
-    assert_eq!(apply_redactions(&s).unwrap(), 1);
-    assert_eq!(apply_redactions(&s).unwrap(), 0, "idempotent");
-    let data = s.get(&blob).unwrap().str_field("data").unwrap().to_owned();
-    assert_eq!(base64::decode_lenient(&data), b"[REDACTED: leak]");
-    assert!(s.fsck(false).unwrap().ok());
+    m.insert("role".into(), "admin".into());
+    g.store.overwrite_at(&oid, &Value::Obj(m)).unwrap();
+    g.redaction("leak", "human:a", Some(&member));
+    let r = g.apply();
+    assert_eq!((r.applied, r.admins.unverified), (0, vec![oid]));
+}
+
+#[test]
+fn a_revoked_key_stays_revoked() {
+    let g = Governed::new();
+    let (old, new) = (keypair(), keypair());
+    g.member("human:a", &old, ADMIN, Some(&g.root));
+    g.member("human:a", &old, REVOKED, Some(&g.root));
+    // Neither a later date nor another name brings the key back.
+    let later = r#""role":"admin","createdAt":"2099-01-01""#;
+    g.member("human:a", &old, later, Some(&g.root));
+    g.member("human:b", &old, ADMIN, Some(&g.root));
+    g.redaction("a", "human:a", Some(&old));
+    g.redaction("b", "human:b", Some(&old));
+    let r = g.apply();
+    assert_eq!((r.applied, r.refused.len()), (0, 2));
+    assert!(r.admins.is_empty());
+    assert_eq!(r.admins.governance, Governance::Rooted);
+
+    g.member("human:a", &new, ADMIN, Some(&g.root));
+    g.redaction("leak", "human:a", Some(&new));
+    assert_eq!(g.apply().applied, 1, "a new key can be appointed");
+    assert_eq!(g.content(), b"[REDACTED: leak]");
+}
+
+#[test]
+fn a_revocation_needs_the_root_signature_too() {
+    let g = Governed::new();
+    let (admin, other) = (keypair(), keypair());
+    g.member("human:a", &admin, ADMIN, Some(&g.root));
+    g.member("human:b", &other, ADMIN, Some(&g.root));
+    let unsigned = g.member("human:a", &admin, REVOKED, None);
+    let by_admin = r#""role":"admin","revokedAt":"2026-01-04""#;
+    let by_admin = g.member("human:a", &admin, by_admin, Some(&other));
+    let no_key = r#"{"type":"membership","actorId":"human:a","publicKey":"?","revokedAt":"t"}"#;
+    let no_key = g.put(no_key, Some(&g.root));
+    g.redaction("leak", "human:a", Some(&admin));
+    let r = g.apply();
+    assert_eq!(r.applied, 1);
+    assert_eq!(r.admins.unverified.len(), 3);
+    assert!(
+        [unsigned, by_admin, no_key]
+            .iter()
+            .all(|o| r.admins.unverified.contains(o))
+    );
+}
+
+#[test]
+fn without_a_root_key_nobody_is_an_admin_and_the_result_says_so() {
+    let g = Governed::new();
+    let admin = keypair();
+    let member = g.member("human:a", &admin, ADMIN, Some(&g.root));
+    let red = g.redaction("leak", "human:a", Some(&admin));
+    let r = apply_redactions(&g.store, &[]).unwrap();
+    assert_eq!((r.applied, r.refused), (0, vec![red]));
+    assert_eq!(r.admins.governance, Governance::NoRoot);
+    assert!(r.admins.is_empty());
+    assert_eq!(r.admins.unverified, [member]);
+    assert_eq!(g.content(), b"secret");
+
+    assert_eq!(g.apply().applied, 1, "registering the root is enough");
+}
+
+#[test]
+fn every_verified_key_of_an_actor_counts() {
+    let g = Governed::new();
+    let keys = [keypair(), keypair(), keypair()];
+    for k in &keys {
+        g.member("human:a", k, ADMIN, Some(&g.root));
+    }
+    g.member("human:a", &keypair(), ADMIN, None);
+    g.member("human:a", &keys[1], REVOKED, Some(&g.root));
+    let reds = keys
+        .each_ref()
+        .map(|k| g.redaction(&k.public_key[40..60], "human:a", Some(k)));
+    let r = g.apply();
+    assert_eq!(r.refused, [reds[1].clone()], "only the revoked key is out");
 }
 
 #[test]

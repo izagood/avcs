@@ -1,11 +1,10 @@
 //! Evicting a blob's bytes while keeping its oid valid.
 
-use std::collections::HashMap;
-
-use avcs_core::identity::verify_message;
+use avcs_core::identity::PublicKey;
 use avcs_core::{Value, base64};
-use avcs_objects::{AnyObject, Blob, RoleName};
+use avcs_objects::{AnyObject, Blob};
 
+use crate::membership::{Admins, Governance};
 use crate::{ObjectStore, StoreError};
 
 fn stub(text: String) -> Blob {
@@ -51,37 +50,40 @@ fn is_blob_oid(oid: &str) -> bool {
         .is_some_and(|h| h.len() == 32 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 
-/// Apply every redaction in the store to its blob; returns how many blobs changed.
-///
-/// Once memberships exist, only redactions signed by a current admin count — otherwise a
-/// forged one could evict somebody else's content. Repeating the call changes nothing.
-pub fn apply_redactions(store: &ObjectStore) -> Result<usize, StoreError> {
-    let mut governed = false;
-    let mut admins: HashMap<String, String> = HashMap::new();
-    for m in store.list(Some("membership"))? {
-        let m = m?;
-        governed = true; // even a membership that cannot be read turns governance on
-        if let Ok(AnyObject::Membership(m)) = AnyObject::from_value(&m)
-            && m.revoked_at.is_none_or(|t| t.is_empty())
-            && m.role == RoleName::Admin
-        {
-            admins.insert(m.actor_id, m.public_key);
-        }
-    }
+/// What [`apply_redactions`] did.
+#[derive(Debug, Clone)]
+pub struct Redactions {
+    /// How many blobs changed.
+    pub applied: usize,
+    /// Redactions left out because no admin signed them. `admins` tells why there is none.
+    pub refused: Vec<String>,
+    /// The admins the redactions were checked against.
+    pub admins: Admins,
+}
 
+/// Apply every redaction in the store to its blob. Repeating the call changes nothing.
+///
+/// Once memberships exist, only redactions signed by an admin count; [`Admins::load`] says who
+/// that is and where `roots` may come from.
+pub fn apply_redactions(
+    store: &ObjectStore,
+    roots: &[PublicKey],
+) -> Result<Redactions, StoreError> {
+    let admins = Admins::load(store, roots)?;
     let mut applied = 0;
+    let mut refused = Vec::new();
     for oid in store.list_oids(Some("redaction"))? {
         let red = store.get(&oid)?;
         let (Some(blob_oid), Some(reason)) = (red.str_field("blobOid"), red.str_field("reason"))
         else {
             continue;
         };
-        let authorized = || {
-            let key = admins.get(red.str_field("by")?)?;
-            let sig = red.get("sig")?.str_field("sig")?;
-            Some(verify_message(key, &oid, sig))
-        };
-        if governed && authorized() != Some(true) {
+        let authorized = admins.governance == Governance::Ungoverned
+            || red
+                .str_field("by")
+                .is_some_and(|by| admins.signed(by, "redaction", &red));
+        if !authorized {
+            refused.push(oid);
             continue;
         }
         // The target is a peer's claim. One that is not a blob oid is skipped, so that it
@@ -106,5 +108,9 @@ pub fn apply_redactions(store: &ObjectStore) -> Result<usize, StoreError> {
         store.overwrite_at(blob_oid, &stub)?;
         applied += 1;
     }
-    Ok(applied)
+    Ok(Redactions {
+        applied,
+        refused,
+        admins,
+    })
 }

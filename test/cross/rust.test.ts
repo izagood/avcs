@@ -251,14 +251,19 @@ test("손상을 두 구현이 같은 자리에서 찾고, 로그 재구축 결�
 });
 
 test("redaction 을 적용한 결과가 같다 — 거버넌스가 있을 때와 없을 때", async () => {
-  const [admin, mallory] = [generateKeypair(), generateKeypair()];
+  const [root, admin, mallory] = [generateKeypair(), generateKeypair(), generateKeypair()];
+  const roots = [root.publicKey];
   for (const governed of [false, true]) {
     const a = await newDir();
     const s = new ObjectStore(a);
     await s.init();
     const blobs: string[] = [];
     for (const data of ["c2VjcmV0", "b3RoZXI=", "a2VlcA=="]) blobs.push(await s.put({ type: "blob", data, encoding: "base64" }));
-    if (governed) await s.put({ type: "membership", actorId: "human:a", publicKey: admin.publicKey, role: "admin", issuedBy: "root", createdAt: at });
+    if (governed) {
+      const m = { type: "membership", actorId: "human:a", publicKey: admin.publicKey, role: "admin", issuedBy: "root", createdAt: at } as const;
+      const sig = signMessage(root.privateKey, computeOid("membership", m as unknown as Json));
+      await s.put({ ...m, sig: { keyId: "root", alg: "ed25519", sig } });
+    }
     const targets = [[blobs[0]!, admin], [blobs[1]!, mallory], [`blob_${"f".repeat(32)}`, admin]] as const;
     for (const [blobOid, key] of targets) {
       const red = { type: "redaction", blobOid, sha256: T, length: 1, reason: "유출", by: "human:a", createdAt: at } as const;
@@ -269,9 +274,9 @@ test("redaction 을 적용한 결과가 같다 — 거버넌스가 있을 때와
     await cp(a, b, { recursive: true });
     const n = await applyRedactions(s);
     assert.equal(n, governed ? 2 : 3);
-    assert.equal(await rust("redact", { dir: b }), n);
+    assert.equal(await rust("redact", { dir: b, roots }), n);
     assert.deepEqual(await files(b), await files(a));
-    assert.equal(await rust("redact", { dir: a }), 0, "상대가 이미 적용한 것은 다시 하지 않는다");
+    assert.equal(await rust("redact", { dir: a, roots }), 0, "상대가 이미 적용한 것은 다시 하지 않는다");
   }
 });
 

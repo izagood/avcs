@@ -108,14 +108,37 @@ fn verifying_key(pem: &str) -> Option<VerifyingKey> {
 
 /// Whether `sig_b64` is a valid signature of `message`. Malformed input is simply `false`.
 pub fn verify_message(public_key_pem: &str, message: &str, sig_b64: &str) -> bool {
-    // `verify`, not `verify_strict`: OpenSSL, behind the reference implementation, does not
-    // reject small-order keys either, and replicas must reach the same verdict.
-    let check = || {
-        let key = verifying_key(public_key_pem)?;
-        let sig = RawSignature::from_slice(&base64::decode_lenient(sig_b64)).ok()?;
-        key.verify(message.as_bytes(), &sig).ok()
-    };
-    check().is_some()
+    PublicKey::from_peer_pem(public_key_pem).is_some_and(|k| k.verify(message, sig_b64))
+}
+
+/// A parsed public key. Two PEM texts of the same key compare equal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PublicKey(VerifyingKey);
+
+impl PublicKey {
+    /// Parse a key a person or a settings file supplied. Refuses a private key, and a weak
+    /// key, for which anybody could make a signature.
+    pub fn from_pem(pem: &str) -> Result<Self, CoreError> {
+        let point = from_pem(pem, "PUBLIC KEY", &SPKI_PREFIX)?;
+        VerifyingKey::from_bytes(&point)
+            .ok()
+            .filter(|k| !k.is_weak())
+            .map(Self)
+            .ok_or_else(|| CoreError::Key("not a usable ed25519 public key".into()))
+    }
+
+    /// Parse a key found in an object, as leniently as [`verify_message`] does.
+    pub fn from_peer_pem(pem: &str) -> Option<Self> {
+        verifying_key(pem).map(Self)
+    }
+
+    /// Whether `sig_b64` is this key's signature of `message`.
+    pub fn verify(&self, message: &str, sig_b64: &str) -> bool {
+        // `verify`, not `verify_strict`: OpenSSL, behind the reference implementation, does not
+        // reject small-order keys either, and replicas must reach the same verdict.
+        RawSignature::from_slice(&base64::decode_lenient(sig_b64))
+            .is_ok_and(|sig| self.0.verify(message.as_bytes(), &sig).is_ok())
+    }
 }
 
 /// A trusted public key and the actor it belongs to.
@@ -180,6 +203,21 @@ mod tests {
         assert!(!verify_message("junk", "operation_ab", &sig));
         assert!(!verify_message(&k.public_key, "operation_ab", "junk"));
         assert!(!format!("{k:?}").contains("PRIVATE"));
+    }
+
+    #[test]
+    fn a_supplied_public_key_must_be_public_and_strong() {
+        let k = generate_keypair().unwrap();
+        let parsed = PublicKey::from_pem(&k.public_key).unwrap();
+        let reflowed = k.public_key.replace("MCow", "MC\r\now");
+        assert_eq!(PublicKey::from_pem(&reflowed).unwrap(), parsed);
+        assert_eq!(PublicKey::from_peer_pem(&k.private_key), Some(parsed));
+        assert!(PublicKey::from_pem(&k.private_key).is_err());
+        assert!(PublicKey::from_pem("junk").is_err());
+        let mut identity_point = [0u8; 32];
+        identity_point[0] = 1;
+        let weak = to_pem("PUBLIC KEY", &SPKI_PREFIX, &identity_point);
+        assert!(PublicKey::from_pem(&weak).is_err());
     }
 
     #[test]
