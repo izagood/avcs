@@ -13,7 +13,7 @@ use avcs_core::{
 use crate::StoreError;
 use crate::error::AtPath;
 use crate::fsio::{Durability, mkdir, names, read_opt};
-use crate::lock::{COPIES, LockOptions};
+use crate::lock::{COPIES, LockGuard, LockOptions};
 use crate::logs::op_log_line;
 use crate::membership::endorsement;
 use crate::pack::PackIndex;
@@ -47,6 +47,15 @@ pub(crate) struct Prepared {
     pub(crate) oid: String,
     /// The payload with its `oid` filled in.
     pub(crate) value: Value,
+}
+
+/// What storing a chunk comes down to.
+struct Choice<'a> {
+    results: Vec<Put>,
+    /// What to write, where, and as which bytes.
+    fresh: Vec<(&'a Prepared, PathBuf, Vec<u8>)>,
+    /// What the logs do not mention yet.
+    logged: Vec<&'a Prepared>,
 }
 
 impl Prepared {
@@ -140,7 +149,8 @@ impl ObjectStore {
 
     /// Store an object and return its oid. Storing the same content again is a no-op, except
     /// that a membership signed by a root key replaces a copy that is not, and that a copy
-    /// which can no longer be read is written again.
+    /// which can no longer be read is written again. A blob that a redaction or an undo names is
+    /// left as it is: what was there may have been the mark of its eviction.
     pub fn put(&self, obj: &Value) -> Result<String, StoreError> {
         let p = Self::prepare(obj)?;
         let oid = p.oid.clone();
@@ -188,8 +198,11 @@ impl ObjectStore {
             Ok(old) => Ok(!self.supersedes(p, &old)),
             // A damaged copy is replaced. A damaged membership may have been one a root signed,
             // so only another of those takes its place.
+            Err(StoreError::Corrupt { .. }) if p.is_membership() => {
+                Ok(!self.supersedes(p, &Value::Null))
+            }
             Err(StoreError::Corrupt { .. }) => {
-                Ok(p.is_membership() && !self.supersedes(p, &Value::Null))
+                Ok(p.value.str_field("type") == Some("blob") && self.may_be_evicted(&p.oid)?)
             }
             // Deleted since it was found.
             Err(StoreError::NotFound(_)) => Ok(false),
@@ -197,20 +210,37 @@ impl ObjectStore {
         }
     }
 
-    /// Group commit. Order is the contract: readers trust every op-log line to resolve, so
-    /// the logs are appended only once every body is durable.
-    fn write_chunk(&self, chunk: &[&Prepared]) -> Result<Vec<Put>, StoreError> {
-        // Choosing between copies is a read and a write; `pack` moves copies in between.
-        let _lock = if chunk.iter().any(|p| p.is_membership()) {
-            Some(self.lock_copies()?)
-        } else {
-            None
-        };
+    /// Whether a redaction or an undo names this blob. One that cannot be read might.
+    fn may_be_evicted(&self, blob: &str) -> Result<bool, StoreError> {
+        for kind in ["redaction", "undo"] {
+            for record in self.list(Some(kind))? {
+                let record = match record {
+                    Ok(v) => v,
+                    Err(StoreError::Corrupt { .. }) => return Ok(true),
+                    Err(StoreError::NotFound(_)) => continue,
+                    Err(e) => return Err(e),
+                };
+                let purged = match record.get("purged") {
+                    Some(Value::Arr(oids)) => oids.as_slice(),
+                    _ => &[],
+                };
+                if record.str_field("blobOid") == Some(blob)
+                    || purged.iter().any(|o| o.as_str() == Some(blob))
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Compare a chunk with what is stored.
+    fn choose<'a>(&self, chunk: &[&'a Prepared]) -> Result<Choice<'a>, StoreError> {
         let mut results = Vec::with_capacity(chunk.len());
         let mut fresh: Vec<(&Prepared, PathBuf, Vec<u8>)> = Vec::new();
         let mut logged: Vec<&Prepared> = Vec::new();
         let mut at: HashMap<&str, usize> = HashMap::new();
-        for p in chunk {
+        for &p in chunk {
             let path = self.path_for(&p.oid)?;
             let staged = at.get(p.oid.as_str()).copied();
             let existed = staged.is_some() || self.has(&p.oid)?;
@@ -230,9 +260,47 @@ impl ObjectStore {
                 logged.push(p);
             }
         }
-        if fresh.is_empty() {
-            return Ok(results);
-        }
+        Ok(Choice {
+            results,
+            fresh,
+            logged,
+        })
+    }
+
+    /// Group commit. Order is the contract: readers trust every op-log line to resolve, so
+    /// the logs are appended only once every body is durable.
+    fn write_chunk(&self, chunk: &[&Prepared]) -> Result<Vec<Put>, StoreError> {
+        self.write_chunk_then(chunk, || ())
+    }
+
+    /// [`write_chunk`](Self::write_chunk), calling `chosen` between choosing what to write and
+    /// writing it.
+    pub(crate) fn write_chunk_then(
+        &self,
+        chunk: &[&Prepared],
+        mut chosen: impl FnMut(),
+    ) -> Result<Vec<Put>, StoreError> {
+        // Choosing between copies is a read and a write; `pack` moves copies in between.
+        let locked = chunk.iter().any(|p| p.is_membership());
+        let (
+            _lock,
+            Choice {
+                results,
+                fresh,
+                logged,
+            },
+        ) = loop {
+            let lock = locked.then(|| self.lock_copies()).transpose()?;
+            let choice = self.choose(chunk)?;
+            if choice.fresh.is_empty() {
+                return Ok(choice.results);
+            }
+            chosen();
+            // Whoever took the lock meanwhile may have stored a better copy.
+            if lock.as_ref().is_none_or(LockGuard::renew) {
+                break (lock, choice);
+            }
+        };
 
         let shards: HashSet<&Path> = fresh.iter().filter_map(|(_, p, _)| p.parent()).collect();
         for s in &shards {

@@ -709,6 +709,97 @@ fn a_damaged_membership_is_replaced_only_by_one_the_root_signed() {
 }
 
 #[test]
+fn a_damaged_blob_is_written_again_unless_a_record_names_it() {
+    let blob = obj(r#"{"type":"blob","data":"eA==","encoding":"base64"}"#);
+    let oid = oid_of(&blob);
+    let record = |body: &str| Some(obj(&body.replace("OID", &oid)));
+    let undo = r#"{"type":"undo","purged":["OID"]}"#;
+    let redaction = r#"{"type":"redaction","blobOid":"OID","reason":"r","by":"b"}"#;
+    // The record that goes with the blob, whether it is damaged too, and whether the blob comes
+    // back.
+    let cases = [
+        (None, false, true),
+        (record(r#"{"type":"undo","ops":[]}"#), false, true),
+        (
+            record(r#"{"type":"undo","purged":["blob_00"]}"#),
+            false,
+            true,
+        ),
+        (record(undo), false, false),
+        (record(redaction), false, false),
+        (record(undo), true, false),
+    ];
+    for write in WRITERS {
+        for (record, record_damaged, back) in &cases {
+            let t = Scratch::new();
+            let s = t.store();
+            let damage = |oid: &str| {
+                let shard = &oid.split_once('_').unwrap().1[..2];
+                let file = format!("objects/{shard}/{oid}.json");
+                fs::write(s.root().join(file), [0xff]).unwrap();
+            };
+            s.put(&blob).unwrap();
+            damage(&oid);
+            if let Some(record) = record {
+                let record = s.put(record).unwrap();
+                if *record_damaged {
+                    damage(&record);
+                }
+            }
+            write(&s, std::slice::from_ref(&blob));
+            assert_eq!(s.get(&oid).is_ok(), *back, "{record:?}");
+        }
+    }
+}
+
+#[test]
+fn a_lock_that_changed_hands_is_left_to_its_new_holder() {
+    let t = Scratch::new();
+    let opts = LockOptions {
+        heartbeat: Some(Duration::from_millis(20)),
+        ..Default::default()
+    };
+    let owner = t.0.join("l.lock/owner");
+    let first = acquire(&t.0, "l", &opts).unwrap();
+    assert!(first.renew() && first.is_held());
+    fs::rename(t.0.join("l.lock"), t.0.join("gone")).unwrap();
+    let second = acquire(&t.0, "l", &LockOptions::default()).unwrap();
+    let stamp = fs::read_to_string(&owner).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!first.is_held() && !first.renew());
+    drop(first);
+    assert_eq!(fs::read_to_string(&owner).unwrap(), stamp);
+    assert!(second.is_held());
+    drop(second);
+    assert!(!owner.exists());
+}
+
+#[test]
+fn waiters_that_reclaim_the_same_lock_all_get_it_in_the_end() {
+    let t = Scratch::new();
+    let opts = LockOptions {
+        max_wait: Duration::from_secs(20),
+        stale: Duration::from_millis(500),
+        heartbeat: None,
+    };
+    for _ in 0..100 {
+        fs::create_dir(t.0.join("dead.lock")).unwrap();
+        fs::write(t.0.join("dead.lock/owner"), "1:1000").unwrap();
+        let start = std::sync::Barrier::new(6);
+        std::thread::scope(|scope| {
+            for _ in 0..6 {
+                scope.spawn(|| {
+                    start.wait();
+                    drop(acquire(&t.0, "dead", &opts).unwrap());
+                });
+            }
+        });
+        // One that lost its lock while acquiring it may have left the directory to go stale.
+        let _ = fs::remove_dir_all(t.0.join("dead.lock"));
+    }
+}
+
+#[test]
 fn a_heartbeat_keeps_a_long_held_lock_alive() {
     let t = Scratch::new();
     let opts = LockOptions {
