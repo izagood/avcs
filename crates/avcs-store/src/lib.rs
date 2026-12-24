@@ -19,6 +19,7 @@ mod fsio;
 pub mod keystore;
 pub mod lock;
 mod logs;
+pub mod membership;
 mod pack;
 pub mod redaction;
 mod refs;

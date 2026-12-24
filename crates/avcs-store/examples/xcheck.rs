@@ -8,6 +8,7 @@ use std::io::{BufRead, Write};
 use std::path::Path;
 use std::time::Duration;
 
+use avcs_core::identity::PublicKey;
 use avcs_core::{Value, assert_interop_safe, canonicalize, decode_cbor, encode_cbor, identity};
 use avcs_objects::AnyObject;
 use avcs_reducer::merge3::{OnConflict, diff_hunks, merge3};
@@ -175,7 +176,14 @@ fn run(req: &Json) -> Res<Json> {
             Json::Null
         }
         "pack" => json!(store()?.pack()?),
-        "redact" => json!(apply_redactions(&store()?)?),
+        "redact" => {
+            let roots = typed::<Vec<String>>(&req["roots"])?;
+            let roots = roots
+                .iter()
+                .map(|pem| PublicKey::from_pem(pem))
+                .collect::<Result<Vec<_>, _>>()?;
+            json!(apply_redactions(&store()?, &roots)?.applied)
+        }
         "fsck" => {
             let r = store()?.fsck(req["rebuild"] == true)?;
             let mut out = serde_json::to_value(&r)?;
