@@ -3,12 +3,16 @@
 //! Reads one JSON request per line, `{"cmd": …}`, and answers each with one line:
 //! `{"ok": …}` or `{"err": "…"}`. Not a user-facing tool.
 
+use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::Path;
 use std::time::Duration;
 
 use avcs_core::{Value, assert_interop_safe, canonicalize, decode_cbor, encode_cbor, identity};
 use avcs_objects::AnyObject;
+use avcs_reducer::merge3::{OnConflict, diff_hunks, merge3};
+use avcs_reducer::policy::{MATERIALIZER_VERSION, compute_reliability, default_policy, owners_for};
+use avcs_reducer::{ReduceInput, Reduction, materialize, reduce};
 use avcs_store::keystore::{KeyFile, Keystore};
 use avcs_store::lock::LockOptions;
 use avcs_store::redaction::apply_redactions;
@@ -54,6 +58,48 @@ fn dump(s: &ObjectStore, keys: &[Json]) -> Res<Json> {
     }))
 }
 
+fn typed<T: serde::de::DeserializeOwned>(v: &Json) -> Res<T> {
+    Ok(serde_json::from_value(v.clone())?)
+}
+
+/// Reduce the request's input with and without the pass over overlapping edits.
+fn reduction(req: &Json) -> Res<Json> {
+    let mut blobs: HashMap<String, Vec<u8>> = HashMap::new();
+    for (oid, bytes) in typed::<HashMap<String, String>>(&req["blobs"])? {
+        blobs.insert(oid, unhex(&bytes)?);
+    }
+    let (ops, evidence, decisions) = (
+        typed::<Vec<_>>(&req["ops"])?,
+        typed::<Vec<_>>(&req["evidence"])?,
+        typed::<Vec<_>>(&req["decisions"])?,
+    );
+    let reliability = compute_reliability(&ops, &evidence, &decisions);
+    let input = ReduceInput {
+        ops: &ops,
+        evidence: &evidence,
+        decisions: &decisions,
+        intents: &typed(&req["intents"])?,
+        policy: &typed(&req["policy"])?,
+        project: &typed::<Vec<_>>(&req["project"])?,
+        blobs: &blobs,
+        reliability: &reliability,
+        authority: &typed(&req["authority"])?,
+    };
+    let show = |r: Reduction| {
+        let synth: HashMap<_, _> = r.synth_blobs.iter().map(|(k, v)| (k, hex(v))).collect();
+        json!({
+            "tree": r.tree, "treeHash": r.tree_hash, "statuses": r.statuses,
+            "conflicts": r.conflicts, "autoDecisions": r.auto_decisions, "headOps": r.head_ops,
+            "blockedReasons": r.blocked_reasons, "synthBlobs": synth,
+        })
+    };
+    let (full, files) = materialize(input)?;
+    Ok(json!({
+        "reliability": reliability, "reduced": show(reduce(input)?),
+        "materialized": show(full), "fileConflicts": files,
+    }))
+}
+
 fn run(req: &Json) -> Res<Json> {
     let text = |k: &str| {
         req[k]
@@ -72,6 +118,27 @@ fn run(req: &Json) -> Res<Json> {
             })
         }
         "decode" => (&decode_cbor(&unhex(text("hex")?)?)?).into(),
+        "reduce" => reduction(req)?,
+        "merge3" => {
+            let variants: Vec<String> = typed(&req["variants"])?;
+            let variants: Vec<&str> = variants.iter().map(String::as_str).collect();
+            let on_conflict = match req["first"] == true {
+                true => OnConflict::First,
+                false => OnConflict::Base,
+            };
+            let pick = req["pick"].as_u64().map(|p| p as usize);
+            json!(merge3(text("base")?, &variants, on_conflict, |_| pick))
+        }
+        "diff" => {
+            let (a, b): (Vec<&str>, Vec<&str>) = (
+                text("a")?.split('\n').collect(),
+                text("b")?.split('\n').collect(),
+            );
+            json!(diff_hunks(&a, &b))
+        }
+        "owners" => json!(owners_for(text("key")?, &typed::<Vec<_>>(&req["rules"])?)),
+        "defaultPolicy" => json!(AnyObject::from(default_policy(text("createdAt")?))),
+        "materializerVersion" => json!(MATERIALIZER_VERSION),
         "init" => {
             store()?.init()?;
             Json::Null

@@ -45,6 +45,12 @@ pub fn purge_tombstone_of(blob: &Blob) -> Option<&str> {
     blob.undo_oid.as_deref()
 }
 
+/// Whether `oid` has the form every blob oid has: `blob_` and 32 lowercase hex digits.
+fn is_blob_oid(oid: &str) -> bool {
+    oid.strip_prefix("blob_")
+        .is_some_and(|h| h.len() == 32 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
 /// Apply every redaction in the store to its blob; returns how many blobs changed.
 ///
 /// Once memberships exist, only redactions signed by a current admin count — otherwise a
@@ -78,9 +84,9 @@ pub fn apply_redactions(store: &ObjectStore) -> Result<usize, StoreError> {
         if governed && authorized() != Some(true) {
             continue;
         }
-        // Only blobs can be redacted. The target is a peer's claim: without this check it
-        // could name any other object, or no object at all.
-        if !blob_oid.starts_with("blob_") || store.path_for(blob_oid).is_err() {
+        // The target is a peer's claim. One that is not a blob oid is skipped, so that it
+        // cannot keep the other redactions from being applied.
+        if !is_blob_oid(blob_oid) {
             continue;
         }
         if store.has(blob_oid)? {

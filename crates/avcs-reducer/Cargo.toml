@@ -1,0 +1,20 @@
+[package]
+name = "avcs-reducer"
+description = "AVCS reducer: operation graph to materialized tree, with 3-way text merge and policy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[dependencies]
+avcs-core = { workspace = true }
+avcs-objects = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }

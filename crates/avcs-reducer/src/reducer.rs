@@ -1,0 +1,617 @@
+//! Deciding which operations count, and projecting them into a tree.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
+
+use avcs_core::{CoreError, Value, canonicalize, sha256_hex};
+use avcs_objects::{
+    ConstraintKind, Decision, Evidence, Intent, Operation, OperationKind, OperationStatus, Policy,
+};
+use serde::Serialize;
+
+use crate::cmp_utf16;
+use crate::graph::{Graph, oid};
+use crate::policy::{Evaluation, evaluate_op, owners_for};
+use crate::regions::{Projection, project};
+
+/// Everything a reduction depends on. The order of the slices does not matter.
+#[derive(Debug, Clone, Copy)]
+pub struct ReduceInput<'a> {
+    /// The operations, each with its oid. Oids must be unique.
+    pub ops: &'a [Operation],
+    /// Evidence that already passed the signature gate.
+    pub evidence: &'a [Evidence],
+    /// Decisions that already passed the signature gate.
+    pub decisions: &'a [Decision],
+    /// Intents by oid.
+    pub intents: &'a HashMap<String, Intent>,
+    /// The policy in force.
+    pub policy: &'a Policy,
+    /// Which statuses reach the tree; normally only `accepted`.
+    pub project: &'a [OperationStatus],
+    /// Content of the blobs that `edit_file` operations name. A missing one reads as empty.
+    pub blobs: &'a HashMap<String, Vec<u8>>,
+    /// Each actor's standing, from [`compute_reliability`](crate::policy::compute_reliability).
+    pub reliability: &'a HashMap<String, i64>,
+    /// Weight of each decider. Between contradictory decisions the heavier one counts, then
+    /// the later one.
+    pub authority: &'a HashMap<String, i64>,
+}
+
+/// Why an operation set could not be reduced.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ReduceError {
+    /// The operation has a kind this version does not know. Skipping it would give a tree that
+    /// differs from a newer replica's without anybody noticing.
+    #[error("operation {oid} has unknown kind {kind}")]
+    UnknownKind {
+        /// The operation.
+        oid: String,
+        /// Its kind.
+        kind: String,
+    },
+    /// A value has no canonical form.
+    #[error(transparent)]
+    Core(#[from] CoreError),
+}
+
+/// What a conflict needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictKind {
+    /// Concurrent changes that policy could not rank.
+    ConcurrentWrite,
+    /// Policy reserves the choice for a person.
+    NeedsHuman,
+}
+
+/// One side of a conflict.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConflictOption {
+    /// The operation.
+    pub op_oid: String,
+    /// Its author.
+    pub actor: String,
+    /// What its author said it is for.
+    pub purpose: String,
+    /// The policy's notes on it.
+    pub evidence: Vec<String>,
+    /// Its policy score.
+    pub score: f64,
+    /// It failed an evidence rule.
+    pub blocked: bool,
+    /// Only a person may accept it.
+    pub requires_human: bool,
+}
+
+/// Changes a person has to choose between.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Conflict {
+    /// Depends only on `key`, so it survives new operations.
+    pub id: String,
+    /// What is contended, e.g. `file:src/a.ts`.
+    pub key: String,
+    /// What it needs.
+    pub kind: ConflictKind,
+    /// The sides.
+    pub options: Vec<ConflictOption>,
+    /// What policy would pick; absent when a person is required.
+    pub recommended_op: Option<String>,
+    /// Why it is a conflict.
+    pub reason: String,
+    /// Who owns the key.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub required_owners: Vec<String>,
+}
+
+/// The base lines `[base_start, base_end)` a decision is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegionSpan {
+    /// First line.
+    pub base_start: usize,
+    /// One past the last line.
+    pub base_end: usize,
+}
+
+/// How one option of a region was weighed.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptionScore {
+    /// The strongest operation behind the option.
+    pub op_oid: String,
+    /// Its score.
+    pub score: f64,
+    /// The option was out of the running.
+    pub excluded: bool,
+}
+
+/// A contest policy settled by itself, kept for audit.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoDecision {
+    /// What was contended.
+    pub key: String,
+    /// The conflict it would have been.
+    pub conflict_id: String,
+    /// The winner.
+    pub chosen_op: String,
+    /// The rest.
+    pub rejected_ops: Vec<String>,
+    /// Why.
+    pub reason: String,
+    /// The policy that decided.
+    pub policy_version: String,
+    /// Set when only part of a file was contended.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<RegionSpan>,
+    /// Set together with `region`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub option_scores: Option<Vec<OptionScore>>,
+}
+
+/// The result of a reduction.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reduction {
+    /// Path to blob oid.
+    pub tree: BTreeMap<String, String>,
+    /// Address of the tree.
+    pub tree_hash: String,
+    /// The status of every operation.
+    pub statuses: BTreeMap<String, OperationStatus>,
+    /// What a person has to settle.
+    pub conflicts: Vec<Conflict>,
+    /// What policy settled.
+    pub auto_decisions: Vec<AutoDecision>,
+    /// Accepted operations that no other accepted one was built on, in canonical order.
+    pub head_ops: Vec<String>,
+    /// Why each blocked operation was rejected.
+    pub blocked_reasons: BTreeMap<String, String>,
+    /// Content of the blobs in the tree that a merge produced and no store holds.
+    pub synth_blobs: BTreeMap<String, Vec<u8>>,
+}
+
+/// The things an operation contends for: a rename for both of its paths, a note for nothing.
+pub fn keys_of(op: &Operation) -> Result<Vec<String>, ReduceError> {
+    let file = |p: &Option<String>| format!("file:{}", path_or_target(op, p));
+    Ok(match &op.body.kind {
+        OperationKind::PutFile | OperationKind::EditFile | OperationKind::DeleteFile => {
+            vec![file(&op.body.path)]
+        }
+        OperationKind::RenameFile => vec![file(&op.body.from_path), file(&op.body.path)],
+        OperationKind::Note => vec![],
+        OperationKind::Other(kind) => {
+            return Err(ReduceError::UnknownKind {
+                oid: oid(op).to_owned(),
+                kind: kind.clone(),
+            });
+        }
+    })
+}
+
+/// A path of the body, or the target when the body leaves it out.
+pub(crate) fn path_or_target<'o>(op: &'o Operation, path: &'o Option<String>) -> &'o str {
+    path.as_deref().unwrap_or(&op.target.entity_id)
+}
+
+/// The id of the conflict over `key`.
+pub fn conflict_id_for(key: &str) -> String {
+    format!("conflict_{}", &sha256_hex(key)[..24])
+}
+
+/// Whether the declared effects respect the intent's constraints.
+fn intent_satisfied(op: &Operation, intents: &HashMap<String, Intent>) -> bool {
+    let breaks = op.effects.as_ref().and_then(|e| e.breaks_public_api);
+    let (Some(true), Some(intent)) = (breaks, intents.get(&op.intent_oid)) else {
+        return true;
+    };
+    let mut declared = intent.constraint_kinds.iter().flatten();
+    if declared.any(|k| *k == ConstraintKind::ForbidPublicApiBreak) {
+        return false;
+    }
+    // Free text is a fallback, for intents written without structured constraints.
+    let text = intent.constraints.join(" ").to_lowercase();
+    let forbids = ["금지", "유지", "no break", "unchanged"];
+    !(text.contains("api") && forbids.iter().any(|w| text.contains(w)))
+}
+
+/// Memoized policy evaluation of the operations of one reduction.
+pub(crate) struct Evaluator<'a> {
+    input: ReduceInput<'a>,
+    evidence: HashMap<&'a str, Vec<&'a Evidence>>,
+    memo: RefCell<HashMap<(usize, bool), Rc<Evaluation>>>,
+}
+
+impl<'a> Evaluator<'a> {
+    fn new(input: ReduceInput<'a>) -> Self {
+        let mut evidence: HashMap<&str, Vec<&Evidence>> = HashMap::new();
+        for e in input.evidence {
+            for op in &e.for_ops {
+                evidence.entry(op).or_default().push(e);
+            }
+        }
+        Self {
+            input,
+            evidence,
+            memo: Default::default(),
+        }
+    }
+
+    pub fn eval(&self, g: &Graph, i: usize, in_conflict: bool) -> Rc<Evaluation> {
+        let mut memo = self.memo.borrow_mut();
+        let entry = memo.entry((i, in_conflict)).or_insert_with(|| {
+            let op = g.ops[i];
+            let evidence = self.evidence.get(oid(op)).map_or(&[][..], |v| v);
+            let reliability = self.input.reliability.get(&op.actor.id);
+            Rc::new(evaluate_op(
+                self.input.policy,
+                op,
+                evidence,
+                in_conflict,
+                intent_satisfied(op, self.input.intents),
+                reliability.copied().unwrap_or(0),
+            ))
+        });
+        entry.clone()
+    }
+}
+
+/// What people decided, by operation: `true` accepts.
+fn verdicts<'a>(input: &ReduceInput<'a>) -> HashMap<&'a str, bool> {
+    let mut decisions: Vec<&Decision> = input.decisions.iter().collect();
+    // The strongest claim comes last and overwrites the others: weight, then time, then
+    // accepting over rejecting. Equal claims say the same thing.
+    let weight = |d: &Decision| input.authority.get(&d.decided_by.id).copied().unwrap_or(0);
+    decisions.sort_by(|a, b| {
+        weight(a)
+            .cmp(&weight(b))
+            .then_with(|| cmp_utf16(&a.created_at, &b.created_at))
+    });
+    let same_rank =
+        |a: &&Decision, b: &&Decision| weight(a) == weight(b) && a.created_at == b.created_at;
+    let mut out = HashMap::new();
+    for rank in decisions.chunk_by(same_rank) {
+        for op in rank.iter().flat_map(|d| &d.rejected_ops) {
+            out.insert(op.as_str(), false);
+        }
+        for op in rank.iter().flat_map(|d| &d.chosen_ops) {
+            out.insert(op.as_str(), true);
+        }
+    }
+    out
+}
+
+/// An operation can belong to two groups; the strictest status counts.
+fn strictness(s: &OperationStatus) -> u8 {
+    match s {
+        OperationStatus::Accepted => 1,
+        OperationStatus::Superseded => 2,
+        OperationStatus::NeedsDecision => 3,
+        OperationStatus::Rejected | OperationStatus::Quarantined => 4,
+        _ => 0,
+    }
+}
+
+/// A reduction in progress. Operations are indices into `g`.
+pub(crate) struct Run<'a> {
+    pub input: ReduceInput<'a>,
+    pub g: Graph<'a>,
+    pub evaluator: Evaluator<'a>,
+    pub status: Vec<OperationStatus>,
+    pub conflicts: Vec<Conflict>,
+    pub auto_decisions: Vec<AutoDecision>,
+    blocked: BTreeMap<String, String>,
+}
+
+impl<'a> Run<'a> {
+    pub fn new(input: ReduceInput<'a>) -> Result<Self, ReduceError> {
+        let g = Graph::new(input.ops);
+        let mut run = Run {
+            input,
+            evaluator: Evaluator::new(input),
+            status: vec![OperationStatus::Proposed; g.ops.len()],
+            conflicts: Vec::new(),
+            auto_decisions: Vec::new(),
+            blocked: BTreeMap::new(),
+            g,
+        };
+        // Groups in order of their first operation, which is the order conflicts come out in.
+        let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+        let mut index: HashMap<String, usize> = HashMap::new();
+        for i in 0..run.g.ops.len() {
+            let mut keys = keys_of(run.g.ops[i])?;
+            if keys.is_empty() {
+                keys.push(format!("op:{}", run.oid(i)));
+            }
+            for key in keys {
+                let at = *index.entry(key.clone()).or_insert(groups.len());
+                if at == groups.len() {
+                    groups.push((key, Vec::new()));
+                }
+                groups[at].1.push(i);
+            }
+        }
+        let verdicts = verdicts(&input);
+        for (key, group) in &groups {
+            run.decide(key, group, &verdicts)?;
+        }
+        for c in &mut run.conflicts {
+            c.required_owners = owners_for(&c.key, input.policy.owners.as_deref().unwrap_or(&[]));
+        }
+        Ok(run)
+    }
+
+    pub fn oid(&self, i: usize) -> String {
+        oid(self.g.ops[i]).to_owned()
+    }
+
+    fn oids(&self, set: &[usize]) -> Vec<String> {
+        set.iter().map(|&i| self.oid(i)).collect()
+    }
+
+    fn set(&mut self, i: usize, to: OperationStatus) {
+        if strictness(&to) > strictness(&self.status[i]) {
+            self.status[i] = to;
+        }
+    }
+
+    /// The operations with one of `statuses`, in canonical order.
+    pub fn with_status(&self, statuses: &[OperationStatus]) -> Vec<usize> {
+        (0..self.status.len())
+            .filter(|&i| statuses.contains(&self.status[i]))
+            .collect()
+    }
+
+    fn decide(
+        &mut self,
+        key: &str,
+        group: &[usize],
+        verdicts: &HashMap<&str, bool>,
+    ) -> Result<(), ReduceError> {
+        use OperationStatus::{Accepted, NeedsDecision, Rejected, Superseded};
+        // Only heads contend; the rest is history. History still has to be replayed unless a
+        // later operation carries its whole effect.
+        let heads = self.g.heads(group);
+        let is_head: HashSet<usize> = heads.iter().copied().collect();
+        for &i in group.iter().filter(|i| !is_head.contains(i)) {
+            let covered = self.subsumed(i, group);
+            self.set(i, if covered { Superseded } else { Accepted });
+        }
+
+        let verdict = |i: &usize| verdicts.get(oid(self.g.ops[*i])).copied();
+        let said: Vec<Option<bool>> = heads.iter().map(verdict).collect();
+        if said.contains(&Some(true)) {
+            for (&i, said) in heads.iter().zip(said) {
+                self.set(
+                    i,
+                    if said == Some(true) {
+                        Accepted
+                    } else {
+                        Rejected
+                    },
+                );
+            }
+            return Ok(());
+        }
+        let mut remaining = Vec::new();
+        for (&i, said) in heads.iter().zip(said) {
+            match said {
+                None => remaining.push(i),
+                Some(_) => self.set(i, Rejected),
+            }
+        }
+
+        let in_conflict = remaining.len() > 1;
+        let mut viable = Vec::new();
+        for &i in &remaining {
+            match &self.evaluator.eval(&self.g, i, in_conflict).blocked {
+                Some(why) => {
+                    self.set(i, Rejected);
+                    self.blocked.insert(self.oid(i), why.clone());
+                }
+                None => viable.push(i),
+            }
+        }
+        let eval = |i: usize| self.evaluator.eval(&self.g, i, in_conflict);
+        let needs_human = viable.iter().any(|&i| eval(i).requires_human);
+
+        if !in_conflict {
+            let Some(&only) = viable.first() else {
+                return Ok(());
+            };
+            if needs_human {
+                let why = eval(only).notes.join("; ");
+                self.conflict(
+                    key,
+                    ConflictKind::NeedsHuman,
+                    &viable,
+                    in_conflict,
+                    None,
+                    &why,
+                );
+            }
+            self.set(only, if needs_human { NeedsDecision } else { Accepted });
+            return Ok(());
+        }
+        if viable.len() > 1 && !needs_human && self.composes(key, &viable)? {
+            for i in viable {
+                self.set(i, Accepted);
+            }
+            return Ok(());
+        }
+
+        // The highest score wins. Equal scores are a tie however old the operations are.
+        let mut ranked = viable.clone();
+        ranked.sort_by(|&a, &b| eval(b).score.total_cmp(&eval(a).score).then(a.cmp(&b)));
+        let score = |n: usize| ranked.get(n).map(|&i| eval(i).score);
+        let tie = score(1).is_some() && score(0) == score(1);
+        let top = ranked.first().copied();
+        match top {
+            Some(top) if !needs_human && !tie => {
+                let losers: Vec<usize> = viable.into_iter().filter(|&i| i != top).collect();
+                let notes = eval(top).notes.join("; ");
+                self.auto_decisions.push(AutoDecision {
+                    key: key.to_owned(),
+                    conflict_id: conflict_id_for(key),
+                    chosen_op: self.oid(top),
+                    rejected_ops: self.oids(&losers),
+                    reason: if notes.is_empty() {
+                        "highest policy score".into()
+                    } else {
+                        notes
+                    },
+                    policy_version: self.input.policy.version.clone(),
+                    region: None,
+                    option_scores: None,
+                });
+                self.set(top, Accepted);
+                for i in losers {
+                    self.set(i, Rejected);
+                }
+            }
+            _ => {
+                let (kind, recommended, why) = if needs_human {
+                    let why = "requires human decision per policy";
+                    (ConflictKind::NeedsHuman, None, why)
+                } else if tie {
+                    let why = "score tie — needs a human";
+                    (ConflictKind::ConcurrentWrite, top, why)
+                } else {
+                    (ConflictKind::ConcurrentWrite, None, "no viable op")
+                };
+                self.conflict(key, kind, &viable, in_conflict, recommended, why);
+                for i in viable {
+                    self.set(i, NeedsDecision);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn conflict(
+        &mut self,
+        key: &str,
+        kind: ConflictKind,
+        ops: &[usize],
+        in_conflict: bool,
+        recommended: Option<usize>,
+        reason: &str,
+    ) {
+        let option = |&i: &usize| {
+            let (op, ev) = (self.g.ops[i], self.evaluator.eval(&self.g, i, in_conflict));
+            ConflictOption {
+                op_oid: self.oid(i),
+                actor: op.actor.id.clone(),
+                purpose: op.declared_purpose.clone(),
+                evidence: ev.notes.clone(),
+                score: ev.score,
+                blocked: ev.blocked.is_some(),
+                requires_human: ev.requires_human,
+            }
+        };
+        self.conflicts.push(Conflict {
+            id: conflict_id_for(key),
+            key: key.to_owned(),
+            kind,
+            options: ops.iter().map(option).collect(),
+            recommended_op: recommended.map(|i| self.oid(i)),
+            reason: reason.to_owned(),
+            required_owners: Vec::new(),
+        });
+    }
+
+    /// Whether some later operation in the group states the whole content of the file `i`
+    /// wrote. Not so when a rename came between them: the later one is then a new file under
+    /// the old name.
+    fn subsumed(&self, i: usize, group: &[usize]) -> bool {
+        let writes = |i: usize| {
+            use OperationKind::{DeleteFile, EditFile, PutFile};
+            matches!(self.g.ops[i].body.kind, PutFile | EditFile | DeleteFile)
+        };
+        writes(i)
+            && group.iter().any(|&later| {
+                writes(later)
+                    && self.g.descends(later, i)
+                    && !group.iter().any(|&z| {
+                        self.g.ops[z].body.kind == OperationKind::RenameFile
+                            && self.g.descends(z, i)
+                            && self.g.descends(later, z)
+                    })
+            })
+    }
+
+    /// Whether concurrent heads can all be accepted: text edits merge line by line, an edit
+    /// follows the file somebody else moved, and identical effects are agreement.
+    fn composes(&self, key: &str, heads: &[usize]) -> Result<bool, ReduceError> {
+        let op = |i: &usize| self.g.ops[*i];
+        let edit = |i: &usize| op(i).body.kind == OperationKind::EditFile;
+        if heads.iter().all(edit) {
+            return Ok(true);
+        }
+        // `key` must be the source of the move: at its destination the two are fighting over
+        // who gets the path.
+        let path = key.strip_prefix("file:");
+        let (edits, others): (Vec<usize>, Vec<usize>) = heads.iter().partition(|i| edit(i));
+        let one_move = others.iter().all(|i| {
+            op(i).body.kind == OperationKind::RenameFile
+                && Some(path_or_target(op(i), &op(i).body.from_path)) == path
+                && op(i).body.path == op(&others[0]).body.path
+        });
+        let same_file = |i: &usize| Some(path_or_target(op(i), &op(i).body.path)) == path;
+        if one_move && edits.iter().all(same_file) {
+            return Ok(true);
+        }
+        let body = |i: &usize| canonicalize(&Value::from_serialize(&op(i).body)?);
+        let first = body(&heads[0])?;
+        for i in &heads[1..] {
+            if body(i)? != first {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    pub fn finish(self) -> Result<Reduction, ReduceError> {
+        let Projection { tree, synth } = project(&self, &self.with_status(self.input.project));
+        let accepted = self.with_status(&[OperationStatus::Accepted]);
+        let head_ops = self.oids(&self.g.heads(&accepted));
+        let oids = (0..self.status.len()).map(|i| self.oid(i));
+        Ok(Reduction {
+            tree_hash: tree_hash(&tree)?,
+            synth_blobs: tree
+                .values()
+                .filter_map(|o| Some((o.clone(), synth.get(o)?.clone())))
+                .collect(),
+            tree,
+            head_ops,
+            statuses: oids.zip(self.status.iter().cloned()).collect(),
+            conflicts: self.conflicts,
+            auto_decisions: self.auto_decisions,
+            blocked_reasons: self.blocked,
+        })
+    }
+}
+
+/// The hash of the canonical JSON of the tree. Paths are keys here and may contain characters
+/// outside the BMP, which object keys may not, so their order is spelled out.
+fn tree_hash(tree: &BTreeMap<String, String>) -> Result<String, CoreError> {
+    let mut entries: Vec<(&String, &String)> = tree.iter().collect();
+    entries.sort_by(|a, b| cmp_utf16(a.0, b.0));
+    let text = |s: &String| canonicalize(&Value::from(s.as_str()));
+    let pairs = entries
+        .into_iter()
+        .map(|(k, v)| Ok(format!("{}:{}", text(k)?, text(v)?)))
+        .collect::<Result<Vec<_>, CoreError>>()?;
+    Ok(sha256_hex(format!("{{{}}}", pairs.join(","))))
+}
+
+/// Reduce operations to a tree.
+///
+/// Overlapping concurrent edits are settled in the tree but not reported; use
+/// [`materialize`](crate::materialize) for a complete list of conflicts.
+pub fn reduce(input: ReduceInput) -> Result<Reduction, ReduceError> {
+    Run::new(input)?.finish()
+}

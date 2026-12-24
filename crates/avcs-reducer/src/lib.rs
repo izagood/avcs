@@ -1,0 +1,27 @@
+//! The AVCS reducer: operation graph to materialized tree.
+//!
+//! `state = reduce(operations, evidence, decisions, policy)` is a pure function. The same
+//! objects give the same tree on every replica, whatever order they are passed in. The
+//! reference is the TypeScript implementation in `src/reducer`, `src/merge` and `src/policy`;
+//! `test/cross/reducer.test.ts` compares the two on random histories.
+
+mod aliases;
+mod graph;
+pub mod merge3;
+pub mod policy;
+mod reducer;
+mod regions;
+
+pub use reducer::{
+    AutoDecision, Conflict, ConflictKind, ConflictOption, OptionScore, ReduceError, ReduceInput,
+    Reduction, RegionSpan, conflict_id_for, keys_of, reduce,
+};
+pub use regions::{FileConflict, materialize};
+
+/// Order two strings by UTF-16 code units, as the reference implementation does.
+///
+/// It differs from Rust's order only between characters above U+FFFF and U+E000..U+FFFF. File
+/// names may contain both, and the tree hash depends on their order.
+fn cmp_utf16(a: &str, b: &str) -> std::cmp::Ordering {
+    a.encode_utf16().cmp(b.encode_utf16())
+}
