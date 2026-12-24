@@ -5,6 +5,7 @@
 //! language it merges or why an option should win.
 
 use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
 
 use serde::Serialize;
 
@@ -13,7 +14,7 @@ use serde::Serialize;
 pub const MERGE3_VERSION: &str = "text3/0.4.0";
 
 /// Files with more lines than this are compared whole instead of merged.
-const MAX_LINES: usize = 50_000;
+pub(crate) const MAX_LINES: usize = 50_000;
 
 /// Base lines `[start, end)` replaced by `lines`; `start == end` is a pure insertion.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -81,6 +82,22 @@ pub fn merge3(
     on_conflict: OnConflict,
     mut arbitrate: impl FnMut(&ConflictRegion) -> Option<usize>,
 ) -> Merged {
+    let free = |_, _| Ok::<_, Infallible>(());
+    match merge3_metered(base, variants, on_conflict, |r| Ok(arbitrate(r)), free) {
+        Ok(merged) => merged,
+        Err(never) => match never {},
+    }
+}
+
+/// [`merge3`], calling `compare` with the line counts of two files before comparing them. An
+/// error of either callback ends the merge.
+pub(crate) fn merge3_metered<E>(
+    base: &str,
+    variants: &[&str],
+    on_conflict: OnConflict,
+    mut arbitrate: impl FnMut(&ConflictRegion) -> Result<Option<usize>, E>,
+    mut compare: impl FnMut(usize, usize) -> Result<(), E>,
+) -> Result<Merged, E> {
     let clean = |text: &str, atomic| Merged {
         merged: text.to_owned(),
         conflicts: Vec::new(),
@@ -88,18 +105,18 @@ pub fn merge3(
     };
     let distinct = dedup_in_order(variants.iter().copied().filter(|v| *v != base));
     if distinct.is_empty() {
-        return clean(base, false);
+        return Ok(clean(base, false));
     }
     let unmergeable = |s: &str| s.contains('\0') || s.split('\n').nth(MAX_LINES).is_some();
     if unmergeable(base) || distinct.iter().any(|v| unmergeable(v)) {
         if let [only] = distinct[..] {
-            return clean(only, true);
+            return Ok(clean(only, true));
         }
         // Not arbitrated: these sides index the distinct contents, not the variants.
-        return Merged {
+        return Ok(Merged {
             conflicts: vec![whole_file_region(base, 1, &distinct)],
             ..clean(base, true)
-        };
+        });
     }
 
     let base_lines: Vec<&str> = base.split('\n').collect();
@@ -108,7 +125,9 @@ pub fn merge3(
     // text, so replacing a span with nothing and with one empty line count as the same.
     let mut by_key: HashMap<(usize, usize, String), usize> = HashMap::new();
     for (side, v) in variants.iter().enumerate().filter(|(_, v)| **v != base) {
-        for h in diff_hunks(&base_lines, &v.split('\n').collect::<Vec<_>>()) {
+        let lines: Vec<&str> = v.split('\n').collect();
+        compare(base_lines.len(), lines.len())?;
+        for h in diff_hunks(&base_lines, &lines) {
             let at = *by_key
                 .entry((h.start, h.end, h.lines.join("\n")))
                 .or_insert(hunks.len());
@@ -188,7 +207,7 @@ pub fn merge3(
                 })
                 .collect(),
         };
-        if let Some((lines, _)) = arbitrate(&region).and_then(|i| renders.get(i)) {
+        if let Some((lines, _)) = arbitrate(&region)?.and_then(|i| renders.get(i)) {
             out.extend(lines);
             continue;
         }
@@ -199,11 +218,11 @@ pub fn merge3(
         conflicts.push(region);
     }
     out.extend(&base_lines[cursor..]);
-    Merged {
+    Ok(Merged {
         merged: out.join("\n"),
         conflicts,
         atomic: false,
-    }
+    })
 }
 
 /// The single region of a file that can only be compared whole.
