@@ -7,10 +7,11 @@ use std::time::{Duration, Instant};
 
 use avcs_core::identity::{Keypair, PublicKey};
 use avcs_core::{Value, base64, compute_oid, identity};
+use avcs_objects::AnyObject;
 use avcs_store::keystore::{KeyFile, Keystore};
 use avcs_store::lock::{LockOptions, acquire};
 use avcs_store::membership::Governance;
-use avcs_store::redaction::{Redactions, apply_redactions};
+use avcs_store::redaction::{Redactions, apply_redactions, redacted_stub};
 use avcs_store::{ObjectStore, StoreError, find_repo_root, resolve_store_dir};
 
 /// A scratch directory removed at the end of the test.
@@ -110,11 +111,11 @@ fn oids_and_types_cannot_escape_the_store() {
 
 #[test]
 fn a_redaction_whose_target_is_not_a_blob_oid_is_skipped_and_the_rest_apply() {
-    let t = Scratch::new();
-    let s = t.store();
+    let g = Governed::new();
+    let (s, admin) = (&g.store, keypair());
+    g.member("human:a", &admin, ADMIN, Some(&g.root));
     let victim = s.put(&op(1)).unwrap();
-    let blob = r#"{"type":"blob","data":"c2VjcmV0","encoding":"base64"}"#;
-    let blob = s.put(&obj(blob)).unwrap();
+    let blob = g.blob.clone();
     let hex = "0123456789abcdef0123456789abcdef";
     let targets = [
         "blob_../../../escaped".to_owned(),
@@ -132,16 +133,19 @@ fn a_redaction_whose_target_is_not_a_blob_oid_is_skipped_and_the_rest_apply() {
         blob.clone(),
     ];
     for target in &targets {
-        s.put(&obj(&format!(
-            r#"{{"type":"redaction","blobOid":"{target}","reason":"r","by":"x"}}"#
-        )))
-        .unwrap();
+        g.put(
+            &format!(r#"{{"type":"redaction","blobOid":"{target}","reason":"r","by":"human:a"}}"#),
+            Some(&admin),
+        );
     }
-    let before = files_under(&t.0);
-    let r = apply_redactions(&s).unwrap();
+    let before = files_under(&g._dir.0);
+    let r = g.apply();
     assert_eq!((r.applied, r.refused.len()), (1, 0));
-    assert_eq!(r.admins.governance, Governance::Ungoverned);
-    assert_eq!(files_under(&t.0), before, "nothing but the blob is written");
+    assert_eq!(
+        files_under(&g._dir.0),
+        before,
+        "nothing but the blob is written"
+    );
     let kept = s.get(&blob).unwrap();
     assert_eq!(kept.get("redacted").and_then(Value::as_bool), Some(true));
     assert!(s.fsck(false).unwrap().ok());
@@ -517,6 +521,180 @@ fn without_a_root_key_nobody_is_an_admin_and_the_result_says_so() {
 }
 
 #[test]
+fn without_memberships_no_redaction_applies_until_they_are_there() {
+    let g = Governed::new();
+    let admin = keypair();
+    let mut refused = vec![
+        g.redaction("unsigned", "human:a", None),
+        g.redaction("leak", "human:a", Some(&admin)),
+    ];
+    refused.sort();
+    for store in [&g.store, &g._dir.store()] {
+        let mut r = apply_redactions(store).unwrap();
+        r.refused.sort();
+        assert_eq!((r.applied, &r.refused), (0, &refused));
+        assert_eq!(r.admins.governance, Governance::Ungoverned);
+        assert_eq!(g.content(), b"secret");
+    }
+    g.member("human:a", &admin, ADMIN, Some(&g.root));
+    let r = g.apply();
+    assert_eq!((r.applied, r.refused.len()), (1, 1));
+    assert_eq!(g.content(), b"[REDACTED: leak]");
+}
+
+/// Copies of one redaction by `human:a`: the one `admin` signed, and others that do not count.
+fn redaction_copies(g: &Governed, admin: &Keypair) -> (Value, Vec<Value>) {
+    let blob = &g.blob;
+    let body =
+        format!(r#"{{"type":"redaction","blobOid":"{blob}","reason":"leak","by":"human:a"}}"#);
+    let mut unread = obj(&body);
+    if let Value::Obj(m) = &mut unread {
+        m.insert("sig".into(), obj(r#"{"sig":"AAAA"}"#));
+    }
+    let others = vec![signed(&body, None), unread, signed(&body, Some(&keypair()))];
+    (signed(&body, Some(admin)), others)
+}
+
+#[test]
+fn the_copy_of_a_redaction_an_admin_signed_is_the_one_kept() {
+    for write in WRITERS {
+        for signed_first in [true, false] {
+            for (pack_between, member_with) in [(false, false), (true, false), (false, true)] {
+                let g = Governed::new();
+                let admin = keypair();
+                let member = membership("human:a", &admin.public_key, ADMIN);
+                let member = signed(&member, Some(&g.root));
+                let (kept, others) = redaction_copies(&g, &admin);
+                let (first, second) = match signed_first {
+                    true => (vec![kept.clone()], others),
+                    false => (others, vec![kept.clone()]),
+                };
+                if member_with {
+                    // Stored one by one, the membership has to come first.
+                    let mut all = [first, second].concat();
+                    let one_by_one = std::ptr::fn_addr_eq(write, WRITERS[0]);
+                    all.insert(if one_by_one { 0 } else { all.len() }, member);
+                    write(&g.store, &all);
+                } else {
+                    g.store.put(&member).unwrap();
+                    write(&g.store, &first);
+                    if pack_between {
+                        g.store.pack().unwrap();
+                    }
+                    write(&g.store, &second);
+                }
+                let oid = oid_of(&kept);
+                assert_eq!(g.store.get(&oid).unwrap().get("sig"), kept.get("sig"));
+                let logged = g.store.read_obj_log().unwrap();
+                assert_eq!(logged.iter().filter(|o| **o == oid).count(), 1);
+                let r = g.apply();
+                assert_eq!((r.applied, r.refused.len()), (1, 0));
+                assert!(g.store.fsck(false).unwrap().ok());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_redaction_nobody_could_check_yet_can_be_stored_again() {
+    for write in WRITERS {
+        let g = Governed::new();
+        let admin = keypair();
+        let (kept, others) = redaction_copies(&g, &admin);
+        let sig = || g.store.get(&oid_of(&kept)).unwrap().get("sig").cloned();
+        // A copy with a signature is kept rather than one without.
+        write(&g.store, &others[..1]);
+        write(&g.store, &others[1..2]);
+        assert_eq!(sig().as_ref(), others[1].get("sig"));
+        // Which signature counts is open.
+        write(&g.store, std::slice::from_ref(&kept));
+        assert_eq!(sig().as_ref(), others[1].get("sig"));
+
+        g.member("human:a", &admin, ADMIN, Some(&g.root));
+        let r = g.apply();
+        assert_eq!((r.applied, r.refused), (0, vec![oid_of(&kept)]));
+        write(&g.store, std::slice::from_ref(&kept));
+        assert_eq!(sig().as_ref(), kept.get("sig"));
+        assert_eq!(g.apply().applied, 1);
+    }
+}
+
+#[test]
+fn a_damaged_redaction_ends_up_as_the_copy_an_admin_signed() {
+    for write in WRITERS {
+        let g = Governed::new();
+        let admin = keypair();
+        g.member("human:a", &admin, ADMIN, Some(&g.root));
+        let (kept, others) = redaction_copies(&g, &admin);
+        let oid = g.store.put(&kept).unwrap();
+        fs::write(object_file(&g.store, &oid), [0xff]).unwrap();
+        write(&g.store, &others);
+        assert!(g.store.get(&oid).is_ok());
+        write(&g.store, std::slice::from_ref(&kept));
+        assert_eq!(g.store.get(&oid).unwrap().get("sig"), kept.get("sig"));
+        assert_eq!(g.apply().applied, 1);
+    }
+}
+
+#[test]
+fn a_redaction_signed_again_with_a_new_key_replaces_the_one_of_a_revoked_key() {
+    let g = Governed::new();
+    let (old, new) = (keypair(), keypair());
+    g.member("human:a", &old, ADMIN, Some(&g.root));
+    g.redaction("leak", "human:a", Some(&old));
+    g.member("human:a", &old, REVOKED, Some(&g.root));
+    g.member("human:a", &new, ADMIN, Some(&g.root));
+    assert_eq!(g.apply().applied, 0);
+    g.redaction("leak", "human:a", Some(&new));
+    assert_eq!(g.apply().applied, 1);
+    g.redaction("leak", "human:a", Some(&old));
+    assert!(g.apply().refused.is_empty());
+}
+
+#[test]
+fn while_a_membership_cannot_be_read_no_copy_of_a_redaction_is_preferred() {
+    let g = Governed::new();
+    let admin = keypair();
+    let member = g.member("human:a", &admin, ADMIN, Some(&g.root));
+    let (kept, others) = redaction_copies(&g, &admin);
+    let oid = g.store.put(&others[1]).unwrap();
+    fs::write(object_file(&g.store, &member), [0xff]).unwrap();
+    g.store.put(&kept).unwrap();
+    assert_eq!(g.store.get(&oid).unwrap().get("sig"), others[1].get("sig"));
+    assert!(apply_redactions(&g.store).is_err());
+    g.member("human:a", &admin, ADMIN, Some(&g.root));
+    g.store.put(&kept).unwrap();
+    assert_eq!(g.apply().applied, 1);
+}
+
+#[test]
+fn a_clone_is_told_which_redactions_it_did_not_apply() {
+    // A blob that was evicted for a redaction without a signature.
+    let source = Governed::new();
+    let red = source.redaction("leak", "human:a", None);
+    let stub = AnyObject::from(redacted_stub("leak", &red));
+    source
+        .store
+        .overwrite_at(&source.blob, &stub.to_value().unwrap())
+        .unwrap();
+    let objects = source.store.list(None).unwrap();
+    let objects: Vec<Value> = objects.collect::<Result<_, _>>().unwrap();
+
+    let g = Governed::new();
+    g.store.delete_object(&g.blob).unwrap();
+    g.store.put_many(&objects).unwrap();
+    let r = g.apply();
+    assert_eq!((r.applied, r.refused), (0, vec![red.clone()]));
+    assert!(!g.store.has(&g.blob).unwrap());
+    // It heals once an admin signs the same redaction.
+    let admin = keypair();
+    g.member("human:a", &admin, ADMIN, Some(&g.root));
+    assert_eq!(g.redaction("leak", "human:a", Some(&admin)), red);
+    assert_eq!(g.apply().applied, 1);
+    assert_eq!(g.content(), b"[REDACTED: leak]");
+}
+
+#[test]
 fn every_verified_key_of_an_actor_counts() {
     let g = Governed::new();
     let keys = [keypair(), keypair(), keypair()];
@@ -776,13 +954,13 @@ fn whoever_stores_a_blob_that_stays_unreadable_is_told() {
     s.put_many(&[blob.clone(), undo]).unwrap();
     let staged_before = {
         let mut b = s.batch();
-        fs::remove_file(blob_file(&s, &oid)).unwrap();
+        fs::remove_file(object_file(&s, &oid)).unwrap();
         b.put(&blob).unwrap();
         b.put(&op(2)).unwrap();
         b.append_entity_index("k", "o");
         b
     };
-    fs::write(blob_file(&s, &oid), [0xff]).unwrap();
+    fs::write(object_file(&s, &oid), [0xff]).unwrap();
 
     let told = |r: Result<(), StoreError>| matches!(r, Err(StoreError::Unreadable(o)) if o == oid);
     assert!(told(s.put(&blob).map(drop)));
@@ -795,7 +973,7 @@ fn whoever_stores_a_blob_that_stays_unreadable_is_told() {
     assert!(told(staged_before.commit()));
     assert!(s.has(&oid_of(&op(2))).unwrap());
     assert_eq!(s.read_entity_index("k").unwrap(), ["o"]);
-    assert_eq!(fs::read(blob_file(&s, &oid)).unwrap(), [0xff]);
+    assert_eq!(fs::read(object_file(&s, &oid)).unwrap(), [0xff]);
 
     // Somebody looked into it and wants the content back.
     s.delete_object(&oid).unwrap();
@@ -804,7 +982,7 @@ fn whoever_stores_a_blob_that_stays_unreadable_is_told() {
     assert!(s.fsck(false).unwrap().ok());
 }
 
-fn blob_file(s: &ObjectStore, oid: &str) -> PathBuf {
+fn object_file(s: &ObjectStore, oid: &str) -> PathBuf {
     let shard = &oid.split_once('_').unwrap().1[..2];
     s.root().join(format!("objects/{shard}/{oid}.json"))
 }

@@ -3,7 +3,7 @@
 use avcs_core::{Value, base64};
 use avcs_objects::{AnyObject, Blob};
 
-use crate::membership::{Admins, Governance};
+use crate::membership::Admins;
 use crate::{ObjectStore, StoreError};
 
 fn stub(text: String) -> Blob {
@@ -54,7 +54,13 @@ fn is_blob_oid(oid: &str) -> bool {
 pub struct Redactions {
     /// How many blobs changed.
     pub applied: usize,
-    /// Redactions left out because no admin signed them. `admins` tells why there is none.
+    /// Redactions left out because the stored copy is not signed by the admin it names. Their
+    /// blobs are as they were: with their content, evicted earlier, or missing.
+    ///
+    /// `admins` tells whether anybody is an admin. If a membership or a root key is added, get
+    /// these redactions again from where they came from: another copy of the same redaction may
+    /// have been signed by an admin, and it is stored in place of this one once that can be
+    /// checked.
     pub refused: Vec<String>,
     /// The admins the redactions were checked against.
     pub admins: Admins,
@@ -62,8 +68,8 @@ pub struct Redactions {
 
 /// Apply every redaction in the store to its blob. Repeating the call changes nothing.
 ///
-/// Once memberships exist, only redactions signed by an admin count; [`Admins::load`] says who
-/// that is.
+/// Only redactions signed by an admin count, so in a store without memberships none does;
+/// [`Admins::load`] says who is an admin.
 pub fn apply_redactions(store: &ObjectStore) -> Result<Redactions, StoreError> {
     let admins = Admins::load(store)?;
     let mut applied = 0;
@@ -74,10 +80,9 @@ pub fn apply_redactions(store: &ObjectStore) -> Result<Redactions, StoreError> {
         else {
             continue;
         };
-        let authorized = admins.governance == Governance::Ungoverned
-            || red
-                .str_field("by")
-                .is_some_and(|by| admins.signed(by, "redaction", &red));
+        let authorized = red
+            .str_field("by")
+            .is_some_and(|by| admins.signed(by, "redaction", &red));
         if !authorized {
             refused.push(oid);
             continue;

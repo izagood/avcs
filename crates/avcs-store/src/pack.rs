@@ -423,9 +423,10 @@ mod tests {
             assert!(!a.has(&red).unwrap());
         }
         assert_eq!(a.read_op_log().unwrap().len(), 300);
-        // Without a membership nothing has to wait.
-        a.put_many(&[redaction()]).unwrap();
-        a.delete_object(&red).unwrap();
+        // A redaction has copies to choose from too, so it waits even on its own.
+        let alone = a.put_many(&[redaction()]);
+        assert!(matches!(alone, Err(StoreError::LockTimeout(_))));
+        assert!(!a.has(&red).unwrap());
         drop(held);
 
         let prepared: Vec<Prepared> = [redaction(), plain]
@@ -437,7 +438,7 @@ mod tests {
             looks += 1;
             assert!(!a.has(&red).unwrap());
         });
-        assert_eq!(looks, 1);
+        assert_eq!(looks, 2);
         let oids: Vec<String> = puts.unwrap().into_iter().map(|p| p.oid).collect();
         assert_eq!(oids, [prepared[0].oid.clone(), prepared[1].oid.clone()]);
         assert!(a.has(&red).unwrap());
@@ -460,6 +461,42 @@ mod tests {
         let again: Vec<usize> = (0..puts.len()).filter(|i| puts[*i].existed).collect();
         assert_eq!(again, [203, 204]);
         assert_eq!(store.read_obj_log().unwrap().len(), 203);
+    }
+
+    #[test]
+    fn copies_of_a_redaction_are_chosen_again_after_losing_the_lock() {
+        let (dir, root) = (Scratch::new("redaction"), generate_keypair().unwrap());
+        let (a, b) = (open_quiet(&dir.0, &root), open(&dir.0, &root));
+        let admin = generate_keypair().unwrap();
+        let sign = |mut v: Value, key: &Keypair| {
+            let kind = v.str_field("type").unwrap().to_owned();
+            if let Value::Obj(m) = &mut v {
+                let oid = compute_oid(&kind, m).unwrap();
+                let sig = sign_message(&key.private_key, &oid).unwrap();
+                let sig = Value::from_json(&format!(r#"{{"sig":"{sig}"}}"#)).unwrap();
+                m.insert("sig".into(), sig);
+            }
+            v
+        };
+        let member = format!(
+            r#"{{"type":"membership","actorId":"a","role":"admin","publicKey":"{}"}}"#,
+            admin.public_key.replace('\n', "\\n")
+        );
+        a.put(&sign(Value::from_json(&member).unwrap(), &root))
+            .unwrap();
+        let signed = sign(redaction(), &admin);
+        let p = ObjectStore::prepare(&redaction()).unwrap();
+        let mut looks = 0;
+        let put = a.put_prepared(std::slice::from_ref(&p), || {
+            looks += 1;
+            if looks == 1 {
+                lose_lock(&a);
+                b.put(&signed).unwrap();
+            }
+        });
+        assert!(put.unwrap()[0].existed);
+        assert_eq!(looks, 1, "nothing is left to write");
+        assert_eq!(a.get(&p.oid).unwrap().get("sig"), signed.get("sig"));
     }
 
     /// Wait until `oid` is in the object log of `store`.
