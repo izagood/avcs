@@ -1,5 +1,6 @@
 //! Applying operations to the tree, and settling the lines that concurrent edits contend for.
 
+use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
@@ -305,7 +306,7 @@ fn edit<'a>(
         }
         (new.to_vec(), vec![i])
     } else {
-        let base = String::from_utf8_lossy(base);
+        let base = text_of(base);
         let incumbents = trail.get(&path).cloned().unwrap_or_default();
         let base_lines: Vec<&str> = base.split('\n').collect();
         let mut spans: HashMap<usize, Spans> = HashMap::new();
@@ -327,7 +328,7 @@ fn edit<'a>(
                         new.insert(memo.get([base_oid, blob], || {
                             let blob = blob.map_or(&[][..], content);
                             run.meter.read(base.len() + blob.len())?;
-                            let text = String::from_utf8_lossy(blob);
+                            let text = text_of(blob);
                             let lines: Vec<&str> = text.split('\n').collect();
                             run.meter.compare(base_lines.len(), lines.len())?;
                             let hunks = diff_hunks(&base_lines, &lines);
@@ -352,10 +353,7 @@ fn edit<'a>(
             let ops_of = |side: usize| if side == 0 { hit.clone() } else { vec![i] };
             Ok(judge(run, region, ops_of).map(|v| v.option))
         };
-        let sides = [
-            String::from_utf8_lossy(current),
-            String::from_utf8_lossy(new),
-        ];
+        let sides = [text_of(current), text_of(new)];
         let sides = [sides[0].as_ref(), sides[1].as_ref()];
         let compare = |a, b| run.meter.compare(a, b);
         let m = merge3_metered(&base, &sides, OnConflict::First, arbitrate, compare)?;
@@ -372,6 +370,16 @@ pub(crate) struct Contended<'a> {
     ops: Vec<usize>,
     /// The base they are compared to.
     base: &'a Option<String>,
+    /// The distinct contents they lead to, in order of their first edit.
+    variants: Vec<Variant<'a>>,
+}
+
+/// A content that edits lead to. Many edits can name the same one, so everything about it is
+/// found out once.
+struct Variant<'a> {
+    blob: &'a Option<String>,
+    /// The edits, as ascending indices into [`Contended::ops`].
+    sides: Vec<usize>,
 }
 
 pub(crate) fn contended_files<'a>(run: &Run<'a>) -> Vec<Contended<'a>> {
@@ -401,10 +409,24 @@ pub(crate) fn contended_files<'a>(run: &Run<'a>) -> Vec<Contended<'a>> {
         let bases = ops.iter().map(|&i| &run.g.ops[i].body.base_blob_oid);
         let text = |o: &'a Option<String>| o.as_deref().unwrap_or_default();
         if let Some(base) = bases.min_by(|a, b| cmp_utf16(text(a), text(b))) {
+            let mut variants: Vec<Variant> = Vec::new();
+            let mut index: HashMap<&Option<String>, usize> = HashMap::new();
+            for (side, &i) in ops.iter().enumerate() {
+                let blob = &run.g.ops[i].body.blob_oid;
+                let at = *index.entry(blob).or_insert(variants.len());
+                if at == variants.len() {
+                    variants.push(Variant {
+                        blob,
+                        sides: Vec::new(),
+                    });
+                }
+                variants[at].sides.push(side);
+            }
             out.push(Contended {
                 file: file.to_owned(),
                 ops,
                 base,
+                variants,
             });
         }
     }
@@ -413,25 +435,62 @@ pub(crate) fn contended_files<'a>(run: &Run<'a>) -> Vec<Contended<'a>> {
 
 /// Account for everything [`file_conflicts`] will do, before any of it.
 pub(crate) fn check_contended(run: &Run, files: &[Contended]) -> Result<(), ReduceError> {
-    let size = |oid: &Option<String>| content(run, oid).len() as u64;
     let mut bytes = 0;
     for f in files {
-        let blobs = || f.ops.iter().map(|&i| &run.g.ops[i].body.blob_oid);
         // A conflict quotes each distinct content at most once.
-        let distinct: HashSet<_> = blobs().collect();
-        bytes += size(f.base) + distinct.into_iter().map(size).sum::<u64>();
+        let base = content(run, f.base);
+        let quoted = f.variants.iter().map(|v| text_len(content(run, v.blob)));
+        bytes += text_len(base) + quoted.sum::<u64>();
         run.meter.check(Limit::ConflictBytes, bytes)?;
 
-        let base = content(run, f.base);
-        let changed = || blobs().filter(|b| *b != f.base && content(run, b) != base);
         let shape = |b| run.shapes.get(b);
-        if shape(f.base).mergeable && changed().all(|b| shape(b).mergeable) {
-            for b in changed() {
-                run.meter.compare(shape(f.base).lines, shape(b).lines)?;
+        let changed: Vec<&Variant> = f
+            .variants
+            .iter()
+            .filter(|v| v.blob != f.base && content(run, v.blob) != base)
+            .collect();
+        if shape(f.base).mergeable && changed.iter().all(|v| shape(v.blob).mergeable) {
+            for v in changed {
+                // Counted for every edit: equal contents are compared once, but the regions
+                // still list each edit.
+                for _ in &v.sides {
+                    run.meter
+                        .compare(shape(f.base).lines, shape(v.blob).lines)?;
+                }
             }
         }
     }
     Ok(())
+}
+
+/// `content` as text, where whatever is not UTF-8 is replaced. Same as
+/// [`String::from_utf8_lossy`], but takes no more memory than the text needs.
+fn text_of(content: &[u8]) -> Cow<'_, str> {
+    if let Ok(text) = std::str::from_utf8(content) {
+        return text.into();
+    }
+    let mut text = String::with_capacity(text_len(content) as usize);
+    for chunk in content.utf8_chunks() {
+        text.push_str(chunk.valid());
+        if !chunk.invalid().is_empty() {
+            text.push(char::REPLACEMENT_CHARACTER);
+        }
+    }
+    text.into()
+}
+
+/// How many bytes `content` has as text, where whatever is not UTF-8 is replaced.
+fn text_len(content: &[u8]) -> u64 {
+    let replacement = char::REPLACEMENT_CHARACTER.len_utf8();
+    let len = |c: std::str::Utf8Chunk| {
+        c.valid().len()
+            + if c.invalid().is_empty() {
+                0
+            } else {
+                replacement
+            }
+    };
+    content.utf8_chunks().map(|c| len(c) as u64).sum()
 }
 
 /// A content by oid; a missing one reads as empty.
@@ -444,18 +503,23 @@ fn content<'a>(run: &Run<'a>, oid: &Option<String>) -> &'a [u8] {
 /// [`check_contended`] must have allowed it.
 fn file_conflicts(run: &Run, files: Vec<Contended>) -> Vec<(FileConflict, Vec<usize>)> {
     let mut out = Vec::new();
-    for Contended { file, ops, base } in files {
+    for Contended {
+        file,
+        ops,
+        base,
+        variants,
+    } in files
+    {
         let base = content(run, base);
-        let variants: Vec<&[u8]> = ops
+        let atomic = is_binary(base) || variants.iter().any(|v| is_binary(content(run, v.blob)));
+        let base = text_of(base);
+        let texts: Vec<_> = variants
             .iter()
-            .map(|&i| content(run, &run.g.ops[i].body.blob_oid))
+            .map(|v| text_of(content(run, v.blob)))
             .collect();
-        let atomic = is_binary(base) || variants.iter().any(|v| is_binary(v));
-        let base = String::from_utf8_lossy(base);
-        let variants: Vec<_> = variants.into_iter().map(String::from_utf8_lossy).collect();
-        let variants: Vec<&str> = variants.iter().map(|v| v.as_ref()).collect();
+        let texts: Vec<&str> = texts.iter().map(|t| t.as_ref()).collect();
         let regions = if atomic {
-            let distinct = dedup_in_order(variants.into_iter().filter(|v| *v != base));
+            let distinct = dedup_in_order(texts.into_iter().filter(|t| *t != base));
             if distinct.len() < 2 {
                 continue;
             }
@@ -465,7 +529,17 @@ fn file_conflicts(run: &Run, files: Vec<Contended>) -> Vec<(FileConflict, Vec<us
                 &distinct,
             )]
         } else {
-            merge3(&base, &variants, OnConflict::Base, |_| None).conflicts
+            let mut merged = merge3(&base, &texts, OnConflict::Base, |_| None);
+            // Merged by line, the sides are variants. The conflict is between their edits.
+            // Compared whole, they index the distinct texts and stay as they are.
+            if !merged.atomic {
+                for option in merged.conflicts.iter_mut().flat_map(|c| &mut c.options) {
+                    let edits = option.sides.iter().flat_map(|&v| &variants[v].sides);
+                    option.sides = edits.copied().collect();
+                    option.sides.sort_unstable();
+                }
+            }
+            merged.conflicts
         };
         if !regions.is_empty() {
             let conflict = FileConflict {

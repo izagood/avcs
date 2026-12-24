@@ -560,28 +560,18 @@ impl<'a> Run<'a> {
             g.covered(writes.iter().copied()),
         );
         let moved = g.covered(renames.iter().copied());
-        let (writes, renames) = (g.by_rank(writes), g.by_rank(renames));
-        let covered = |i| {
-            if !has(&written, i) || !has(&overwritten, i) {
-                return false;
-            }
-            if !has(&moved, i) {
-                return true;
-            }
-            // Most later writes come after the first rename; the others need all of them.
-            let first = renames.iter().find(|&&z| g.descends(z, i));
-            let after = std::cell::OnceCell::new();
-            writes.iter().any(|&later| {
-                let row = g.ancestors(later);
-                has(row, i) && !first.is_some_and(|&z| has(row, z)) && {
-                    let after = after.get_or_init(|| {
-                        g.bits(renames.iter().copied().filter(|&z| g.descends(z, i)))
-                    });
-                    row.iter().zip(after).all(|(a, z)| a & z == 0)
-                }
+        let history: Vec<usize> = history.collect();
+        let rewritten = |i: usize| has(&written, i) && has(&overwritten, i);
+        let in_doubt = |i: &usize| rewritten(*i) && has(&moved, *i);
+        let doubtful: Vec<usize> = history.iter().copied().filter(in_doubt).collect();
+        let mut settled = g.reached_directly(&doubtful, &renames, &writes).into_iter();
+        history
+            .iter()
+            .map(|i| match in_doubt(i) {
+                true => settled.next() == Some(true),
+                false => rewritten(*i),
             })
-        };
-        history.map(covered).collect()
+            .collect()
     }
 
     /// Whether concurrent heads can all be accepted: text edits merge line by line, an edit
