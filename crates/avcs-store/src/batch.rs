@@ -1,9 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use avcs_core::Value;
 
 use crate::logs::{OpLogReader, dedup, op_meta};
-use crate::store::{Judge, Prepared, Standing};
+use crate::store::{Judge, Prepared, Standing, evictions};
 use crate::{ObjectStore, OpLogEntry, StoreError};
 
 /// Writes staged in memory and flushed together by [`commit`](Batch::commit).
@@ -15,6 +15,10 @@ pub struct Batch<'a> {
     store: &'a ObjectStore,
     objects: Vec<Prepared>,
     at: HashMap<String, usize>,
+    /// The blobs that the staged redactions and undos name.
+    evicted: HashSet<String>,
+    /// Tells which copy to read back. Committing looks at the admins again.
+    judge: Judge<'a>,
     index: Vec<(String, String)>,
 }
 
@@ -25,6 +29,8 @@ impl ObjectStore {
             store: self,
             objects: Vec::new(),
             at: HashMap::new(),
+            evicted: HashSet::new(),
+            judge: Judge::new(self),
             index: Vec::new(),
         }
     }
@@ -36,11 +42,11 @@ impl Batch<'_> {
     pub fn put(&mut self, obj: &Value) -> Result<String, StoreError> {
         let p = ObjectStore::prepare(obj)?;
         let oid = p.oid.clone();
-        let judge = Judge::new(self.store);
+        self.evicted.extend(evictions([&p.value]));
         let standing = match self.at.get(&oid) {
-            Some(&i) if judge.supersedes(&p, &self.objects[i].value)? => Standing::Wanted,
+            Some(&i) if self.judge.supersedes(&p, &self.objects[i].value)? => Standing::Wanted,
             Some(_) => Standing::Settled,
-            None => self.store.standing(&p, &judge)?,
+            None => self.store.standing(&p, &self.judge, &self.evicted)?,
         };
         match standing {
             Standing::Wanted => {
@@ -104,10 +110,10 @@ impl Batch<'_> {
         ))
     }
 
-    /// Write everything that was staged. If a stored copy became unreadable since it was staged,
-    /// the rest is written all the same before [`StoreError::Unreadable`] is returned.
+    /// Write everything that was staged. If a stored copy cannot be read, and became so or was
+    /// named by a redaction or an undo only after it was staged, the rest is written all the same before [`StoreError::Unreadable`] is returned.
     pub fn commit(self) -> Result<(), StoreError> {
-        let puts = self.store.put_prepared(&self.objects, || ())?;
+        let puts = self.store.put_prepared(&self.objects, |_| ())?;
         self.store.append_entity_index_many(&self.index)?;
         match puts.into_iter().find(|p| p.unreadable) {
             Some(p) => Err(StoreError::Unreadable(p.oid)),

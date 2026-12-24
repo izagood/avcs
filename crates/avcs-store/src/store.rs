@@ -13,7 +13,7 @@ use avcs_core::{
 
 use crate::StoreError;
 use crate::error::AtPath;
-use crate::fsio::{Durability, mkdir, names, read_opt};
+use crate::fsio::{Durability, is_taken, mkdir, names, read_opt};
 use crate::lock::{COPIES, LockOptions};
 use crate::logs::op_log_line;
 use crate::membership::{Admins, backing, endorsement};
@@ -100,6 +100,36 @@ struct Round<'a> {
     shards: HashSet<PathBuf>,
     /// Why it stopped, if not for the lock.
     result: Result<(), StoreError>,
+}
+
+/// A point in storing a membership or a redaction, for tests to step in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Moment {
+    /// The lock was refreshed.
+    Renewed,
+    /// The lock was still held, and the copy goes in place next.
+    Placing,
+}
+
+/// The blobs whose content `record`, a redaction or an undo, says to evict.
+fn evicted_by(record: &Value) -> impl Iterator<Item = &str> {
+    let (blob, purged) = match record.str_field("type") {
+        Some("redaction") => (record.str_field("blobOid"), None),
+        Some("undo") => (None, record.get("purged")),
+        _ => (None, None),
+    };
+    let purged = match purged {
+        Some(Value::Arr(oids)) => oids.as_slice(),
+        _ => &[],
+    };
+    blob.into_iter()
+        .chain(purged.iter().filter_map(Value::as_str))
+}
+
+/// The blobs that the redactions and undos among `objects` name.
+pub(crate) fn evictions<'v>(objects: impl IntoIterator<Item = &'v Value>) -> HashSet<String> {
+    let named = objects.into_iter().flat_map(evicted_by);
+    named.map(str::to_owned).collect()
 }
 
 /// The order to store objects of these types in, as chunks of their indices. What a membership
@@ -309,7 +339,8 @@ impl ObjectStore {
     /// [`StoreError::Unreadable`]; [`Put::unreadable`] tells what to do then.
     pub fn put(&self, obj: &Value) -> Result<String, StoreError> {
         let p = Self::prepare(obj)?;
-        match self.write_chunk(&[&p])?.into_iter().any(|r| r.unreadable) {
+        let puts = self.write_chunk(&[&p], &HashSet::new(), &mut |_| ())?;
+        match puts.into_iter().any(|r| r.unreadable) {
             true => Err(StoreError::Unreadable(p.oid)),
             false => Ok(p.oid),
         }
@@ -326,35 +357,43 @@ impl ObjectStore {
     /// [`Redactions::refused`](crate::redaction::Redactions::refused) names those to get again.
     pub fn put_many(&self, objects: &[Value]) -> Result<Vec<Put>, StoreError> {
         let mut results = Vec::with_capacity(objects.len());
+        let evicted = evictions(objects);
         for chunk in write_order(objects.iter().map(|o| o.str_field("type"))) {
             let prepared = chunk
                 .iter()
                 .map(|&at| Self::prepare(&objects[at]))
                 .collect::<Result<Vec<_>, _>>()?;
-            let puts = self.write_chunk(&prepared.iter().collect::<Vec<_>>())?;
+            let puts =
+                self.write_chunk(&prepared.iter().collect::<Vec<_>>(), &evicted, &mut |_| ())?;
             results.extend(chunk.into_iter().zip(puts));
         }
         Ok(in_place(results))
     }
 
-    /// [`put_many`](Self::put_many) for prepared objects, calling `ready` each time a membership
-    /// or a redaction is about to be put in place.
+    /// [`put_many`](Self::put_many) for prepared objects, calling `at` on the way.
     pub(crate) fn put_prepared(
         &self,
         objects: &[Prepared],
-        mut ready: impl FnMut(),
+        mut at: impl FnMut(Moment),
     ) -> Result<Vec<Put>, StoreError> {
         let mut results = Vec::with_capacity(objects.len());
+        let evicted = evictions(objects.iter().map(|p| &p.value));
         for chunk in write_order(objects.iter().map(|p| p.value.str_field("type"))) {
             let prepared: Vec<_> = chunk.iter().map(|&at| &objects[at]).collect();
-            let puts = self.write_chunk_then(&prepared, &mut ready)?;
+            let puts = self.write_chunk(&prepared, &evicted, &mut at)?;
             results.extend(chunk.into_iter().zip(puts));
         }
         Ok(in_place(results))
     }
 
-    /// Compare `p` with what is stored.
-    pub(crate) fn standing(&self, p: &Prepared, judge: &Judge) -> Result<Standing, StoreError> {
+    /// Compare `p` with what is stored. `evicted` holds the blobs that the redactions and undos
+    /// stored in the same call name.
+    pub(crate) fn standing(
+        &self,
+        p: &Prepared,
+        judge: &Judge,
+        evicted: &HashSet<String>,
+    ) -> Result<Standing, StoreError> {
         let wanted_if = |wanted, otherwise| if wanted { Standing::Wanted } else { otherwise };
         if !self.has(&p.oid)? {
             return Ok(Standing::Wanted);
@@ -366,7 +405,7 @@ impl ObjectStore {
             Err(StoreError::Corrupt { .. }) => {
                 let replace = match p.value.str_field("type") {
                     Some("membership") => judge.supersedes(p, &Value::Null)?,
-                    Some("blob") => !self.may_be_evicted(&p.oid)?,
+                    Some("blob") => !evicted.contains(&p.oid) && !self.may_be_evicted(&p.oid)?,
                     _ => true,
                 };
                 Ok(wanted_if(replace, Standing::Unreadable))
@@ -387,13 +426,7 @@ impl ObjectStore {
                     Err(StoreError::NotFound(_)) => continue,
                     Err(e) => return Err(e),
                 };
-                let purged = match record.get("purged") {
-                    Some(Value::Arr(oids)) => oids.as_slice(),
-                    _ => &[],
-                };
-                if record.str_field("blobOid") == Some(blob)
-                    || purged.iter().any(|o| o.as_str() == Some(blob))
-                {
+                if evicted_by(&record).any(|oid| oid == blob) {
                     return Ok(true);
                 }
             }
@@ -402,7 +435,11 @@ impl ObjectStore {
     }
 
     /// Compare objects with what is stored.
-    fn choose<'a>(&self, items: &[Item<'a>]) -> Result<Choice<'a>, StoreError> {
+    fn choose<'a>(
+        &self,
+        items: &[Item<'a>],
+        evicted: &HashSet<String>,
+    ) -> Result<Choice<'a>, StoreError> {
         let mut results = Vec::with_capacity(items.len());
         let mut fresh: Vec<(&Prepared, PathBuf, Vec<u8>)> = Vec::new();
         let mut logged = Vec::new();
@@ -419,7 +456,7 @@ impl ObjectStore {
                 }
             } else {
                 let standing = match existed {
-                    true => self.standing(p, &judge)?,
+                    true => self.standing(p, &judge, evicted)?,
                     false => Standing::Wanted,
                 };
                 if standing == Standing::Wanted {
@@ -450,21 +487,20 @@ impl ObjectStore {
     /// Group commit of objects of which all have copies to choose from, or none; see
     /// [`Prepared::has_copies`]. Order is the contract: readers trust every op-log line to
     /// resolve, so the logs are appended only once every body is durable.
-    fn write_chunk(&self, chunk: &[&Prepared]) -> Result<Vec<Put>, StoreError> {
-        self.write_chunk_then(chunk, &mut || ())
-    }
-
-    fn write_chunk_then(
+    ///
+    /// `evicted` holds the blobs that the redactions and undos of the whole call name.
+    fn write_chunk(
         &self,
         chunk: &[&Prepared],
-        ready: &mut impl FnMut(),
+        evicted: &HashSet<String>,
+        at: &mut impl FnMut(Moment),
     ) -> Result<Vec<Put>, StoreError> {
         let mut results = vec![None; chunk.len()];
         let mut left: Vec<Item> = chunk.iter().copied().enumerate().collect();
         while let Some((_, first)) = left.first() {
             let round = match first.has_copies() {
-                true => self.place_copies(&left, ready)?,
-                false => self.place(&left)?,
+                true => self.place_copies(&left, evicted, at)?,
+                false => self.place(&left, evicted)?,
             };
             // What is in place has to reach the logs before anything else is waited for: coming
             // again, it would count as logged.
@@ -508,8 +544,12 @@ impl ObjectStore {
     }
 
     /// Put objects other than memberships and redactions in place.
-    fn place<'a>(&self, items: &[Item<'a>]) -> Result<Round<'a>, StoreError> {
-        let choice = self.choose(items)?;
+    fn place<'a>(
+        &self,
+        items: &[Item<'a>],
+        evicted: &HashSet<String>,
+    ) -> Result<Round<'a>, StoreError> {
+        let choice = self.choose(items, evicted)?;
         let shards = self.make_shards(&choice)?;
         in_parallel(&choice.fresh, |(_, path, bytes)| {
             self.disk.replace(path, bytes)
@@ -526,29 +566,39 @@ impl ObjectStore {
     /// is a read and a write, and `pack` moves copies in between, so it takes the lock; and as
     /// others may take the lock from a process that was suspended, each copy goes in place right
     /// after a look at it. Whoever took it may have stored better copies of the rest, which are
-    /// chosen again.
+    /// chosen again. The first copy of an object only goes where there is none, so it cannot
+    /// replace one that came after the last look.
     fn place_copies<'a>(
         &self,
         items: &[Item<'a>],
-        ready: &mut impl FnMut(),
+        evicted: &HashSet<String>,
+        at: &mut impl FnMut(Moment),
     ) -> Result<Round<'a>, StoreError> {
         let lock = self.lock_copies()?;
-        let choice = self.choose(items)?;
+        let choice = self.choose(items, evicted)?;
         let shards = self.make_shards(&choice)?;
         let staged = in_parallel(&choice.fresh, |(_, path, bytes)| {
-            self.disk.stage(path, bytes)
+            Ok((is_taken(path), self.disk.stage(path, bytes)?))
         })?;
         let (mut placed, mut result) = (0, Ok(()));
-        for file in staged {
+        for (replaces, file) in staged {
             if !lock.renew() {
                 break;
             }
-            ready();
+            at(Moment::Renewed);
             // Refreshing takes a while itself.
             if !lock.is_held() {
                 break;
             }
-            result = file.publish();
+            at(Moment::Placing);
+            match (replaces, file) {
+                (true, file) => result = file.publish(),
+                (false, file) => match file.publish_new() {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(e) => result = Err(e),
+                },
+            }
             if result.is_err() {
                 break;
             }
@@ -619,12 +669,14 @@ impl ObjectStore {
         Ok(self.path_for(oid)?.exists() || self.is_packed(oid)?)
     }
 
-    /// Oids of the loose objects, by file name, without reading them.
+    /// Oids of the loose objects, by file name, without reading them. Hidden files are not ours:
+    /// systems add some of their own, and no oid starts with a dot.
     pub(crate) fn loose_oids(&self) -> Result<Vec<String>, StoreError> {
         let mut out = Vec::new();
         for shard in names(&self.objects_dir(), true)? {
             for file in names(&self.objects_dir().join(shard), false)? {
-                out.extend(file.strip_suffix(".json").map(str::to_owned));
+                let oid = file.strip_suffix(".json").filter(|o| !o.starts_with('.'));
+                out.extend(oid.map(str::to_owned));
             }
         }
         Ok(out)

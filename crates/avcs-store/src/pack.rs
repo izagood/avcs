@@ -174,7 +174,7 @@ mod tests {
 
     use super::*;
     use crate::lock::LockOptions;
-    use crate::store::Prepared;
+    use crate::store::{Moment, Prepared};
 
     struct Scratch(PathBuf);
 
@@ -307,7 +307,10 @@ mod tests {
         let (plain, signed) = copies(&root);
         let p = ObjectStore::prepare(&plain).unwrap();
         let mut rounds = 0;
-        let put = a.put_prepared(std::slice::from_ref(&p), || {
+        let put = a.put_prepared(std::slice::from_ref(&p), |m| {
+            if m != Moment::Renewed {
+                return;
+            }
             rounds += 1;
             if rounds == 1 {
                 lose_lock(&a);
@@ -340,7 +343,10 @@ mod tests {
             let oids: Vec<String> = chunk.iter().map(|p| p.oid.clone()).collect();
             let mut looks = 0;
             let mut stamps = Vec::new();
-            let puts = a.put_prepared(&chunk, || {
+            let puts = a.put_prepared(&chunk, |m| {
+                if m != Moment::Renewed {
+                    return;
+                }
                 looks += 1;
                 stamps.push(fs::read(a.root().join("locks/pack.lock/owner")).unwrap());
                 for op in oids.iter().filter(|o| o.starts_with("operation")) {
@@ -434,7 +440,10 @@ mod tests {
             .map(|o| ObjectStore::prepare(o).unwrap())
             .collect();
         let mut looks = 0;
-        let puts = a.put_prepared(&prepared, || {
+        let puts = a.put_prepared(&prepared, |m| {
+            if m != Moment::Renewed {
+                return;
+            }
             looks += 1;
             assert!(!a.has(&red).unwrap());
         });
@@ -487,7 +496,10 @@ mod tests {
         let signed = sign(redaction(), &admin);
         let p = ObjectStore::prepare(&redaction()).unwrap();
         let mut looks = 0;
-        let put = a.put_prepared(std::slice::from_ref(&p), || {
+        let put = a.put_prepared(std::slice::from_ref(&p), |m| {
+            if m != Moment::Renewed {
+                return;
+            }
             looks += 1;
             if looks == 1 {
                 lose_lock(&a);
@@ -497,6 +509,85 @@ mod tests {
         assert!(put.unwrap()[0].existed);
         assert_eq!(looks, 1, "nothing is left to write");
         assert_eq!(a.get(&p.oid).unwrap().get("sig"), signed.get("sig"));
+    }
+
+    #[test]
+    fn a_first_copy_does_not_replace_one_that_came_after_the_last_look() {
+        let (dir, root) = (Scratch::new("placing"), generate_keypair().unwrap());
+        let (a, b) = (open_quiet(&dir.0, &root), open(&dir.0, &root));
+        let (plain, signed) = copies(&root);
+        let objects = [plain, copies_for("z", &root).0].map(|o| ObjectStore::prepare(&o).unwrap());
+        let mut looks = 0;
+        let puts = a.put_prepared(&objects, |m| {
+            if m != Moment::Placing {
+                return;
+            }
+            looks += 1;
+            if looks == 1 {
+                lose_lock(&a);
+                b.put(&signed).unwrap();
+            }
+        });
+        let existed: Vec<bool> = puts.unwrap().iter().map(|p| p.existed).collect();
+        assert_eq!(existed, [true, false]);
+        assert_eq!(looks, 2, "the first is not asked about again");
+        let oid = &objects[0].oid;
+        assert_eq!(a.get(oid).unwrap().get("sig"), signed.get("sig"));
+        assert_eq!(a.read_obj_log().unwrap().len(), 2);
+        let shard = a.path_for(oid).unwrap();
+        for file in names(shard.parent().unwrap(), false).unwrap() {
+            assert!(file.ends_with(".json"), "{file}");
+        }
+    }
+
+    /// A damaged blob, and the records that name it, stored together while the lock is taken.
+    #[test]
+    fn a_damaged_blob_is_left_alone_if_what_names_it_comes_with_it() {
+        let (dir, root) = (Scratch::new("named"), generate_keypair().unwrap());
+        let (mut a, b) = (open(&dir.0, &root), open(&dir.0, &root));
+        a.copies.max_wait = Duration::from_millis(50);
+        let blob = r#"{"type":"blob","data":"eA==","encoding":"base64"}"#;
+        let blob = Value::from_json(blob).unwrap();
+        let oid = a.put(&blob).unwrap();
+        fs::write(a.path_for(&oid).unwrap(), [0xff]).unwrap();
+        let named = |body: &str| Value::from_json(&body.replace("OID", &oid)).unwrap();
+        let red = named(r#"{"type":"redaction","blobOid":"OID","reason":"r","by":"a"}"#);
+        let undo = named(r#"{"type":"undo","purged":["OID"]}"#);
+
+        let held = b.lock_copies().unwrap();
+        // Next to each other, or too far apart for one chunk, and with a membership or without.
+        for (between, member) in [(0, false), (300, false), (0, true), (300, true)] {
+            let mut objects = vec![blob.clone()];
+            objects.extend((0..between).map(operation));
+            objects.extend(member.then(|| copies(&root).1));
+            objects.push(red.clone());
+            assert!(matches!(
+                a.put_many(&objects),
+                Err(StoreError::LockTimeout(_))
+            ));
+            assert!(a.get(&oid).is_err());
+        }
+        // The batch learns of the redaction after it took the blob, or before.
+        let mut batch = a.batch();
+        batch.put(&blob).unwrap();
+        batch.put(&red).unwrap();
+        assert!(matches!(batch.commit(), Err(StoreError::LockTimeout(_))));
+        assert!(a.get(&oid).is_err());
+        let mut batch = a.batch();
+        batch.put(&red).unwrap();
+        assert!(matches!(batch.put(&blob), Err(StoreError::Unreadable(o)) if o == oid));
+        drop(batch);
+        drop(held);
+
+        for record in [undo, red] {
+            let puts = a.put_many(&[blob.clone(), record.clone()]).unwrap();
+            assert!(puts[0].unreadable && !puts[1].unreadable);
+            assert!(a.get(&oid).is_err());
+            a.delete_object(&puts[1].oid).unwrap();
+        }
+        // Nothing names it any more.
+        a.put_many(&[blob.clone(), operation(1)]).unwrap();
+        assert_eq!(a.get(&oid).unwrap().get("data"), blob.get("data"));
     }
 
     /// Wait until `oid` is in the object log of `store`.
@@ -523,7 +614,10 @@ mod tests {
             let (a, b, objects) = (&a, &b, &objects);
             let writer = scope.spawn(move || {
                 let mut looks = 0;
-                a.put_prepared(objects, || {
+                a.put_prepared(objects, |m| {
+                    if m != Moment::Renewed {
+                        return;
+                    }
                     looks += 1;
                     if looks == 2 {
                         lose_lock(a);

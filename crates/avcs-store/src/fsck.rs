@@ -1,6 +1,6 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
-use avcs_core::compute_oid;
+use avcs_core::{Value, compute_oid};
 use serde::Serialize;
 
 use crate::store::decode_object;
@@ -25,30 +25,46 @@ pub struct FsckReport {
     pub corrupt: Vec<Corrupt>,
     /// Operations absent from the op-log: real drift, a log reader would skip them.
     pub ops_missing_from_log: Vec<String>,
+    /// Objects absent from the object log: drift too, a peer that follows the log would not get
+    /// them. A blob evicted before it ever arrived is not one, as only its mark is stored.
+    pub objects_missing_from_log: Vec<String>,
     /// Log entries without an object: garbage-collected or lost. Informational.
     pub log_entries_missing_object: Vec<String>,
     /// Entries written, when the op-log was rebuilt.
     pub rebuilt: Option<usize>,
+    /// Entries added, when the object log was completed.
+    pub completed: Option<usize>,
 }
 
 impl FsckReport {
-    /// No corrupt object, and no operation missing from the op-log.
+    /// No corrupt object, and nothing missing from the logs.
     pub fn ok(&self) -> bool {
-        self.corrupt.is_empty() && self.ops_missing_from_log.is_empty()
+        self.corrupt.is_empty()
+            && self.ops_missing_from_log.is_empty()
+            && self.objects_missing_from_log.is_empty()
     }
 }
 
 impl ObjectStore {
-    /// Re-derive every object's address and reconcile the op-log. Read-only unless `rebuild`
-    /// is set, which rewrites a drifted op-log. As in the reference, the returned report
+    /// Re-derive every object's address and reconcile the logs. Read-only unless `rebuild` is
+    /// set, which rewrites a drifted op-log, and adds what is missing to the end of the object
+    /// log, so that positions in it stay valid. As in the reference, the returned report
     /// describes the state found, before any rebuild.
+    ///
+    /// Rebuild after a crash, before syncing: what was being stored then may be in no log yet.
     pub fn fsck(&self, rebuild: bool) -> Result<FsckReport, StoreError> {
         let oids = self.list_oids(None)?;
-        let mut corrupt = Vec::new();
+        let (mut corrupt, mut marks) = (Vec::new(), HashSet::new());
         for oid in &oids {
             // A bad object is a finding; a failing disk is an error.
             let reason = match self.read_raw(oid) {
-                Ok(raw) => check(oid, &raw),
+                Ok(raw) => {
+                    let obj = decode_object(&raw, oid);
+                    if obj.as_ref().is_ok_and(is_evicted) {
+                        marks.insert(oid.as_str());
+                    }
+                    check(oid, obj)
+                }
                 Err(StoreError::Corrupt { reason, .. }) => Some(reason),
                 Err(StoreError::InvalidOid(_)) => Some("file name is not an oid".into()),
                 Err(e) => return Err(e),
@@ -70,24 +86,58 @@ impl ObjectStore {
         } else {
             None
         };
+        let logged_objects = self.logged_objects()?;
+        let mut objects_missing_from_log: Vec<String> = match &logged_objects {
+            // Written whole when it is first read.
+            None => Vec::new(),
+            Some(logged) => oids
+                .iter()
+                .filter(|o| !logged.contains(*o) && !marks.contains(o.as_str()) && is_oid(o))
+                .cloned()
+                .collect(),
+        };
+        objects_missing_from_log.sort();
+        let completed = if rebuild && !objects_missing_from_log.is_empty() {
+            self.complete_obj_log(&objects_missing_from_log)?;
+            Some(objects_missing_from_log.len())
+        } else {
+            None
+        };
         Ok(FsckReport {
             objects_checked: oids.len(),
             corrupt,
             log_entries_missing_object: logged.difference(&ops).cloned().collect(),
             ops_missing_from_log,
+            objects_missing_from_log,
             rebuilt,
+            completed,
         })
     }
 }
 
-/// Why the bytes stored at `oid` do not belong there, or `None` if they do.
-fn check(oid: &str, raw: &[u8]) -> Option<String> {
-    let obj = match decode_object(raw, oid) {
+/// Whether `oid` looks like one: a type and 32 lowercase hex digits. Anything may lie in the
+/// objects directory, but only this may enter a log.
+fn is_oid(oid: &str) -> bool {
+    oid.split_once('_').is_some_and(|(kind, hex)| {
+        let hex_digit = |b| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+        !kind.is_empty() && hex.len() == 32 && hex.bytes().all(hex_digit)
+    })
+}
+
+/// Whether `obj` marks a blob whose content was evicted.
+fn is_evicted(obj: &Value) -> bool {
+    obj.str_field("type") == Some("blob")
+        && obj.get("redacted").and_then(Value::as_bool) == Some(true)
+}
+
+/// Why what is stored at `oid` does not belong there, or `None` if it does.
+fn check(oid: &str, obj: Result<Value, StoreError>) -> Option<String> {
+    let obj = match obj {
         Ok(v) => v,
         Err(e) => return Some(e.to_string()),
     };
     let kind = obj.str_field("type").unwrap_or("undefined");
-    if kind == "blob" && obj.get("redacted").and_then(|r| r.as_bool()) == Some(true) {
+    if is_evicted(&obj) {
         return None; // the sanctioned overwrite
     }
     match obj.as_obj().map(|m| compute_oid(kind, m)) {

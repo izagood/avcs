@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use avcs_core::{Value, sha256_hex};
 
-use crate::fsio::{mkdir, read_text};
+use crate::fsio::{mkdir, read_opt, read_text};
 use crate::{ObjectStore, StoreError};
 
 /// What an op-log record says about its operation, so that a view can be filtered without
@@ -172,6 +172,32 @@ impl ObjectStore {
             }
         }
         Ok(dedup(lines(&read_text(&path)?).map(str::to_owned)))
+    }
+
+    /// What the object log mentions, or `None` if there is no log yet.
+    pub(crate) fn logged_objects(&self) -> Result<Option<HashSet<String>>, StoreError> {
+        let raw = read_opt(&self.root.join("objlog"))?;
+        Ok(raw.map(|raw| {
+            let text = String::from_utf8_lossy(&raw);
+            lines(&text).map(str::to_owned).collect()
+        }))
+    }
+
+    /// Add stored objects that the object log does not mention to its end.
+    pub(crate) fn complete_obj_log(&self, oids: &[String]) -> Result<(), StoreError> {
+        // Whoever stored them may not have got to this either.
+        let shards: HashSet<PathBuf> = oids
+            .iter()
+            .filter_map(|oid| Some(self.path_for(oid).ok()?.parent()?.to_owned()))
+            .collect();
+        for shard in shards {
+            self.disk.sync_dir(&shard)?;
+        }
+        let path = self.root.join("objlog");
+        let torn = read_opt(&path)?.is_some_and(|raw| raw.last().is_some_and(|b| *b != b'\n'));
+        let start = if torn { "\n" } else { "" };
+        self.disk
+            .append(&path, &format!("{start}{}\n", oids.join("\n")))
     }
 
     fn index_path(&self, key: &str) -> PathBuf {

@@ -620,6 +620,41 @@ fn a_redaction_nobody_could_check_yet_can_be_stored_again() {
 }
 
 #[test]
+fn a_batch_looks_at_the_admins_again_when_it_is_committed() {
+    for revoked in [false, true] {
+        let g = Governed::new();
+        let (admin, new) = (keypair(), keypair());
+        if revoked {
+            g.member("human:a", &admin, ADMIN, Some(&g.root));
+        }
+        let (by_admin, others) = redaction_copies(&g, &admin);
+        let by_new = redaction_copies(&g, &new).0;
+        let copies = [
+            &others[..],
+            &[by_admin.clone(), by_new.clone()],
+            &others[..],
+        ]
+        .concat();
+        let mut b = g.store.batch();
+        for copy in &copies {
+            b.put(copy).unwrap();
+        }
+        // Who is an admin changes after the batch asked.
+        if revoked {
+            g.member("human:a", &admin, REVOKED, Some(&g.root));
+            g.member("human:a", &new, ADMIN, Some(&g.root));
+        } else {
+            g.member("human:a", &admin, ADMIN, Some(&g.root));
+        }
+        b.commit().unwrap();
+        let kept = if revoked { by_new } else { by_admin };
+        let stored = g.store.get(&oid_of(&kept)).unwrap();
+        assert_eq!(stored.get("sig"), kept.get("sig"));
+        assert_eq!(g.apply().applied, 1);
+    }
+}
+
+#[test]
 fn a_damaged_redaction_ends_up_as_the_copy_an_admin_signed() {
     for write in WRITERS {
         let g = Governed::new();
@@ -789,6 +824,77 @@ fn fsck_finds_damage_and_rebuilds_the_log() {
     fs::write(path(&a), [0xa1]).unwrap();
     assert_eq!(s.fsck(false).unwrap().corrupt.len(), 2);
     assert!(matches!(s.get(&a), Err(StoreError::Corrupt { .. })));
+}
+
+#[test]
+fn fsck_completes_the_object_log_at_its_end() {
+    let g = Governed::new();
+    let (s, admin) = (&g.store, keypair());
+    let member = g.member("human:a", &admin, ADMIN, Some(&g.root));
+    let packed = s.put(&op(1)).unwrap();
+    s.pack().unwrap();
+    let loose = s.put(&op(2)).unwrap();
+    // The mark of a blob that never arrived is not an object to offer.
+    let body = format!(
+        r#"{{"type":"redaction","blobOid":"blob_{}","reason":"r","by":"human:a"}}"#,
+        "f".repeat(32)
+    );
+    g.put(&body, Some(&admin));
+    assert_eq!(g.apply().applied, 1);
+    let log = s.root().join("objlog");
+    let whole = fs::read_to_string(&log).unwrap();
+    assert!(s.fsck(true).unwrap().objects_missing_from_log.is_empty());
+    assert_eq!(fs::read_to_string(&log).unwrap(), whole);
+
+    let mut missing = vec![member, packed, loose];
+    missing.sort();
+    let kept: Vec<&str> = whole
+        .lines()
+        .filter(|l| !missing.iter().any(|m| m == l))
+        .collect();
+    // The log ends with a line, or in the middle of one.
+    for end in ["\n", "\noperation_0"] {
+        let start = kept.join("\n") + end;
+        fs::write(&log, &start).unwrap();
+        for rebuild in [false, true] {
+            let r = s.fsck(rebuild).unwrap();
+            assert!(!r.ok() && r.ops_missing_from_log.is_empty());
+            assert_eq!(r.objects_missing_from_log, missing);
+            assert_eq!(r.completed, rebuild.then_some(3));
+        }
+        let now = fs::read_to_string(&log).unwrap();
+        let added = now.strip_prefix(&start).expect("earlier positions stay");
+        let added: Vec<&str> = added.lines().filter(|l| !l.is_empty()).collect();
+        assert_eq!(added, missing);
+        let r = s.fsck(true).unwrap();
+        assert!(r.ok() && r.completed.is_none());
+    }
+
+    // A file that somebody left there does not get in.
+    let stray = s.root().join("objects/1");
+    fs::create_dir_all(&stray).unwrap();
+    fs::write(stray.join("note_1.json"), "{}").unwrap();
+    let r = s.fsck(true).unwrap();
+    assert!(r.corrupt.len() == 1 && r.objects_missing_from_log.is_empty());
+    fs::remove_dir_all(&stray).unwrap();
+
+    // Without a log there is nothing to complete: it is written whole when it is first read.
+    fs::remove_file(&log).unwrap();
+    assert!(s.fsck(true).unwrap().objects_missing_from_log.is_empty());
+    assert!(!log.exists());
+}
+
+#[test]
+fn hidden_files_among_the_objects_are_passed_over() {
+    let t = Scratch::new();
+    let s = t.store();
+    let oid = s.put(&op(1)).unwrap();
+    let file = object_file(&s, &oid);
+    fs::write(file.with_file_name(format!("._{oid}.json")), "x").unwrap();
+    assert_eq!(s.list_oids(None).unwrap(), std::slice::from_ref(&oid));
+    assert!(s.fsck(false).unwrap().ok());
+    assert_eq!(s.pack().unwrap(), 1);
+    assert!(s.get(&oid).is_ok());
 }
 
 #[test]
