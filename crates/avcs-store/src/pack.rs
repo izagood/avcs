@@ -307,7 +307,7 @@ mod tests {
         let (plain, signed) = copies(&root);
         let p = ObjectStore::prepare(&plain).unwrap();
         let mut rounds = 0;
-        let put = a.write_chunk_then(&[&p], || {
+        let put = a.put_prepared(std::slice::from_ref(&p), || {
             rounds += 1;
             if rounds == 1 {
                 lose_lock(&a);
@@ -339,8 +339,10 @@ mod tests {
             }
             let oids: Vec<String> = chunk.iter().map(|p| p.oid.clone()).collect();
             let mut looks = 0;
-            let puts = a.write_chunk_then(&chunk.iter().collect::<Vec<_>>(), || {
+            let mut stamps = Vec::new();
+            let puts = a.put_prepared(&chunk, || {
                 looks += 1;
+                stamps.push(fs::read(a.root().join("locks/pack.lock/owner")).unwrap());
                 for op in oids.iter().filter(|o| o.starts_with("operation")) {
                     assert!(a.has(op).unwrap());
                 }
@@ -352,6 +354,8 @@ mod tests {
             });
             // Asked again only about the ones not in place yet, and not about the last.
             assert_eq!(looks, 3);
+            stamps.dedup();
+            assert_eq!(stamps.len(), 3, "refreshed each time");
             let puts = puts.unwrap();
             assert_eq!(puts.iter().map(|p| p.oid.clone()).collect::<Vec<_>>(), oids);
             let existed: Vec<bool> = puts.iter().map(|p| p.existed).collect();
@@ -392,6 +396,117 @@ mod tests {
         let puts = a.put_many(&chunk).unwrap();
         assert_eq!((puts[0].existed, puts[1].existed), (true, false));
         assert_eq!(a.read_obj_log().unwrap().len(), 2);
+    }
+
+    fn redaction() -> Value {
+        Value::from_json(r#"{"type":"redaction","blobOid":"b","reason":"r","by":"a"}"#).unwrap()
+    }
+
+    #[test]
+    fn redactions_are_stored_after_the_memberships_or_not_at_all() {
+        let (dir, root) = (Scratch::new("order"), generate_keypair().unwrap());
+        let (mut a, b) = (open(&dir.0, &root), open(&dir.0, &root));
+        a.copies.max_wait = Duration::from_millis(50);
+        let (plain, _) = copies(&root);
+        // Far enough apart to be written in different chunks.
+        let mut objects = vec![redaction()];
+        objects.extend((0..300).map(operation));
+        objects.push(plain.clone());
+        let red = ObjectStore::prepare(&redaction()).unwrap().oid;
+
+        let held = b.lock_copies().unwrap();
+        let mut batch = a.batch();
+        batch.put(&redaction()).unwrap();
+        batch.put(&plain).unwrap();
+        for stored in [a.put_many(&objects).map(drop), batch.commit()] {
+            assert!(matches!(stored, Err(StoreError::LockTimeout(_))));
+            assert!(!a.has(&red).unwrap());
+        }
+        assert_eq!(a.read_op_log().unwrap().len(), 300);
+        // Without a membership nothing has to wait.
+        a.put_many(&[redaction()]).unwrap();
+        a.delete_object(&red).unwrap();
+        drop(held);
+
+        let prepared: Vec<Prepared> = [redaction(), plain]
+            .iter()
+            .map(|o| ObjectStore::prepare(o).unwrap())
+            .collect();
+        let mut looks = 0;
+        let puts = a.put_prepared(&prepared, || {
+            looks += 1;
+            assert!(!a.has(&red).unwrap());
+        });
+        assert_eq!(looks, 1);
+        let oids: Vec<String> = puts.unwrap().into_iter().map(|p| p.oid).collect();
+        assert_eq!(oids, [prepared[0].oid.clone(), prepared[1].oid.clone()]);
+        assert!(a.has(&red).unwrap());
+    }
+
+    #[test]
+    fn results_come_in_the_order_of_the_objects() {
+        let (dir, root) = (Scratch::new("results"), generate_keypair().unwrap());
+        let store = open(&dir.0, &root);
+        let mut objects = vec![redaction(), copies(&root).0];
+        objects.extend((0..200).map(operation));
+        objects.extend([copies_for("b", &root).1, redaction(), operation(7)]);
+        let expected: Vec<String> = objects
+            .iter()
+            .map(|o| ObjectStore::prepare(o).unwrap().oid)
+            .collect();
+        let puts = store.put_many(&objects).unwrap();
+        let oids: Vec<String> = puts.iter().map(|p| p.oid.clone()).collect();
+        assert_eq!(oids, expected);
+        let again: Vec<usize> = (0..puts.len()).filter(|i| puts[*i].existed).collect();
+        assert_eq!(again, [203, 204]);
+        assert_eq!(store.read_obj_log().unwrap().len(), 203);
+    }
+
+    /// Wait until `oid` is in the object log of `store`.
+    fn wait_for_log(store: &ObjectStore, oid: &str) {
+        let start = std::time::Instant::now();
+        while !store.read_obj_log().unwrap().iter().any(|o| o == oid) {
+            assert!(start.elapsed() < Duration::from_secs(10), "not logged");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn what_is_in_place_is_logged_before_waiting_for_the_lock() {
+        let (dir, root) = (Scratch::new("logged"), generate_keypair().unwrap());
+        let (a, b) = (open_quiet(&dir.0, &root), open(&dir.0, &root));
+        let objects = [
+            operation(1),
+            copies_for("x", &root).0,
+            copies_for("y", &root).0,
+        ]
+        .map(|o| ObjectStore::prepare(&o).unwrap());
+        thread::scope(|scope| {
+            let held = b.lock_copies().unwrap();
+            let (a, b, objects) = (&a, &b, &objects);
+            let writer = scope.spawn(move || {
+                let mut looks = 0;
+                a.put_prepared(objects, || {
+                    looks += 1;
+                    if looks == 2 {
+                        lose_lock(a);
+                        let held = b.lock_copies().unwrap();
+                        // The first membership is in place, the second has to wait.
+                        scope.spawn(move || {
+                            wait_for_log(b, &objects[1].oid);
+                            assert!(!b.has(&objects[2].oid).unwrap());
+                            drop(held);
+                        });
+                    }
+                })
+                .unwrap()
+            });
+            wait_for_log(b, &objects[0].oid);
+            assert!(!b.has(&objects[1].oid).unwrap());
+            drop(held);
+            assert_eq!(writer.join().unwrap().len(), 3);
+        });
+        assert_eq!(a.read_obj_log().unwrap().len(), 3);
     }
 
     #[test]

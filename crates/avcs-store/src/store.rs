@@ -47,13 +47,16 @@ pub struct Put {
     /// Nothing repairs this by itself: what was there may have been the mark of an eviction, and
     /// writing the blob would undo that. A person decides:
     ///
-    /// - A record that cannot be read comes first. Store it again, then the blob.
+    /// - A record that cannot be read comes first. Store it again, from a copy with a signature,
+    ///   then the blob.
     /// - If the blob was evicted rightly, it stays away. [`apply_redactions`] marks a redacted
     ///   one again.
-    /// - If not, [`delete_object`](ObjectStore::delete_object) it and store it again.
+    /// - Only if it was decided to bring the original back, [`delete_object`] what is there and
+    ///   store the blob again.
     /// - A membership is replaced by a copy that a root signed.
     ///
     /// [`apply_redactions`]: crate::redaction::apply_redactions
+    /// [`delete_object`]: ObjectStore::delete_object
     pub unreadable: bool,
 }
 
@@ -87,25 +90,49 @@ struct Choice<'a> {
     logged: Vec<Item<'a>>,
 }
 
-/// What became of a chunk so far.
-struct Progress<'a> {
-    results: Vec<Option<Put>>,
-    logged: Vec<Item<'a>>,
-    /// Directories with new entries.
+/// What one attempt at storing some objects came to.
+struct Round<'a> {
+    choice: Choice<'a>,
+    /// How many of `choice.fresh` are in place, counted from the first.
+    placed: usize,
+    /// The directories with new entries.
     shards: HashSet<PathBuf>,
+    /// Why it stopped, if not for the lock.
+    result: Result<(), StoreError>,
 }
 
-impl<'a> Progress<'a> {
-    /// Take over the outcome for the objects that `done` accepts.
-    fn record(&mut self, choice: Choice<'a>, done: impl Fn(&str) -> bool) {
-        for (at, put) in choice.results {
-            if done(&put.oid) {
-                self.results[at] = Some(put);
-            }
+/// The order to store objects of these types in, as chunks of their indices. What a membership
+/// decides comes after it: a redaction must not get in when a revocation did not.
+fn write_order<'t>(types: impl Iterator<Item = Option<&'t str>>) -> Vec<Vec<usize>> {
+    let [mut others, mut members, mut redactions] = [vec![], vec![], vec![]];
+    for (at, kind) in types.enumerate() {
+        match kind {
+            Some("membership") => members.push(at),
+            Some("redaction") => redactions.push(at),
+            _ => others.push(at),
         }
-        let logged = choice.logged.into_iter();
-        self.logged.extend(logged.filter(|(_, p)| done(&p.oid)));
     }
+    if members.is_empty() {
+        others.append(&mut redactions);
+        others.sort_unstable();
+    }
+    [others, members, redactions]
+        .iter()
+        .flat_map(|part| part.chunks(CHUNK).map(<[usize]>::to_vec))
+        .collect()
+}
+
+/// Put results back in the order of the objects. Of several copies of one object the last
+/// tells whether it can be read now.
+fn in_place(mut results: Vec<(usize, Put)>) -> Vec<Put> {
+    results.sort_unstable_by_key(|(at, _)| *at);
+    let mut puts: Vec<Put> = results.into_iter().map(|(_, put)| put).collect();
+    let last = puts.iter().map(|p| (p.oid.clone(), p.unreadable));
+    let last: HashMap<String, bool> = last.collect();
+    for put in puts.iter_mut().filter(|p| p.unreadable) {
+        put.unreadable = last[&put.oid];
+    }
+    puts
 }
 
 /// Run `f` on parts of `items` at the same time.
@@ -235,26 +262,36 @@ impl ObjectStore {
 
     /// Store many objects, sharing the cost of making them durable. One that stays unreadable
     /// does not keep the others from being stored, so check [`Put::unreadable`].
+    ///
+    /// Memberships are stored after the rest, and redactions after those: if a membership cannot
+    /// be stored, no redaction is.
     pub fn put_many(&self, objects: &[Value]) -> Result<Vec<Put>, StoreError> {
-        let mut out = Vec::with_capacity(objects.len());
-        for chunk in objects.chunks(CHUNK) {
+        let mut results = Vec::with_capacity(objects.len());
+        for chunk in write_order(objects.iter().map(|o| o.str_field("type"))) {
             let prepared = chunk
                 .iter()
-                .map(Self::prepare)
+                .map(|&at| Self::prepare(&objects[at]))
                 .collect::<Result<Vec<_>, _>>()?;
-            out.extend(self.write_chunk(&prepared.iter().collect::<Vec<_>>())?);
+            let puts = self.write_chunk(&prepared.iter().collect::<Vec<_>>())?;
+            results.extend(chunk.into_iter().zip(puts));
         }
-        Ok(out)
+        Ok(in_place(results))
     }
 
-    /// Store all of `objects`, and return the first that stays unreadable.
-    pub(crate) fn put_prepared(&self, objects: &[Prepared]) -> Result<Option<String>, StoreError> {
-        let mut unreadable = None;
-        for chunk in objects.chunks(CHUNK) {
-            let puts = self.write_chunk(&chunk.iter().collect::<Vec<_>>())?;
-            unreadable = unreadable.or(puts.into_iter().find(|p| p.unreadable).map(|p| p.oid));
+    /// [`put_many`](Self::put_many) for prepared objects, calling `ready` each time a membership
+    /// is about to be put in place.
+    pub(crate) fn put_prepared(
+        &self,
+        objects: &[Prepared],
+        mut ready: impl FnMut(),
+    ) -> Result<Vec<Put>, StoreError> {
+        let mut results = Vec::with_capacity(objects.len());
+        for chunk in write_order(objects.iter().map(|p| p.value.str_field("type"))) {
+            let prepared: Vec<_> = chunk.iter().map(|&at| &objects[at]).collect();
+            let puts = self.write_chunk_then(&prepared, &mut ready)?;
+            results.extend(chunk.into_iter().zip(puts));
         }
-        Ok(unreadable)
+        Ok(in_place(results))
     }
 
     /// Whether `new` should take the place of `old`, a copy with the same oid. A signature is
@@ -361,46 +398,49 @@ impl ObjectStore {
         })
     }
 
-    /// Group commit. Order is the contract: readers trust every op-log line to resolve, so
-    /// the logs are appended only once every body is durable.
+    /// Group commit of objects that are all memberships, or none of them. Order is the contract:
+    /// readers trust every op-log line to resolve, so the logs are appended only once every body
+    /// is durable.
     fn write_chunk(&self, chunk: &[&Prepared]) -> Result<Vec<Put>, StoreError> {
-        self.write_chunk_then(chunk, || ())
+        self.write_chunk_then(chunk, &mut || ())
     }
 
-    /// [`write_chunk`](Self::write_chunk), calling `ready` each time a membership is about to be
-    /// put in place.
-    pub(crate) fn write_chunk_then(
+    fn write_chunk_then(
         &self,
         chunk: &[&Prepared],
-        ready: impl FnMut(),
+        ready: &mut impl FnMut(),
     ) -> Result<Vec<Put>, StoreError> {
-        let items = chunk.iter().copied().enumerate();
-        let (members, others): (Vec<Item>, Vec<Item>) = items.partition(|i| i.1.is_membership());
-        let mut progress = Progress {
-            results: vec![None; chunk.len()],
-            logged: Vec::new(),
-            shards: HashSet::new(),
-        };
+        let mut results = vec![None; chunk.len()];
+        let mut left: Vec<Item> = chunk.iter().copied().enumerate().collect();
+        while let Some((_, first)) = left.first() {
+            let round = match first.is_membership() {
+                true => self.place_members(&left, ready)?,
+                false => self.place(&left)?,
+            };
+            // What is in place has to reach the logs before anything else is waited for: coming
+            // again, it would count as logged.
+            let rest: HashSet<&str> = round.choice.fresh[round.placed..]
+                .iter()
+                .map(|(p, ..)| p.oid.as_str())
+                .collect();
+            let mut logged = round.choice.logged;
+            logged.retain(|(_, p)| !rest.contains(p.oid.as_str()));
+            self.log(&round.shards, &logged)?;
+            round.result?;
+            for (at, put) in round.choice.results {
+                results[at] = Some(put);
+            }
+            left.retain(|(_, p)| rest.contains(p.oid.as_str()));
+        }
+        Ok(results.into_iter().flatten().collect())
+    }
 
-        let choice = self.choose(&others)?;
-        self.make_shards(&choice, &mut progress)?;
-        in_parallel(&choice.fresh, |(_, path, bytes)| {
-            self.disk.replace(path, bytes)
-        })?;
-        progress.record(choice, |_| true);
-        // If this fails, what was written before still has to reach the logs: coming again, it
-        // would count as logged.
-        let written = match members.is_empty() {
-            true => Ok(()),
-            false => self.write_members(members, &mut progress, ready),
-        };
-        for s in &progress.shards {
+    /// Append objects to the logs, after making their entries in `shards` durable.
+    fn log(&self, shards: &HashSet<PathBuf>, objects: &[Item]) -> Result<(), StoreError> {
+        for s in shards {
             self.disk.sync_dir(s)?;
         }
-
-        let mut logged = progress.logged;
-        logged.sort_unstable_by_key(|(at, _)| *at);
-        let ops: String = logged
+        let ops: String = objects
             .iter()
             .filter(|(_, p)| p.value.str_field("type") == Some("operation"))
             .map(|(_, p)| op_log_line(&p.oid, &p.value))
@@ -408,63 +448,79 @@ impl ObjectStore {
         if !ops.is_empty() {
             self.disk.append(&self.root.join("oplog"), &ops)?;
         }
-        let all: String = logged.iter().map(|(_, p)| format!("{}\n", p.oid)).collect();
+        let all: String = objects
+            .iter()
+            .map(|(_, p)| format!("{}\n", p.oid))
+            .collect();
         if !all.is_empty() {
             self.disk.append(&self.root.join("objlog"), &all)?;
         }
-        written?;
-        Ok(progress.results.into_iter().flatten().collect())
+        Ok(())
     }
 
-    /// Write the memberships of a chunk. Choosing between copies is a read and a write, and
-    /// `pack` moves copies in between, so it takes the lock; and as others may take the lock
-    /// from a process that was suspended, each copy goes in place right after a look at it.
-    fn write_members<'a>(
+    /// Put objects other than memberships in place.
+    fn place<'a>(&self, items: &[Item<'a>]) -> Result<Round<'a>, StoreError> {
+        let choice = self.choose(items)?;
+        let shards = self.make_shards(&choice)?;
+        in_parallel(&choice.fresh, |(_, path, bytes)| {
+            self.disk.replace(path, bytes)
+        })?;
+        Ok(Round {
+            placed: choice.fresh.len(),
+            choice,
+            shards,
+            result: Ok(()),
+        })
+    }
+
+    /// Put memberships in place, as far as the lock lasts. Choosing between copies is a read and
+    /// a write, and `pack` moves copies in between, so it takes the lock; and as others may take
+    /// the lock from a process that was suspended, each copy goes in place right after a look at
+    /// it. Whoever took it may have stored better copies of the rest, which are chosen again.
+    fn place_members<'a>(
         &self,
-        mut members: Vec<Item<'a>>,
-        progress: &mut Progress<'a>,
-        mut ready: impl FnMut(),
-    ) -> Result<(), StoreError> {
-        loop {
-            let lock = self.lock_copies()?;
-            let choice = self.choose(&members)?;
-            self.make_shards(&choice, progress)?;
-            let staged = in_parallel(&choice.fresh, |(_, path, bytes)| {
-                self.disk.stage(path, bytes)
-            })?;
-            let (mut published, mut result) = (0, Ok(()));
-            for file in staged {
-                ready();
-                if !lock.renew() {
-                    break;
-                }
-                result = file.publish();
-                if result.is_err() {
-                    break;
-                }
-                published += 1;
+        members: &[Item<'a>],
+        ready: &mut impl FnMut(),
+    ) -> Result<Round<'a>, StoreError> {
+        let lock = self.lock_copies()?;
+        let choice = self.choose(members)?;
+        let shards = self.make_shards(&choice)?;
+        let staged = in_parallel(&choice.fresh, |(_, path, bytes)| {
+            self.disk.stage(path, bytes)
+        })?;
+        let (mut placed, mut result) = (0, Ok(()));
+        for file in staged {
+            if !lock.renew() {
+                break;
             }
-            // Whoever took the lock meanwhile may have stored better copies of the rest.
-            let rest: HashSet<&str> = choice.fresh[published..]
-                .iter()
-                .map(|(p, ..)| p.oid.as_str())
-                .collect();
-            progress.record(choice, |oid| !rest.contains(oid));
-            if rest.is_empty() || result.is_err() {
-                return result;
+            ready();
+            // Refreshing takes a while itself.
+            if !lock.is_held() {
+                break;
             }
-            members.retain(|(_, p)| rest.contains(p.oid.as_str()));
+            result = file.publish();
+            if result.is_err() {
+                break;
+            }
+            placed += 1;
         }
+        Ok(Round {
+            choice,
+            placed,
+            shards,
+            result,
+        })
     }
 
     /// Create the directories that `choice` writes to.
-    fn make_shards(&self, choice: &Choice, progress: &mut Progress) -> Result<(), StoreError> {
+    fn make_shards(&self, choice: &Choice) -> Result<HashSet<PathBuf>, StoreError> {
+        let mut shards = HashSet::new();
         for dir in choice.fresh.iter().filter_map(|(_, path, _)| path.parent()) {
-            if progress.shards.insert(dir.to_owned()) {
+            if shards.insert(dir.to_owned()) {
                 mkdir(dir)?;
             }
         }
-        Ok(())
+        Ok(shards)
     }
 
     /// Replace the content stored at `oid` with content that does not hash to it. The one
