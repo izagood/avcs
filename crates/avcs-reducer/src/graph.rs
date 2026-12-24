@@ -16,6 +16,11 @@ pub(crate) fn has(bits: &[u64], op: usize) -> bool {
     bits[op / 64] >> (op % 64) & 1 == 1
 }
 
+/// Words in a [`Row`].
+const WORDS: usize = 4;
+/// One bit for each of some operations followed through the graph together.
+type Row = [u64; WORDS];
+
 /// Operations in canonical (lamport, oid) order, and who descends from whom. Operations are
 /// referred to by their index in that order.
 pub(crate) struct Graph<'a> {
@@ -27,6 +32,8 @@ pub(crate) struct Graph<'a> {
     stride: usize,
     /// The place of each operation in an order that puts dependencies first.
     rank: Vec<usize>,
+    /// The operations in that order.
+    ranked: Vec<usize>,
 }
 
 impl<'a> Graph<'a> {
@@ -51,6 +58,7 @@ impl<'a> Graph<'a> {
             ancestors: vec![0; stride * ops.len()],
             stride,
             rank: vec![0; ops.len()],
+            ranked: Vec::with_capacity(ops.len()),
             ops,
             deps,
         };
@@ -62,7 +70,6 @@ impl<'a> Graph<'a> {
     /// a peer's claim: a long chain numbered backwards must not exhaust the real one.
     fn close(&mut self) {
         let mut visited = vec![false; self.ops.len()];
-        let mut done = 0;
         for start in 0..self.ops.len() {
             if visited[start] {
                 continue;
@@ -72,8 +79,8 @@ impl<'a> Graph<'a> {
             while let Some((op, next)) = stack.last_mut() {
                 let op = *op;
                 let Some(&dep) = self.deps[op].get(*next) else {
-                    self.rank[op] = done;
-                    done += 1;
+                    self.rank[op] = self.ranked.len();
+                    self.ranked.push(op);
                     stack.pop();
                     continue;
                 };
@@ -132,6 +139,77 @@ impl<'a> Graph<'a> {
         !self.descends(a, b) && !self.descends(b, a)
     }
 
+    /// For each of `from`, whether some member of `to` was built on it without having been built
+    /// on a member of `between` that was itself built on it.
+    pub fn reached_directly(&self, from: &[usize], between: &[usize], to: &[usize]) -> Vec<bool> {
+        let pairs = from.len().saturating_mul(between.len());
+        if pairs.saturating_mul(to.len()) <= self.ops.len() {
+            let apart = |a, b| {
+                !between
+                    .iter()
+                    .any(|&z| self.descends(z, a) && self.descends(b, z))
+            };
+            let reached = |&a| to.iter().any(|&b| self.descends(b, a) && apart(a, b));
+            return from.iter().map(reached).collect();
+        }
+        let mut out = Vec::with_capacity(from.len());
+        for part in from.chunks(64 * WORDS) {
+            let reached = self.reached_from(part, between, to);
+            out.extend((0..part.len()).map(|n| has(&reached, n)));
+        }
+        out
+    }
+
+    /// [`reached_directly`](Self::reached_directly) for as many of `from` as a [`Row`] has bits,
+    /// in one pass over the dependencies.
+    fn reached_from(&self, from: &[usize], between: &[usize], to: &[usize]) -> Row {
+        let mut reached = [0; WORDS];
+        let places = |set: &[usize]| {
+            let ranks = set.iter().map(|&op| self.rank[op]);
+            ranks.clone().min().zip(ranks.max())
+        };
+        let (Some((first, _)), Some((_, last))) = (places(from), places(to)) else {
+            return reached;
+        };
+        if last < first {
+            return reached;
+        }
+        // By rank, counted from `first`; nothing before it was built on any of `from`.
+        let mut own: Vec<Row> = vec![[0; WORDS]; last - first + 1];
+        for (n, &op) in from.iter().enumerate() {
+            if let Some(own) = own.get_mut(self.rank[op] - first) {
+                own[n / 64] |= 1 << (n % 64);
+            }
+        }
+        let (between, to) = (
+            self.bits(between.iter().copied()),
+            self.bits(to.iter().copied()),
+        );
+        // Which of `from` each operation was built on, and which of those by way of `between`.
+        let mut on: Vec<[Row; 2]> = vec![[[0; WORDS]; 2]; own.len()];
+        for (at, &op) in self.ranked[first..=last].iter().enumerate() {
+            let [mut any, mut indirect] = [[0; WORDS]; 2];
+            for &dep in &self.deps[op] {
+                let Some(dep_at) = self.rank[dep].checked_sub(first).filter(|d| *d < at) else {
+                    continue;
+                };
+                let [dep_any, dep_indirect] = &on[dep_at];
+                let passes = if has(&between, dep) { u64::MAX } else { 0 };
+                for w in 0..WORDS {
+                    any[w] |= dep_any[w] | own[dep_at][w];
+                    indirect[w] |= dep_indirect[w] | (dep_any[w] & passes);
+                }
+            }
+            if has(&to, op) {
+                for w in 0..WORDS {
+                    reached[w] |= any[w] & !indirect[w];
+                }
+            }
+            on[at] = [any, indirect];
+        }
+        reached
+    }
+
     /// The members of `set` that no other member was built on.
     pub fn heads(&self, set: &[usize]) -> Vec<usize> {
         let covered = self.covered(set.iter().copied());
@@ -168,5 +246,77 @@ impl<'a> Graph<'a> {
         // Content addressing rules out cycles; if one is passed in anyway, keep its members.
         order.extend(members.into_iter().filter(|o| waiting[*o] > 0));
         order
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use avcs_core::Value;
+
+    use super::*;
+
+    fn note(i: usize, lamport: usize, deps: &[usize]) -> Operation {
+        let deps: Vec<String> = deps.iter().map(|d| format!("\"o{d:04}\"")).collect();
+        let json = format!(
+            r#"{{"oid":"o{i:04}","sessionOid":"s","intentOid":"i","actor":{{"kind":"ai_agent","id":"a"}},
+                "target":{{"entityKind":"file","entityId":"f"}},"causalDeps":[{}],"declaredPurpose":"p",
+                "body":{{"kind":"note"}},"lamport":{lamport},"createdAt":"t"}}"#,
+            deps.join(",")
+        );
+        Value::from_json(&json).unwrap().to_typed().unwrap()
+    }
+
+    #[test]
+    fn what_is_reached_directly_follows_from_who_was_built_on_whom() {
+        let mut seed = 1u64;
+        let mut random = move |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize % below
+        };
+        for round in 0..150 {
+            // Some with more than one row of `from`.
+            let n = if round % 10 == 0 { 700 } else { 60 };
+            let near = 1 + random(12);
+            let ops: Vec<Operation> = (0..n)
+                .map(|i| {
+                    let deps: Vec<usize> = (0..random(4).min(i))
+                        .map(|_| i - 1 - random(near.min(i)))
+                        .collect();
+                    // Half of the time numbered against the order of the dependencies.
+                    note(i, if round % 2 == 0 { i } else { n - i }, &deps)
+                })
+                .collect();
+            let g = Graph::new(&ops);
+            let mut sets = [vec![], vec![], vec![]];
+            for i in 0..n {
+                match random(8) {
+                    0..4 => sets[0].push(i),
+                    4 => sets[1].push(i),
+                    5..7 => sets[2].push(i),
+                    _ => {}
+                }
+            }
+            let [from, between, to] = &sets;
+            let expected: Vec<bool> = from
+                .iter()
+                .map(|&a| {
+                    let after: Vec<usize> = between
+                        .iter()
+                        .copied()
+                        .filter(|&z| g.descends(z, a))
+                        .collect();
+                    to.iter()
+                        .any(|&b| g.descends(b, a) && !after.iter().any(|&z| g.descends(b, z)))
+                })
+                .collect();
+            assert_eq!(g.reached_directly(from, between, to), expected);
+            // Few enough to be looked at one by one.
+            let few = [&from[..2], &between[..between.len().min(2)], &to[..2]];
+            let one_by_one = g.reached_directly(few[0], few[1], few[2]);
+            let row = g.reached_from(few[0], few[1], few[2]);
+            assert_eq!(one_by_one, [has(&row, 0), has(&row, 1)]);
+        }
     }
 }

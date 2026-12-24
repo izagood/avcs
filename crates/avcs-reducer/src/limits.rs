@@ -31,7 +31,7 @@ pub enum Limit {
     MergedBytes,
     /// Bytes of the contents read to apply edits, counted each time.
     ReadBytes,
-    /// Bytes of the contents of files with concurrent edits, which a conflict may quote.
+    /// Bytes of the contents of files with concurrent edits, as the text a conflict may quote.
     ConflictBytes,
 }
 
@@ -327,6 +327,30 @@ mod tests {
         let ops = edits(&["a", "a", "a"]);
         assert_limit(&ops, &blobs, Limit::TotalLines, 4);
         assert_limit(&ops, &blobs, Limit::ConflictBytes, 6);
+    }
+
+    #[test]
+    fn comparisons_count_for_every_edit_also_when_contents_are_shared() {
+        let blobs = contents(&[("base", "1\n2"), ("a", "X\n2")]);
+        // 2x2 lines: 3 to look for conflicts, 1 + 2 + 2 to merge.
+        assert_limit(
+            &edits(&["a", "a", "a"]),
+            &blobs,
+            Limit::ComparedLines,
+            8 * 4,
+        );
+    }
+
+    #[test]
+    fn a_content_counts_as_the_text_that_a_conflict_quotes() {
+        let mut blobs = contents(&[("base", "1\n2"), ("a", "X\n2")]);
+        // Each byte that is not UTF-8 reads as one replacement character of 3 bytes, and so does
+        // a character that is cut short.
+        blobs.insert("raw".into(), b"\xff\xfe\n2\xe2\x82".to_vec());
+        let ops = edits(&["a", "raw", "raw", "a", "raw"]);
+        assert_limit(&ops, &blobs, Limit::ConflictBytes, 3 + 3 + 11);
+        let quoted = String::from_utf8_lossy(&blobs["raw"]).len();
+        assert_eq!(quoted, 11);
     }
 
     #[test]

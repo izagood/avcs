@@ -7,7 +7,7 @@ use avcs_core::{Value, sha256_hex};
 use avcs_objects::{Operation, OperationStatus};
 use avcs_reducer::merge3::{OnConflict, lcs_line_length, merge3};
 use avcs_reducer::policy::default_policy;
-use avcs_reducer::{ReduceInput, Reduction, materialize};
+use avcs_reducer::{FileConflict, ReduceInput, Reduction, materialize};
 
 fn op(oid: &str, lamport: usize, deps: &[String], body: &str) -> Operation {
     let deps = deps.join("\",\"");
@@ -25,6 +25,13 @@ fn op(oid: &str, lamport: usize, deps: &[String], body: &str) -> Operation {
 }
 
 fn run(ops: &[Operation], blobs: &HashMap<String, Vec<u8>>) -> Reduction {
+    materialize_all(ops, blobs).0
+}
+
+fn materialize_all(
+    ops: &[Operation],
+    blobs: &HashMap<String, Vec<u8>>,
+) -> (Reduction, Vec<FileConflict>) {
     let input = ReduceInput {
         ops,
         evidence: &[],
@@ -36,7 +43,7 @@ fn run(ops: &[Operation], blobs: &HashMap<String, Vec<u8>>) -> Reduction {
         reliability: &HashMap::new(),
         authority: &HashMap::new(),
     };
-    materialize(input).unwrap().0
+    materialize(input).unwrap()
 }
 
 #[test]
@@ -170,6 +177,61 @@ fn three_lines() -> HashMap<String, Vec<u8>> {
     ];
     text.map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec()))
         .into()
+}
+
+#[test]
+fn a_conflict_lists_every_edit_also_when_contents_are_shared() {
+    let mut blobs = three_lines();
+    blobs.insert("raw".into(), b"\xff\n2\n3".to_vec());
+    // Not the same bytes, but the same text.
+    blobs.insert("raw2".into(), b"\xfe\n2\n3".to_vec());
+    let named = ["top", "raw", "base", "top", "raw2", "end", "raw"];
+    let ops: Vec<_> = (named.iter().enumerate())
+        .map(|(i, blob)| edit_of(&format!("o{i}"), 1, "a", blob, "base"))
+        .collect();
+    let (_, files) = materialize_all(&ops, &blobs);
+    let [file] = &files[..] else {
+        panic!("{files:?}")
+    };
+    assert_eq!(file.ops.len(), named.len());
+    let [region] = &file.regions[..] else {
+        panic!("{file:?}")
+    };
+    let options: Vec<_> = (region.options.iter())
+        .map(|o| (o.text.as_str(), o.sides.as_slice()))
+        .collect();
+    assert_eq!(options, [("X", &[0, 3][..]), ("\u{fffd}", &[1, 4, 6])]);
+}
+
+#[test]
+fn a_write_counts_unless_all_that_follow_come_after_a_move() {
+    // Both moves know of the early writes, but not of each other.
+    let n = 1_000;
+    let put = |i: usize| format!(r#"{{"kind":"put_file","path":"a","blobOid":"b{i}"}}"#);
+    let mv = r#"{"kind":"rename_file","fromPath":"a","path":"x"}"#;
+    let early: Vec<String> = (0..n).map(|i| format!("o{i}")).collect();
+    let mut ops: Vec<_> = (0..n).map(|i| op(&early[i], i, &[], &put(i))).collect();
+    ops.push(op("m0", n, &early, mv));
+    ops.push(op("m1", n + 1, &early, mv));
+    for i in 0..n {
+        let before = if i == 0 {
+            "m1".into()
+        } else {
+            format!("w{}", i - 1)
+        };
+        ops.push(op(&format!("w{i}"), n + 2 + i, &[before], &put(n + i)));
+    }
+    // This one knows of a single early write, and of no move.
+    ops.push(op("late", 3 * n, &["o7".into()], &put(0)));
+    let r = run(&ops, &HashMap::new());
+    for (i, oid) in early.iter().enumerate() {
+        let expected = match i {
+            7 => OperationStatus::Superseded,
+            _ => OperationStatus::Accepted,
+        };
+        assert_eq!(r.statuses[oid], expected, "{oid}");
+    }
+    assert_eq!(r.statuses["w0"], OperationStatus::Superseded);
 }
 
 #[test]
