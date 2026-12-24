@@ -33,6 +33,8 @@ impl ObjectStore {
         let dir = self.root.join("packs");
         let mut files = names(&dir, false)?;
         files.retain(|n| n.ends_with(".idx"));
+        // Oldest first, so that the newest copy of an oid wins below: pack-10 is after pack-9.
+        files.sort_by_key(|n| (n.len(), n.clone()));
         let mut cache: MutexGuard<'_, Option<PackIndex>> =
             self.packs.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(index) = cache.as_ref().filter(|c| c.files == files) {

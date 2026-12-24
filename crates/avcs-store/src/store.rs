@@ -1,9 +1,10 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
+use avcs_core::identity::PublicKey;
 use avcs_core::value::Map;
 use avcs_core::{
     Value, assert_interop_safe, compute_oid, decode_cbor, encode_cbor, looks_like_cbor,
@@ -12,7 +13,9 @@ use avcs_core::{
 use crate::StoreError;
 use crate::error::AtPath;
 use crate::fsio::{Durability, mkdir, names, read_opt};
+use crate::lock::LockOptions;
 use crate::logs::op_log_line;
+use crate::membership::endorsement;
 use crate::pack::PackIndex;
 
 /// Objects per group commit; bounds what a crash between body and log can leave behind.
@@ -26,6 +29,7 @@ pub struct ObjectStore {
     pub(crate) root: PathBuf,
     pub(crate) disk: Durability,
     pub(crate) packs: Mutex<Option<PackIndex>>,
+    pub(crate) roots: Vec<PublicKey>,
 }
 
 /// The outcome of storing one object.
@@ -33,7 +37,7 @@ pub struct ObjectStore {
 pub struct Put {
     /// The object's address.
     pub oid: String,
-    /// It was already stored (or repeated within the same call), so nothing was written.
+    /// It was already stored (or repeated within the same call), so it was not logged again.
     pub existed: bool,
 }
 
@@ -44,6 +48,12 @@ pub(crate) struct Prepared {
     pub(crate) value: Value,
 }
 
+impl Prepared {
+    fn is_membership(&self) -> bool {
+        self.value.str_field("type") == Some("membership")
+    }
+}
+
 impl ObjectStore {
     /// The store belonging to `repo_dir`. Touches no files; see [`init`](Self::init).
     pub fn new(repo_dir: impl AsRef<Path>) -> Self {
@@ -51,7 +61,20 @@ impl ObjectStore {
             root: resolve_store_dir(repo_dir.as_ref()),
             disk: Durability::from_env(),
             packs: Mutex::new(None),
+            roots: Vec::new(),
         }
+    }
+
+    /// Trust `roots`, the preferred one first. They decide who is an admin (see
+    /// [`Admins`](crate::membership::Admins)) and which copy of a membership is kept, so set
+    /// them before storing anything a peer sent.
+    ///
+    /// `roots` must come from this device's settings or from a person who checked the key,
+    /// never from the store or a peer: whoever picks the roots picks the admins.
+    #[must_use]
+    pub fn with_roots(mut self, roots: impl IntoIterator<Item = PublicKey>) -> Self {
+        self.roots = roots.into_iter().collect();
+        self
     }
 
     /// The `.avcs` directory.
@@ -113,7 +136,8 @@ impl ObjectStore {
         })
     }
 
-    /// Store an object and return its oid. Storing the same content again is a no-op.
+    /// Store an object and return its oid. Storing the same content again is a no-op, except
+    /// that a membership signed by a root key replaces a copy that is not.
     pub fn put(&self, obj: &Value) -> Result<String, StoreError> {
         let p = Self::prepare(obj)?;
         let oid = p.oid.clone();
@@ -141,21 +165,63 @@ impl ObjectStore {
         Ok(())
     }
 
+    /// Whether `new` should take the place of `old`, a copy with the same oid. A signature is
+    /// not part of the oid, so copies of a membership can differ in who vouches for them.
+    pub(crate) fn supersedes(&self, new: &Prepared, old: &Value) -> bool {
+        let rank = |v| endorsement(&self.roots, &new.oid, v);
+        new.is_membership()
+            && match (rank(&new.value), rank(old)) {
+                (Some(new), Some(old)) => new < old,
+                (new, old) => new.is_some() && old.is_none(),
+            }
+    }
+
+    /// Whether `p` has nothing to add to what is stored.
+    pub(crate) fn is_settled(&self, p: &Prepared) -> Result<bool, StoreError> {
+        if !self.has(&p.oid)? {
+            return Ok(false);
+        }
+        if !p.is_membership() {
+            return Ok(true);
+        }
+        match self.get(&p.oid) {
+            Ok(old) => Ok(!self.supersedes(p, &old)),
+            Err(StoreError::Corrupt { .. }) => Ok(!self.supersedes(p, &Value::Null)),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Group commit. Order is the contract: readers trust every op-log line to resolve, so
     /// the logs are appended only once every body is durable.
     fn write_chunk(&self, chunk: &[&Prepared]) -> Result<Vec<Put>, StoreError> {
+        // Choosing between copies is a read and a write; `pack` moves copies in between.
+        let _lock = if chunk.iter().any(|p| p.is_membership()) {
+            Some(self.lock("pack", &LockOptions::default())?)
+        } else {
+            None
+        };
         let mut results = Vec::with_capacity(chunk.len());
         let mut fresh: Vec<(&Prepared, PathBuf, Vec<u8>)> = Vec::new();
-        let mut seen = HashSet::new();
+        let mut logged: Vec<&Prepared> = Vec::new();
+        let mut at: HashMap<&str, usize> = HashMap::new();
         for p in chunk {
             let path = self.path_for(&p.oid)?;
-            let existed = path.exists() || !seen.insert(p.oid.as_str());
+            let staged = at.get(p.oid.as_str()).copied();
+            let existed = staged.is_some() || self.has(&p.oid)?;
             results.push(Put {
                 oid: p.oid.clone(),
                 existed,
             });
-            if !existed {
+            if let Some(i) = staged {
+                if self.supersedes(p, &fresh[i].0.value) {
+                    fresh[i] = (p, path, encode_cbor(&p.value)?);
+                }
+            } else if !existed || !self.is_settled(p)? {
+                at.insert(&p.oid, fresh.len());
                 fresh.push((p, path, encode_cbor(&p.value)?));
+            }
+            if !existed {
+                logged.push(p);
             }
         }
         if fresh.is_empty() {
@@ -185,16 +251,18 @@ impl ObjectStore {
             self.disk.sync_dir(s)?;
         }
 
-        let ops: String = fresh
+        let ops: String = logged
             .iter()
-            .filter(|(p, ..)| p.value.str_field("type") == Some("operation"))
-            .map(|(p, ..)| op_log_line(&p.oid, &p.value))
+            .filter(|p| p.value.str_field("type") == Some("operation"))
+            .map(|p| op_log_line(&p.oid, &p.value))
             .collect();
         if !ops.is_empty() {
             self.disk.append(&self.root.join("oplog"), &ops)?;
         }
-        let all: String = fresh.iter().map(|(p, ..)| format!("{}\n", p.oid)).collect();
-        self.disk.append(&self.root.join("objlog"), &all)?;
+        let all: String = logged.iter().map(|p| format!("{}\n", p.oid)).collect();
+        if !all.is_empty() {
+            self.disk.append(&self.root.join("objlog"), &all)?;
+        }
         Ok(results)
     }
 

@@ -1,6 +1,5 @@
 //! Evicting a blob's bytes while keeping its oid valid.
 
-use avcs_core::identity::PublicKey;
 use avcs_core::{Value, base64};
 use avcs_objects::{AnyObject, Blob};
 
@@ -64,12 +63,9 @@ pub struct Redactions {
 /// Apply every redaction in the store to its blob. Repeating the call changes nothing.
 ///
 /// Once memberships exist, only redactions signed by an admin count; [`Admins::load`] says who
-/// that is and where `roots` may come from.
-pub fn apply_redactions(
-    store: &ObjectStore,
-    roots: &[PublicKey],
-) -> Result<Redactions, StoreError> {
-    let admins = Admins::load(store, roots)?;
+/// that is.
+pub fn apply_redactions(store: &ObjectStore) -> Result<Redactions, StoreError> {
+    let admins = Admins::load(store)?;
     let mut applied = 0;
     let mut refused = Vec::new();
     for oid in store.list_oids(Some("redaction"))? {

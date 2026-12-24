@@ -12,7 +12,7 @@ use crate::{ObjectStore, StoreError};
 pub enum Governance {
     /// The store holds no membership.
     Ungoverned,
-    /// The store holds memberships, but the caller passed no root key, so none of them can be
+    /// The store holds memberships, but was given no root key, so none of them can be
     /// checked and nobody is an admin. Ask the user to register the root key.
     NoRoot,
     /// Memberships were checked against the root keys. There may still be no admin.
@@ -25,50 +25,52 @@ pub struct Admins {
     /// Tells "nobody is an admin" from "no root key is registered".
     pub governance: Governance,
     /// Memberships and revocations without effect: no root key signed them, or the key they
-    /// name cannot be read. A revocation among them may still have to be signed by a root.
+    /// name cannot be used. A revocation among them may still have to be signed by a root.
     pub unverified: Vec<String>,
     keys: HashMap<String, Vec<PublicKey>>,
 }
 
 impl Admins {
-    /// Read the memberships of `store` and keep the admins that one of `roots` vouches for.
-    ///
-    /// `roots` must come from this device's settings or from a person who checked the key,
-    /// never from the store or a peer: whoever picks the roots picks the admins.
+    /// Read the memberships of `store` and keep the admins that one of its root keys vouches
+    /// for; see [`ObjectStore::with_roots`].
     ///
     /// - A signed revocation turns its *key* off for good, for every actor and whatever the
     ///   order or the `createdAt` of the records, so an admin who returns needs a new key.
     /// - Only a root revokes. An admin's own signature does not count here.
+    /// - An appointed key must be a usable public key. A revocation may name any key.
     /// - An actor may hold several keys, each with its own membership; all of them count.
     /// - A new membership with a lower role does not end an older one. Revoke that one.
     ///
     /// A peer can withhold a revocation. Signatures cannot show that something is missing.
-    pub fn load(store: &ObjectStore, roots: &[PublicKey]) -> Result<Self, StoreError> {
+    pub fn load(store: &ObjectStore) -> Result<Self, StoreError> {
         let mut governance = Governance::Ungoverned;
         let mut unverified = Vec::new();
         let mut granted: Vec<(String, PublicKey)> = Vec::new();
         let mut revoked: HashSet<PublicKey> = HashSet::new();
         for oid in store.list_oids(Some("membership"))? {
-            governance = match roots {
+            governance = match store.roots[..] {
                 [] => Governance::NoRoot,
                 _ => Governance::Rooted,
             };
             // An unreadable record is an error, not a skip: it could be a revocation.
             let m = store.get(&oid)?;
-            if !roots.iter().any(|root| signed_by(root, "membership", &m)) {
+            if endorsement(&store.roots, &oid, &m).is_none() {
                 unverified.push(oid);
                 continue;
             }
-            let Some(key) = m.str_field("publicKey").and_then(PublicKey::from_peer_pem) else {
-                unverified.push(oid);
-                continue;
-            };
+            let pem = m.str_field("publicKey").unwrap_or_default();
             if m.get("revokedAt").is_some_and(|t| *t != Value::Null) {
-                revoked.insert(key);
+                match PublicKey::from_peer_pem(pem) {
+                    Some(key) => _ = revoked.insert(key),
+                    None => unverified.push(oid),
+                }
             } else if m.str_field("role") == Some("admin")
                 && let Some(actor) = m.str_field("actorId")
             {
-                granted.push((actor.to_owned(), key));
+                match PublicKey::from_pem(pem) {
+                    Ok(key) => granted.push((actor.to_owned(), key)),
+                    Err(_) => unverified.push(oid),
+                }
             }
         }
 
@@ -98,13 +100,24 @@ impl Admins {
     }
 }
 
-/// Whether `obj` carries a signature by `key`. The oid is computed from the content, because
-/// the one an object is stored under is only as good as whoever wrote the file.
+/// Which of `roots` signed `m`, the membership stored as `oid`: the position of the first.
+pub(crate) fn endorsement(roots: &[PublicKey], oid: &str, m: &Value) -> Option<usize> {
+    let (signed, sig) = signature(m, "membership")?;
+    if signed != oid {
+        return None;
+    }
+    roots.iter().position(|root| root.verify(&signed, sig))
+}
+
+/// Whether `obj` carries a signature by `key`.
 fn signed_by(key: &PublicKey, kind: &str, obj: &Value) -> bool {
-    let check = || {
-        let sig = obj.get("sig")?.str_field("sig")?;
-        let oid = compute_oid(kind, obj.as_obj()?).ok()?;
-        Some(key.verify(&oid, sig))
-    };
-    check() == Some(true)
+    signature(obj, kind).is_some_and(|(oid, sig)| key.verify(&oid, sig))
+}
+
+/// The oid that the signature of `obj` must cover, and the signature. The oid is computed from
+/// the content, because the one an object is stored under is only as good as whoever wrote the
+/// file.
+fn signature<'a>(obj: &'a Value, kind: &str) -> Option<(String, &'a str)> {
+    let sig = obj.get("sig")?.str_field("sig")?;
+    Some((compute_oid(kind, obj.as_obj()?).ok()?, sig))
 }
