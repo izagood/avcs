@@ -24,7 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 # 정체성은 정규 바이트의 sha256 이다. 여기서 참조 구현과 한 바이트라도 갈리면 오류 없이
 # 수렴하지 않는다 — 그래서 이 절은 골든 벡터로 검증된다(--selftest).
 
-_ESCAPE = {'"': '\\"', "\\": "\\\\", "\n": "\\n", "\r": "\\r", "\t": "\\t"}
+_ESCAPE = {'"': '\\"', "\\": "\\\\", "\b": "\\b", "\f": "\\f", "\n": "\\n", "\r": "\\r", "\t": "\\t"}
 _MAX_INT = 2**53 - 1
 
 

@@ -6,3 +6,6 @@ dist/
 # Local materialized workspace of demo repos
 /scratch/
 /.avcs-demo/
+
+# Rust build output (crates/)
+/target/
