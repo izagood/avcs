@@ -27,6 +27,11 @@ impl Durability {
     /// Replace `path` atomically, without yet persisting the directory entry: a reader sees
     /// the old file or the complete new one, never a torn write.
     pub(crate) fn replace(self, path: &Path, data: &[u8]) -> Result<(), StoreError> {
+        self.stage(path, data)?.publish()
+    }
+
+    /// Everything [`replace`](Self::replace) does except the last step, putting it in place.
+    pub(crate) fn stage(self, path: &Path, data: &[u8]) -> Result<Staged, StoreError> {
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(format!(
             ".tmp-{}-{}",
@@ -35,12 +40,15 @@ impl Durability {
         ));
         let tmp = PathBuf::from(tmp);
         let mut f = File::create(&tmp).at(&tmp)?;
-        f.write_all(data).at(&tmp)?;
+        let staged = Staged {
+            tmp,
+            path: path.to_owned(),
+        };
+        f.write_all(data).at(&staged.tmp)?;
         if self.fsync {
-            f.sync_all().at(&tmp)?;
+            f.sync_all().at(&staged.tmp)?;
         }
-        drop(f);
-        fs::rename(&tmp, path).at(path)
+        Ok(staged)
     }
 
     /// [`replace`](Self::replace), then persist the directory entry.
@@ -88,6 +96,27 @@ impl Durability {
             }
             _ => Ok(()),
         }
+    }
+}
+
+/// A complete file waiting to be put in place; dropping it instead discards it.
+#[must_use = "a staged file is discarded unless it is published"]
+pub(crate) struct Staged {
+    tmp: PathBuf,
+    path: PathBuf,
+}
+
+impl Staged {
+    /// Put the file in place with a single rename.
+    pub(crate) fn publish(self) -> Result<(), StoreError> {
+        fs::rename(&self.tmp, &self.path).at(&self.path)
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        // Already gone once published.
+        let _ = fs::remove_file(&self.tmp);
     }
 }
 

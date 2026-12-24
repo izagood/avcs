@@ -702,7 +702,10 @@ fn a_damaged_membership_is_replaced_only_by_one_the_root_signed() {
     let oid = g.put(&body, Some(&g.root));
     let shard = g.store.root().join("objects").join(&oid[11..13]);
     fs::write(shard.join(format!("{oid}.json")), [0xff]).unwrap();
-    g.put(&body, None);
+    let plain = signed(&body, None);
+    assert!(matches!(g.store.put(&plain), Err(StoreError::Unreadable(o)) if o == oid));
+    let put = &g.store.put_many(&[plain]).unwrap()[0];
+    assert!(put.existed && put.unreadable);
     assert!(matches!(g.store.get(&oid), Err(StoreError::Corrupt { .. })));
     g.put(&body, Some(&g.root));
     assert!(g.store.get(&oid).unwrap().get("sig").is_some());
@@ -729,27 +732,69 @@ fn a_damaged_blob_is_written_again_unless_a_record_names_it() {
         (record(redaction), false, false),
         (record(undo), true, false),
     ];
-    for write in WRITERS {
-        for (record, record_damaged, back) in &cases {
-            let t = Scratch::new();
-            let s = t.store();
-            let damage = |oid: &str| {
-                let shard = &oid.split_once('_').unwrap().1[..2];
-                let file = format!("objects/{shard}/{oid}.json");
-                fs::write(s.root().join(file), [0xff]).unwrap();
-            };
-            s.put(&blob).unwrap();
-            damage(&oid);
-            if let Some(record) = record {
-                let record = s.put(record).unwrap();
-                if *record_damaged {
-                    damage(&record);
-                }
+    for (record, record_damaged, back) in &cases {
+        let t = Scratch::new();
+        let s = t.store();
+        let damage = |oid: &str| {
+            let shard = &oid.split_once('_').unwrap().1[..2];
+            let file = format!("objects/{shard}/{oid}.json");
+            fs::write(s.root().join(file), [0xff]).unwrap();
+        };
+        s.put(&blob).unwrap();
+        damage(&oid);
+        if let Some(record) = record {
+            let record = s.put(record).unwrap();
+            if *record_damaged {
+                damage(&record);
             }
-            write(&s, std::slice::from_ref(&blob));
-            assert_eq!(s.get(&oid).is_ok(), *back, "{record:?}");
         }
+        let put = &s.put_many(std::slice::from_ref(&blob)).unwrap()[0];
+        assert_eq!(put.unreadable, !back, "{record:?}");
+        assert_eq!(s.get(&oid).is_ok(), *back, "{record:?}");
     }
+}
+
+#[test]
+fn whoever_stores_a_blob_that_stays_unreadable_is_told() {
+    let blob = obj(r#"{"type":"blob","data":"eA==","encoding":"base64"}"#);
+    let oid = oid_of(&blob);
+    let undo = obj(&format!(r#"{{"type":"undo","purged":["{oid}"]}}"#));
+    let t = Scratch::new();
+    let s = t.store();
+    s.put_many(&[blob.clone(), undo]).unwrap();
+    let staged_before = {
+        let mut b = s.batch();
+        fs::remove_file(blob_file(&s, &oid)).unwrap();
+        b.put(&blob).unwrap();
+        b.put(&op(2)).unwrap();
+        b.append_entity_index("k", "o");
+        b
+    };
+    fs::write(blob_file(&s, &oid), [0xff]).unwrap();
+
+    let told = |r: Result<(), StoreError>| matches!(r, Err(StoreError::Unreadable(o)) if o == oid);
+    assert!(told(s.put(&blob).map(drop)));
+    assert!(told(s.batch().put(&blob).map(drop)));
+    // The others are stored all the same.
+    let puts = s.put_many(&[op(1), blob.clone(), blob.clone()]).unwrap();
+    let unreadable: Vec<bool> = puts.iter().map(|p| p.unreadable).collect();
+    assert_eq!(unreadable, [false, true, true]);
+    assert!(s.has(&puts[0].oid).unwrap());
+    assert!(told(staged_before.commit()));
+    assert!(s.has(&oid_of(&op(2))).unwrap());
+    assert_eq!(s.read_entity_index("k").unwrap(), ["o"]);
+    assert_eq!(fs::read(blob_file(&s, &oid)).unwrap(), [0xff]);
+
+    // Somebody looked into it and wants the content back.
+    s.delete_object(&oid).unwrap();
+    s.put(&blob).unwrap();
+    assert_eq!(s.get(&oid).unwrap().get("data"), blob.get("data"));
+    assert!(s.fsck(false).unwrap().ok());
+}
+
+fn blob_file(s: &ObjectStore, oid: &str) -> PathBuf {
+    let shard = &oid.split_once('_').unwrap().1[..2];
+    s.root().join(format!("objects/{shard}/{oid}.json"))
 }
 
 #[test]

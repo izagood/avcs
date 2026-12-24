@@ -25,6 +25,10 @@ pub enum StoreError {
         /// What the decoder reported.
         reason: String,
     },
+    /// The object is stored but cannot be read, and storing it again did not replace it; see
+    /// [`Put::unreadable`](crate::Put::unreadable).
+    #[error("object {0} is stored but cannot be read, and was left as it is")]
+    Unreadable(String),
     /// The string cannot name an object file. Oids arrive from peers inside other objects, so
     /// one that would escape the objects directory is refused rather than joined to a path.
     #[error("invalid oid: {0:?}")]
