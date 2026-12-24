@@ -6,7 +6,7 @@
 // same Repo facade backs the CLI and the demo, so behavior is identical.
 //
 // Run:  AVCS_REPO=/path/to/repo node --experimental-strip-types src/mcp/server.ts
-// Requires the optional dependency `@modelcontextprotocol/sdk` (npm i).
+// Requires the optional dependency `@modelcontextprotocol/sdk` (`npm ci`).
 //
 // Skill/system-prompt rules to inject into agents (see docs/06-mcp-interface.md):
 //   • Never write final files directly — submit avcs.operation.propose.
@@ -1105,8 +1105,7 @@ export async function startMcpServer(opts: { profile?: string } = {}): Promise<v
   } catch {
     console.error(
       "[avcs-mcp] @modelcontextprotocol/sdk is not installed.\n" +
-        "          It ships as an optionalDependency; reinstall avcs (e.g. `npm i -g @izagood/avcs`)\n" +
-        "          or run `npm i @modelcontextprotocol/sdk` in this package, then start again.\n" +
+        "          Run `npm ci` in the checkout avcs runs from, then start again.\n" +
         "          Tool surface is defined in src/mcp/server.ts regardless.",
     );
     process.exit(1);

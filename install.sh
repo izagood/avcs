@@ -25,7 +25,9 @@
 #   --name <cmd>      launcher name (default: avcs)
 #   --dir <dir>       where to clone the repo in one-liner mode
 #                     (default: $AVCS_HOME, else ~/.local/share/avcs)
-#   --ref <ref>       branch/tag/commit to clone in one-liner mode (default: main)
+#   --ref <ref>       branch, tag or full 40-character commit id to install in
+#                     one-liner mode (default: $AVCS_REF, else main). If it
+#                     cannot be fetched, nothing is installed.
 #   -h, --help        show this help
 #
 # Environment:
@@ -41,6 +43,18 @@ MIN_NODE_MAJOR=22
 MIN_NODE_MINOR=6
 
 err() { echo "avcs install: $*" >&2; exit 1; }
+
+# A new checkout is built in a staging directory inside the target and moved into
+# place only once the requested ref is checked out, so a failed run leaves nothing
+# behind that the next run could trip over or mistake for an install.
+STAGE=""
+MADE_CLONE_DIR=""
+cleanup() {
+  [ -z "$STAGE" ] || rm -rf "$STAGE"
+  # rmdir, not rm: only ever removes the directory this run created, and only if empty.
+  [ -z "$MADE_CLONE_DIR" ] || rmdir "$CLONE_DIR" 2>/dev/null || true
+}
+trap cleanup EXIT
 
 # --- resolve the repo root (directory this script lives in, if any) -----------
 # When piped via `curl … | bash` there is no script file on disk, so REPO_ROOT
@@ -70,7 +84,7 @@ while [ $# -gt 0 ]; do
     --ref)     REF="${2:?--ref needs a value}"; shift 2 ;;
     -h|--help)
       if [ -n "$SOURCE" ] && [ -f "$SOURCE" ]; then
-        sed -n '2,35p' "$SOURCE" | sed 's/^# \{0,1\}//'
+        sed -n '2,37p' "$SOURCE" | sed 's/^# \{0,1\}//'
       else
         echo "usage: ./install.sh [--bin-dir <dir>] [--name <cmd>] [--dir <dir>] [--ref <ref>]"
       fi
@@ -82,16 +96,53 @@ done
 # --- clone mode: no checkout around this script, so fetch one -----------------
 if [ -z "$REPO_ROOT" ] || [ ! -f "$REPO_ROOT/src/cli.ts" ]; then
   command -v git >/dev/null 2>&1 || err "git is required to bootstrap from $REPO_URL — install git, or run ./install.sh from a checkout."
+  git check-ref-format "refs/heads/$REF" || err "'$REF' is not a valid branch, tag or commit id."
+  IS_COMMIT=""
+  [[ "$REF" =~ ^[0-9a-fA-F]{40}$ ]] && IS_COMMIT=1
+  NO_REF="could not fetch '$REF' — nothing was installed or changed. Check the network, and that it is an existing branch, tag or full 40-character commit id (short ids are not supported)."
+
   if [ -d "$CLONE_DIR/.git" ]; then
     echo "updating: $CLONE_DIR ($REF)"
-    git -C "$CLONE_DIR" fetch --depth 1 origin "$REF" >/dev/null 2>&1 || err "git fetch of '$REF' failed in $CLONE_DIR."
-    git -C "$CLONE_DIR" checkout -q FETCH_HEAD || err "git checkout of '$REF' failed in $CLONE_DIR."
+    if [ -n "$IS_COMMIT" ]; then
+      git -C "$CLONE_DIR" fetch --depth 1 origin "$REF" >/dev/null 2>&1 || err "$NO_REF"
+    else
+      # Branch before tag, the same order `git clone --branch` uses below.
+      git -C "$CLONE_DIR" fetch --depth 1 origin "refs/heads/$REF" >/dev/null 2>&1 \
+        || git -C "$CLONE_DIR" fetch --depth 1 origin "refs/tags/$REF" >/dev/null 2>&1 \
+        || err "$NO_REF"
+    fi
+    git -C "$CLONE_DIR" checkout -q --detach FETCH_HEAD || err "git checkout of '$REF' failed in $CLONE_DIR."
   else
     [ -e "$CLONE_DIR" ] && [ ! -d "$CLONE_DIR" ] && err "$CLONE_DIR exists and is not a directory."
+    if [ -d "$CLONE_DIR" ]; then
+      # A staging directory left by a killed run does not count as content.
+      [ -z "$(ls -A "$CLONE_DIR" | grep -v '^\.avcs-install\.' || true)" ] \
+        || err "$CLONE_DIR is not empty and is not a git checkout — move it away or pass another --dir."
+    else
+      mkdir -p "$CLONE_DIR"
+      MADE_CLONE_DIR=1
+    fi
     echo "cloning:  $REPO_URL -> $CLONE_DIR ($REF)"
-    git clone --depth 1 --branch "$REF" "$REPO_URL" "$CLONE_DIR" >/dev/null 2>&1 \
-      || git clone --depth 1 "$REPO_URL" "$CLONE_DIR" >/dev/null 2>&1 \
-      || err "git clone of $REPO_URL failed."
+    STAGE="$(mktemp -d "$CLONE_DIR/.avcs-install.XXXXXX")"
+    if [ -n "$IS_COMMIT" ]; then
+      # `git clone --branch` takes names only, so fetch the commit by id.
+      { git -c init.defaultBranch=main init -q "$STAGE" \
+        && git -C "$STAGE" remote add origin "$REPO_URL" \
+        && git -C "$STAGE" fetch --depth 1 origin "$REF" \
+        && git -C "$STAGE" checkout -q --detach FETCH_HEAD; } >/dev/null 2>&1 || err "$NO_REF"
+    else
+      git clone --depth 1 --branch "$REF" "$REPO_URL" "$STAGE" >/dev/null 2>&1 || err "$NO_REF"
+    fi
+    # Move into place, .git last: it is what marks the directory as a checkout above.
+    trap '' INT TERM HUP
+    for entry in "$STAGE"/* "$STAGE"/.[!.]*; do
+      [ "$entry" != "$STAGE/.git" ] || continue
+      [ -e "$entry" ] || [ -h "$entry" ] || continue   # an unmatched glob
+      mv "$entry" "$CLONE_DIR/"
+    done
+    mv "$STAGE/.git" "$CLONE_DIR/"
+    trap - INT TERM HUP
+    MADE_CLONE_DIR=""
   fi
   REPO_ROOT="$CLONE_DIR"
 fi
