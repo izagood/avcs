@@ -1,10 +1,11 @@
 //! Applying operations to the tree, and settling the lines that concurrent edits contend for.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 
 use avcs_core::bytes::is_binary;
 use avcs_core::sha256_hex;
-use avcs_objects::{OperationKind, OperationStatus};
+use avcs_objects::{Operation, OperationKind, OperationStatus};
 use serde::Serialize;
 
 use crate::aliases::Aliases;
@@ -94,11 +95,92 @@ fn judge(
     })
 }
 
+/// The content of a merged file.
+pub(crate) struct Synth {
+    pub content: Vec<u8>,
+    /// How many times a merge put it in the tree and nothing replaced it since.
+    holders: usize,
+}
+
 /// A tree under construction.
-pub(crate) struct Projection {
+pub(crate) struct Projection<'a> {
     pub tree: BTreeMap<String, String>,
-    /// Content of merged files, by oid.
-    pub synth: HashMap<String, Vec<u8>>,
+    /// Merged files, by oid: those in the tree, and those an operation names.
+    pub synth: HashMap<String, Synth>,
+    /// The oids that the projected operations name. Any of them may still be read.
+    named: HashSet<&'a str>,
+}
+
+impl Projection<'_> {
+    /// Set the content of `path`.
+    fn put(&mut self, path: String, oid: String) {
+        if let Some(old) = self.tree.insert(path, oid) {
+            self.release(&old);
+        }
+    }
+
+    /// Set the content of `path` to the result of a merge.
+    fn put_merged(&mut self, path: String, content: Vec<u8>) {
+        let oid = synth_oid(&content);
+        let new = || Synth {
+            content,
+            holders: 0,
+        };
+        self.synth.entry(oid.clone()).or_insert_with(new).holders += 1;
+        self.put(path, oid);
+    }
+
+    fn remove(&mut self, path: &str) {
+        if let Some(old) = self.tree.remove(path) {
+            self.release(&old);
+        }
+    }
+
+    /// Forget a merged file that left a path, unless another path has it or an operation
+    /// names it.
+    fn release(&mut self, oid: &str) {
+        if self.named.contains(oid) {
+            return;
+        }
+        // Nothing names it, so only merges put it in the tree and `holders` is exact.
+        if let Some(s) = self.synth.get_mut(oid) {
+            s.holders -= 1;
+            if s.holders == 0 {
+                self.synth.remove(oid);
+            }
+        }
+    }
+}
+
+/// Base lines `[start, end)` that an edit replaced.
+type Spans = Rc<[(usize, usize)]>;
+
+/// The spans between pairs of blobs, so that each pair is compared once.
+#[derive(Default)]
+struct SpanMemo<'a> {
+    /// By base and edited blob; `None` is one without content, which can gain it later.
+    spans: HashMap<[Option<&'a str>; 2], Spans>,
+    size: usize,
+}
+
+impl<'a> SpanMemo<'a> {
+    /// Spans kept before starting over, about 16 MB.
+    const MAX_SIZE: usize = 1 << 20;
+
+    fn get(&mut self, pair: [Option<&'a str>; 2], diff: impl FnOnce() -> Spans) -> Spans {
+        if let Some(known) = self.spans.get(&pair) {
+            return known.clone();
+        }
+        let spans = diff();
+        // An entry without spans takes space too.
+        let size = spans.len() + 8;
+        if self.size + size > Self::MAX_SIZE {
+            *self = Self::default();
+        }
+        self.size += size;
+        self.spans.insert(pair, spans.clone());
+        spans
+    }
 }
 
 fn synth_oid(content: &[u8]) -> String {
@@ -106,13 +188,23 @@ fn synth_oid(content: &[u8]) -> String {
 }
 
 /// Replay `projected` (ascending indices) into a tree.
-pub(crate) fn project(run: &Run, projected: &[usize]) -> Projection {
+pub(crate) fn project<'a>(run: &Run<'a>, projected: &[usize]) -> Projection<'a> {
     let g = &run.g;
     let aliases = Aliases::new(g, projected);
+    let names = |i: &usize| {
+        let body = &g.ops[*i].body;
+        [&body.blob_oid, &body.base_blob_oid]
+    };
     let mut p = Projection {
         tree: BTreeMap::new(),
         synth: HashMap::new(),
+        named: projected
+            .iter()
+            .flat_map(names)
+            .filter_map(|o| o.as_deref())
+            .collect(),
     };
+    let mut memo = SpanMemo::default();
     // Which operations the current content of each path is made of.
     let mut trail: HashMap<String, Vec<usize>> = HashMap::new();
     let filled = |s: &Option<String>| s.clone().filter(|s| !s.is_empty());
@@ -125,19 +217,19 @@ pub(crate) fn project(run: &Run, projected: &[usize]) -> Projection {
             OperationKind::PutFile => {
                 if let (Some(path), Some(blob)) = (path, blob) {
                     let path = at(&path);
-                    p.tree.insert(path.clone(), blob);
+                    p.put(path.clone(), blob);
                     trail.insert(path, vec![i]);
                 }
             }
             OperationKind::EditFile => {
                 if let (Some(path), Some(blob)) = (path, blob) {
                     let path = at(&path);
-                    edit(run, &mut p, &mut trail, i, path, &blob);
+                    edit(run, &mut p, &mut trail, &mut memo, i, path, &blob);
                 }
             }
             OperationKind::DeleteFile => {
                 let path = at(path_or_target(op, &body.path));
-                p.tree.remove(&path);
+                p.remove(&path);
                 trail.remove(&path);
             }
             OperationKind::RenameFile => {
@@ -150,8 +242,9 @@ pub(crate) fn project(run: &Run, projected: &[usize]) -> Projection {
                 if aliases.moves(&from) {
                     continue;
                 }
+                // The blob only moves, so it is not released.
                 if let Some(blob) = p.tree.remove(&from) {
-                    p.tree.insert(to.clone(), blob);
+                    p.put(to.clone(), blob);
                     if let Some(t) = trail.remove(&from) {
                         trail.insert(to, t);
                     }
@@ -164,25 +257,24 @@ pub(crate) fn project(run: &Run, projected: &[usize]) -> Projection {
 }
 
 /// Apply the change of operation `i` on top of what `path` already holds.
-fn edit(
-    run: &Run,
+fn edit<'a>(
+    run: &Run<'a>,
     p: &mut Projection,
     trail: &mut HashMap<String, Vec<usize>>,
+    memo: &mut SpanMemo<'a>,
     i: usize,
     path: String,
     blob: &str,
 ) {
-    let content = |oid: &str| -> &[u8] {
-        let stored = || run.input.blobs.get(oid);
-        p.synth.get(oid).or_else(stored).map_or(&[], |b| b)
+    let find = |oid: &str| {
+        let merged = p.synth.get(oid).map(|s| &s.content);
+        merged.or_else(|| run.input.blobs.get(oid))
     };
-    let base = content(
-        run.g.ops[i]
-            .body
-            .base_blob_oid
-            .as_deref()
-            .unwrap_or_default(),
-    );
+    let content = |oid: &str| -> &[u8] { find(oid).map_or(&[], |b| b) };
+    let present = |oid: &'a Option<String>| oid.as_deref().filter(|o| find(o).is_some());
+    let op: &'a Operation = run.g.ops[i];
+    let base_oid = present(&op.body.base_blob_oid);
+    let base = base_oid.map_or(&[][..], content);
     let new = content(blob);
     let held = p.tree.get(&path);
     let current = held.map_or(base, |oid| content(oid));
@@ -197,7 +289,7 @@ fn edit(
         let base = String::from_utf8_lossy(base);
         let incumbents = trail.get(&path).cloned().unwrap_or_default();
         let base_lines: Vec<&str> = base.split('\n').collect();
-        let mut spans: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+        let mut spans: HashMap<usize, Spans> = HashMap::new();
         let arbitrate = |region: &ConflictRegion| {
             if incumbents.is_empty() {
                 return None;
@@ -208,11 +300,14 @@ fn edit(
             let (start, end) = (region.base_start, region.base_end);
             let mut touches = |op: usize| {
                 let spans = spans.entry(op).or_insert_with(|| {
-                    let blob = run.g.ops[op].body.blob_oid.as_deref().unwrap_or_default();
-                    let text = String::from_utf8_lossy(content(blob));
-                    let lines: Vec<&str> = text.split('\n').collect();
-                    let hunks = diff_hunks(&base_lines, &lines);
-                    hunks.iter().map(|h| (h.start, h.end)).collect()
+                    let op: &'a Operation = run.g.ops[op];
+                    let blob = present(&op.body.blob_oid);
+                    memo.get([base_oid, blob], || {
+                        let text = String::from_utf8_lossy(blob.map_or(&[], content));
+                        let lines: Vec<&str> = text.split('\n').collect();
+                        let hunks = diff_hunks(&base_lines, &lines);
+                        hunks.iter().map(|h| (h.start, h.end)).collect()
+                    })
                 });
                 spans.iter().any(|&(s, e)| {
                     if s == e {
@@ -237,9 +332,7 @@ fn edit(
         let m = merge3(&base, &sides, OnConflict::First, arbitrate);
         (m.merged.into_bytes(), [incumbents, vec![i]].concat())
     };
-    let oid = synth_oid(&merged);
-    p.synth.insert(oid.clone(), merged);
-    p.tree.insert(path.clone(), oid);
+    p.put_merged(path.clone(), merged);
     trail.insert(path, made_of);
 }
 

@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use avcs_core::Value;
+use avcs_core::{Value, sha256_hex};
 use avcs_objects::{Operation, OperationStatus};
 use avcs_reducer::merge3::{OnConflict, lcs_line_length, merge3};
 use avcs_reducer::policy::default_policy;
@@ -89,6 +89,56 @@ fn concurrent_edits_of_different_lines_merge_and_of_the_same_line_conflict() {
     let r = run(&[edit("o1", "top"), edit("o2", "top2")], &blobs);
     assert_eq!(r.conflicts.len(), 1);
     assert_eq!(r.synth_blobs[&r.tree["a"]], b"X\n2\n3");
+}
+
+fn edit_of(oid: &str, lamport: usize, path: &str, blob: &str, base: &str) -> Operation {
+    let body = format!(
+        r#"{{"kind":"edit_file","path":"{path}","blobOid":"{blob}","baseBlobOid":"{base}"}}"#
+    );
+    op(oid, lamport, &[], &body)
+}
+
+fn three_lines() -> HashMap<String, Vec<u8>> {
+    let text = [
+        ("base", "1\n2\n3"),
+        ("top", "X\n2\n3"),
+        ("end", "1\n2\nY"),
+        ("mid", "1\nM\n3"),
+    ];
+    text.map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec()))
+        .into()
+}
+
+#[test]
+fn a_merge_result_that_a_later_edit_names_is_still_there() {
+    // "X\n2\nY" exists only as the result of the first two edits, and the third replaces it.
+    // The fourth is based on it.
+    let merged = format!("blob_{}", &sha256_hex(b"X\n2\nY")[..32]);
+    let mut blobs = three_lines();
+    blobs.insert("last".into(), b"X\n2\nY\nend".to_vec());
+    let ops = [
+        edit_of("o1", 1, "a", "top", "base"),
+        edit_of("o2", 2, "a", "end", "base"),
+        edit_of("o3", 3, "a", "mid", "base"),
+        edit_of("o4", 4, "a", "last", &merged),
+    ];
+    let r = run(&ops, &blobs);
+    assert_eq!(r.synth_blobs[&r.tree["a"]], b"X\nM\nY\nend");
+    assert_eq!(r.synth_blobs.len(), 1);
+}
+
+#[test]
+fn a_merge_result_that_two_files_share_outlives_one_of_them() {
+    let ops = [
+        edit_of("o1", 1, "a", "top", "base"),
+        edit_of("o2", 2, "a", "end", "base"),
+        edit_of("o3", 3, "b", "top", "base"),
+        edit_of("o4", 4, "b", "end", "base"),
+        edit_of("o5", 5, "a", "mid", "base"),
+    ];
+    let r = run(&ops, &three_lines());
+    assert_eq!(r.synth_blobs[&r.tree["a"]], b"X\nM\nY");
+    assert_eq!(r.synth_blobs[&r.tree["b"]], b"X\n2\nY");
 }
 
 #[test]

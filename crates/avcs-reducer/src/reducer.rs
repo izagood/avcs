@@ -575,7 +575,7 @@ impl<'a> Run<'a> {
     }
 
     pub fn finish(self) -> Result<Reduction, ReduceError> {
-        let Projection { tree, synth } = project(&self, &self.with_status(self.input.project));
+        let Projection { tree, synth, .. } = project(&self, &self.with_status(self.input.project));
         let accepted = self.with_status(&[OperationStatus::Accepted]);
         let head_ops = self.oids(&self.g.heads(&accepted));
         let oids = (0..self.status.len()).map(|i| self.oid(i));
@@ -583,7 +583,7 @@ impl<'a> Run<'a> {
             tree_hash: tree_hash(&tree)?,
             synth_blobs: tree
                 .values()
-                .filter_map(|o| Some((o.clone(), synth.get(o)?.clone())))
+                .filter_map(|o| Some((o.clone(), synth.get(o)?.content.clone())))
                 .collect(),
             tree,
             head_ops,

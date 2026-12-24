@@ -87,7 +87,7 @@ const PATHS = ["a.ts", "b.ts", "src/c.ts", "\uFFFD.ts", "😀.ts"];
 const EV_KINDS = ["unit_test", "integration_test", "lint", "custom:smoketest"];
 const at = (n: number): string => `2026-01-01T00:00:0${n}.000Z`;
 
-interface History { input: ReduceInput; request: Json }
+interface History { input: ReduceInput; request: Json; namesMerged: boolean }
 
 function history(r: Rng): History {
   const blobContent = new Map<string, Buffer>();
@@ -116,6 +116,8 @@ function history(r: Rng): History {
   const paths = PATHS.slice(r.int(3)).slice(0, 1 + r.int(4));
   const linked = r.pick([0.05, 0.25, 0.6]);
   const ops: Operation[] = [];
+  const names = r.chance(0.3); // 앞 작업들을 합친 결과를 가리키는 작업이 있는 이력
+  let namesMerged = false;
   for (let n = 1 + r.int(14), i = 0; i < n; i++) {
     const kind = r.pick(["put_file", "edit_file", "edit_file", "edit_file", "rename_file", "delete_file", "note"] as const);
     const path = r.pick(paths);
@@ -124,6 +126,16 @@ function history(r: Rng): History {
     if (kind === "edit_file") body = { kind, path, blobOid: content(), ...(r.chance(0.9) ? { baseBlobOid: blob(r.pick(bases)) } : {}) };
     if (kind === "delete_file") body = { kind, path };
     if (kind === "rename_file") body = { kind, fromPath: path, path: r.pick(PATHS) };
+    if (names && body.blobOid && r.chance(0.5)) {
+      const upTo = r.some(ops, 0.8);
+      const merged = [...reduce({ ops: upTo, evidence: [], decisions: [], intents, policy: defaultPolicy(), blobContent }).synthBlobs];
+      if (merged.length) {
+        const [oid, bytes] = r.pick(merged);
+        if (r.chance(0.3)) blobContent.set(oid, bytes); // 저장소에는 있을 수도, 없을 수도 있다
+        if (kind === "edit_file" && r.chance(0.6)) body.baseBlobOid = oid; else body.blobOid = oid;
+        namesMerged = true;
+      }
+    }
     if (r.chance(0.03)) delete body.path; // target 으로 떨어지는 길
     if (r.chance(0.02)) body.path = "";
     const twin = ops.length && r.chance(0.08) ? r.pick(ops) : null; // 같은 효과를 두 번
@@ -178,6 +190,7 @@ function history(r: Rng): History {
   };
   return {
     input,
+    namesMerged,
     request: {
       // Rust 에는 또 다른 순서로 준다 — 결과가 받은 순서에 매이지 않아야 한다.
       ops: r.shuffle(ops), evidence: r.shuffle(evidence), decisions: r.shuffle(decisions), intents: Object.fromEntries(intents), policy,
@@ -218,7 +231,7 @@ test("무작위 이력을 접은 결과가 같다 — 트리·상태·충돌·�
   const seen: Record<string, number> = {};
   const count = (what: string, n: number): void => { seen[what] = (seen[what] ?? 0) + (n ? 1 : 0); };
   await forEachSeed(async (r) => {
-    const { input, request } = history(r);
+    const { input, request, namesMerged } = history(r);
     const got = await rust<Json>("reduce", request);
     const reduced = reduce(input);
     assert.deepEqual(got.reliability, Object.fromEntries(input.reliability!));
@@ -229,6 +242,7 @@ test("무작위 이력을 접은 결과가 같다 — 트리·상태·충돌·�
 
     for (const s of new Set(reduced.statuses.values())) count(s, 1);
     count("합친 파일", reduced.synthBlobs.size);
+    count("합친 결과를 가리킴", Number(namesMerged));
     count("충돌", reduced.conflicts.length);
     count("자동 결정", reduced.autoDecisions.length);
     count("막힘", reduced.blockedReasons.size);
@@ -239,7 +253,7 @@ test("무작위 이력을 접은 결과가 같다 — 트리·상태·충돌·�
   });
   // 생성기가 약해져 아무것도 안 재는 시험이 되지 않게, 갈래마다 실제로 나왔는지 본다.
   if (ONE === undefined)
-    for (const what of ["accepted", "rejected", "superseded", "needs_decision", "합친 파일", "충돌", "자동 결정", "막힘", "겹친 편집", "구간 결정", "소유자", "이름 변경"])
+    for (const what of ["accepted", "rejected", "superseded", "needs_decision", "합친 파일", "합친 결과를 가리킴", "충돌", "자동 결정", "막힘", "겹친 편집", "구간 결정", "소유자", "이름 변경"])
       assert.ok((seen[what] ?? 0) >= SEEDS.length / 100, `「${what}」 이 거의 나오지 않았다: ${JSON.stringify(seen)}`);
 });
 
