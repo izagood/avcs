@@ -3,7 +3,7 @@
 //! An operation names a file by the path its author saw. When somebody else moved the file
 //! concurrently, the change belongs at the new path, whichever operation sorts first.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
 use avcs_objects::OperationKind;
 
@@ -16,6 +16,30 @@ pub(crate) struct Aliases<'a> {
     to: HashMap<&'a str, &'a str>,
     /// Each source path, and the renames that moved it.
     moved_by: HashMap<&'a str, Vec<usize>>,
+}
+
+/// Whether concurrent moves take one path to different places. `place` numbers the
+/// destinations, by operation.
+fn contested(g: &Graph, hops: &[(&str, usize)], place: &[usize]) -> bool {
+    if hops.iter().all(|h| h.0 == hops[0].0) {
+        return false;
+    }
+    let mut seen = g.bits([]);
+    // With ancestors first, what is seen and not an ancestor is concurrent.
+    for i in g.by_rank(hops.iter().map(|h| h.1).collect()) {
+        for (w, (s, a)) in seen.iter().zip(g.ancestors(i)).enumerate() {
+            let mut rest = s & !a;
+            while rest != 0 {
+                let other = w * 64 + rest.trailing_zeros() as usize;
+                if place[other] != place[i] && g.concurrent(other, i) {
+                    return true;
+                }
+                rest &= rest - 1;
+            }
+        }
+        seen[i / 64] |= 1 << (i % 64);
+    }
+    false
 }
 
 impl<'a> Aliases<'a> {
@@ -34,40 +58,47 @@ impl<'a> Aliases<'a> {
             }
         }
 
-        let mut contested: BTreeSet<&str> = BTreeSet::new();
-        let mut edge: BTreeMap<&str, &str> = BTreeMap::new();
+        let mut places: HashMap<&str, usize> = HashMap::new();
+        let mut place = vec![0; g.ops.len()];
+        for &(to, i) in hops.values().flatten() {
+            let next = places.len();
+            place[i] = *places.entry(to).or_insert(next);
+        }
+        let mut edge: HashMap<&str, &str> = HashMap::new();
         for (&from, hops) in &hops {
-            let contest = hops.iter().enumerate().any(|(n, a)| {
-                let later = &hops[n + 1..];
-                later.iter().any(|b| a.0 != b.0 && g.concurrent(a.1, b.1))
-            });
-            if contest {
-                contested.insert(from);
-            } else if let Some((to, _)) = hops.last() {
+            if let Some((to, _)) = hops.last()
+                && !contested(g, hops, &place)
+            {
                 // Causally ordered moves are a chain its author walked; the last one counts.
                 edge.insert(from, to);
             }
         }
 
-        let mut to = HashMap::new();
+        // Where each path ends, or `None` if it runs into a cycle, which has no end.
+        let mut ends: HashMap<&str, Option<&str>> = HashMap::new();
         for &start in edge.keys() {
-            let mut seen = BTreeSet::from([start]);
+            let mut walked = Vec::new();
             let mut cur = start;
-            loop {
-                match edge.get(cur) {
-                    Some(&next) if seen.insert(next) => cur = next,
-                    Some(_) => {
-                        contested.append(&mut seen); // a cycle has no end
-                        break;
-                    }
-                    None => {
-                        to.insert(start, cur);
-                        break;
-                    }
+            let end = loop {
+                if let Some(&known) = ends.get(cur) {
+                    break known;
                 }
+                let Some(&next) = edge.get(cur) else {
+                    break Some(cur);
+                };
+                // Until its end is known, a path on the way counts as part of a cycle.
+                ends.insert(cur, None);
+                walked.push(cur);
+                cur = next;
+            };
+            for path in walked {
+                ends.insert(path, end);
             }
         }
-        to.retain(|from, _| !contested.contains(from));
+        let to = ends
+            .into_iter()
+            .filter_map(|(from, end)| Some((from, end?)))
+            .collect();
         let moved_by = hops
             .into_iter()
             .map(|(from, hops)| (from, hops.into_iter().map(|h| h.1).collect()))

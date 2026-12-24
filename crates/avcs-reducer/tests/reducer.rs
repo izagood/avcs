@@ -55,6 +55,69 @@ fn a_long_chain_numbered_backwards_does_not_exhaust_the_stack() {
     assert_eq!(r.tree["a"], format!("b{last}"));
 }
 
+/// A chain of operations, each built on the one before.
+fn chain(n: usize, body: impl Fn(usize) -> String) -> Vec<Operation> {
+    let deps =
+        |i: usize| -> Vec<String> { (i > 0).then(|| format!("o{}", i - 1)).into_iter().collect() };
+    let one = |i| op(&format!("o{i}"), i + 1, &deps(i), &body(i));
+    (0..n).map(one).collect()
+}
+
+#[test]
+fn a_long_history_of_moving_a_file_away_and_writing_it_again() {
+    let put = |i| format!(r#"{{"kind":"put_file","path":"a","blobOid":"b{i}"}}"#);
+    let mv = |i| format!(r#"{{"kind":"rename_file","fromPath":"a","path":"to{i}"}}"#);
+    let ops = chain(3_000, |i| if i % 3 == 2 { mv(i) } else { put(i) });
+    let r = run(&ops, &HashMap::new());
+    // Of two writes in a row the second covers the first; one that was moved away stays.
+    assert_eq!(r.statuses["o0"], OperationStatus::Superseded);
+    assert_eq!(r.statuses["o1"], OperationStatus::Accepted);
+    assert_eq!(r.statuses["o3"], OperationStatus::Superseded);
+    assert_eq!(r.head_ops, ["o2999"]);
+}
+
+#[test]
+fn a_file_is_followed_through_a_long_line_of_names() {
+    let n = 5_000;
+    let mut ops = chain(n, |i| {
+        let to = i + 1;
+        format!(r#"{{"kind":"rename_file","fromPath":"p{i}","path":"p{to}"}}"#)
+    });
+    // Whoever edits it under an early name, not knowing of the moves, edits it at the end.
+    ops.push(edit_of("w", 1, "p7", "b", "none"));
+    // Names that lead back to themselves have no end, and neither has what leads there.
+    for (i, (from, to)) in [("x", "y"), ("y", "z"), ("z", "y")].into_iter().enumerate() {
+        let body = format!(r#"{{"kind":"rename_file","fromPath":"{from}","path":"{to}"}}"#);
+        ops.push(op(&format!("c{i}"), 2, &[], &body));
+    }
+    let r = run(&ops, &HashMap::new());
+    assert_eq!(r.tree.keys().collect::<Vec<_>>(), [&format!("p{n}")]);
+}
+
+#[test]
+fn names_that_lead_back_to_themselves_are_followed_one_move_at_a_time() {
+    let mut ops = chain(3, |i| {
+        let (from, to) = [("c", "a"), ("a", "b"), ("b", "c")][i];
+        format!(r#"{{"kind":"rename_file","fromPath":"{from}","path":"{to}"}}"#)
+    });
+    ops.push(edit_of("w", 1, "a", "b", "none"));
+    // More than once, as nothing may depend on where the search starts.
+    for _ in 0..20 {
+        let r = run(&ops, &HashMap::new());
+        assert_eq!(r.tree.keys().collect::<Vec<_>>(), ["c"]);
+    }
+}
+
+#[test]
+fn files_with_the_same_content_share_it() {
+    let blobs = HashMap::from([("x".to_owned(), vec![b'a'; 1 << 20])]);
+    let edits: Vec<_> = (0..300)
+        .map(|i| edit_of(&format!("o{i}"), 1, &format!("p{i}"), "x", "none"))
+        .collect();
+    let r = run(&edits, &blobs);
+    assert_eq!((r.tree.len(), r.synth_blobs.len()), (300, 1));
+}
+
 #[test]
 fn a_cycle_ends_and_keeps_every_operation() {
     let body = r#"{"kind":"note"}"#;

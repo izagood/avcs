@@ -14,7 +14,8 @@ use crate::cmp_utf16;
 use crate::graph::oid;
 use crate::limits::{Limit, Meter};
 use crate::merge3::{
-    ConflictRegion, OnConflict, dedup_in_order, diff_hunks, merge3_metered, whole_file_region,
+    ConflictRegion, OnConflict, dedup_in_order, diff_hunks, merge3, merge3_metered,
+    whole_file_region,
 };
 use crate::reducer::{
     AutoDecision, Conflict, ConflictKind, ConflictOption, OptionScore, ReduceError, ReduceInput,
@@ -295,6 +296,7 @@ fn edit<'a>(
     let new = content(blob);
     let held = p.tree.get(&path);
     let current = held.map_or(base, |oid| content(oid));
+    run.meter.read(base.len() + new.len() + current.len())?;
 
     let (merged, made_of) = if [base, new, current].into_iter().any(is_binary) {
         // Bytes cannot be merged by line. What is there stays.
@@ -323,7 +325,9 @@ fn edit<'a>(
                         let op: &'a Operation = run.g.ops[incumbent];
                         let blob = present(&op.body.blob_oid);
                         new.insert(memo.get([base_oid, blob], || {
-                            let text = String::from_utf8_lossy(blob.map_or(&[], content));
+                            let blob = blob.map_or(&[][..], content);
+                            run.meter.read(base.len() + blob.len())?;
+                            let text = String::from_utf8_lossy(blob);
                             let lines: Vec<&str> = text.split('\n').collect();
                             run.meter.compare(base_lines.len(), lines.len())?;
                             let hunks = diff_hunks(&base_lines, &lines);
@@ -362,8 +366,15 @@ fn edit<'a>(
     run.meter.check(Limit::MergedBytes, p.synth_bytes)
 }
 
-/// Find the files whose accepted concurrent edits overlap, comparing all of them at once.
-fn file_conflicts(run: &Run) -> Result<Vec<(FileConflict, Vec<usize>)>, ReduceError> {
+/// A file with concurrent edits that were all accepted.
+pub(crate) struct Contended<'a> {
+    file: String,
+    ops: Vec<usize>,
+    /// The base they are compared to.
+    base: &'a Option<String>,
+}
+
+pub(crate) fn contended_files<'a>(run: &Run<'a>) -> Vec<Contended<'a>> {
     let accepted = run.with_status(&[OperationStatus::Accepted]);
     let aliases = Aliases::new(&run.g, &accepted);
     // By resolved path: two edits can reach one file under its old and its new name.
@@ -381,27 +392,64 @@ fn file_conflicts(run: &Run) -> Result<Vec<(FileConflict, Vec<usize>)>, ReduceEr
         }
         files[at].1.push(i);
     }
-
-    let content = |oid: &Option<String>| {
-        let blob = oid.as_ref().and_then(|o| run.input.blobs.get(o));
-        blob.map_or(&[][..], |b| b)
-    };
     let mut out = Vec::new();
     for (file, ops) in files {
         let ops = run.g.heads(&ops);
         if ops.len() < 2 {
             continue;
         }
-        let body = |i: &usize| &run.g.ops[*i].body;
-        let base = ops
+        let bases = ops.iter().map(|&i| &run.g.ops[i].body.base_blob_oid);
+        let text = |o: &'a Option<String>| o.as_deref().unwrap_or_default();
+        if let Some(base) = bases.min_by(|a, b| cmp_utf16(text(a), text(b))) {
+            out.push(Contended {
+                file: file.to_owned(),
+                ops,
+                base,
+            });
+        }
+    }
+    out
+}
+
+/// Account for everything [`file_conflicts`] will do, before any of it.
+pub(crate) fn check_contended(run: &Run, files: &[Contended]) -> Result<(), ReduceError> {
+    let size = |oid: &Option<String>| content(run, oid).len() as u64;
+    let mut bytes = 0;
+    for f in files {
+        let blobs = || f.ops.iter().map(|&i| &run.g.ops[i].body.blob_oid);
+        // A conflict quotes each distinct content at most once.
+        let distinct: HashSet<_> = blobs().collect();
+        bytes += size(f.base) + distinct.into_iter().map(size).sum::<u64>();
+        run.meter.check(Limit::ConflictBytes, bytes)?;
+
+        let base = content(run, f.base);
+        let changed = || blobs().filter(|b| *b != f.base && content(run, b) != base);
+        let shape = |b| run.shapes.get(b);
+        if shape(f.base).mergeable && changed().all(|b| shape(b).mergeable) {
+            for b in changed() {
+                run.meter.compare(shape(f.base).lines, shape(b).lines)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A content by oid; a missing one reads as empty.
+fn content<'a>(run: &Run<'a>, oid: &Option<String>) -> &'a [u8] {
+    let blob = oid.as_ref().and_then(|o| run.input.blobs.get(o));
+    blob.map_or(&[], |b| b)
+}
+
+/// Find the files whose accepted concurrent edits overlap, comparing all of them at once.
+/// [`check_contended`] must have allowed it.
+fn file_conflicts(run: &Run, files: Vec<Contended>) -> Vec<(FileConflict, Vec<usize>)> {
+    let mut out = Vec::new();
+    for Contended { file, ops, base } in files {
+        let base = content(run, base);
+        let variants: Vec<&[u8]> = ops
             .iter()
-            .map(|i| &body(i).base_blob_oid)
-            .min_by(|a, b| {
-                let text = |o: &Option<String>| o.clone().unwrap_or_default();
-                cmp_utf16(&text(a), &text(b))
-            })
-            .map_or(&[][..], content);
-        let variants: Vec<&[u8]> = ops.iter().map(|i| content(&body(i).blob_oid)).collect();
+            .map(|&i| content(run, &run.g.ops[i].body.blob_oid))
+            .collect();
         let atomic = is_binary(base) || variants.iter().any(|v| is_binary(v));
         let base = String::from_utf8_lossy(base);
         let variants: Vec<_> = variants.into_iter().map(String::from_utf8_lossy).collect();
@@ -417,12 +465,11 @@ fn file_conflicts(run: &Run) -> Result<Vec<(FileConflict, Vec<usize>)>, ReduceEr
                 &distinct,
             )]
         } else {
-            let compare = |a, b| run.meter.compare(a, b);
-            merge3_metered(&base, &variants, OnConflict::Base, |_| Ok(None), compare)?.conflicts
+            merge3(&base, &variants, OnConflict::Base, |_| None).conflicts
         };
         if !regions.is_empty() {
             let conflict = FileConflict {
-                file: file.to_owned(),
+                file,
                 ops: ops.iter().map(|&i| run.oid(i)).collect(),
                 regions,
                 atomic,
@@ -430,7 +477,7 @@ fn file_conflicts(run: &Run) -> Result<Vec<(FileConflict, Vec<usize>)>, ReduceEr
             out.push((conflict, ops));
         }
     }
-    Ok(out)
+    out
 }
 
 /// Reduce operations to a tree and report every conflict, including edits that overlap.
@@ -447,7 +494,9 @@ pub(crate) fn materialize_within(
 ) -> Result<(Reduction, Vec<FileConflict>), ReduceError> {
     let mut run = Run::new(input, Meter::new(max))?;
     let mut open = Vec::new();
-    for (mut fc, ops) in file_conflicts(&run)? {
+    let files = contended_files(&run);
+    check_contended(&run, &files)?;
+    for (mut fc, ops) in file_conflicts(&run, files) {
         let key = format!("file:{}", fc.file);
         let mut seen = HashSet::new();
         let mut undecided = Vec::new();

@@ -21,7 +21,7 @@ pub enum Limit {
     Operations,
     /// Concurrent edits of one file.
     ConcurrentEdits,
-    /// Lines in all the contents passed in.
+    /// Lines in all the contents that operations name.
     TotalLines,
     /// Lines of one file times its concurrent edits.
     LinesTimesEdits,
@@ -29,6 +29,10 @@ pub enum Limit {
     ComparedLines,
     /// Bytes of merged files held at one time.
     MergedBytes,
+    /// Bytes of the contents read to apply edits, counted each time.
+    ReadBytes,
+    /// Bytes of the contents of files with concurrent edits, which a conflict may quote.
+    ConflictBytes,
 }
 
 impl Limit {
@@ -41,6 +45,8 @@ impl Limit {
             Limit::LinesTimesEdits => "lines_times_edits",
             Limit::ComparedLines => "compared_lines",
             Limit::MergedBytes => "merged_bytes",
+            Limit::ReadBytes => "read_bytes",
+            Limit::ConflictBytes => "conflict_bytes",
         }
     }
 
@@ -53,6 +59,8 @@ impl Limit {
             Limit::LinesTimesEdits => 500_000,
             Limit::ComparedLines => 10_000_000_000,
             Limit::MergedBytes => 256 << 20,
+            Limit::ReadBytes => 16 << 30,
+            Limit::ConflictBytes => 256 << 20,
         }
     }
 }
@@ -61,6 +69,53 @@ impl Limit {
 pub(crate) struct Meter<'a> {
     max: &'a dyn Fn(Limit) -> u64,
     compared: Cell<u64>,
+    read: Cell<u64>,
+}
+
+/// What the limits need to know about a content.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Shape {
+    pub lines: usize,
+    /// It can be merged by line: it is text, and not too long.
+    pub mergeable: bool,
+}
+
+impl Shape {
+    fn of(content: &[u8]) -> Self {
+        let lines = 1 + content.iter().filter(|b| **b == b'\n').count();
+        Self {
+            lines,
+            mergeable: lines <= MAX_LINES && !content.contains(&0),
+        }
+    }
+}
+
+/// The shapes of the contents that operations name, each looked at once.
+pub(crate) struct Shapes<'a>(HashMap<&'a str, Shape>);
+
+impl<'a> Shapes<'a> {
+    pub fn new(input: &ReduceInput<'a>) -> Self {
+        let mut shapes = HashMap::new();
+        for op in input.ops {
+            for oid in [&op.body.blob_oid, &op.body.base_blob_oid]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(content) = input.blobs.get(oid) {
+                    shapes
+                        .entry(oid.as_str())
+                        .or_insert_with(|| Shape::of(content));
+                }
+            }
+        }
+        Self(shapes)
+    }
+
+    /// The shape of a content; a missing one reads as empty.
+    pub fn get(&self, oid: &Option<String>) -> Shape {
+        let known = oid.as_ref().and_then(|o| self.0.get(o.as_str()));
+        known.copied().unwrap_or_else(|| Shape::of(&[]))
+    }
 }
 
 impl<'a> Meter<'a> {
@@ -68,6 +123,7 @@ impl<'a> Meter<'a> {
         Self {
             max,
             compared: Cell::new(0),
+            read: Cell::new(0),
         }
     }
 
@@ -86,14 +142,20 @@ impl<'a> Meter<'a> {
         self.check(Limit::ComparedLines, self.compared.get())
     }
 
+    /// Account for reading `bytes` of content, before doing it.
+    pub fn read(&self, bytes: usize) -> Result<(), ReduceError> {
+        self.read.set(self.read.get().saturating_add(bytes as u64));
+        self.check(Limit::ReadBytes, self.read.get())
+    }
+
     /// Check what can be told from the contents alone.
-    pub fn check_contents(&self, input: &ReduceInput) -> Result<(), ReduceError> {
-        let total = input.blobs.values().map(|b| line_count(b) as u64).sum();
+    pub fn check_contents(&self, shapes: &Shapes) -> Result<(), ReduceError> {
+        let total = shapes.0.values().map(|s| s.lines as u64).sum();
         self.check(Limit::TotalLines, total)
     }
 
     /// Check the edits of each file that nobody has built on yet.
-    pub fn check_edits(&self, input: &ReduceInput, g: &Graph) -> Result<(), ReduceError> {
+    pub fn check_edits(&self, shapes: &Shapes, g: &Graph) -> Result<(), ReduceError> {
         let mut files: HashMap<String, Vec<usize>> = HashMap::new();
         for (i, op) in g.ops.iter().enumerate() {
             if op.body.kind == OperationKind::EditFile {
@@ -110,7 +172,7 @@ impl<'a> Meter<'a> {
             // Files that are too long are not merged by line, however many edits they have.
             let lines: Vec<u64> = heads
                 .iter()
-                .map(|&i| lines_of(input, g.ops[i]))
+                .map(|&i| lines_of(shapes, g.ops[i]))
                 .filter(|n| *n <= MAX_LINES as u64)
                 .collect();
             let longest = lines.iter().max().copied().unwrap_or(0);
@@ -122,17 +184,9 @@ impl<'a> Meter<'a> {
 }
 
 /// The lines of the longer side of an edit.
-fn lines_of(input: &ReduceInput, op: &Operation) -> u64 {
-    let sides = [&op.body.blob_oid, &op.body.base_blob_oid];
-    let sides = sides.into_iter().flatten();
-    let lines = sides
-        .filter_map(|oid| input.blobs.get(oid))
-        .map(|b| line_count(b));
-    lines.max().unwrap_or(0) as u64
-}
-
-fn line_count(content: &[u8]) -> usize {
-    1 + content.iter().filter(|b| **b == b'\n').count()
+fn lines_of(shapes: &Shapes, op: &Operation) -> u64 {
+    let lines = |oid| shapes.get(oid).lines as u64;
+    lines(&op.body.blob_oid).max(lines(&op.body.base_blob_oid))
 }
 
 #[cfg(test)]
@@ -142,7 +196,7 @@ mod tests {
 
     use super::*;
     use crate::policy::default_policy;
-    use crate::reducer::Reduction;
+    use crate::reducer::{Reduction, reduce_within};
     use crate::regions::materialize_within;
 
     /// Concurrent edits of one file, each from `base` to one of `blobs`.
@@ -183,7 +237,16 @@ mod tests {
             authority: &HashMap::new(),
         };
         let only = |l| if l == limit { max } else { u64::MAX };
-        materialize_within(input, &only).map(|r| r.0)
+        let r = materialize_within(input, &only).map(|r| r.0);
+        // Asking only for the tree gives the same answer.
+        match (&r, reduce_within(input, &only)) {
+            (Ok(full), Ok(tree)) => {
+                assert_eq!(full.tree, tree.tree);
+                assert_eq!(full.synth_blobs, tree.synth_blobs);
+            }
+            (full, tree) => assert_eq!(full.as_ref().err(), tree.err().as_ref()),
+        }
+        r
     }
 
     /// Exactly `actual` is allowed, and one less is not, whatever the order of the operations.
@@ -221,6 +284,9 @@ mod tests {
             (Limit::ComparedLines, 8 * 9),
             // Only the latest merge is held, not the ones it replaced.
             (Limit::MergedBytes, 5),
+            // Base, edit and current file: 3 x 5 bytes each time.
+            (Limit::ReadBytes, 45),
+            (Limit::ConflictBytes, 20),
         ] {
             assert_limit(&ops, &blobs, limit, actual);
         }
@@ -231,6 +297,36 @@ mod tests {
         let blobs = contents(&[("base", "1\n2"), ("a", "X\n2"), ("b", "Y\n2")]);
         // 2x2 lines: 2 to look for conflicts, 1 + 2 to merge, 1 to see who changed the line.
         assert_limit(&edits(&["a", "b"]), &blobs, Limit::ComparedLines, 6 * 4);
+    }
+
+    #[test]
+    fn the_tree_alone_is_refused_exactly_when_the_full_result_is() {
+        let blobs = contents(&[
+            ("base", "1\n2"),
+            ("a", "X\n2"),
+            ("b", "Y\n2"),
+            ("c", "1\nZ"),
+        ]);
+        for limit in [Limit::ComparedLines, Limit::ReadBytes, Limit::ConflictBytes] {
+            let refused = |max| run(&edits(&["a", "b", "c"]), &blobs, limit, max).is_err();
+            let most = (0..200).take_while(|max| refused(*max)).count();
+            assert!((1..200).contains(&most), "{limit:?}: {most}");
+        }
+    }
+
+    #[test]
+    fn the_way_to_the_authors_of_a_line_counts_as_reading() {
+        let blobs = contents(&[("base", "1\n2"), ("a", "X\n2"), ("b", "Y\n2")]);
+        // 2 x 3 x 3 bytes to merge, 2 x 3 to see who changed the line.
+        assert_limit(&edits(&["a", "b"]), &blobs, Limit::ReadBytes, 24);
+    }
+
+    #[test]
+    fn a_content_counts_once_and_only_if_an_operation_names_it() {
+        let blobs = contents(&[("base", "1\n2"), ("a", "X\n2"), ("other", "\n\n\n\n")]);
+        let ops = edits(&["a", "a", "a"]);
+        assert_limit(&ops, &blobs, Limit::TotalLines, 4);
+        assert_limit(&ops, &blobs, Limit::ConflictBytes, 6);
     }
 
     #[test]

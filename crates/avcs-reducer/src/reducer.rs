@@ -11,10 +11,10 @@ use avcs_objects::{
 use serde::Serialize;
 
 use crate::cmp_utf16;
-use crate::graph::{Graph, oid};
-use crate::limits::{Limit, Meter};
+use crate::graph::{Graph, has, oid};
+use crate::limits::{Limit, Meter, Shapes};
 use crate::policy::{Evaluation, evaluate_op, owners_for};
-use crate::regions::{Projection, project};
+use crate::regions::{Projection, check_contended, contended_files, project};
 
 /// Everything a reduction depends on. The order of the slices does not matter.
 #[derive(Debug, Clone, Copy)]
@@ -312,6 +312,7 @@ pub(crate) struct Run<'a> {
     pub g: Graph<'a>,
     pub evaluator: Evaluator<'a>,
     pub meter: Meter<'a>,
+    pub shapes: Shapes<'a>,
     pub status: Vec<OperationStatus>,
     pub conflicts: Vec<Conflict>,
     pub auto_decisions: Vec<AutoDecision>,
@@ -321,13 +322,15 @@ pub(crate) struct Run<'a> {
 impl<'a> Run<'a> {
     pub fn new(input: ReduceInput<'a>, meter: Meter<'a>) -> Result<Self, ReduceError> {
         meter.check(Limit::Operations, input.ops.len() as u64)?;
-        meter.check_contents(&input)?;
+        let shapes = Shapes::new(&input);
+        meter.check_contents(&shapes)?;
         let g = Graph::new(input.ops);
-        meter.check_edits(&input, &g)?;
+        meter.check_edits(&shapes, &g)?;
         let mut run = Run {
             input,
             evaluator: Evaluator::new(input),
             meter,
+            shapes,
             status: vec![OperationStatus::Proposed; g.ops.len()],
             conflicts: Vec::new(),
             auto_decisions: Vec::new(),
@@ -392,8 +395,9 @@ impl<'a> Run<'a> {
         // later operation carries its whole effect.
         let heads = self.g.heads(group);
         let is_head: HashSet<usize> = heads.iter().copied().collect();
-        for &i in group.iter().filter(|i| !is_head.contains(i)) {
-            let covered = self.subsumed(i, group);
+        let history = || group.iter().copied().filter(|i| !is_head.contains(i));
+        let subsumed = self.subsumed(history(), group);
+        for (i, covered) in history().zip(subsumed) {
             self.set(i, if covered { Superseded } else { Accepted });
         }
 
@@ -539,24 +543,45 @@ impl<'a> Run<'a> {
         });
     }
 
-    /// Whether some later operation in the group states the whole content of the file `i`
-    /// wrote. Not so when a rename came between them: the later one is then a new file under
-    /// the old name.
-    fn subsumed(&self, i: usize, group: &[usize]) -> bool {
-        let writes = |i: usize| {
+    /// For each `i` of `history`, whether some later operation in the group states the whole
+    /// content of the file `i` wrote. Not so when a rename came between them: the later one is
+    /// then a new file under the old name.
+    fn subsumed(&self, history: impl Iterator<Item = usize>, group: &[usize]) -> Vec<bool> {
+        let g = &self.g;
+        let writes = |i: &usize| {
             use OperationKind::{DeleteFile, EditFile, PutFile};
-            matches!(self.g.ops[i].body.kind, PutFile | EditFile | DeleteFile)
+            matches!(g.ops[*i].body.kind, PutFile | EditFile | DeleteFile)
         };
-        writes(i)
-            && group.iter().any(|&later| {
-                writes(later)
-                    && self.g.descends(later, i)
-                    && !group.iter().any(|&z| {
-                        self.g.ops[z].body.kind == OperationKind::RenameFile
-                            && self.g.descends(z, i)
-                            && self.g.descends(later, z)
-                    })
+        let renames = |i: &usize| g.ops[*i].body.kind == OperationKind::RenameFile;
+        let of = |kind: &dyn Fn(&usize) -> bool| group.iter().copied().filter(kind).collect();
+        let (writes, renames): (Vec<usize>, Vec<usize>) = (of(&writes), of(&renames));
+        let (written, overwritten) = (
+            g.bits(writes.iter().copied()),
+            g.covered(writes.iter().copied()),
+        );
+        let moved = g.covered(renames.iter().copied());
+        let (writes, renames) = (g.by_rank(writes), g.by_rank(renames));
+        let covered = |i| {
+            if !has(&written, i) || !has(&overwritten, i) {
+                return false;
+            }
+            if !has(&moved, i) {
+                return true;
+            }
+            // Most later writes come after the first rename; the others need all of them.
+            let first = renames.iter().find(|&&z| g.descends(z, i));
+            let after = std::cell::OnceCell::new();
+            writes.iter().any(|&later| {
+                let row = g.ancestors(later);
+                has(row, i) && !first.is_some_and(|&z| has(row, z)) && {
+                    let after = after.get_or_init(|| {
+                        g.bits(renames.iter().copied().filter(|&z| g.descends(z, i)))
+                    });
+                    row.iter().zip(after).all(|(a, z)| a & z == 0)
+                }
             })
+        };
+        history.map(covered).collect()
     }
 
     /// Whether concurrent heads can all be accepted: text edits merge line by line, an edit
@@ -591,7 +616,9 @@ impl<'a> Run<'a> {
     }
 
     pub fn finish(self) -> Result<Reduction, ReduceError> {
-        let Projection { tree, synth, .. } = project(&self, &self.with_status(self.input.project))?;
+        let Projection {
+            tree, mut synth, ..
+        } = project(&self, &self.with_status(self.input.project))?;
         let accepted = self.with_status(&[OperationStatus::Accepted]);
         let head_ops = self.oids(&self.g.heads(&accepted));
         let oids = (0..self.status.len()).map(|i| self.oid(i));
@@ -599,7 +626,8 @@ impl<'a> Run<'a> {
             tree_hash: tree_hash(&tree)?,
             synth_blobs: tree
                 .values()
-                .filter_map(|o| Some((o.clone(), synth.get(o)?.content.clone())))
+                .filter_map(|o| synth.remove_entry(o))
+                .map(|(oid, merged)| (oid, merged.content))
                 .collect(),
             tree,
             head_ops,
@@ -629,5 +657,16 @@ fn tree_hash(tree: &BTreeMap<String, String>) -> Result<String, CoreError> {
 /// Overlapping concurrent edits are settled in the tree but not reported; use
 /// [`materialize`](crate::materialize) for a complete list of conflicts.
 pub fn reduce(input: ReduceInput) -> Result<Reduction, ReduceError> {
-    Run::new(input, Meter::new(&Limit::max))?.finish()
+    reduce_within(input, &Limit::max)
+}
+
+pub(crate) fn reduce_within(
+    input: ReduceInput,
+    max: &dyn Fn(Limit) -> u64,
+) -> Result<Reduction, ReduceError> {
+    let run = Run::new(input, Meter::new(max))?;
+    // Not needed here, but whether a set of operations is too large must not depend on which
+    // function is asked.
+    check_contended(&run, &contended_files(&run))?;
+    run.finish()
 }

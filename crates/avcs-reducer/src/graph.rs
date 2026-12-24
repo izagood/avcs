@@ -11,6 +11,11 @@ pub(crate) fn oid(op: &Operation) -> &str {
     op.oid.as_deref().unwrap_or_default()
 }
 
+/// Whether a set with one bit per operation has `op`.
+pub(crate) fn has(bits: &[u64], op: usize) -> bool {
+    bits[op / 64] >> (op % 64) & 1 == 1
+}
+
 /// Operations in canonical (lamport, oid) order, and who descends from whom. Operations are
 /// referred to by their index in that order.
 pub(crate) struct Graph<'a> {
@@ -20,6 +25,8 @@ pub(crate) struct Graph<'a> {
     /// One bit per operation, `stride` words per row: the transitive ancestors.
     ancestors: Vec<u64>,
     stride: usize,
+    /// The place of each operation in an order that puts dependencies first.
+    rank: Vec<usize>,
 }
 
 impl<'a> Graph<'a> {
@@ -43,6 +50,7 @@ impl<'a> Graph<'a> {
         let mut g = Graph {
             ancestors: vec![0; stride * ops.len()],
             stride,
+            rank: vec![0; ops.len()],
             ops,
             deps,
         };
@@ -54,6 +62,7 @@ impl<'a> Graph<'a> {
     /// a peer's claim: a long chain numbered backwards must not exhaust the real one.
     fn close(&mut self) {
         let mut visited = vec![false; self.ops.len()];
+        let mut done = 0;
         for start in 0..self.ops.len() {
             if visited[start] {
                 continue;
@@ -63,6 +72,8 @@ impl<'a> Graph<'a> {
             while let Some((op, next)) = stack.last_mut() {
                 let op = *op;
                 let Some(&dep) = self.deps[op].get(*next) else {
+                    self.rank[op] = done;
+                    done += 1;
                     stack.pop();
                     continue;
                 };
@@ -80,9 +91,40 @@ impl<'a> Graph<'a> {
         }
     }
 
+    /// The ancestors of `op`, one bit per operation.
+    pub fn ancestors(&self, op: usize) -> &[u64] {
+        &self.ancestors[op * self.stride..][..self.stride]
+    }
+
+    /// `set` with every operation after its ancestors.
+    pub fn by_rank(&self, mut set: Vec<usize>) -> Vec<usize> {
+        set.sort_unstable_by_key(|&op| self.rank[op]);
+        set
+    }
+
+    /// A set with one bit per operation.
+    pub fn bits(&self, set: impl IntoIterator<Item = usize>) -> Vec<u64> {
+        let mut bits = vec![0; self.stride];
+        for op in set {
+            bits[op / 64] |= 1 << (op % 64);
+        }
+        bits
+    }
+
+    /// Everything that some member of `set` was built on, one bit per operation.
+    pub fn covered(&self, set: impl IntoIterator<Item = usize>) -> Vec<u64> {
+        let mut covered = vec![0; self.stride];
+        for op in set {
+            for (c, a) in covered.iter_mut().zip(self.ancestors(op)) {
+                *c |= a;
+            }
+        }
+        covered
+    }
+
     /// Whether `op` was built on top of `ancestor`.
     pub fn descends(&self, op: usize, ancestor: usize) -> bool {
-        self.ancestors[op * self.stride + ancestor / 64] >> (ancestor % 64) & 1 == 1
+        has(self.ancestors(op), ancestor)
     }
 
     /// Whether neither operation knew of the other.
@@ -92,14 +134,8 @@ impl<'a> Graph<'a> {
 
     /// The members of `set` that no other member was built on.
     pub fn heads(&self, set: &[usize]) -> Vec<usize> {
-        let mut covered = vec![0u64; self.stride];
-        for &op in set {
-            let row = &self.ancestors[op * self.stride..][..self.stride];
-            for (c, a) in covered.iter_mut().zip(row) {
-                *c |= a;
-            }
-        }
-        let is_head = |op: &usize| covered[op / 64] >> (op % 64) & 1 == 0;
+        let covered = self.covered(set.iter().copied());
+        let is_head = |op: &usize| !has(&covered, *op);
         set.iter().copied().filter(is_head).collect()
     }
 
