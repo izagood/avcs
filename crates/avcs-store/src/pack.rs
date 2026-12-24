@@ -1,7 +1,7 @@
 //! Packfiles: many small objects folded into one file plus an `oid offset length` index.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::{MutexGuard, PoisonError};
@@ -90,19 +90,22 @@ impl ObjectStore {
     /// Fold every loose non-blob object into a new packfile; returns how many. Blobs stay
     /// loose so that redaction can always overwrite their bytes in place.
     pub fn pack(&self) -> Result<usize, StoreError> {
-        self.pack_then(|| ())
+        self.pack_then(|| (), || ())
     }
 
-    /// [`pack`](Self::pack), calling `written` between writing the pack and removing the loose
-    /// copies.
-    fn pack_then(&self, written: impl FnOnce()) -> Result<usize, StoreError> {
-        let _lock = self.lock_copies()?;
+    /// [`pack`](Self::pack), calling `read` once the loose copies were read, and `written`
+    /// between writing the pack and removing them.
+    fn pack_then(&self, read: impl FnOnce(), written: impl FnOnce()) -> Result<usize, StoreError> {
+        let lock = self.lock_copies()?;
         let mut oids = self.loose_oids()?;
         oids.retain(|o| !o.starts_with("blob_"));
         oids.sort();
         if oids.is_empty() {
             return Ok(0);
         }
+        // The number is taken before anything is read, so that a later pack always holds what
+        // was read later, even if this one loses its lock on the way.
+        let base = self.reserve_pack()?;
         let (mut data, mut index) = (Vec::new(), String::new());
         let mut packed = Vec::with_capacity(oids.len());
         for oid in &oids {
@@ -112,17 +115,19 @@ impl ObjectStore {
             data.extend(raw);
             packed.push((oid, start..data.len()));
         }
-        let dir = self.root.join("packs");
-        mkdir(&dir)?;
-        let existing = names(&dir, false)?;
-        let n = existing.iter().filter(|f| f.ends_with(".pack")).count();
+        read();
         // Both files land before any loose copy goes: a crash leaves duplicates, never a loss.
         self.disk
-            .write_atomic(&dir.join(format!("pack-{n}.pack")), &data)?;
+            .write_atomic(&base.with_extension("pack"), &data)?;
         self.disk
-            .write_atomic(&dir.join(format!("pack-{n}.idx")), index.as_bytes())?;
+            .write_atomic(&base.with_extension("idx"), index.as_bytes())?;
         written();
         for (oid, range) in packed {
+            // Without the lock, a copy could change between comparing and removing it. The ones
+            // left behind go with the next pack.
+            if !lock.is_held() {
+                break;
+            }
             let path = self.path_for(oid)?;
             // Only what is in the pack may go. Anything else stays and shadows it.
             if read_opt(&path)?.is_none_or(|loose| loose != data[range]) {
@@ -134,6 +139,27 @@ impl ObjectStore {
             }
         }
         Ok(oids.len())
+    }
+
+    /// Create the next `.pack` file, empty, and return its path without the extension. A pack
+    /// counts only once it has an index, so one that is never finished does no harm.
+    fn reserve_pack(&self) -> Result<PathBuf, StoreError> {
+        let dir = self.root.join("packs");
+        mkdir(&dir)?;
+        let number = |f: &String| {
+            let stem = f.strip_prefix("pack-")?.split('.').next()?;
+            stem.parse::<u64>().ok()?.checked_add(1)
+        };
+        let mut n = names(&dir, false)?.iter().filter_map(number).max();
+        loop {
+            let base = dir.join(format!("pack-{}", n.unwrap_or(0)));
+            let path = base.with_extension("pack");
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(_) => return Ok(base),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => n = Some(n.unwrap_or(0) + 1),
+                Err(e) => return Err(e).at(path),
+            }
+        }
     }
 }
 
@@ -176,6 +202,17 @@ mod tests {
         store
     }
 
+    /// A store that does not refresh its lock, so that a test can take it away in peace.
+    fn open_quiet(dir: &Path, root: &Keypair) -> ObjectStore {
+        let mut store = open(dir, root);
+        store.copies.heartbeat = None;
+        store
+    }
+
+    fn lose_lock(store: &ObjectStore) {
+        fs::remove_dir_all(store.root().join("locks/pack.lock")).unwrap();
+    }
+
     /// A membership without a signature, and the same one signed by `root`.
     fn copies(root: &Keypair) -> (Value, Value) {
         let json = r#"{"type":"membership","actorId":"a","publicKey":"k","revokedAt":"t"}"#;
@@ -193,13 +230,16 @@ mod tests {
     #[test]
     fn a_copy_that_is_not_in_the_pack_is_kept() {
         let (dir, root) = (Scratch::new("kept"), generate_keypair().unwrap());
-        let (a, b) = (open(&dir.0, &root), open(&dir.0, &root));
+        let (a, b) = (open_quiet(&dir.0, &root), open(&dir.0, &root));
         let (plain, signed) = copies(&root);
         let oid = a.put(&plain).unwrap();
-        let packed = a.pack_then(|| {
-            fs::remove_dir_all(a.root().join("locks/pack.lock")).unwrap();
-            b.put(&signed).unwrap();
-        });
+        let packed = a.pack_then(
+            || (),
+            || {
+                lose_lock(&a);
+                b.put(&signed).unwrap();
+            },
+        );
         assert_eq!(packed.unwrap(), 1);
         for store in [&a, &b] {
             assert_eq!(store.get(&oid).unwrap().get("sig"), signed.get("sig"));
@@ -210,6 +250,70 @@ mod tests {
     }
 
     #[test]
+    fn a_pack_that_was_overtaken_does_not_hide_the_later_one() {
+        let (dir, root) = (Scratch::new("overtaken"), generate_keypair().unwrap());
+        let (a, b) = (open_quiet(&dir.0, &root), open(&dir.0, &root));
+        let (plain, signed) = copies(&root);
+        let oid = a.put(&plain).unwrap();
+        let overtake = || {
+            lose_lock(&a);
+            b.put(&signed).unwrap();
+            assert_eq!(b.pack().unwrap(), 1);
+        };
+        a.pack_then(overtake, || ()).unwrap();
+        assert!(!a.path_for(&oid).unwrap().exists());
+        for store in [&a, &b, &open(&dir.0, &root)] {
+            assert_eq!(store.get(&oid).unwrap().get("sig"), signed.get("sig"));
+        }
+    }
+
+    #[test]
+    fn a_pack_without_its_lock_removes_nothing() {
+        let (dir, root) = (Scratch::new("lost"), generate_keypair().unwrap());
+        let store = open_quiet(&dir.0, &root);
+        let oid = store.put(&copies(&root).0).unwrap();
+        let taken = || fs::write(store.root().join("locks/pack.lock/owner"), "1:1000").unwrap();
+        store.pack_then(|| (), taken).unwrap();
+        assert!(store.path_for(&oid).unwrap().exists());
+        assert!(store.is_packed(&oid).unwrap());
+        // The lock belongs to somebody else now, who is long gone.
+        store.pack().unwrap();
+        assert!(!store.path_for(&oid).unwrap().exists());
+    }
+
+    #[test]
+    fn an_unfinished_pack_is_passed_over() {
+        let (dir, root) = (Scratch::new("unfinished"), generate_keypair().unwrap());
+        let store = open(&dir.0, &root);
+        let oid = store.put(&copies(&root).0).unwrap();
+        fs::create_dir_all(store.root().join("packs")).unwrap();
+        fs::write(store.root().join("packs/pack-4.pack"), "").unwrap();
+        store.pack().unwrap();
+        assert!(store.root().join("packs/pack-5.idx").exists());
+        assert!(store.get(&oid).is_ok());
+    }
+
+    #[test]
+    fn copies_are_chosen_again_after_losing_the_lock() {
+        let (dir, root) = (Scratch::new("again"), generate_keypair().unwrap());
+        let (a, b) = (open_quiet(&dir.0, &root), open(&dir.0, &root));
+        let (plain, signed) = copies(&root);
+        let p = ObjectStore::prepare(&plain).unwrap();
+        let mut rounds = 0;
+        let put = a.write_chunk_then(&[&p], || {
+            rounds += 1;
+            if rounds == 1 {
+                lose_lock(&a);
+                b.put(&signed).unwrap();
+            }
+        });
+        assert!(put.unwrap()[0].existed);
+        assert_eq!(rounds, 1, "nothing is left to write");
+        assert_eq!(a.get(&p.oid).unwrap().get("sig"), signed.get("sig"));
+        assert_eq!(a.read_obj_log().unwrap(), [p.oid]);
+    }
+
+    #[test]
     fn a_membership_waits_for_a_pack_that_takes_long() {
         let (dir, root) = (Scratch::new("waits"), generate_keypair().unwrap());
         let (a, b) = (open(&dir.0, &root), open(&dir.0, &root));
@@ -217,12 +321,15 @@ mod tests {
         let oid = a.put(&plain).unwrap();
         thread::scope(|scope| {
             let mut writer = None;
-            a.pack_then(|| {
-                let put = scope.spawn(|| b.put(&signed).unwrap());
-                thread::sleep(b.copies.stale * 3);
-                assert!(!put.is_finished());
-                writer = Some(put);
-            })
+            a.pack_then(
+                || (),
+                || {
+                    let put = scope.spawn(|| b.put(&signed).unwrap());
+                    thread::sleep(b.copies.stale * 3);
+                    assert!(!put.is_finished());
+                    writer = Some(put);
+                },
+            )
             .unwrap();
             assert_eq!(writer.unwrap().join().unwrap(), oid);
         });

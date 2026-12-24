@@ -1,13 +1,16 @@
 //! Cross-process advisory locks, sharing the protocol of `src/store/lock.ts`.
 //!
 //! A lock is a directory, because creating one is atomic: `<name>.lock/owner` holds
-//! `<pid>:<unix ms>`. A holder that crashed stops refreshing that stamp, and a waiter then
-//! reclaims the lock.
+//! `<pid>:<unix ms>:<n>`, where `n` tells the locks of one process apart. A holder that crashed
+//! stops refreshing that stamp, and a waiter then reclaims the lock. A holder that was only
+//! suspended finds out by the stamp no longer being its own.
 
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -41,7 +44,7 @@ impl Default for LockOptions {
 #[derive(Debug)]
 #[must_use = "the lock is released as soon as the guard is dropped"]
 pub struct LockGuard {
-    dir: PathBuf,
+    owner: Arc<Owner>,
     heartbeat: Option<(mpsc::Sender<()>, JoinHandle<()>)>,
 }
 
@@ -54,7 +57,55 @@ impl Drop for LockGuard {
             let _ = thread.join();
         }
         // Nothing useful to do on failure; the stamp goes stale and the lock is reclaimed.
-        let _ = fs::remove_dir_all(&self.dir);
+        if self.is_held() {
+            let _ = fs::remove_dir_all(&self.owner.dir);
+        } else {
+            // Empty, it is nobody's: whoever is about to stamp it will notice and try again.
+            let _ = fs::remove_dir(&self.owner.dir);
+        }
+    }
+}
+
+impl LockGuard {
+    /// Whether the lock is still this guard's. A process suspended for longer than `stale` may
+    /// have lost it to a waiter.
+    pub fn is_held(&self) -> bool {
+        self.owner.holds(&self.owner.last())
+    }
+
+    /// Refresh the stamp, and tell whether the lock is still this guard's.
+    pub fn renew(&self) -> bool {
+        self.owner.renew()
+    }
+}
+
+/// The stamp a holder last wrote, by which it recognizes its own lock.
+#[derive(Debug)]
+struct Owner {
+    dir: PathBuf,
+    last: Mutex<String>,
+}
+
+impl Owner {
+    fn last(&self) -> std::sync::MutexGuard<'_, String> {
+        self.last.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn holds(&self, last: &str) -> bool {
+        fs::read_to_string(self.dir.join("owner")).is_ok_and(|now| now == last)
+    }
+
+    /// Stamp the lock again unless somebody else has it by now. If only the writing fails, the
+    /// old stamp stands and the lock is still held.
+    fn renew(&self) -> bool {
+        let mut last = self.last();
+        if !self.holds(&last) {
+            return false;
+        }
+        if let Ok(new) = stamp(&self.dir) {
+            *last = new;
+        }
+        true
     }
 }
 
@@ -65,20 +116,36 @@ fn now_ms() -> u128 {
 }
 
 /// Publish the owner stamp by rename: a half-written one could parse as an ancient time and
-/// get a live lock reclaimed.
-fn stamp(dir: &Path) -> io::Result<()> {
-    let pid = std::process::id();
-    let tmp = dir.join(format!("owner.{pid}.tmp"));
-    fs::write(&tmp, format!("{pid}:{}", now_ms()))?;
-    fs::rename(tmp, dir.join("owner"))
+/// get a live lock reclaimed. Returns what was written; no two stamps are the same.
+fn stamp(dir: &Path) -> io::Result<String> {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let (pid, n) = (std::process::id(), N.fetch_add(1, Ordering::Relaxed));
+    let tmp = dir.join(format!("owner.{pid}.{n}.tmp"));
+    let owner = format!("{pid}:{}:{n}", now_ms());
+    fs::write(&tmp, &owner)
+        .and_then(|()| fs::rename(&tmp, dir.join("owner")))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })?;
+    Ok(owner)
 }
 
-/// Create the lock directory and stamp it. If it cannot be stamped, do not leave it behind.
-fn claim(dir: &Path, stamp: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
+/// Create the lock directory and stamp it. If it cannot be stamped, do not leave it behind,
+/// unless it holds somebody else's stamp by now.
+fn claim(dir: &Path, stamp: impl FnOnce(&Path) -> io::Result<String>) -> io::Result<String> {
     fs::create_dir(dir)?;
     stamp(dir).inspect_err(|_| {
-        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir(dir);
     })
+}
+
+/// Whether an error only says that another process was reclaiming the lock at the same time.
+/// macOS reports `InvalidInput` for a directory that is removed while it is being used.
+fn is_contention(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        ErrorKind::DirectoryNotEmpty | ErrorKind::InvalidInput
+    )
 }
 
 /// Whether the holder is gone. Without a readable stamp the age of the directory counts: its
@@ -100,18 +167,20 @@ fn is_stale(dir: &Path, stale: Duration) -> bool {
 pub fn acquire(locks_dir: &Path, name: &str, opts: &LockOptions) -> Result<LockGuard, StoreError> {
     let dir = locks_dir.join(format!("{}.lock", encode_segment(name)));
     let start = Instant::now();
-    loop {
+    let first = loop {
         match claim(&dir, stamp) {
-            Ok(()) => break,
+            Ok(owner) => break owner,
             Err(e) if e.kind() == ErrorKind::NotFound => mkdir(locks_dir)?,
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                 if is_stale(&dir, opts.stale) {
                     match fs::remove_dir_all(&dir) {
+                        Err(e) if is_contention(&e) => {}
                         Err(e) if e.kind() != ErrorKind::NotFound => return Err(e).at(dir),
                         _ => continue,
                     }
                 }
             }
+            Err(e) if is_contention(&e) => {}
             Err(e) => return Err(e).at(dir),
         }
         if start.elapsed() > opts.max_wait {
@@ -120,19 +189,20 @@ pub fn acquire(locks_dir: &Path, name: &str, opts: &LockOptions) -> Result<LockG
         // Jitter, so that waiters do not retry in step.
         let jitter = now_ms() as u64 ^ u64::from(std::process::id());
         thread::sleep(Duration::from_millis(5 + jitter % 15));
-    }
+    };
+    let owner = Arc::new(Owner {
+        dir,
+        last: Mutex::new(first),
+    });
     let heartbeat = opts.heartbeat.map(|every| {
         let (stop, stopped) = mpsc::channel();
-        let dir = dir.clone();
+        let owner = Arc::clone(&owner);
         let thread = thread::spawn(move || {
-            while stopped.recv_timeout(every) == Err(RecvTimeoutError::Timeout) {
-                // Fails only if the lock was taken away; the holder cannot act on that here.
-                let _ = stamp(&dir);
-            }
+            while stopped.recv_timeout(every) == Err(RecvTimeoutError::Timeout) && owner.renew() {}
         });
         (stop, thread)
     });
-    Ok(LockGuard { dir, heartbeat })
+    Ok(LockGuard { owner, heartbeat })
 }
 
 impl ObjectStore {
