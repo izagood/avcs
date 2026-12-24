@@ -250,7 +250,7 @@ test("손상을 두 구현이 같은 자리에서 찾고, 로그 재구축 결�
   assert.deepEqual(await files(c), await files(b));
 });
 
-test("redaction 을 적용한 결과가 같다 — 거버넌스가 있을 때와 없을 때", async () => {
+test("redaction 을 적용한 결과가 같다 — 멤버십이 없으면 Rust 는 적용하지 않는다", async () => {
   const [root, admin, mallory] = [generateKeypair(), generateKeypair(), generateKeypair()];
   const roots = [root.publicKey];
   for (const governed of [false, true]) {
@@ -274,8 +274,10 @@ test("redaction 을 적용한 결과가 같다 — 거버넌스가 있을 때와
     await cp(a, b, { recursive: true });
     const n = await applyRedactions(s);
     assert.equal(n, governed ? 2 : 3);
-    assert.equal(await rust("redact", { dir: b, roots }), n);
-    assert.deepEqual(await files(b), await files(a));
+    const before = await files(b);
+    // admin 이 없으면 확인할 수 있는 서명도 없다 — 일부러 TS 와 다르게 한 것.
+    assert.equal(await rust("redact", { dir: b, roots }), governed ? n : 0);
+    assert.deepEqual(await files(b), governed ? await files(a) : before);
     assert.equal(await rust("redact", { dir: a, roots }), 0, "상대가 이미 적용한 것은 다시 하지 않는다");
   }
 });

@@ -1,3 +1,4 @@
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
@@ -15,7 +16,7 @@ use crate::error::AtPath;
 use crate::fsio::{Durability, mkdir, names, read_opt};
 use crate::lock::{COPIES, LockOptions};
 use crate::logs::op_log_line;
-use crate::membership::endorsement;
+use crate::membership::{Admins, backing, endorsement};
 use crate::pack::PackIndex;
 
 /// Objects per group commit; bounds what a crash between body and log can leave behind.
@@ -102,7 +103,8 @@ struct Round<'a> {
 }
 
 /// The order to store objects of these types in, as chunks of their indices. What a membership
-/// decides comes after it: a redaction must not get in when a revocation did not.
+/// decides comes after it: a redaction must not get in when a revocation did not, and which copy
+/// of it to keep depends on who is an admin.
 fn write_order<'t>(types: impl Iterator<Item = Option<&'t str>>) -> Vec<Vec<usize>> {
     let [mut others, mut members, mut redactions] = [vec![], vec![], vec![]];
     for (at, kind) in types.enumerate() {
@@ -111,10 +113,6 @@ fn write_order<'t>(types: impl Iterator<Item = Option<&'t str>>) -> Vec<Vec<usiz
             Some("redaction") => redactions.push(at),
             _ => others.push(at),
         }
-    }
-    if members.is_empty() {
-        others.append(&mut redactions);
-        others.sort_unstable();
     }
     [others, members, redactions]
         .iter()
@@ -158,8 +156,65 @@ fn in_parallel<T: Sync, R: Send>(
 }
 
 impl Prepared {
-    fn is_membership(&self) -> bool {
-        self.value.str_field("type") == Some("membership")
+    pub(crate) fn is_redaction(&self) -> bool {
+        self.value.str_field("type") == Some("redaction")
+    }
+
+    /// Whether it matters which copy of the object is kept: a signature is not part of the oid,
+    /// so copies can differ in who vouches for them.
+    fn has_copies(&self) -> bool {
+        self.is_redaction() || self.value.str_field("type") == Some("membership")
+    }
+}
+
+/// Compares copies of an object by who vouches for them. The admins are read when they are first
+/// needed, and once.
+pub(crate) struct Judge<'a> {
+    store: &'a ObjectStore,
+    admins: OnceCell<Option<Admins>>,
+}
+
+impl<'a> Judge<'a> {
+    pub(crate) fn new(store: &'a ObjectStore) -> Self {
+        Self {
+            store,
+            admins: OnceCell::new(),
+        }
+    }
+
+    /// `None` if a membership cannot be read: it could be a revocation.
+    fn admins(&self) -> Result<Option<&Admins>, StoreError> {
+        if self.admins.get().is_none() {
+            let admins = match Admins::load(self.store) {
+                Ok(admins) => Some(admins),
+                Err(StoreError::Corrupt { .. }) => None,
+                Err(e) => return Err(e),
+            };
+            _ = self.admins.set(admins);
+        }
+        Ok(self.admins.get().and_then(Option::as_ref))
+    }
+
+    /// Whether `new` should take the place of `old`, a copy with the same oid.
+    pub(crate) fn supersedes(&self, new: &Prepared, old: &Value) -> Result<bool, StoreError> {
+        match new.value.str_field("type") {
+            Some("membership") => {
+                let rank = |v| endorsement(&self.store.roots, &new.oid, v);
+                Ok(match (rank(&new.value), rank(old)) {
+                    (Some(new), Some(old)) => new < old,
+                    (new, old) => new.is_some() && old.is_none(),
+                })
+            }
+            Some("redaction") => {
+                if new.value == *old || new.value.get("sig").is_none() {
+                    return Ok(false);
+                }
+                let admins = self.admins()?;
+                let rank = |v| backing(admins, "redaction", &new.oid, v);
+                Ok(rank(&new.value) > rank(old))
+            }
+            _ => Ok(false),
+        }
     }
 }
 
@@ -247,11 +302,11 @@ impl ObjectStore {
     }
 
     /// Store an object and return its oid. Storing the same content again is a no-op, except
-    /// that a membership signed by a root key replaces a copy that is not, and that a copy
-    /// which can no longer be read is written again. A blob that a redaction or an undo names is
-    /// left as it is: what was there may have been the mark of its eviction. If the object cannot
-    /// be read after all this, the error is [`StoreError::Unreadable`]; [`Put::unreadable`] tells
-    /// what to do then.
+    /// that a membership signed by a root key, or a redaction signed by an admin, replaces a copy
+    /// that is not, and that a copy which can no longer be read is written again. A blob that a
+    /// redaction or an undo names is left as it is: what was there may have been the mark of its
+    /// eviction. If the object cannot be read after all this, the error is
+    /// [`StoreError::Unreadable`]; [`Put::unreadable`] tells what to do then.
     pub fn put(&self, obj: &Value) -> Result<String, StoreError> {
         let p = Self::prepare(obj)?;
         match self.write_chunk(&[&p])?.into_iter().any(|r| r.unreadable) {
@@ -265,6 +320,10 @@ impl ObjectStore {
     ///
     /// Memberships are stored after the rest, and redactions after those: if a membership cannot
     /// be stored, no redaction is.
+    ///
+    /// Until the memberships are there, nobody can tell which copy of a redaction an admin
+    /// signed. The first one with a signature is kept then, and
+    /// [`Redactions::refused`](crate::redaction::Redactions::refused) names those to get again.
     pub fn put_many(&self, objects: &[Value]) -> Result<Vec<Put>, StoreError> {
         let mut results = Vec::with_capacity(objects.len());
         for chunk in write_order(objects.iter().map(|o| o.str_field("type"))) {
@@ -279,7 +338,7 @@ impl ObjectStore {
     }
 
     /// [`put_many`](Self::put_many) for prepared objects, calling `ready` each time a membership
-    /// is about to be put in place.
+    /// or a redaction is about to be put in place.
     pub(crate) fn put_prepared(
         &self,
         objects: &[Prepared],
@@ -294,30 +353,19 @@ impl ObjectStore {
         Ok(in_place(results))
     }
 
-    /// Whether `new` should take the place of `old`, a copy with the same oid. A signature is
-    /// not part of the oid, so copies of a membership can differ in who vouches for them.
-    pub(crate) fn supersedes(&self, new: &Prepared, old: &Value) -> bool {
-        let rank = |v| endorsement(&self.roots, &new.oid, v);
-        new.is_membership()
-            && match (rank(&new.value), rank(old)) {
-                (Some(new), Some(old)) => new < old,
-                (new, old) => new.is_some() && old.is_none(),
-            }
-    }
-
     /// Compare `p` with what is stored.
-    pub(crate) fn standing(&self, p: &Prepared) -> Result<Standing, StoreError> {
+    pub(crate) fn standing(&self, p: &Prepared, judge: &Judge) -> Result<Standing, StoreError> {
         let wanted_if = |wanted, otherwise| if wanted { Standing::Wanted } else { otherwise };
         if !self.has(&p.oid)? {
             return Ok(Standing::Wanted);
         }
         match self.get(&p.oid) {
-            Ok(old) => Ok(wanted_if(self.supersedes(p, &old), Standing::Settled)),
+            Ok(old) => Ok(wanted_if(judge.supersedes(p, &old)?, Standing::Settled)),
             // A damaged copy is replaced. A damaged membership may have been one a root signed,
             // so only another of those takes its place.
             Err(StoreError::Corrupt { .. }) => {
                 let replace = match p.value.str_field("type") {
-                    Some("membership") => self.supersedes(p, &Value::Null),
+                    Some("membership") => judge.supersedes(p, &Value::Null)?,
                     Some("blob") => !self.may_be_evicted(&p.oid)?,
                     _ => true,
                 };
@@ -359,18 +407,19 @@ impl ObjectStore {
         let mut fresh: Vec<(&Prepared, PathBuf, Vec<u8>)> = Vec::new();
         let mut logged = Vec::new();
         let mut staged: HashMap<&str, usize> = HashMap::new();
+        let judge = Judge::new(self);
         for &(at, p) in items {
             let path = self.path_for(&p.oid)?;
             let again = staged.get(p.oid.as_str()).copied();
             let existed = again.is_some() || self.has(&p.oid)?;
             let mut unreadable = false;
             if let Some(i) = again {
-                if self.supersedes(p, &fresh[i].0.value) {
+                if judge.supersedes(p, &fresh[i].0.value)? {
                     fresh[i] = (p, path, encode_cbor(&p.value)?);
                 }
             } else {
                 let standing = match existed {
-                    true => self.standing(p)?,
+                    true => self.standing(p, &judge)?,
                     false => Standing::Wanted,
                 };
                 if standing == Standing::Wanted {
@@ -398,9 +447,9 @@ impl ObjectStore {
         })
     }
 
-    /// Group commit of objects that are all memberships, or none of them. Order is the contract:
-    /// readers trust every op-log line to resolve, so the logs are appended only once every body
-    /// is durable.
+    /// Group commit of objects of which all have copies to choose from, or none; see
+    /// [`Prepared::has_copies`]. Order is the contract: readers trust every op-log line to
+    /// resolve, so the logs are appended only once every body is durable.
     fn write_chunk(&self, chunk: &[&Prepared]) -> Result<Vec<Put>, StoreError> {
         self.write_chunk_then(chunk, &mut || ())
     }
@@ -413,8 +462,8 @@ impl ObjectStore {
         let mut results = vec![None; chunk.len()];
         let mut left: Vec<Item> = chunk.iter().copied().enumerate().collect();
         while let Some((_, first)) = left.first() {
-            let round = match first.is_membership() {
-                true => self.place_members(&left, ready)?,
+            let round = match first.has_copies() {
+                true => self.place_copies(&left, ready)?,
                 false => self.place(&left)?,
             };
             // What is in place has to reach the logs before anything else is waited for: coming
@@ -458,7 +507,7 @@ impl ObjectStore {
         Ok(())
     }
 
-    /// Put objects other than memberships in place.
+    /// Put objects other than memberships and redactions in place.
     fn place<'a>(&self, items: &[Item<'a>]) -> Result<Round<'a>, StoreError> {
         let choice = self.choose(items)?;
         let shards = self.make_shards(&choice)?;
@@ -473,17 +522,18 @@ impl ObjectStore {
         })
     }
 
-    /// Put memberships in place, as far as the lock lasts. Choosing between copies is a read and
-    /// a write, and `pack` moves copies in between, so it takes the lock; and as others may take
-    /// the lock from a process that was suspended, each copy goes in place right after a look at
-    /// it. Whoever took it may have stored better copies of the rest, which are chosen again.
-    fn place_members<'a>(
+    /// Put memberships or redactions in place, as far as the lock lasts. Choosing between copies
+    /// is a read and a write, and `pack` moves copies in between, so it takes the lock; and as
+    /// others may take the lock from a process that was suspended, each copy goes in place right
+    /// after a look at it. Whoever took it may have stored better copies of the rest, which are
+    /// chosen again.
+    fn place_copies<'a>(
         &self,
-        members: &[Item<'a>],
+        items: &[Item<'a>],
         ready: &mut impl FnMut(),
     ) -> Result<Round<'a>, StoreError> {
         let lock = self.lock_copies()?;
-        let choice = self.choose(members)?;
+        let choice = self.choose(items)?;
         let shards = self.make_shards(&choice)?;
         let staged = in_parallel(&choice.fresh, |(_, path, bytes)| {
             self.disk.stage(path, bytes)

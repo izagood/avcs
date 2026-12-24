@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use avcs_core::Value;
 
 use crate::logs::{OpLogReader, dedup, op_meta};
-use crate::store::{Prepared, Standing};
+use crate::store::{Judge, Prepared, Standing};
 use crate::{ObjectStore, OpLogEntry, StoreError};
 
 /// Writes staged in memory and flushed together by [`commit`](Batch::commit).
@@ -36,19 +36,22 @@ impl Batch<'_> {
     pub fn put(&mut self, obj: &Value) -> Result<String, StoreError> {
         let p = ObjectStore::prepare(obj)?;
         let oid = p.oid.clone();
-        if let Some(&i) = self.at.get(&oid) {
-            if self.store.supersedes(&p, &self.objects[i].value) {
-                self.objects[i] = p;
+        let judge = Judge::new(self.store);
+        let standing = match self.at.get(&oid) {
+            Some(&i) if judge.supersedes(&p, &self.objects[i].value)? => Standing::Wanted,
+            Some(_) => Standing::Settled,
+            None => self.store.standing(&p, &judge)?,
+        };
+        match standing {
+            Standing::Wanted => {
+                self.at.insert(oid.clone(), self.objects.len());
+                self.objects.push(p);
             }
-        } else {
-            match self.store.standing(&p)? {
-                Standing::Wanted => {
-                    self.at.insert(oid.clone(), self.objects.len());
-                    self.objects.push(p);
-                }
-                Standing::Settled => {}
-                Standing::Unreadable => return Err(StoreError::Unreadable(oid)),
-            }
+            // Who is an admin may change with the memberships staged here, so every copy of a
+            // redaction is kept until they are stored.
+            Standing::Settled if p.is_redaction() => self.objects.push(p),
+            Standing::Settled => {}
+            Standing::Unreadable => return Err(StoreError::Unreadable(oid)),
         }
         Ok(oid)
     }

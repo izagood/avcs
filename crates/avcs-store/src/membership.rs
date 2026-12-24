@@ -10,7 +10,7 @@ use crate::{ObjectStore, StoreError};
 /// What the store's memberships rest on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Governance {
-    /// The store holds no membership.
+    /// The store holds no membership, so nobody is an admin.
     Ungoverned,
     /// The store holds memberships, but was given no root key, so none of them can be
     /// checked and nobody is an admin. Ask the user to register the root key.
@@ -97,6 +97,31 @@ impl Admins {
         self.keys
             .get(actor_id)
             .is_some_and(|keys| keys.iter().any(|k| signed_by(k, kind, obj)))
+    }
+}
+
+/// How well a copy of an object is vouched for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Backing {
+    /// It has no signature, or is not the object it is stored as.
+    None,
+    /// It has a signature that no admin is known to have made.
+    Unknown,
+    /// The admin it names in `by` signed it.
+    Admin,
+}
+
+/// How well `v`, a copy of the object `oid` of type `kind`, is vouched for.
+pub(crate) fn backing(admins: Option<&Admins>, kind: &str, oid: &str, v: &Value) -> Backing {
+    match signature(v, kind) {
+        Some((signed, _)) if signed == oid => {
+            let by = v.str_field("by");
+            match admins.zip(by).is_some_and(|(a, by)| a.signed(by, kind, v)) {
+                true => Backing::Admin,
+                false => Backing::Unknown,
+            }
+        }
+        _ => Backing::None,
     }
 }
 
