@@ -3,12 +3,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const SCRIPT = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "install.sh"), "utf8");
+const SCRIPT_PATH = join(dirname(fileURLToPath(import.meta.url)), "..", "install.sh");
+const SCRIPT = readFileSync(SCRIPT_PATH, "utf8");
 
 function setup() {
   const root = mkdtempSync(join(tmpdir(), "avcs-install-"));
@@ -48,9 +49,9 @@ function setup() {
   const dir = join(root, "checkout");
   const launcher = join(root, "bin", "avcs");
   return {
-    root, dir, launcher, first,
+    root, dir, launcher, first, env,
     install(ref?: string) {
-      const args = ["-s", "--", "--dir", dir, "--bin-dir", join(root, "bin"), ...(ref ? ["--ref", ref] : [])];
+      const args = ["-s", "--", "--dir", dir, "--bin-dir", join(root, "bin"), ...(ref !== undefined ? ["--ref", ref] : [])];
       return spawnSync("bash", args, {
         input: SCRIPT, cwd: root, encoding: "utf8",
         env: { ...env, AVCS_REPO_URL: `file://${origin}` },
@@ -126,6 +127,58 @@ test("install.sh keeps a directory the user already had", () => {
     assert.equal(s.install("v1").status, 1);
     assert.deepEqual(readdirSync(s.dir), ["notes.txt"]);
     assert.ok(!existsSync(s.launcher));
+  } finally {
+    s.done();
+  }
+});
+
+test("install.sh fails on an empty option value", () => {
+  const s = setup();
+  try {
+    assert.equal(s.install("v1").status, 0);
+    assert.notEqual(s.install("").status, 0);
+    assert.equal(s.run(), "tagged");
+    for (const option of ["--dir", "--bin-dir", "--name"]) {
+      const r = spawnSync("bash", ["-s", "--", option, ""], { input: SCRIPT, cwd: s.root, env: s.env, encoding: "utf8" });
+      assert.notEqual(r.status, 0, option);
+    }
+  } finally {
+    s.done();
+  }
+});
+
+test("install.sh refuses a directory it cannot list", { skip: process.getuid?.() === 0 && "root can list anything" }, () => {
+  const s = setup();
+  try {
+    mkdirSync(s.dir);
+    writeFileSync(join(s.dir, ".dotfile"), "mine");
+    chmodSync(s.dir, 0o300);
+    const r = s.install("v1");
+    chmodSync(s.dir, 0o700);
+    assert.equal(r.status, 1, r.stdout);
+    assert.deepEqual(readdirSync(s.dir), [".dotfile"]);
+    assert.equal(readFileSync(join(s.dir, ".dotfile"), "utf8"), "mine");
+    assert.ok(!existsSync(s.launcher));
+  } finally {
+    s.done();
+  }
+});
+
+test("install.sh in a checkout installs it as it is and refuses a ref", () => {
+  const s = setup();
+  try {
+    assert.equal(s.install("v1").status, 0);
+    rmSync(s.launcher);
+    copyFileSync(SCRIPT_PATH, join(s.dir, "install.sh"));
+    const local = (args: string[], env = {}) =>
+      spawnSync("bash", ["install.sh", "--bin-dir", join(s.root, "bin"), ...args], {
+        cwd: s.dir, env: { ...s.env, ...env }, encoding: "utf8",
+      });
+    assert.equal(local(["--ref", "dev"]).status, 1);
+    assert.equal(local([], { AVCS_REF: "dev" }).status, 1);
+    assert.ok(!existsSync(s.launcher));
+    assert.equal(local([]).status, 0);
+    assert.equal(s.run(), "tagged");
   } finally {
     s.done();
   }

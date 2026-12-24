@@ -27,7 +27,8 @@
 #                     (default: $AVCS_HOME, else ~/.local/share/avcs)
 #   --ref <ref>       branch, tag or full 40-character commit id to install in
 #                     one-liner mode (default: $AVCS_REF, else main). If it
-#                     cannot be fetched, nothing is installed.
+#                     cannot be fetched, nothing is installed. An error when
+#                     run from a checkout, which is installed as it is.
 #   -h, --help        show this help
 #
 # Environment:
@@ -54,7 +55,6 @@ cleanup() {
   # rmdir, not rm: only ever removes the directory this run created, and only if empty.
   [ -z "$MADE_CLONE_DIR" ] || rmdir "$CLONE_DIR" 2>/dev/null || true
 }
-trap cleanup EXIT
 
 # --- resolve the repo root (directory this script lives in, if any) -----------
 # When piped via `curl … | bash` there is no script file on disk, so REPO_ROOT
@@ -75,7 +75,7 @@ BIN_DIR="${AVCS_BIN_DIR:-$HOME/.local/bin}"
 CMD_NAME="avcs"
 CLONE_DIR="${AVCS_HOME:-$HOME/.local/share/avcs}"
 REPO_URL="${AVCS_REPO_URL:-https://github.com/izagood/avcs.git}"
-REF="${AVCS_REF:-main}"
+REF="${AVCS_REF:-}"
 while [ $# -gt 0 ]; do
   case "$1" in
     --bin-dir) BIN_DIR="${2:?--bin-dir needs a value}"; shift 2 ;;
@@ -84,7 +84,7 @@ while [ $# -gt 0 ]; do
     --ref)     REF="${2:?--ref needs a value}"; shift 2 ;;
     -h|--help)
       if [ -n "$SOURCE" ] && [ -f "$SOURCE" ]; then
-        sed -n '2,37p' "$SOURCE" | sed 's/^# \{0,1\}//'
+        sed -n '2,39p' "$SOURCE" | sed 's/^# \{0,1\}//'
       else
         echo "usage: ./install.sh [--bin-dir <dir>] [--name <cmd>] [--dir <dir>] [--ref <ref>]"
       fi
@@ -96,6 +96,7 @@ done
 # --- clone mode: no checkout around this script, so fetch one -----------------
 if [ -z "$REPO_ROOT" ] || [ ! -f "$REPO_ROOT/src/cli.ts" ]; then
   command -v git >/dev/null 2>&1 || err "git is required to bootstrap from $REPO_URL — install git, or run ./install.sh from a checkout."
+  REF="${REF:-main}"
   git check-ref-format "refs/heads/$REF" || err "'$REF' is not a valid branch, tag or commit id."
   IS_COMMIT=""
   [[ "$REF" =~ ^[0-9a-fA-F]{40}$ ]] && IS_COMMIT=1
@@ -113,10 +114,14 @@ if [ -z "$REPO_ROOT" ] || [ ! -f "$REPO_ROOT/src/cli.ts" ]; then
     fi
     git -C "$CLONE_DIR" checkout -q --detach FETCH_HEAD || err "git checkout of '$REF' failed in $CLONE_DIR."
   else
+    # Set here, not at the top: with an EXIT trap in place bash 3.2 (macOS) turns the
+    # failure of a `${2:?…}` check above into exit status 0.
+    trap cleanup EXIT
     [ -e "$CLONE_DIR" ] && [ ! -d "$CLONE_DIR" ] && err "$CLONE_DIR exists and is not a directory."
     if [ -d "$CLONE_DIR" ]; then
       # A staging directory left by a killed run does not count as content.
-      [ -z "$(ls -A "$CLONE_DIR" | grep -v '^\.avcs-install\.' || true)" ] \
+      ENTRIES="$(ls -A "$CLONE_DIR" 2>/dev/null)" || err "cannot read $CLONE_DIR — check its permissions or pass another --dir."
+      [ -z "$(printf '%s\n' "$ENTRIES" | grep -v '^\.avcs-install\.' || true)" ] \
         || err "$CLONE_DIR is not empty and is not a git checkout — move it away or pass another --dir."
     else
       mkdir -p "$CLONE_DIR"
@@ -145,6 +150,8 @@ if [ -z "$REPO_ROOT" ] || [ ! -f "$REPO_ROOT/src/cli.ts" ]; then
     MADE_CLONE_DIR=""
   fi
   REPO_ROOT="$CLONE_DIR"
+elif [ -n "$REF" ]; then
+  err "--ref / AVCS_REF only applies when this script is piped from curl; this run would install the checkout at $REPO_ROOT as it is. Check out '$REF' there and run ./install.sh without it."
 fi
 
 # --- locate a usable node -----------------------------------------------------
