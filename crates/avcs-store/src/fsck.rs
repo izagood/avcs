@@ -30,7 +30,7 @@ pub struct FsckReport {
     pub objects_missing_from_log: Vec<String>,
     /// Log entries without an object: garbage-collected or lost. Informational.
     pub log_entries_missing_object: Vec<String>,
-    /// Entries written, when the op-log was rebuilt.
+    /// Entries added, when the op-log was repaired.
     pub rebuilt: Option<usize>,
     /// Entries added, when the object log was completed.
     pub completed: Option<usize>,
@@ -47,9 +47,10 @@ impl FsckReport {
 
 impl ObjectStore {
     /// Re-derive every object's address and reconcile the logs. Read-only unless `rebuild` is
-    /// set, which rewrites a drifted op-log, and adds what is missing to the end of the object
-    /// log, so that positions in it stay valid. As in the reference, the returned report
-    /// describes the state found, before any rebuild.
+    /// set, which adds what is missing to the end of each log. Positions in the object log stay
+    /// valid; in an op-log that lacks something, damaged lines are repaired as well. Others may
+    /// write to the store meanwhile. As in the reference, the returned report describes the state
+    /// found, before any rebuild.
     ///
     /// Rebuild after a crash, before syncing: what was being stored then may be in no log yet.
     pub fn fsck(&self, rebuild: bool) -> Result<FsckReport, StoreError> {
@@ -82,7 +83,7 @@ impl ObjectStore {
         let logged: BTreeSet<String> = self.read_op_log()?.into_iter().map(|e| e.oid).collect();
         let ops_missing_from_log: Vec<_> = ops.difference(&logged).cloned().collect();
         let rebuilt = if rebuild && !ops_missing_from_log.is_empty() {
-            Some(self.rebuild_op_log()?)
+            Some(self.repair_op_log()?)
         } else {
             None
         };
@@ -117,7 +118,7 @@ impl ObjectStore {
 
 /// Whether `oid` looks like one: a type and 32 lowercase hex digits. Anything may lie in the
 /// objects directory, but only this may enter a log.
-fn is_oid(oid: &str) -> bool {
+pub(crate) fn is_oid(oid: &str) -> bool {
     oid.split_once('_').is_some_and(|(kind, hex)| {
         let hex_digit = |b| matches!(b, b'0'..=b'9' | b'a'..=b'f');
         !kind.is_empty() && hex.len() == 32 && hex.bytes().all(hex_digit)
