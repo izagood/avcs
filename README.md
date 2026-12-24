@@ -178,7 +178,7 @@ Other options:
 ```bash
 ./install.sh --bin-dir /usr/local/bin   # system-wide (may need sudo)
 ./install.sh --name avcs-dev            # install under a different command name
-./install.sh --dir ~/src/avcs --ref v0.51.0   # when piped from curl: clone dir + tag/branch to install
+curl -fsSL https://raw.githubusercontent.com/izagood/avcs/main/install.sh | bash -s -- --dir ~/src/avcs --ref v0.51.0   # clone dir + branch, tag or full commit id
 ./uninstall.sh                          # remove the launcher (data is left intact)
 ```
 
