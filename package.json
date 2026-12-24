@@ -1,6 +1,7 @@
 {
   "name": "@izagood/avcs",
   "version": "0.51.0",
+  "private": true,
   "type": "module",
   "description": "Agentic Version Control System — an AI-native VCS where intent, session, operation, evidence and decision are first-class objects and code is a materialized projection of an operation graph.",
   "license": "Apache-2.0",
@@ -86,7 +87,6 @@
     "mcp": "node --experimental-strip-types src/mcp/server.ts",
     "typecheck": "tsc --noEmit",
     "build": "rm -rf dist && tsc -p tsconfig.build.json && node scripts/postbuild.mjs",
-    "prepublishOnly": "npm run typecheck && npm test && npm run build",
     "bench": "node --experimental-strip-types bench/materialize-bench.ts",
     "bench:incremental": "node --experimental-strip-types bench/incremental-bench.ts",
     "conformance": "node --experimental-strip-types --import ./test/_isolate-keystore.ts --test test/conformance/*.test.ts",
@@ -94,9 +94,6 @@
   },
   "engines": {
     "node": ">=22.6"
-  },
-  "publishConfig": {
-    "access": "public"
   },
   "dependencies": {},
   "optionalDependencies": {

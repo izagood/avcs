@@ -1,5 +1,5 @@
 {
-  // Publish-only build: emit JS + .d.ts into dist/ for npm consumers (e.g. avcshub).
+  // Library build: emit JS + .d.ts into dist/ for code that imports avcs as a package.
   // Development and tests still run the raw .ts via `node --experimental-strip-types`
   // (see tsconfig.json / package.json scripts) — this config exists ONLY to produce the
   // distributable artifact. Source keeps `.ts` import specifiers (which the type-strip
