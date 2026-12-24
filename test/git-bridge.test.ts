@@ -325,27 +325,30 @@ test(
     execFileSync("git", ["config", "user.name", "Tester"], { cwd: dir });
     avcs(dir, "init");
 
-    // Enough files that a full ingest (read tree + author ops + reproject) takes
-    // materially longer than the deadline below. `withDeadline` cannot cancel it,
-    // so the hook must abandon it by exiting — not by waiting it out.
-    for (let i = 0; i < 150; i++) {
-      await writeFile(join(dir, `f${i}.txt`), `content ${i}\n`.repeat(40), "utf8");
+    // The ingest must still be running when the deadline fires, however fast the machine is,
+    // so it is made to wait for something instead of being made large: past this many ops,
+    // materializing persists the base snapshot under a lock, and the test holds that lock.
+    for (let i = 0; i < Repo.AUTO_COMPACT_DELTA; i++) {
+      await writeFile(join(dir, `f${i}.txt`), `${i}\n`, "utf8");
     }
     execFileSync("git", ["add", "-A"], { cwd: dir });
 
     const deadlineMs = 300;
-    const started = Date.now();
-    const res = spawnSync("git", ["commit", "-m", "bulk"], {
-      cwd: dir,
-      env: { ...process.env, AVCS_HOOK_TIMEOUT_MS: String(deadlineMs) },
-      encoding: "utf8",
+    const repo = await Repo.open(dir);
+    const { res, elapsed } = await repo.store.withLock("snapshot:main", async () => {
+      const started = Date.now();
+      const res = spawnSync("git", ["commit", "-m", "bulk"], {
+        cwd: dir,
+        env: { ...process.env, AVCS_HOOK_TIMEOUT_MS: String(deadlineMs) },
+        encoding: "utf8",
+      });
+      return { res, elapsed: Date.now() - started };
     });
-    const elapsed = Date.now() - started;
 
     assert.equal(res.status, 0, `commit must succeed (fail open): ${res.stderr}`);
     assert.match(res.stderr, /exceeded|proceeding without/i, "warns that capture was skipped");
     // Generous headroom for process spawn + git's own work; the point is that the
-    // commit does not wait for the abandoned ingest to run to completion.
+    // commit does not wait for the abandoned ingest, which gives up on the lock after 10s.
     const budget = deadlineMs + 4000;
     assert.ok(
       elapsed < budget,
