@@ -1,7 +1,6 @@
 //! Applying operations to the tree, and settling the lines that concurrent edits contend for.
 
 use std::borrow::Cow;
-use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -15,7 +14,7 @@ use crate::cmp_utf16;
 use crate::graph::oid;
 use crate::limits::{Limit, Meter};
 use crate::merge3::{
-    ConflictRegion, OnConflict, dedup_in_order, diff_hunks, merge3, merge3_metered,
+    ConflictRegion, OnConflict, RegionOption, dedup_in_order, diff_hunks, merge3, merge3_metered,
     whole_file_region,
 };
 use crate::reducer::{
@@ -40,50 +39,43 @@ pub struct FileConflict {
 
 /// How a region was decided.
 struct Verdict {
-    option: usize,
     chosen: usize,
     rejected: Vec<usize>,
     scores: Vec<OptionScore>,
 }
 
-/// Decide a region by policy, or `None` to leave it to a person.
+/// The option that policy picks by `score` and `excluded`, or `None` to leave it to a person.
+/// Equal scores are never decided, least of all by age.
+fn pick(options: impl Iterator<Item = (f64, bool)> + Clone) -> Option<usize> {
+    let live = options.enumerate().filter(|(_, (_, excluded))| !excluded);
+    let top = live.clone().map(|(_, o)| o.0).max_by(f64::total_cmp)?;
+    let mut winners = live.filter(|(_, o)| o.0 == top);
+    match (winners.next(), winners.next()) {
+        (Some((option, _)), None) => Some(option),
+        _ => None,
+    }
+}
+
+/// Decide a region by policy, or `None` to leave it to a person. `ops` are the edits that its
+/// sides index.
 ///
 /// An option is worth its strongest operation, and one operation that is blocked or reserved
-/// for a person rules it out. Equal scores are never decided, least of all by age.
-fn judge(
-    run: &Run,
-    region: &ConflictRegion,
-    ops_of: impl Fn(usize) -> Vec<usize>,
-) -> Option<Verdict> {
+/// for a person rules it out.
+fn judge(run: &Run, region: &ConflictRegion, ops: &[usize]) -> Option<Verdict> {
     let mut options = Vec::new();
     for option in &region.options {
-        let ops = dedup_in_order(option.sides.iter().flat_map(|&s| ops_of(s)));
-        let weighed = ops
-            .iter()
-            .map(|&i| (i, run.evaluator.eval(&run.g, i, true)));
-        let weighed: Vec<_> = weighed.collect();
-        let excluded = weighed
-            .iter()
-            .any(|(_, e)| e.blocked.is_some() || e.requires_human);
-        let (best, score) =
-            weighed
-                .iter()
-                .map(|(i, e)| (*i, e.score))
-                .min_by(|(a, x), (b, y)| {
-                    y.total_cmp(x)
-                        .then_with(|| cmp_utf16(oid(run.g.ops[*a]), oid(run.g.ops[*b])))
-                })?;
+        let sides = option.sides.iter().filter_map(|&side| ops.get(side));
+        let weighed = sides.map(|&i| (i, run.weigh(i)));
+        let excluded = weighed.clone().any(|(_, w)| w.1);
+        let (best, (score, _)) = weighed.min_by(|(a, x), (b, y)| {
+            y.0.total_cmp(&x.0)
+                .then_with(|| cmp_utf16(oid(run.g.ops[*a]), oid(run.g.ops[*b])))
+        })?;
         options.push((best, score, excluded));
     }
-    let live = || options.iter().enumerate().filter(|(_, o)| !o.2);
-    let top = live().map(|(_, o)| o.1).max_by(f64::total_cmp)?;
-    let mut winners = live().filter(|(_, o)| o.1 == top);
-    let (Some((option, win)), None) = (winners.next(), winners.next()) else {
-        return None;
-    };
+    let option = pick(options.iter().map(|o| (o.1, o.2)))?;
     Some(Verdict {
-        option,
-        chosen: win.0,
+        chosen: options[option].0,
         rejected: (0..options.len())
             .filter(|i| *i != option)
             .map(|i| options[i].0)
@@ -97,6 +89,45 @@ fn judge(
             })
             .collect(),
     })
+}
+
+/// The operations that the current content of a path is made of.
+#[derive(Default)]
+struct Trail<'a> {
+    ops: Vec<usize>,
+    /// The first of them as seen from an edit with this base, for the next one that has it too.
+    seen: Option<(Option<&'a str>, Vec<Incumbent>)>,
+}
+
+impl Trail<'_> {
+    fn of(op: usize) -> Self {
+        Self {
+            ops: vec![op],
+            seen: None,
+        }
+    }
+}
+
+/// Looking up what an edit changed counts as looking at this many.
+const LOOKUP: usize = 8;
+
+/// An edit that is part of what a path holds, as seen from a later one.
+struct Incumbent {
+    /// The base lines it changed.
+    spans: Spans,
+    score: f64,
+    excluded: bool,
+}
+
+impl Incumbent {
+    /// Whether it changed base lines `[start, end)`, or inserted lines next to them.
+    fn touches(&self, start: usize, end: usize) -> bool {
+        // The spans are in order and apart.
+        let from = self.spans.partition_point(|&(_, e)| e < start);
+        let near = self.spans[from..].iter().take_while(|&&(s, _)| s <= end);
+        near.into_iter()
+            .any(|&(s, e)| s == e || (s < end && e > start))
+    }
 }
 
 /// The content of a merged file.
@@ -225,7 +256,7 @@ pub(crate) fn project<'a>(
     };
     let mut memo = SpanMemo::default();
     // Which operations the current content of each path is made of.
-    let mut trail: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut trails: HashMap<String, Trail> = HashMap::new();
     let filled = |s: &Option<String>| s.clone().filter(|s| !s.is_empty());
 
     for i in g.topological(projected) {
@@ -237,19 +268,19 @@ pub(crate) fn project<'a>(
                 if let (Some(path), Some(blob)) = (path, blob) {
                     let path = at(&path);
                     p.put(path.clone(), blob);
-                    trail.insert(path, vec![i]);
+                    trails.insert(path, Trail::of(i));
                 }
             }
             OperationKind::EditFile => {
                 if let (Some(path), Some(blob)) = (path, blob) {
                     let path = at(&path);
-                    edit(run, &mut p, &mut trail, &mut memo, i, path, &blob)?;
+                    edit(run, &mut p, &mut trails, &mut memo, i, path, &blob)?;
                 }
             }
             OperationKind::DeleteFile => {
                 let path = at(path_or_target(op, &body.path));
                 p.remove(&path);
-                trail.remove(&path);
+                trails.remove(&path);
             }
             OperationKind::RenameFile => {
                 let (Some(from), Some(to)) = (filled(&body.from_path), path) else {
@@ -264,8 +295,8 @@ pub(crate) fn project<'a>(
                 // The blob only moves, so it is not released.
                 if let Some(blob) = p.tree.remove(&from) {
                     p.put(to.clone(), blob);
-                    if let Some(t) = trail.remove(&from) {
-                        trail.insert(to, t);
+                    if let Some(t) = trails.remove(&from) {
+                        trails.insert(to, t);
                     }
                 }
             }
@@ -279,7 +310,7 @@ pub(crate) fn project<'a>(
 fn edit<'a>(
     run: &Run<'a>,
     p: &mut Projection,
-    trail: &mut HashMap<String, Vec<usize>>,
+    trails: &mut HashMap<String, Trail<'a>>,
     memo: &mut SpanMemo<'a>,
     i: usize,
     path: String,
@@ -299,73 +330,87 @@ fn edit<'a>(
     let current = held.map_or(base, |oid| content(oid));
     run.meter.read(base.len() + new.len() + current.len())?;
 
-    let (merged, made_of) = if [base, new, current].into_iter().any(is_binary) {
+    let merged = if [base, new, current].into_iter().any(is_binary) {
         // Bytes cannot be merged by line. What is there stays.
         if held.is_some() {
             return Ok(());
         }
-        (new.to_vec(), vec![i])
+        trails.insert(path.clone(), Trail::default());
+        new.to_vec()
     } else {
         let base = text_of(base);
-        let incumbents = trail.get(&path).cloned().unwrap_or_default();
+        let trail = trails.entry(path.clone()).or_default();
+        let applied = &trail.ops[..];
         let base_lines: Vec<&str> = base.split('\n').collect();
-        let mut spans: HashMap<usize, Spans> = HashMap::new();
+        let mut look = |incumbent: usize| {
+            let op: &'a Operation = run.g.ops[incumbent];
+            let blob = present(&op.body.blob_oid);
+            let spans = memo.get([base_oid, blob], || {
+                let blob = blob.map_or(&[][..], content);
+                run.meter.read(base.len() + blob.len())?;
+                let text = text_of(blob);
+                let lines: Vec<&str> = text.split('\n').collect();
+                run.meter.compare(base_lines.len(), lines.len())?;
+                let hunks = diff_hunks(&base_lines, &lines);
+                Ok(hunks.iter().map(|h| (h.start, h.end)).collect())
+            })?;
+            let (score, excluded) = run.weigh(incumbent);
+            Ok::<_, ReduceError>(Incumbent {
+                spans,
+                score,
+                excluded,
+            })
+        };
+        let seen = trail.seen.take().filter(|(base, _)| *base == base_oid);
+        let mut incumbents = seen.map_or_else(Vec::new, |s| s.1);
+        // A content that is missing can still turn up, as the result of a merge.
+        let mut keep = true;
         let arbitrate = |region: &ConflictRegion| {
-            if incumbents.is_empty() {
+            if applied.is_empty() {
                 return Ok(None);
+            }
+            run.meter.settle(applied.len())?;
+            let missing = &applied[incumbents.len()..];
+            run.meter.settle(missing.len().saturating_mul(LOOKUP))?;
+            for &i in missing {
+                keep &= present(&run.g.ops[i].body.blob_oid).is_some();
+                incumbents.push(look(i)?);
             }
             // Side 0 is everything applied so far. Only operations that themselves changed
             // the contended lines speak for it; otherwise a trusted edit elsewhere in the
             // file would defend an untrusted one here.
+            let strongest = |a: Option<(f64, bool)>, b: &Incumbent| {
+                let (score, excluded) = a.unwrap_or((b.score, false));
+                let score = if b.score > score { b.score } else { score };
+                Some((score, excluded || b.excluded))
+            };
             let (start, end) = (region.base_start, region.base_end);
-            let mut hit: Vec<usize> = Vec::new();
-            for &incumbent in &incumbents {
-                let spans = match spans.entry(incumbent) {
-                    Entry::Occupied(known) => known.into_mut(),
-                    Entry::Vacant(new) => {
-                        let op: &'a Operation = run.g.ops[incumbent];
-                        let blob = present(&op.body.blob_oid);
-                        new.insert(memo.get([base_oid, blob], || {
-                            let blob = blob.map_or(&[][..], content);
-                            run.meter.read(base.len() + blob.len())?;
-                            let text = text_of(blob);
-                            let lines: Vec<&str> = text.split('\n').collect();
-                            run.meter.compare(base_lines.len(), lines.len())?;
-                            let hunks = diff_hunks(&base_lines, &lines);
-                            Ok(hunks.iter().map(|h| (h.start, h.end)).collect())
-                        })?)
-                    }
-                };
-                let touches = spans.iter().any(|&(s, e)| {
-                    if s == e {
-                        s >= start && s <= end
-                    } else {
-                        s < end && e > start
-                    }
-                });
-                if touches {
-                    hit.push(incumbent);
-                }
-            }
-            if hit.is_empty() {
-                hit = incumbents.clone();
-            }
-            let ops_of = |side: usize| if side == 0 { hit.clone() } else { vec![i] };
-            Ok(judge(run, region, ops_of).map(|v| v.option))
+            let hit = incumbents.iter().filter(|i| i.touches(start, end));
+            let there = hit.fold(None, strongest);
+            let there = there.or_else(|| incumbents.iter().fold(None, strongest));
+            // Two sides that differ make two options, each with one of them.
+            let weight = |side: usize| match side {
+                0 => there.unwrap_or_default(),
+                _ => run.weigh(i),
+            };
+            Ok(pick(region.options.iter().map(|o| weight(o.sides[0]))))
         };
         let sides = [text_of(current), text_of(new)];
         let sides = [sides[0].as_ref(), sides[1].as_ref()];
         let compare = |a, b| run.meter.compare(a, b);
         let m = merge3_metered(&base, &sides, OnConflict::First, arbitrate, compare)?;
-        (m.merged.into_bytes(), [incumbents, vec![i]].concat())
+        if keep {
+            trail.seen = Some((base_oid, incumbents));
+        }
+        m.merged.into_bytes()
     };
     p.put_merged(path.clone(), merged);
-    trail.insert(path, made_of);
+    trails.entry(path).or_default().ops.push(i);
     run.meter.check(Limit::MergedBytes, p.synth_bytes)
 }
 
 /// A file with concurrent edits that were all accepted.
-pub(crate) struct Contended<'a> {
+struct Contended<'a> {
     file: String,
     ops: Vec<usize>,
     /// The base they are compared to.
@@ -382,7 +427,7 @@ struct Variant<'a> {
     sides: Vec<usize>,
 }
 
-pub(crate) fn contended_files<'a>(run: &Run<'a>) -> Vec<Contended<'a>> {
+fn contended_files<'a>(run: &Run<'a>) -> Vec<Contended<'a>> {
     let accepted = run.with_status(&[OperationStatus::Accepted]);
     let aliases = Aliases::new(&run.g, &accepted);
     // By resolved path: two edits can reach one file under its old and its new name.
@@ -433,15 +478,14 @@ pub(crate) fn contended_files<'a>(run: &Run<'a>) -> Vec<Contended<'a>> {
     out
 }
 
-/// Account for everything [`file_conflicts`] will do, before any of it.
-pub(crate) fn check_contended(run: &Run, files: &[Contended]) -> Result<(), ReduceError> {
-    let mut bytes = 0;
+/// Account for what comparing the contents of `files` takes, before any of it.
+fn check_contended(run: &Run, files: &[Contended]) -> Result<(), ReduceError> {
     for f in files {
+        run.meter.check_file(&run.shapes, &run.g, &f.ops)?;
         // A conflict quotes each distinct content at most once.
         let base = content(run, f.base);
         let quoted = f.variants.iter().map(|v| text_len(content(run, v.blob)));
-        bytes += text_len(base) + quoted.sum::<u64>();
-        run.meter.check(Limit::ConflictBytes, bytes)?;
+        run.meter.quote(text_len(base) + quoted.sum::<u64>())?;
 
         let shape = |b| run.shapes.get(b);
         let changed: Vec<&Variant> = f
@@ -499,59 +543,74 @@ fn content<'a>(run: &Run<'a>, oid: &Option<String>) -> &'a [u8] {
     blob.map_or(&[], |b| b)
 }
 
-/// Find the files whose accepted concurrent edits overlap, comparing all of them at once.
+/// The bytes that `region` takes besides the text it quotes, about: its options, who is behind
+/// them, and how they were weighed.
+fn listed(region: &ConflictRegion) -> u64 {
+    let option = |o: &RegionOption| 256 + 8 * o.sides.len() as u64;
+    128 + region.options.iter().map(option).sum::<u64>()
+}
+
+/// Compare all accepted concurrent edits of a file at once, and tell where they overlap.
 /// [`check_contended`] must have allowed it.
-fn file_conflicts(run: &Run, files: Vec<Contended>) -> Vec<(FileConflict, Vec<usize>)> {
-    let mut out = Vec::new();
-    for Contended {
-        file,
-        ops,
-        base,
-        variants,
-    } in files
-    {
-        let base = content(run, base);
-        let atomic = is_binary(base) || variants.iter().any(|v| is_binary(content(run, v.blob)));
-        let base = text_of(base);
-        let texts: Vec<_> = variants
-            .iter()
-            .map(|v| text_of(content(run, v.blob)))
-            .collect();
-        let texts: Vec<&str> = texts.iter().map(|t| t.as_ref()).collect();
-        let regions = if atomic {
-            let distinct = dedup_in_order(texts.into_iter().filter(|t| *t != base));
-            if distinct.len() < 2 {
-                continue;
+fn file_conflict(
+    run: &Run,
+    f: Contended,
+) -> Result<Option<(FileConflict, Vec<usize>)>, ReduceError> {
+    let base = content(run, f.base);
+    let atomic = is_binary(base) || f.variants.iter().any(|v| is_binary(content(run, v.blob)));
+    let base = text_of(base);
+    let texts: Vec<_> = f
+        .variants
+        .iter()
+        .map(|v| text_of(content(run, v.blob)))
+        .collect();
+    let texts: Vec<&str> = texts.iter().map(|t| t.as_ref()).collect();
+    let regions = if atomic {
+        let distinct = dedup_in_order(texts.into_iter().filter(|t| *t != base));
+        if distinct.len() < 2 {
+            return Ok(None);
+        }
+        let lines = base.split('\n').count();
+        vec![whole_file_region(&base, lines, &distinct)]
+    } else {
+        let mut merged = merge3(&base, &texts, OnConflict::Base, |_| None);
+        // Merged by line, the sides are variants. The conflict is between their edits.
+        // Compared whole, they index the distinct texts and stay as they are.
+        if !merged.atomic {
+            for option in merged.conflicts.iter_mut().flat_map(|c| &mut c.options) {
+                let edits = option.sides.iter().flat_map(|&v| &f.variants[v].sides);
+                option.sides = edits.copied().collect();
+                option.sides.sort_unstable();
             }
-            vec![whole_file_region(
-                &base,
-                base.split('\n').count(),
-                &distinct,
-            )]
-        } else {
-            let mut merged = merge3(&base, &texts, OnConflict::Base, |_| None);
-            // Merged by line, the sides are variants. The conflict is between their edits.
-            // Compared whole, they index the distinct texts and stay as they are.
-            if !merged.atomic {
-                for option in merged.conflicts.iter_mut().flat_map(|c| &mut c.options) {
-                    let edits = option.sides.iter().flat_map(|&v| &variants[v].sides);
-                    option.sides = edits.copied().collect();
-                    option.sides.sort_unstable();
-                }
-            }
-            merged.conflicts
-        };
-        if !regions.is_empty() {
-            let conflict = FileConflict {
-                file,
-                ops: ops.iter().map(|&i| run.oid(i)).collect(),
-                regions,
-                atomic,
-            };
-            out.push((conflict, ops));
+        }
+        merged.conflicts
+    };
+    if regions.is_empty() {
+        return Ok(None);
+    }
+    run.meter.quote(regions.iter().map(listed).sum())?;
+    let conflict = FileConflict {
+        file: f.file,
+        ops: f.ops.iter().map(|&i| run.oid(i)).collect(),
+        regions,
+        atomic,
+    };
+    Ok(Some((conflict, f.ops)))
+}
+
+/// Find the files whose accepted concurrent edits overlap, and hand each to `found`.
+pub(crate) fn file_conflicts(
+    run: &Run,
+    mut found: impl FnMut(FileConflict, Vec<usize>),
+) -> Result<(), ReduceError> {
+    let files = contended_files(run);
+    check_contended(run, &files)?;
+    for f in files {
+        if let Some((conflict, ops)) = file_conflict(run, f)? {
+            found(conflict, ops);
         }
     }
-    out
+    Ok(())
 }
 
 /// Reduce operations to a tree and report every conflict, including edits that overlap.
@@ -568,9 +627,9 @@ pub(crate) fn materialize_within(
 ) -> Result<(Reduction, Vec<FileConflict>), ReduceError> {
     let mut run = Run::new(input, Meter::new(max))?;
     let mut open = Vec::new();
-    let files = contended_files(&run);
-    check_contended(&run, &files)?;
-    for (mut fc, ops) in file_conflicts(&run, files) {
+    let mut found = Vec::new();
+    file_conflicts(&run, |fc, ops| found.push((fc, ops)))?;
+    for (mut fc, ops) in found {
         let key = format!("file:{}", fc.file);
         let mut seen = HashSet::new();
         let mut undecided = Vec::new();
@@ -578,9 +637,7 @@ pub(crate) fn materialize_within(
             let verdict = if fc.atomic {
                 None
             } else {
-                judge(&run, &region, |side| {
-                    ops.get(side).copied().into_iter().collect()
-                })
+                judge(&run, &region, &ops)
             };
             let Some(v) = verdict else {
                 undecided.push(region);
@@ -632,4 +689,48 @@ pub(crate) fn materialize_within(
         open.push(fc);
     }
     Ok((run.finish()?, open))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_edit_touches_the_lines_it_changed_and_those_it_inserted_next_to() {
+        // Every set of spans within five lines, in order and apart: a line is changed or not,
+        // and something is inserted before it or not.
+        let lines = 5;
+        for bits in 0..1u32 << (2 * lines + 1) {
+            let mut spans: Vec<(usize, usize)> = Vec::new();
+            for at in 0..=lines {
+                let inserted = bits >> (2 * at) & 1 == 1;
+                let changed = at < lines && bits >> (2 * at + 1) & 1 == 1;
+                match spans.last_mut() {
+                    Some(last) if last.1 == at => last.1 += usize::from(changed),
+                    _ if changed => spans.push((at, at + 1)),
+                    _ if inserted => spans.push((at, at)),
+                    _ => {}
+                }
+            }
+            let edit = Incumbent {
+                spans: spans.iter().copied().collect(),
+                score: 0.0,
+                excluded: false,
+            };
+            for start in 0..=lines {
+                for end in start..=lines {
+                    let touches = |&(s, e): &(usize, usize)| match s == e {
+                        true => s >= start && s <= end,
+                        false => s < end && e > start,
+                    };
+                    let expected = spans.iter().any(touches);
+                    assert_eq!(
+                        edit.touches(start, end),
+                        expected,
+                        "{spans:?} {start}..{end}"
+                    );
+                }
+            }
+        }
+    }
 }

@@ -14,7 +14,7 @@ use crate::cmp_utf16;
 use crate::graph::{Graph, has, oid};
 use crate::limits::{Limit, Meter, Shapes};
 use crate::policy::{Evaluation, evaluate_op, owners_for};
-use crate::regions::{Projection, check_contended, contended_files, project};
+use crate::regions::{Projection, file_conflicts, project};
 
 /// Everything a reduction depends on. The order of the slices does not matter.
 #[derive(Debug, Clone, Copy)]
@@ -367,6 +367,13 @@ impl<'a> Run<'a> {
         oid(self.g.ops[i]).to_owned()
     }
 
+    /// How much operation `i` counts for in a conflict, and whether policy keeps it from being
+    /// chosen.
+    pub fn weigh(&self, i: usize) -> (f64, bool) {
+        let e = self.evaluator.eval(&self.g, i, true);
+        (e.score, e.blocked.is_some() || e.requires_human)
+    }
+
     fn oids(&self, set: &[usize]) -> Vec<String> {
         set.iter().map(|&i| self.oid(i)).collect()
     }
@@ -657,6 +664,6 @@ pub(crate) fn reduce_within(
     let run = Run::new(input, Meter::new(max))?;
     // Not needed here, but whether a set of operations is too large must not depend on which
     // function is asked.
-    check_contended(&run, &contended_files(&run))?;
+    file_conflicts(&run, |_, _| ())?;
     run.finish()
 }
