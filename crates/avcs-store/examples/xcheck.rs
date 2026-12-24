@@ -182,7 +182,7 @@ fn run(req: &Json) -> Res<Json> {
                 .iter()
                 .map(|pem| PublicKey::from_pem(pem))
                 .collect::<Result<Vec<_>, _>>()?;
-            json!(apply_redactions(&store()?, &roots)?.applied)
+            json!(apply_redactions(&store()?.with_roots(roots))?.applied)
         }
         "fsck" => {
             let r = store()?.fsck(req["rebuild"] == true)?;

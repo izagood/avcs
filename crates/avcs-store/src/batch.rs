@@ -35,7 +35,11 @@ impl Batch<'_> {
     pub fn put(&mut self, obj: &Value) -> Result<String, StoreError> {
         let p = ObjectStore::prepare(obj)?;
         let oid = p.oid.clone();
-        if !self.at.contains_key(&oid) && !self.store.path_for(&oid)?.exists() {
+        if let Some(&i) = self.at.get(&oid) {
+            if self.store.supersedes(&p, &self.objects[i].value) {
+                self.objects[i] = p;
+            }
+        } else if !self.store.is_settled(&p)? {
             self.at.insert(oid.clone(), self.objects.len());
             self.objects.push(p);
         }

@@ -138,7 +138,7 @@ fn a_redaction_whose_target_is_not_a_blob_oid_is_skipped_and_the_rest_apply() {
         .unwrap();
     }
     let before = files_under(&t.0);
-    let r = apply_redactions(&s, &[]).unwrap();
+    let r = apply_redactions(&s).unwrap();
     assert_eq!((r.applied, r.refused.len()), (1, 0));
     assert_eq!(r.admins.governance, Governance::Ungoverned);
     assert_eq!(files_under(&t.0), before, "nothing but the blob is written");
@@ -158,7 +158,9 @@ struct Governed {
 impl Governed {
     fn new() -> Self {
         let dir = Scratch::new();
-        let store = dir.store();
+        let root = keypair();
+        let trusted = PublicKey::from_pem(&root.public_key).unwrap();
+        let store = dir.store().with_roots([trusted]);
         let blob = store
             .put(&obj(
                 r#"{"type":"blob","data":"c2VjcmV0","encoding":"base64"}"#,
@@ -167,35 +169,19 @@ impl Governed {
         Self {
             store,
             blob,
-            root: keypair(),
+            root,
             _dir: dir,
         }
     }
 
     /// Store `body`, signed by `signer` if there is one; returns its oid.
     fn put(&self, body: &str, signer: Option<&Keypair>) -> String {
-        let mut v = obj(body);
-        if let (Some(k), Value::Obj(m)) = (signer, &mut v) {
-            let kind = m["type"].as_str().unwrap().to_owned();
-            let sig = identity::sign_message(&k.private_key, &compute_oid(&kind, m).unwrap());
-            let sig = format!(
-                r#"{{"keyId":"k","alg":"ed25519","sig":"{}"}}"#,
-                sig.unwrap()
-            );
-            m.insert("sig".into(), obj(&sig));
-        }
-        self.store.put(&v).unwrap()
+        self.store.put(&signed(body, signer)).unwrap()
     }
 
     /// Store a membership of `actor`; `rest` holds its role and any further fields.
     fn member(&self, actor: &str, key: &Keypair, rest: &str, signer: Option<&Keypair>) -> String {
-        let pem = key.public_key.replace('\n', "\\n");
-        self.put(
-            &format!(
-                r#"{{"type":"membership","actorId":"{actor}","publicKey":"{pem}","issuedBy":"r",{rest}}}"#
-            ),
-            signer,
-        )
+        self.put(&membership(actor, &key.public_key, rest), signer)
     }
 
     fn redaction(&self, reason: &str, by: &str, signer: Option<&Keypair>) -> String {
@@ -209,14 +195,40 @@ impl Governed {
     }
 
     fn apply(&self) -> Redactions {
-        let root = PublicKey::from_pem(&self.root.public_key).unwrap();
-        apply_redactions(&self.store, &[root]).unwrap()
+        apply_redactions(&self.store).unwrap()
     }
 
     fn content(&self) -> Vec<u8> {
         let blob = self.store.get(&self.blob).unwrap();
         base64::decode_lenient(blob.str_field("data").unwrap())
     }
+}
+
+/// `body` as an object, signed by `signer` if there is one.
+fn signed(body: &str, signer: Option<&Keypair>) -> Value {
+    let mut v = obj(body);
+    if let (Some(k), Value::Obj(m)) = (signer, &mut v) {
+        let kind = m["type"].as_str().unwrap().to_owned();
+        let sig = identity::sign_message(&k.private_key, &compute_oid(&kind, m).unwrap());
+        let sig = format!(
+            r#"{{"keyId":"k","alg":"ed25519","sig":"{}"}}"#,
+            sig.unwrap()
+        );
+        m.insert("sig".into(), obj(&sig));
+    }
+    v
+}
+
+fn oid_of(v: &Value) -> String {
+    compute_oid(v.str_field("type").unwrap(), v.as_obj().unwrap()).unwrap()
+}
+
+/// The body of a membership; `rest` holds its role and any further fields.
+fn membership(actor: &str, pem: &str, rest: &str) -> String {
+    let pem = pem.replace('\n', "\\n");
+    format!(
+        r#"{{"type":"membership","actorId":"{actor}","publicKey":"{pem}","issuedBy":"r",{rest}}}"#
+    )
 }
 
 fn keypair() -> Keypair {
@@ -339,13 +351,162 @@ fn a_revocation_needs_the_root_signature_too() {
     );
 }
 
+/// The ways an object can enter the store, each given both copies in order.
+const WRITERS: [fn(&ObjectStore, &[Value]); 3] = [
+    |s, copies| {
+        for c in copies {
+            s.put(c).unwrap();
+        }
+    },
+    |s, copies| {
+        s.put_many(copies).unwrap();
+    },
+    |s, copies| {
+        let mut b = s.batch();
+        for c in copies {
+            b.put(c).unwrap();
+        }
+        b.commit().unwrap();
+    },
+];
+
+#[test]
+fn the_copy_of_a_membership_the_root_signed_is_the_one_kept() {
+    for record in [ADMIN, REVOKED] {
+        for write in WRITERS {
+            for root_first in [true, false] {
+                for (pack_between, pack_after) in
+                    [(false, false), (true, false), (false, true), (true, true)]
+                {
+                    let g = Governed::new();
+                    let (admin, other) = (keypair(), keypair());
+                    if record == REVOKED {
+                        g.member("human:a", &admin, ADMIN, Some(&g.root));
+                    }
+                    let body = membership("human:a", &admin.public_key, record);
+                    let kept = signed(&body, Some(&g.root));
+                    let mut unread = obj(&body);
+                    if let Value::Obj(m) = &mut unread {
+                        m.insert("sig".into(), obj(r#"{"sig":"AAAA"}"#));
+                    }
+                    let others = [signed(&body, None), signed(&body, Some(&other)), unread];
+                    let (first, second) = if root_first {
+                        (vec![kept.clone()], others.to_vec())
+                    } else {
+                        (others.to_vec(), vec![kept.clone()])
+                    };
+                    if pack_between {
+                        write(&g.store, &first);
+                        g.store.pack().unwrap();
+                        write(&g.store, &second);
+                    } else {
+                        write(&g.store, &[first, second].concat());
+                    }
+                    if pack_after {
+                        g.store.pack().unwrap();
+                    }
+
+                    let oid = oid_of(&kept);
+                    let stored = g.store.get(&oid).unwrap();
+                    assert_eq!(stored.get("sig"), kept.get("sig"));
+                    let logged = g.store.read_obj_log().unwrap();
+                    assert_eq!(logged.iter().filter(|o| **o == oid).count(), 1);
+                    g.redaction("leak", "human:a", Some(&admin));
+                    let r = g.apply();
+                    assert_eq!(r.applied, usize::from(record == ADMIN));
+                    assert!(r.admins.unverified.is_empty());
+                    assert!(g.store.fsck(false).unwrap().ok());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_newest_pack_wins_however_many_there_are() {
+    let g = Governed::new();
+    let admin = keypair();
+    let body = membership("human:a", &admin.public_key, ADMIN);
+    for n in 0..10 {
+        g.store.put(&op(n)).unwrap();
+        if n == 2 {
+            g.put(&body, None);
+        }
+        g.store.pack().unwrap();
+    }
+    g.put(&body, Some(&g.root));
+    assert_eq!(g.store.pack().unwrap(), 1);
+    for store in [&g.store, &ObjectStore::new(&g._dir.0)] {
+        let oid = oid_of(&obj(&body));
+        assert!(store.get(&oid).unwrap().get("sig").is_some());
+    }
+}
+
+#[test]
+fn a_copy_signed_by_a_preferred_root_replaces_another() {
+    let t = Scratch::new();
+    let (new, old, admin) = (keypair(), keypair(), keypair());
+    let key = |k: &Keypair| PublicKey::from_pem(&k.public_key).unwrap();
+    let s = t.store().with_roots([key(&new), key(&old)]);
+    let body = membership("human:a", &admin.public_key, REVOKED);
+    let (by_new, by_old) = (signed(&body, Some(&new)), signed(&body, Some(&old)));
+    let oid = s.put(&by_old).unwrap();
+    for copy in [&by_new, &by_old] {
+        s.put(copy).unwrap();
+        assert_eq!(s.get(&oid).unwrap().get("sig"), by_new.get("sig"));
+    }
+}
+
+#[test]
+fn other_objects_are_not_written_again_once_packed() {
+    let t = Scratch::new();
+    let s = t.store();
+    let oid = s.put(&op(1)).unwrap();
+    s.pack().unwrap();
+    let again = s.put_many(&[op(1)]).unwrap();
+    assert_eq!((&again[0].oid, again[0].existed), (&oid, true));
+    assert_eq!(files_under(&s.root().join("objects")), 0);
+}
+
+#[test]
+fn an_appointed_key_must_be_a_usable_public_key() {
+    let g = Governed::new();
+    let admin = keypair();
+    let mut der = base64::decode_lenient("MCowBQYDK2VwAyEA");
+    der.extend([1].into_iter().chain([0; 31]));
+    let weak = format!(
+        "-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n",
+        base64::encode(&der)
+    );
+    let mut unusable: Vec<String> = [&weak, &admin.private_key]
+        .map(|pem| g.put(&membership("human:a", pem, ADMIN), Some(&g.root)))
+        .into();
+    g.redaction("leak", "human:a", Some(&admin));
+    let mut r = g.apply();
+    assert_eq!(r.applied, 0);
+    assert!(r.admins.is_empty());
+    unusable.sort();
+    r.admins.unverified.sort();
+    assert_eq!(r.admins.unverified, unusable);
+
+    // A revocation is read leniently: it still ends the key it names.
+    g.member("human:a", &admin, ADMIN, Some(&g.root));
+    g.put(
+        &membership("human:a", &admin.private_key, REVOKED),
+        Some(&g.root),
+    );
+    let r = g.apply();
+    assert_eq!(r.applied, 0);
+    assert_eq!(r.admins.unverified.len(), 2);
+}
+
 #[test]
 fn without_a_root_key_nobody_is_an_admin_and_the_result_says_so() {
     let g = Governed::new();
     let admin = keypair();
     let member = g.member("human:a", &admin, ADMIN, Some(&g.root));
     let red = g.redaction("leak", "human:a", Some(&admin));
-    let r = apply_redactions(&g.store, &[]).unwrap();
+    let r = apply_redactions(&g._dir.store()).unwrap();
     assert_eq!((r.applied, r.refused), (0, vec![red]));
     assert_eq!(r.admins.governance, Governance::NoRoot);
     assert!(r.admins.is_empty());
