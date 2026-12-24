@@ -32,14 +32,7 @@ impl Durability {
 
     /// Everything [`replace`](Self::replace) does except the last step, putting it in place.
     pub(crate) fn stage(self, path: &Path, data: &[u8]) -> Result<Staged, StoreError> {
-        let mut tmp = path.as_os_str().to_owned();
-        tmp.push(format!(
-            ".tmp-{}-{}",
-            std::process::id(),
-            TMP.fetch_add(1, Ordering::Relaxed)
-        ));
-        let tmp = PathBuf::from(tmp);
-        let mut f = File::create(&tmp).at(&tmp)?;
+        let (tmp, mut f) = create_beside(path, || TMP.fetch_add(1, Ordering::Relaxed))?;
         let staged = Staged {
             tmp,
             path: path.to_owned(),
@@ -66,10 +59,16 @@ impl Durability {
             .at(path)?;
         // One write call: O_APPEND keeps concurrent writers from interleaving records.
         f.write_all(data.as_bytes()).at(path)?;
-        if self.fsync {
-            f.sync_all().at(path)?;
-        }
+        self.sync_file(&f, path)?;
         self.sync_parent(path)
+    }
+
+    /// Persist what was written to `file`, which is at `path`.
+    pub(crate) fn sync_file(self, file: &File, path: &Path) -> Result<(), StoreError> {
+        match self.fsync {
+            true => file.sync_all().at(path),
+            false => Ok(()),
+        }
     }
 
     fn sync_parent(self, path: &Path) -> Result<(), StoreError> {
@@ -95,6 +94,32 @@ impl Durability {
                 Err(e).at(dir)
             }
             _ => Ok(()),
+        }
+    }
+}
+
+/// The `n`th name for a file that is to become `path`. The reference store names its own
+/// `<path>.tmp-<pid>-<n>` and writes over what is there, so these must differ.
+fn tmp_path(path: &Path, n: u64) -> PathBuf {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".new-{}-{n}", std::process::id()));
+    PathBuf::from(tmp)
+}
+
+/// Create a file that is to become `path`, under the first free one of the names that `next`
+/// numbers.
+fn create_beside(
+    path: &Path,
+    mut next: impl FnMut() -> u64,
+) -> Result<(PathBuf, File), StoreError> {
+    loop {
+        let tmp = tmp_path(path, next());
+        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(f) => return Ok((tmp, f)),
+            // Left by a process that had the same id, or in use by one that has it in another
+            // container. It may share its content with an object: leave it alone.
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e).at(tmp),
         }
     }
 }
@@ -201,6 +226,29 @@ pub(crate) fn decode_segment(file: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_temporary_file_that_was_left_behind_is_not_written_to() {
+        let dir = std::env::temp_dir().join(format!("avcs-rs-left-{}", std::process::id()));
+        mkdir(&dir).unwrap();
+        let path = dir.join("f");
+        fs::write(&path, "stored").unwrap();
+        let left = [0, 1].map(|n| tmp_path(&path, n));
+        for tmp in &left {
+            if fs::hard_link(&path, tmp).is_err() {
+                fs::copy(&path, tmp).unwrap();
+            }
+        }
+        let mut numbers = 0..;
+        let (tmp, mut f) = create_beside(&path, || numbers.next().unwrap()).unwrap();
+        f.write_all(b"other").unwrap();
+        assert_eq!(tmp, tmp_path(&path, 2));
+        assert!(!tmp.to_string_lossy().contains(".tmp-"));
+        for kept in left.iter().chain([&path]) {
+            assert_eq!(fs::read(kept).unwrap(), b"stored");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_new_file_never_replaces_one_that_is_there() {

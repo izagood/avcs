@@ -1,6 +1,7 @@
 //! The store on its own; agreement with the TypeScript store is tested in `test/cross`.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -824,6 +825,113 @@ fn fsck_finds_damage_and_rebuilds_the_log() {
     fs::write(path(&a), [0xa1]).unwrap();
     assert_eq!(s.fsck(false).unwrap().corrupt.len(), 2);
     assert!(matches!(s.get(&a), Err(StoreError::Corrupt { .. })));
+}
+
+#[test]
+fn fsck_repairs_damaged_lines_of_the_op_log() {
+    let t = Scratch::new();
+    let s = t.store();
+    let ops = [1, 2, 3, 4, 5].map(|n| {
+        obj(&format!(
+            r#"{{"type":"operation","lamport":{n},"line":"l{n}","workspace":"w{n}"}}"#
+        ))
+    });
+    let oids = ops.each_ref().map(|op| s.put(op).unwrap());
+    let path = s.root().join("oplog");
+    let whole = fs::read_to_string(&path).unwrap();
+    let expected = s.read_op_log().unwrap();
+    let line: Vec<&str> = whole.lines().collect();
+    let gone = format!("operation_{}", "0".repeat(32));
+    let logs = [
+        // One is missing.
+        format!("{}\n{}\n{}\n{}\n", line[0], line[1], line[2], line[3]),
+        // Cut short in the oid, at the end or with the next line right behind it.
+        format!(
+            "{}\n{}\n{}\n{}\noperation_12",
+            line[0], line[1], line[2], line[3]
+        ),
+        format!(
+            "{}\n{}\n{}\noperation_12{}\n{}\n",
+            line[0], line[1], line[2], line[3], line[4]
+        ),
+        // Cut short in the last field, so that it says something else.
+        format!(
+            "{}\n{}\n{}\n{}{}\n",
+            line[0],
+            line[1],
+            line[2],
+            &line[3][..line[3].len() - 1],
+            line[4]
+        ),
+        // Without its fields, mentioned twice, naming something that is gone, and not text.
+        format!(
+            "{}\n{}\n{gone}\n{}\n{}\n\u{1}\n",
+            oids[0], line[1], line[1], line[2]
+        ),
+    ];
+    for (n, log) in logs.iter().enumerate() {
+        fs::write(&path, log).unwrap();
+        let r = s.fsck(true).unwrap();
+        assert!(!r.ops_missing_from_log.is_empty() && r.rebuilt.is_some());
+        let mut now = s.read_op_log().unwrap();
+        assert_eq!(now.iter().any(|e| e.oid == gone), n == 4);
+        now.retain(|e| e.oid != gone);
+        // Undamaged lines are where they were.
+        assert_eq!(now[1..3], expected[1..3], "{n}");
+        now.sort_by_key(|e| e.meta.as_ref().map(|m| m.lamport));
+        assert_eq!(now, expected, "{n}");
+        let bytes = fs::read(&path).unwrap();
+        assert!(bytes.len() > log.len() && bytes.ends_with(b"\n"));
+        let r = s.fsck(true).unwrap();
+        assert!(r.ok() && r.rebuilt.is_none());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn fsck_does_not_disturb_those_who_write_meanwhile() {
+    let t = Scratch::new();
+    let s = t.store();
+    s.put(&op(0)).unwrap();
+    let path = s.root().join("oplog");
+    // Somebody who opened the log before, and writes to it after.
+    let mut writer = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    let late = s.put(&op(1)).unwrap();
+    let log = fs::read_to_string(&path).unwrap();
+    let (first, second) = log.split_once('\n').unwrap();
+    fs::write(&path, format!("{}\n", &first[..20])).unwrap();
+    assert_eq!(s.fsck(true).unwrap().rebuilt, Some(2));
+    let other = format!("operation_{}\t7\tmain\t\n", "a".repeat(32));
+    writer.write_all(other.as_bytes()).unwrap();
+    let logged = s.read_op_log().unwrap();
+    assert_eq!(logged.len(), 3);
+    assert_eq!(logged[2].oid, &other[..42]);
+    assert!(second.starts_with(&late));
+
+    // Many at once, with something to repair every time.
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let writers: Vec<_> = (0..4)
+            .map(|w| {
+                let t = &t;
+                scope.spawn(move || {
+                    let s = t.store();
+                    (0..60).for_each(|n| _ = s.put(&op(100 + w * 100 + n)).unwrap())
+                })
+            })
+            .collect();
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                let mut log = fs::OpenOptions::new().append(true).open(&path).unwrap();
+                log.write_all(b"operation_12\n").unwrap();
+                s.fsck(true).unwrap();
+            }
+        });
+        writers.into_iter().for_each(|w| w.join().unwrap());
+        done.store(true, Ordering::Relaxed);
+    });
+    assert!(s.fsck(false).unwrap().ok());
+    assert_eq!(s.list_oids(None).unwrap().len(), 242);
 }
 
 #[test]

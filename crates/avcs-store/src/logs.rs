@@ -1,10 +1,14 @@
 //! The append-only logs and the entity index: rebuildable caches over the objects.
 
 use std::collections::{HashMap, HashSet};
+use std::fs::OpenOptions;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
 use avcs_core::{Value, sha256_hex};
 
+use crate::error::AtPath;
+use crate::fsck::is_oid;
 use crate::fsio::{mkdir, read_opt, read_text};
 use crate::{ObjectStore, StoreError};
 
@@ -144,7 +148,8 @@ impl ObjectStore {
     }
 
     /// Rewrite the op-log from the stored operations, in oid order — a scan cannot recover
-    /// arrival order, so this is for a missing or damaged log only.
+    /// arrival order, so this is for a missing or damaged log only. Nobody else may be writing to
+    /// the store: what is logged meanwhile would be lost. [`fsck`](Self::fsck) has no such limit.
     pub fn rebuild_op_log(&self) -> Result<usize, StoreError> {
         let mut oids = self.list_oids(Some("operation"))?;
         oids.sort();
@@ -155,6 +160,110 @@ impl ObjectStore {
         self.disk
             .write_atomic(&self.root.join("oplog"), out.as_bytes())?;
         Ok(oids.len())
+    }
+
+    /// Add stored operations that the op-log does not mention to its end, and repair the lines
+    /// that a crash left damaged; returns how many lines were added. Others may append meanwhile:
+    /// the file is never replaced, and only lines that are complete are touched.
+    ///
+    /// Until the last step something is missing from the log, so a repair that was cut short is
+    /// taken up again by the next one.
+    pub(crate) fn repair_op_log(&self) -> Result<usize, StoreError> {
+        let path = self.root.join("oplog");
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .at(&path)?;
+        let mut raw = Vec::new();
+        file.read_to_end(&mut raw).at(&path)?;
+        // End a line that was cut short. If somebody was just writing it, this adds an empty one.
+        if raw.last().is_some_and(|b| *b != b'\n') {
+            self.disk.append(&path, "\n")?;
+            raw.clear();
+            file.seek(SeekFrom::Start(0)).at(&path)?;
+            file.read_to_end(&mut raw).at(&path)?;
+        }
+
+        let stored: HashSet<String> = self.list_oids(Some("operation"))?.into_iter().collect();
+        // What the line of an operation has to say, or `None` if the operation cannot be read.
+        let mut known: HashMap<String, Option<Value>> = HashMap::new();
+        let mut damaged = Vec::new();
+        let (mut mentioned, mut described) = (HashSet::new(), HashSet::new());
+        let mut bare = Vec::new();
+        let mut start = 0;
+        for line in raw.split_inclusive(|b| *b == b'\n') {
+            let range = start..start + line.len();
+            start = range.end;
+            let Some(text) = line.strip_suffix(b"\n").filter(|text| !text.is_empty()) else {
+                continue;
+            };
+            let entry = parse_line(&String::from_utf8_lossy(text));
+            if !stored.contains(&entry.oid) {
+                // The operation may have been garbage-collected, or be newer than the list.
+                if !(entry.oid.starts_with("operation_") && is_oid(&entry.oid)) {
+                    damaged.push(range);
+                }
+                continue;
+            }
+            if !known.contains_key(&entry.oid) {
+                let op = match self.get(&entry.oid) {
+                    Ok(op) => Some(op),
+                    Err(StoreError::Corrupt { .. } | StoreError::NotFound(_)) => None,
+                    Err(e) => return Err(e),
+                };
+                known.insert(entry.oid.clone(), op);
+            }
+            mentioned.insert(entry.oid.clone());
+            let Some(op) = &known[&entry.oid] else {
+                continue;
+            };
+            match entry.meta {
+                Some(meta) if Some(&meta) == op_meta(op).as_ref() => {
+                    described.insert(entry.oid);
+                }
+                Some(_) => {
+                    damaged.push(range);
+                    bare.push(entry.oid);
+                }
+                None => bare.push(entry.oid),
+            }
+        }
+
+        let mut seen = HashSet::new();
+        let mut added = 0;
+        let mut again = String::new();
+        for oid in bare {
+            if described.contains(&oid) || !seen.insert(oid.clone()) {
+                continue;
+            }
+            if let Some(op) = &known[&oid] {
+                again.push_str(&op_log_line(&oid, op));
+                added += 1;
+            }
+        }
+        if !again.is_empty() {
+            self.disk.append(&path, &again)?;
+        }
+        // Readers skip empty lines, and see the operations of these ones further down by now.
+        for range in &damaged {
+            file.seek(SeekFrom::Start(range.start as u64)).at(&path)?;
+            file.write_all(&vec![b'\n'; range.len()]).at(&path)?;
+        }
+        if !damaged.is_empty() {
+            self.disk.sync_file(&file, &path)?;
+        }
+        let mut missing: Vec<&String> = stored.difference(&mentioned).collect();
+        missing.sort();
+        let mut rest = String::new();
+        for oid in missing {
+            rest.push_str(&op_log_line(oid, &self.get(oid)?));
+            added += 1;
+        }
+        self.disk.append(&path, &rest)?;
+        Ok(added)
     }
 
     /// Every object ever written, in arrival order; positions are stable sync cursors. A store

@@ -106,6 +106,12 @@ impl ObjectStore {
         // The number is taken before anything is read, so that a later pack always holds what
         // was read later, even if this one loses its lock on the way.
         let base = self.reserve_pack()?;
+        // This pack is going to win over the earlier ones, so it must not take in a copy that is
+        // worse than theirs. One that is put in place from here on is not in `oids`.
+        // Without the lock that cannot be told, and the copies wait for the next pack.
+        if !self.uncover(&lock, &oids)? {
+            return Ok(0);
+        }
         let (mut data, mut index) = (Vec::new(), String::new());
         let mut packed = Vec::with_capacity(oids.len());
         for oid in &oids {
@@ -224,14 +230,19 @@ mod tests {
             r#"{{"type":"membership","actorId":"{actor}","publicKey":"k","revokedAt":"t"}}"#
         );
         let plain = Value::from_json(&json).unwrap();
-        let mut signed = plain.clone();
-        if let Value::Obj(m) = &mut signed {
-            let oid = compute_oid("membership", m).unwrap();
-            let sig = sign_message(&root.private_key, &oid).unwrap();
+        let signed = sign(plain.clone(), root);
+        (plain, signed)
+    }
+
+    fn sign(mut v: Value, key: &Keypair) -> Value {
+        let kind = v.str_field("type").unwrap().to_owned();
+        if let Value::Obj(m) = &mut v {
+            let oid = compute_oid(&kind, m).unwrap();
+            let sig = sign_message(&key.private_key, &oid).unwrap();
             let sig = Value::from_json(&format!(r#"{{"sig":"{sig}"}}"#)).unwrap();
             m.insert("sig".into(), sig);
         }
-        (plain, signed)
+        v
     }
 
     #[test]
@@ -477,16 +488,6 @@ mod tests {
         let (dir, root) = (Scratch::new("redaction"), generate_keypair().unwrap());
         let (a, b) = (open_quiet(&dir.0, &root), open(&dir.0, &root));
         let admin = generate_keypair().unwrap();
-        let sign = |mut v: Value, key: &Keypair| {
-            let kind = v.str_field("type").unwrap().to_owned();
-            if let Value::Obj(m) = &mut v {
-                let oid = compute_oid(&kind, m).unwrap();
-                let sig = sign_message(&key.private_key, &oid).unwrap();
-                let sig = Value::from_json(&format!(r#"{{"sig":"{sig}"}}"#)).unwrap();
-                m.insert("sig".into(), sig);
-            }
-            v
-        };
         let member = format!(
             r#"{{"type":"membership","actorId":"a","role":"admin","publicKey":"{}"}}"#,
             admin.public_key.replace('\n', "\\n")
@@ -538,6 +539,86 @@ mod tests {
         for file in names(shard.parent().unwrap(), false).unwrap() {
             assert!(file.ends_with(".json"), "{file}");
         }
+    }
+
+    #[test]
+    fn a_copy_that_was_packed_after_the_last_look_is_not_shadowed() {
+        // With another object to come, and as the last one.
+        for more in [true, false] {
+            let dir = Scratch::new(&format!("shadow-{more}"));
+            let root = generate_keypair().unwrap();
+            let (a, b) = (open_quiet(&dir.0, &root), open(&dir.0, &root));
+            let (plain, signed) = copies(&root);
+            let mut objects = vec![ObjectStore::prepare(&plain).unwrap()];
+            objects.extend(more.then(|| ObjectStore::prepare(&copies_for("z", &root).0).unwrap()));
+            let mut looks = 0;
+            let puts = a.put_prepared(&objects, |m| {
+                if m != Moment::Placing {
+                    return;
+                }
+                looks += 1;
+                if looks == 1 {
+                    lose_lock(&a);
+                    b.put(&signed).unwrap();
+                    assert_eq!(b.pack().unwrap(), 1);
+                }
+            });
+            assert_eq!(puts.unwrap().len(), objects.len());
+            assert_eq!(looks, objects.len());
+            let oid = &objects[0].oid;
+            for _ in 0..2 {
+                assert_eq!(a.get(oid).unwrap().get("sig"), signed.get("sig"));
+                a.pack().unwrap();
+                assert!(!a.path_for(oid).unwrap().exists());
+            }
+            assert_eq!(a.read_obj_log().unwrap().len(), objects.len());
+        }
+    }
+
+    /// Put `copy` in place as a writer does that is stopped right after.
+    fn leave(store: &ObjectStore, copy: &Value) -> String {
+        let p = ObjectStore::prepare(copy).unwrap();
+        let path = store.path_for(&p.oid).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, avcs_core::encode_cbor(&p.value).unwrap()).unwrap();
+        p.oid
+    }
+
+    #[test]
+    fn a_pack_keeps_the_better_copy_of_an_earlier_one() {
+        let (dir, root) = (Scratch::new("better"), generate_keypair().unwrap());
+        let store = open(&dir.0, &root);
+        let admin = generate_keypair().unwrap();
+        let member = format!(
+            r#"{{"type":"membership","actorId":"a","role":"admin","publicKey":"{}"}}"#,
+            admin.public_key.replace('\n', "\\n")
+        );
+        let member = Value::from_json(&member).unwrap();
+        let signed = [sign(member.clone(), &root), sign(redaction(), &admin)];
+        store.put_many(&signed).unwrap();
+        assert_eq!(store.pack().unwrap(), 2);
+        // Which signature on the redaction counts is only known once the membership is back.
+        let other = sign(redaction(), &generate_keypair().unwrap());
+        let oids = [&member, &other].map(|copy| leave(&store, copy));
+        assert!(store.get(&oids[0]).unwrap().get("sig").is_none());
+        // Without the lock nothing changes.
+        let lock = store.lock_copies().unwrap();
+        lose_lock(&store);
+        assert!(!store.uncover(&lock, &oids).unwrap());
+        assert!(store.get(&oids[0]).unwrap().get("sig").is_none());
+        drop(lock);
+        assert_eq!(store.pack().unwrap(), 2);
+        for (oid, signed) in oids.iter().zip(&signed) {
+            assert!(!store.path_for(oid).unwrap().exists());
+            assert_eq!(store.get(oid).unwrap().get("sig"), signed.get("sig"));
+        }
+        // The other way round, the loose copy is the better one.
+        let (plain, better) = copies_for("z", &root);
+        let oid = store.put(&plain).unwrap();
+        store.pack().unwrap();
+        store.put(&better).unwrap();
+        store.pack().unwrap();
+        assert_eq!(store.get(&oid).unwrap().get("sig"), better.get("sig"));
     }
 
     /// A damaged blob, and the records that name it, stored together while the lock is taken.

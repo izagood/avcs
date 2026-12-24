@@ -14,7 +14,7 @@ use avcs_core::{
 use crate::StoreError;
 use crate::error::AtPath;
 use crate::fsio::{Durability, is_taken, mkdir, names, read_opt};
-use crate::lock::{COPIES, LockOptions};
+use crate::lock::{COPIES, LockGuard, LockOptions};
 use crate::logs::op_log_line;
 use crate::membership::{Admins, backing, endorsement};
 use crate::pack::PackIndex;
@@ -98,6 +98,9 @@ struct Round<'a> {
     placed: usize,
     /// The directories with new entries.
     shards: HashSet<PathBuf>,
+    /// The last one in place, if the lock was gone by then: a better copy may have come and gone
+    /// into a pack since the last look, and would be shadowed now.
+    doubtful: Option<String>,
     /// Why it stopped, if not for the lock.
     result: Result<(), StoreError>,
 }
@@ -512,6 +515,10 @@ impl ObjectStore {
             logged.retain(|(_, p)| !rest.contains(p.oid.as_str()));
             self.log(&round.shards, &logged)?;
             round.result?;
+            if let Some(oid) = round.doubtful {
+                // If this lock is lost too, the next pack looks again.
+                self.uncover(&self.lock_copies()?, &[oid])?;
+            }
             for (at, put) in round.choice.results {
                 results[at] = Some(put);
             }
@@ -558,6 +565,7 @@ impl ObjectStore {
             placed: choice.fresh.len(),
             choice,
             shards,
+            doubtful: None,
             result: Ok(()),
         })
     }
@@ -580,7 +588,7 @@ impl ObjectStore {
         let staged = in_parallel(&choice.fresh, |(_, path, bytes)| {
             Ok((is_taken(path), self.disk.stage(path, bytes)?))
         })?;
-        let (mut placed, mut result) = (0, Ok(()));
+        let (mut placed, mut doubtful, mut result) = (0, None, Ok(()));
         for (replaces, file) in staged {
             if !lock.renew() {
                 break;
@@ -603,13 +611,53 @@ impl ObjectStore {
                 break;
             }
             placed += 1;
+            // Still held, it was held all along, and nobody packed anything.
+            if !lock.is_held() {
+                doubtful = Some(choice.fresh[placed - 1].0.oid.clone());
+                break;
+            }
         }
         Ok(Round {
             choice,
             placed,
             shards,
+            doubtful,
             result,
         })
+    }
+
+    /// Where a loose copy of one of `oids` shadows a better one in a pack, put that one in its
+    /// place. Only a writer that lost its lock leaves such a copy. Returns `false` if this lock was
+    /// lost before all was done.
+    pub(crate) fn uncover(&self, lock: &LockGuard, oids: &[String]) -> Result<bool, StoreError> {
+        // The memberships first: they tell which copy of a redaction is the better one.
+        for kind in ["membership_", "redaction_"] {
+            let judge = Judge::new(self);
+            for oid in oids.iter().filter(|oid| oid.starts_with(kind)) {
+                let path = self.path_for(oid)?;
+                let (Some(loose), Some(raw)) = (read_opt(&path)?, self.read_packed(oid)?) else {
+                    continue;
+                };
+                // What to do about a copy that cannot be read is decided when it is stored again.
+                let (Ok(loose), Ok(value)) = (decode_object(&loose, oid), decode_object(&raw, oid))
+                else {
+                    continue;
+                };
+                let oid = oid.clone();
+                if !judge.supersedes(&Prepared { oid, value }, &loose)? {
+                    continue;
+                }
+                let better = self.disk.stage(&path, &raw)?;
+                // Whoever has the lock now may have stored another copy.
+                if !lock.is_held() {
+                    return Ok(false);
+                }
+                better.publish()?;
+                path.parent()
+                    .map_or(Ok(()), |dir| self.disk.sync_dir(dir))?;
+            }
+        }
+        Ok(true)
     }
 
     /// Create the directories that `choice` writes to.
