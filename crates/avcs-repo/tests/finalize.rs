@@ -417,6 +417,71 @@ fn the_contents_of_the_history_have_to_be_what_they_were_stored_as() {
 }
 
 #[test]
+fn contents_are_judged_without_their_signature() {
+    for sig in [
+        json!(1),
+        json!(null),
+        json!({}),
+        json!({ "keyId": 1, "alg": "ed25519", "sig": "AAAA" }),
+    ] {
+        let t = Team::new(json!({}));
+        // Whoever stores a content first may have put anything there.
+        let first = |mut blob: Json| {
+            let unsigned = blob.clone();
+            blob["sig"] = sig.clone();
+            let oid = t.r.put(blob, None);
+            assert_eq!(t.r.put(unsigned, None), oid);
+            let stored = t.r.store.get(&oid).unwrap();
+            assert_eq!(stored.get("sig"), Some(&sig.clone().into()));
+            oid
+        };
+        let blob = |data: Json| json!({ "type": "blob", "data": data, "encoding": "base64" });
+        let in_parts = |parts: &[&String]| {
+            let mut whole = blob(json!(""));
+            whole["chunked"] = json!(true);
+            whole["chunks"] = json!(parts);
+            whole
+        };
+        let (one, part) = (first(blob(json!("b25l"))), first(blob(json!("cGFydA=="))));
+        let whole = first(in_parts(&[&part]));
+        let bottom = t.r.write_blob("a", &one, &[], &t.ai);
+        let top = t.r.write_blob("b", &whole, &[&bottom], &t.ai);
+        let cp = t.now();
+        assert_eq!(t.refusal(&cp), None);
+
+        // What the oid does cover still counts.
+        let next = t.r.write_blob("c", &one, &[&top], &t.ai);
+        let cp = t.now();
+        for (changed, by) in [
+            (&one, vec![(&bottom, &one), (&next, &one)]),
+            (&part, vec![(&top, &whole)]),
+            (&whole, vec![(&top, &whole)]),
+        ] {
+            let original = t.r.store.get(changed).unwrap();
+            for data in [json!("YWJj"), json!(1)] {
+                t.r.alter(changed, "data", data);
+                let Some(Refusal::DamagedContents(named)) = t.refusal(&cp) else {
+                    panic!("{changed}");
+                };
+                let mut named: Vec<_> = named.first.iter().collect();
+                named.sort_by_key(|n| n.operation != *by[0].0);
+                let named: Vec<_> = named.iter().map(|n| (&n.operation, &n.oid)).collect();
+                assert_eq!(named, by);
+            }
+            t.r.store.overwrite_at(changed, &original).unwrap();
+        }
+        let bad = first(blob(json!(1)));
+        for blob in [&bad, &first(in_parts(&[&bad]))] {
+            let op = t.r.write_blob("d", blob, &[&next], &t.ai);
+            let cp = t.r.checkpoint(&[&op], &t.r.tree_hash());
+            let held = [op].into_iter().collect();
+            assert_eq!(t.refusal(&cp), Some(Refusal::Quarantined(held)));
+        }
+        assert_eq!(t.refusal(&cp), None);
+    }
+}
+
+#[test]
 fn operations_with_a_malformed_content_are_held_back() {
     let t = Team::new(json!({}));
     let nested = t.r.in_parts(&[&t.r.in_parts(&[&t.r.blob("x")])]);

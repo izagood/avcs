@@ -177,50 +177,6 @@ pub(crate) fn deps(op: &Value) -> impl Iterator<Item = &str> {
     deps.iter().filter_map(Value::as_str)
 }
 
-/// Something found in a repository, as a number and the first few. There can be any number of
-/// them, so not all are kept.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Listed<T> {
-    /// How many there are.
-    pub count: usize,
-    /// Some of them, at most [`MAX`](Self::MAX).
-    pub first: Vec<T>,
-}
-
-impl<T> Listed<T> {
-    /// How many are kept.
-    pub const MAX: usize = 1000;
-
-    /// Whether there is none.
-    pub fn is_empty(&self) -> bool {
-        self.count == 0
-    }
-
-    pub(crate) fn push(&mut self, item: T) {
-        self.count += 1;
-        if self.first.len() < Self::MAX {
-            self.first.push(item);
-        }
-    }
-}
-
-impl<T> Default for Listed<T> {
-    fn default() -> Self {
-        Self {
-            count: 0,
-            first: Vec::new(),
-        }
-    }
-}
-
-impl<T> FromIterator<T> for Listed<T> {
-    fn from_iter<I: IntoIterator<Item = T>>(items: I) -> Self {
-        let mut listed = Self::default();
-        items.into_iter().for_each(|item| listed.push(item));
-        listed
-    }
-}
-
 /// About how many bytes `v` takes up in memory. Encoded it can be hundreds of times smaller.
 pub(crate) fn footprint(v: &Value) -> u64 {
     const VALUE: u64 = size_of::<Value>() as u64;
@@ -553,14 +509,5 @@ mod tests {
         meter.add(5).unwrap();
         let err = meter.add(1).unwrap_err();
         assert_eq!(err.limit(), Some(Limit::ObjectBytes));
-    }
-
-    #[test]
-    fn a_list_counts_all_and_keeps_the_first() {
-        let mut list = Listed::default();
-        assert!(list.is_empty());
-        (0..Listed::<usize>::MAX + 5).for_each(|n| list.push(n));
-        assert_eq!(list.count, Listed::<usize>::MAX + 5);
-        assert_eq!(list.first, (0..Listed::<usize>::MAX).collect::<Vec<_>>());
     }
 }
