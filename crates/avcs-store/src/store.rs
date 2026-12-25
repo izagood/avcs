@@ -6,7 +6,7 @@ use std::sync::Mutex;
 
 use avcs_core::identity::PublicKey;
 use avcs_core::value::Map;
-use avcs_core::{Value, assert_interop_safe, compute_oid, encode_cbor};
+use avcs_core::{CoreError, MAX_WEIGHT, Value, assert_interop_safe, compute_oid, encode_cbor};
 
 use crate::StoreError;
 use crate::condition::{decode, object_in};
@@ -380,7 +380,7 @@ impl ObjectStore {
     }
 
     /// Check, address and encode an object. This is the only way into the store, so the
-    /// interop gate has no bypass.
+    /// interop gate and the limit on the weight have no bypass.
     pub(crate) fn prepare(obj: &Value) -> Result<Prepared, StoreError> {
         let invalid = |m: &str| StoreError::Invalid(m.to_owned());
         let map = obj
@@ -402,10 +402,11 @@ impl ObjectStore {
             return Err(invalid("an object must be a JSON object"));
         };
         let oid = compute_oid(kind, &payload)?;
-        Ok(Prepared {
-            value: with_oid(payload, &oid),
-            oid,
-        })
+        let value = with_oid(payload, &oid);
+        if value.weight() > MAX_WEIGHT {
+            return Err(CoreError::TooLarge.into());
+        }
+        Ok(Prepared { oid, value })
     }
 
     /// Store an object and return its oid. Storing the same content again is a no-op, except

@@ -648,6 +648,67 @@ fn a_malformed_record_is_reported_and_leaves_the_rest_as_it_is() {
     assert_eq!(listed, bad);
 }
 
+/// Store `obj` with more in it than is read; returns its oid.
+fn put_heavy(r: &Repo, obj: Json) -> String {
+    let Value::Obj(mut m) = Value::from(obj) else {
+        panic!()
+    };
+    // Each of these maps weighs 752 bytes.
+    let one = Value::from(json!({ "": 0 }));
+    let heavy = vec![one; avcs_core::MAX_WEIGHT / 752];
+    m.insert("more".into(), Value::Arr(heavy));
+    let kind = m["type"].as_str().unwrap().to_owned();
+    let oid = compute_oid(&kind, &m).unwrap();
+    m.insert("oid".into(), oid.as_str().into());
+    let hex = &oid[kind.len() + 1..][..2];
+    let dir = r.store.root().join("objects").join(hex);
+    std::fs::create_dir_all(&dir).unwrap();
+    let raw = avcs_core::encode_cbor(&Value::Obj(m)).unwrap();
+    std::fs::write(dir.join(format!("{oid}.json")), raw).unwrap();
+    oid
+}
+
+#[test]
+fn a_record_that_is_not_read_holds_back_only_what_needs_it() {
+    let r = Repo::new();
+    let ai = r.member("ai:a", "proposer");
+    let reviewer = r.member("human:r", "reviewer");
+    let plain = r.write("a", "ai:a", Some(&ai), json!({}));
+    let actor = json!({ "kind": "human", "id": "human:out" });
+    let op = put_heavy(&r, json!({ "type": "operation", "actor": actor }));
+    let evidence = put_heavy(&r, json!({ "type": "evidence", "producedBy": actor }));
+    let blob = put_heavy(
+        &r,
+        json!({ "type": "blob", "data": "", "encoding": "base64" }),
+    );
+    let names_it = r.write_blob("b", &blob, &[], &ai);
+    let fold = r.fold();
+    assert_eq!(fold.reduction.statuses[&plain], Accepted);
+    assert_eq!(fold.reduction.statuses[&names_it], Quarantined);
+    let mut listed = fold.malformed.first;
+    listed.sort();
+    let mut expected = vec![op.clone(), evidence, names_it];
+    expected.sort();
+    assert_eq!(listed, expected);
+    // Where it counts, there is no tree without it.
+    r.promote(&op, "human:r", &reviewer);
+    let e = r.try_fold().unwrap_err();
+    assert!(
+        matches!(&e, RepoError::Malformed { oid, .. } if *oid == op),
+        "{e}"
+    );
+
+    let r = Repo::new();
+    r.member("ai:a", "proposer");
+    let op = put_heavy(&r, json!({ "type": "operation", "actor": actor }));
+    r.protect(&[&op]);
+    let e = r.try_fold().unwrap_err();
+    assert!(
+        matches!(&e, RepoError::Malformed { oid, .. } if *oid == op),
+        "{e}"
+    );
+}
+
 #[test]
 fn a_malformed_intent_holds_back_only_what_it_could_forbid() {
     let r = Repo::new();

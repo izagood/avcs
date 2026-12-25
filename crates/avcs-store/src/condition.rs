@@ -3,7 +3,8 @@
 
 use avcs_core::value::Map;
 use avcs_core::{
-    CoreError, Value, cbor_fields, cbor_len, cbor_text, compute_oid, decode_cbor, looks_like_cbor,
+    CoreError, MAX_WEIGHT, Value, cbor_each_field, cbor_len, cbor_text, compute_oid, decode_cbor,
+    looks_like_cbor,
 };
 use serde::Deserialize;
 use serde::de::IgnoredAny;
@@ -25,7 +26,7 @@ pub(crate) enum Condition {
 }
 
 /// Decode stored bytes: CBOR, or the JSON that older stores hold. The parts of a signature that
-/// nest too deeply are left out, as the oid does not cover them.
+/// nest too deeply, or for which there is no room, are left out, as the oid does not cover them.
 pub(crate) fn decode(raw: &[u8]) -> Result<Value, CoreError> {
     if looks_like_cbor(raw) {
         return Form::Cbor.decode(raw);
@@ -44,7 +45,7 @@ enum Form {
 impl Form {
     fn decode(self, raw: &[u8]) -> Result<Value, CoreError> {
         match self.decode_all(raw) {
-            Err(CoreError::TooDeep) => self.decode_with_flat_sig(raw),
+            Err(e) if is_unread(&e) => self.decode_with_flat_sig(raw, e),
             decoded => decoded,
         }
     }
@@ -56,25 +57,59 @@ impl Form {
         }
     }
 
-    fn decode_with_flat_sig(self, raw: &[u8]) -> Result<Value, CoreError> {
-        let mut object = Map::new();
-        for (key, value) in self.fields(raw).ok_or(CoreError::TooDeep)? {
-            let value = match self.decode_inside(1, value) {
-                Err(CoreError::TooDeep) if key == "sig" => {
-                    let mut sig = Map::new();
-                    for (key, value) in self.fields(value).unwrap_or_default() {
-                        match self.decode_inside(2, value) {
-                            Err(CoreError::TooDeep) => {}
-                            value => _ = sig.insert(key, value?),
-                        }
-                    }
-                    Value::Obj(sig)
+    /// Decode a record that cannot be decoded as a whole because of `e`.
+    fn decode_with_flat_sig(self, raw: &[u8], e: CoreError) -> Result<Value, CoreError> {
+        let mut object = Fields::default();
+        let mut sig = None;
+        self.each_field(raw, |key, value| {
+            match key {
+                "sig" => sig = Some(value),
+                _ => object.insert(key, self.decode_inside(1, value)?)?,
+            }
+            Ok(())
+        })
+        .ok_or(e)??;
+        // Last, so that it gets the room that is left.
+        if let Some(raw) = sig {
+            let whole = self.decode_inside(1, raw);
+            match whole.and_then(|sig| object.insert("sig", sig)) {
+                Err(e) if is_unread(&e) => {
+                    let field = Value::Obj([("sig".into(), Value::Null)].into()).weight();
+                    let left = object.left.saturating_sub(field);
+                    object.insert("sig", self.decode_sig(raw, left)?)?;
                 }
-                value => value?,
-            };
-            object.insert(key, value);
+                done => done?,
+            }
         }
-        Ok(Value::Obj(object))
+        Ok(Value::Obj(object.map))
+    }
+
+    /// What can be decoded of the signature `raw` and weighs no more than `most`. What it takes to
+    /// check it comes first.
+    fn decode_sig(self, raw: &[u8], most: usize) -> Result<Value, CoreError> {
+        const NEEDED: [&str; 3] = ["sig", "keyId", "alg"];
+        let mut sig = Fields {
+            left: most,
+            ..Fields::default()
+        };
+        for needed in [true, false] {
+            let mut full = false;
+            let read = self.each_field(raw, |key, value| {
+                if full || NEEDED.contains(&key) != needed {
+                    return Ok(());
+                }
+                let value = self.decode_inside(2, value);
+                match value.and_then(|value| sig.insert(key, value)) {
+                    Err(CoreError::TooLarge) => full = !needed,
+                    Err(CoreError::TooDeep) => {}
+                    done => done?,
+                }
+                Ok(())
+            });
+            // Not a map, so there is no signature in it.
+            read.unwrap_or(Ok(()))?;
+        }
+        Ok(Value::Obj(sig.map))
     }
 
     /// Decode a value that is in as many maps, one in the other. These count for how deep it is, so
@@ -95,39 +130,83 @@ impl Form {
         Ok(value)
     }
 
-    /// The fields of the map that `raw` is, each with the value as it is stored. `None` if it is
-    /// anything else.
-    fn fields(self, raw: &[u8]) -> Option<Vec<(String, &[u8])>> {
-        match self {
-            Self::Cbor => {
-                let fields = cbor_fields(raw)?.into_iter();
-                Some(fields.map(|(key, value)| (key.to_owned(), value)).collect())
-            }
-            Self::Json => json_fields(raw),
+    /// Call `each` with the fields of the map that `raw` is, each with the value as it is stored, up
+    /// to the first error. `None` if it is anything else.
+    fn each_field<'a>(
+        self,
+        raw: &'a [u8],
+        mut each: impl FnMut(&str, &'a [u8]) -> Result<(), CoreError>,
+    ) -> Option<Result<(), CoreError>> {
+        let mut result = Ok(());
+        let each = |key: &str, value: &'a [u8]| {
+            result = each(key, value);
+            result.is_ok().then_some(())
+        };
+        let whole = match self {
+            Self::Cbor => cbor_each_field(raw, each),
+            Self::Json => json_each_field(raw, each),
+        };
+        match result {
+            Ok(()) => whole.map(Ok),
+            e => Some(e),
         }
     }
 }
 
-/// [`Form::fields`] for JSON. Nothing about the values is checked but where they end.
-fn json_fields(raw: &[u8]) -> Option<Vec<(String, &[u8])>> {
+/// Whether an object can be whole although this is why it cannot be decoded.
+fn is_unread(e: &CoreError) -> bool {
+    matches!(e, CoreError::TooDeep | CoreError::TooLarge)
+}
+
+/// A map that is put together field by field, and what may still go in.
+struct Fields {
+    map: Map,
+    left: usize,
+}
+
+impl Default for Fields {
+    fn default() -> Self {
+        Self {
+            map: Map::new(),
+            left: MAX_WEIGHT - Value::Obj(Map::new()).weight(),
+        }
+    }
+}
+
+impl Fields {
+    fn insert(&mut self, key: &str, value: Value) -> Result<(), CoreError> {
+        let one = Value::Obj([(key.to_owned(), value)].into());
+        let left = self.left.checked_sub(one.weight());
+        self.left = left.ok_or(CoreError::TooLarge)?;
+        if let Value::Obj(mut one) = one {
+            self.map.append(&mut one);
+        }
+        Ok(())
+    }
+}
+
+/// [`Form::each_field`] for JSON. Nothing about the values is checked but where they end.
+fn json_each_field<'a>(
+    raw: &'a [u8],
+    mut each: impl FnMut(&str, &'a [u8]) -> Option<()>,
+) -> Option<()> {
     /// The value at the start of `raw`, and what follows it.
     fn next<'a, T: Deserialize<'a>>(raw: &'a [u8]) -> Option<(T, &'a [u8])> {
         let mut values = serde_json::Deserializer::from_slice(raw).into_iter();
         let value = values.next()?.ok()?;
         Some((value, raw.get(values.byte_offset()..)?.trim_ascii_start()))
     }
-    let mut fields = Vec::new();
     let mut rest = raw.trim_ascii().strip_prefix(b"{")?.trim_ascii_start();
     if rest == b"}" {
-        return Some(fields);
+        return Some(());
     }
     loop {
         let (key, value) = next::<String>(rest)?;
         let value = value.strip_prefix(b":")?;
         let (IgnoredAny, after) = next(value)?;
-        fields.push((key, &value[..value.len() - after.len()]));
+        each(&key, &value[..value.len() - after.len()])?;
         match after {
-            b"}" => return Some(fields),
+            b"}" => return Some(()),
             _ => rest = after.strip_prefix(b",")?,
         }
     }
@@ -155,8 +234,8 @@ pub(crate) fn is_evicted(obj: &Value) -> bool {
 /// Tell what `raw`, the bytes stored under `oid`, are.
 ///
 /// Damage does not pass for something foreign: that takes content which hashes to the oid written
-/// in it, a mark that names this oid or none at all, or a complete record with this oid that nests deeper than
-/// anything this implementation stores.
+/// in it, a mark that names this oid or none at all, or a complete record with this oid that nests deeper or
+/// weighs more than anything this implementation stores.
 pub(crate) fn condition(oid: &str, raw: &[u8]) -> Condition {
     const ELSEWHERE: &str = "a record of something that is not an object";
     let value = match decode(raw) {
@@ -166,9 +245,12 @@ pub(crate) fn condition(oid: &str, raw: &[u8]) -> Condition {
                 true => cbor_len(raw).ok(),
                 false => object_len(raw),
             } == Some(raw.len());
-            let written = oid_written_in(raw).filter(|_| whole && e == CoreError::TooDeep);
+            let written = oid_written_in(raw).filter(|_| whole && is_unread(&e));
             return match written {
-                Some(written) if written == oid => Condition::Foreign("nested too deeply to read"),
+                Some(written) if written == oid => Condition::Foreign(match e {
+                    CoreError::TooLarge => "takes too much memory to read",
+                    _ => "nested too deeply to read",
+                }),
                 Some(written) if !is_oid(&written) => Condition::Foreign(ELSEWHERE),
                 _ => Condition::Damaged(e.to_string()),
             };
@@ -218,15 +300,35 @@ fn signature_in(raw: &[u8]) -> Option<String> {
         sig: String,
     }
     if looks_like_cbor(raw) {
-        let fields = cbor_fields(raw)?;
-        let (_, sig) = fields.into_iter().find(|(key, _)| *key == "sig")?;
-        return cbor_text(sig, "sig").map(str::to_owned);
+        let mut signature = None;
+        cbor_each_field(raw, |key, value| {
+            if key == "sig" {
+                signature = cbor_text(value, "sig");
+            }
+            Some(())
+        })?;
+        return signature.map(str::to_owned);
     }
     let signed: Signed = serde_json::from_slice(raw).ok()?;
     Some(signed.sig.sig)
 }
 
 impl ObjectStore {
+    /// Why this implementation does not read what is stored as `oid`, if that is not because of
+    /// damage: whoever stores the same object has it like this, so waiting for another copy is of no
+    /// use. `None` if it can be read, is damaged, or is not there.
+    pub fn unread(&self, oid: &str) -> Result<Option<&'static str>, StoreError> {
+        let raw = match self.read_raw(oid) {
+            Ok(raw) => raw,
+            Err(StoreError::Corrupt { .. } | StoreError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        Ok(match condition(oid, &raw) {
+            Condition::Foreign(reason) if decode(&raw).is_err() => Some(reason),
+            _ => None,
+        })
+    }
+
     /// Whether `raw`, stored as a copy of `oid`, may once have been a better copy than can be told
     /// now: it is damaged, or it is a membership that a root signed and that cannot be read.
     pub(crate) fn is_lost(&self, oid: &str, raw: &[u8]) -> bool {
@@ -393,6 +495,14 @@ mod tests {
     fn a_json_map_is_taken_apart_without_decoding_the_values() {
         let deep = format!("{}{}", "[".repeat(1000), "]".repeat(1000));
         let json = format!(r#" {{ "a" : {deep} , "\u0062":-1.5e3,"c":"}},", "d":{{"e":null}} }} "#);
+        let json_fields = |raw| {
+            let mut fields = Vec::new();
+            let each = |key: &str, value| {
+                fields.push((key.to_owned(), value));
+                Some(())
+            };
+            json_each_field(raw, each).map(|()| fields)
+        };
         let fields = json_fields(json.as_bytes()).unwrap();
         let fields: Vec<_> = fields
             .iter()
@@ -504,5 +614,130 @@ mod tests {
         let cut = mark(&format!("./{operation}"));
         let found = condition(&operation, &cut[..cut.len() - 1]);
         assert!(matches!(found, Condition::Damaged(_)));
+    }
+
+    /// `n` maps with one entry in an array, which weigh a lot for their length.
+    fn heavy(n: usize) -> Value {
+        Value::Arr(vec![Value::from_json(r#"{"":0}"#).unwrap(); n])
+    }
+
+    /// How many of them can be decoded, not counting what else is in the record.
+    const MOST: usize = MAX_WEIGHT / 752;
+
+    /// `json` with `heavy` in place of the text "heavy", as it is stored in either form under the
+    /// oid it has without `sig`.
+    fn loaded(json: &str, heavy: &Value) -> (String, [Vec<u8>; 2]) {
+        let mut map = Value::from_json(json).unwrap().as_obj().unwrap().clone();
+        for value in map.values_mut() {
+            if value.as_str() == Some("heavy") {
+                *value = heavy.clone();
+            } else if let Value::Obj(inner) = value {
+                let inner = inner.values_mut();
+                let marked = inner.filter(|v| v.as_str() == Some("heavy"));
+                marked.for_each(|v| *v = heavy.clone());
+            }
+        }
+        let oid = compute_oid(map["type"].as_str().unwrap(), &map).unwrap();
+        map.insert("oid".into(), oid.as_str().into());
+        let value = Value::Obj(map);
+        let forms = [
+            encode_cbor(&value).unwrap(),
+            serde_json::to_vec(&value).unwrap(),
+        ];
+        (oid, forms)
+    }
+
+    #[test]
+    fn a_heavy_record_is_foreign_only_if_it_is_whole() {
+        let json = r#"{"type":"operation","z":"heavy"}"#;
+        let (oid, forms) = loaded(json, &heavy(MOST - 2));
+        for raw in &forms {
+            assert_eq!(condition(&oid, raw), Condition::Good);
+        }
+        let (other, _) = stored(r#"{"type":"operation","n":2}"#);
+        let (oid, forms) = loaded(json, &heavy(MOST + 1));
+        for raw in &forms {
+            assert_eq!(decode(raw), Err(CoreError::TooLarge));
+            let expected = Condition::Foreign("takes too much memory to read");
+            assert_eq!(condition(&oid, raw), expected);
+            let cut = &raw[..raw.len() - 1];
+            assert!(matches!(condition(&oid, cut), Condition::Damaged(_)));
+            assert!(matches!(condition(&other, raw), Condition::Damaged(_)));
+        }
+    }
+
+    #[test]
+    fn a_heavy_part_of_a_signature_is_left_out() {
+        let keys = [(); 2].map(|()| identity::generate_keypair().unwrap());
+        let root = identity::PublicKey::from_pem(&keys[0].public_key).unwrap();
+        let store = ObjectStore::new("unused").with_roots([root]);
+        let light = Value::from_json(r#"{"type":"membership","n":1}"#).unwrap();
+        let oid = compute_oid("membership", light.as_obj().unwrap()).unwrap();
+        for (key, by_root) in keys.iter().zip([true, false]) {
+            let good = identity::sign_message(&key.private_key, &oid).unwrap();
+            for name in ["a", "z"] {
+                let json = format!(
+                    r#"{{"type":"membership","n":1,"sig":{{"alg":"ed25519","sig":"{good}","keyId":"k","{name}":"heavy"}}}}"#
+                );
+                for n in [1, MOST - 4, MOST - 1, MOST + 1, 2 * MOST] {
+                    let (same, forms) = loaded(&json, &heavy(n));
+                    assert_eq!(same, oid);
+                    for raw in &forms {
+                        let case = format!("{name} {n} {}", raw[0]);
+                        assert_eq!(condition(&oid, raw), Condition::Good, "{case}");
+                        let read = decode(raw).unwrap();
+                        let sig = read.get("sig").unwrap();
+                        assert_eq!(sig.str_field("sig"), Some(&good[..]), "{case}");
+                        assert_eq!(sig.str_field("keyId"), Some("k"), "{case}");
+                        assert_eq!(sig.get(name).is_some(), n < MOST - 1, "{case}");
+                        assert_eq!(root.verify(&oid, sig.str_field("sig").unwrap()), by_root);
+                        assert!(!store.is_lost(&oid, raw), "{case}");
+                        assert_eq!(object_in(raw), Some(oid.clone()), "{case}");
+                        assert_eq!(decode_cbor(&encode_cbor(&read).unwrap()), Ok(read));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn many_parts_of_a_signature_are_no_better_than_a_heavy_one() {
+        let n = MAX_WEIGHT / 200;
+        let mut sig: Map = (0..n).map(|i| (format!("{i:07}"), Value::Null)).collect();
+        sig.insert("sig".into(), "s".into());
+        let light = stored(r#"{"type":"operation"}"#).0;
+        let (_, plain) = stored(r#"{"type":"operation"}"#);
+        let mut map = decode(&plain).unwrap().as_obj().unwrap().clone();
+        map.insert("sig".into(), Value::Obj(sig));
+        let value = Value::Obj(map);
+        for raw in [
+            encode_cbor(&value).unwrap(),
+            serde_json::to_vec(&value).unwrap(),
+        ] {
+            assert_eq!(condition(&light, &raw), Condition::Good);
+            let read = decode(&raw).unwrap();
+            assert!(read.weight() <= MAX_WEIGHT);
+            assert_eq!(read.get("sig").unwrap().str_field("sig"), Some("s"));
+        }
+    }
+
+    #[test]
+    fn a_heavy_membership_is_missed_if_a_root_signed_it() {
+        let keys = [(); 2].map(|()| identity::generate_keypair().unwrap());
+        let root = identity::PublicKey::from_pem(&keys[0].public_key).unwrap();
+        let store = ObjectStore::new("unused").with_roots([root]);
+        for kind in ["membership", "operation"] {
+            let plain = format!(r#"{{"type":"{kind}","z":"heavy"}}"#);
+            let (oid, _) = loaded(&plain, &heavy(MOST + 1));
+            for (key, by_root) in keys.iter().zip([true, false]) {
+                let sig = identity::sign_message(&key.private_key, &oid).unwrap();
+                let signed = format!(r#"{{"type":"{kind}","z":"heavy","sig":{{"sig":"{sig}"}}}}"#);
+                for raw in &loaded(&signed, &heavy(MOST + 1)).1 {
+                    assert!(matches!(condition(&oid, raw), Condition::Foreign(_)));
+                    let missed = by_root && kind == "membership";
+                    assert_eq!(store.is_lost(&oid, raw), missed, "{kind}");
+                }
+            }
+        }
     }
 }

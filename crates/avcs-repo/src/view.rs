@@ -13,7 +13,7 @@ use avcs_store::ObjectStore;
 
 use crate::read::{
     Contents, active_policy, as_typed, check_oid, closure, deps, get_view, if_present,
-    landed_workspaces, read_typed,
+    landed_workspaces, read, read_typed,
 };
 use crate::trust::Records;
 use crate::{Listed, RepoError, Trust};
@@ -62,8 +62,10 @@ pub struct Fold {
 ///   reviewer promoted them or they are part of a protected head. The latter keeps the files of
 ///   somebody whose key was revoked. As nobody has to have signed them, their content has to be
 ///   the one their oid stands for: otherwise this is [`RepoError::Mismatch`].
-/// - A record of these types that is malformed is left out and listed in [`Fold::malformed`], and
-///   so is an operation that names a malformed content. One that has not arrived is an error. A
+/// - A record of these types that is malformed, or that is stored in a form which is not read here
+///   (see [`ObjectStore::unread`]), is left out and listed in [`Fold::malformed`], and so is an
+///   operation that names a malformed content. A content that has not arrived is an error, and so
+///   is an operation in such a form that was promoted or is part of a protected head. A
 ///   policy, view, line or protected head that is malformed is an error, because leaving it out
 ///   would loosen a rule or change the view.
 /// - Passing evidence says nothing about the standing of somebody who produced it for their own
@@ -148,7 +150,19 @@ fn select(
         if skip || excluded.contains(&oid) {
             continue;
         }
-        let Some(op) = if_present(store.get(&oid))? else {
+        let op = match if_present(read(store, &oid)) {
+            // Left out like any other malformed one, unless it counts: then the tree would not be
+            // the right one without it.
+            Err(e @ RepoError::Malformed { .. }) => {
+                if accepted_once(&mut accepted, records)?.contains(&oid) {
+                    return Err(e);
+                }
+                records.malformed.push(oid);
+                continue;
+            }
+            op => op?,
+        };
+        let Some(op) = op else {
             continue;
         };
         let on = op.str_field("line").unwrap_or("main");
@@ -157,11 +171,8 @@ fn select(
             && asked(&sessions, &op, "sessionOid")
         {
             let counts = trust.counts(&oid, &op, &RoleName::Proposer) || {
-                let accepted = match &mut accepted {
-                    Some(accepted) => accepted,
-                    none => none.insert(accepted_by_others(records)?),
-                };
-                accepted.contains(&oid) && check_oid(&oid, &op).map(|()| true)?
+                accepted_once(&mut accepted, records)?.contains(&oid)
+                    && check_oid(&oid, &op).map(|()| true)?
             };
             let deps: Vec<String> = deps(&op).map(str::to_owned).collect();
             let kept: Option<Operation> = if counts {
@@ -253,6 +264,17 @@ fn causally_complete(
     Ok((complete, pending))
 }
 
+/// [`accepted_by_others`], found out when it is first needed.
+fn accepted_once<'a>(
+    accepted: &'a mut Option<HashSet<String>>,
+    records: &mut Records,
+) -> Result<&'a HashSet<String>, RepoError> {
+    Ok(match accepted {
+        Some(accepted) => accepted,
+        none => none.insert(accepted_by_others(records)?),
+    })
+}
+
 /// The operations that count although no member vouches for them: a reviewer promoted them, or
 /// they are part of a protected head.
 fn accepted_by_others(records: &mut Records) -> Result<HashSet<String>, RepoError> {
@@ -267,7 +289,7 @@ fn protected(store: &ObjectStore) -> Result<HashSet<String>, RepoError> {
     let mut heads = Vec::new();
     for (name, oid) in store.list_refs()? {
         if name.starts_with("head:") {
-            let head = store.get(&oid)?;
+            let head = read(store, &oid)?;
             check_oid(&oid, &head)?;
             heads.extend(as_typed::<Checkpoint>(&oid, &head, "checkpoint")?.head_ops);
         }
@@ -291,7 +313,15 @@ fn intents(
         if intents.contains_key(oid) {
             continue;
         }
-        if let Some(intent) = if_present(records.store.get(oid))?
+        let intent = match if_present(read(records.store, oid)) {
+            Err(RepoError::Malformed { .. }) => {
+                records.malformed.push(oid.clone());
+                intents.insert(oid.clone(), None);
+                continue;
+            }
+            intent => intent?,
+        };
+        if let Some(intent) = intent
             && intent.str_field("type") == Some("intent")
         {
             let intent = records.keep(oid, &intent)?;

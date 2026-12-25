@@ -9,7 +9,7 @@ use avcs_store::ObjectStore;
 use avcs_store::membership::{Admins, Governance};
 use serde::de::DeserializeOwned;
 
-use crate::read::{Meter, footprint, if_present, typed};
+use crate::read::{Meter, footprint, if_present, read, typed};
 use crate::{Listed, RepoError};
 
 /// Who may say what in a repository.
@@ -111,7 +111,15 @@ impl<'a> Records<'a> {
     ) -> Result<(Vec<T>, usize), RepoError> {
         let (mut kept, mut dropped) = (Vec::new(), 0);
         for oid in self.store.list_oids(Some(kind))? {
-            let Some(obj) = if_present(self.store.get(&oid))? else {
+            let obj = match if_present(read(self.store, &oid)) {
+                // Nobody can tell whose it is.
+                Err(RepoError::Malformed { .. }) => {
+                    self.malformed.push(oid);
+                    continue;
+                }
+                obj => obj?,
+            };
+            let Some(obj) = obj else {
                 continue;
             };
             if (signed && !self.trust.is_governed()) || !self.trust.counts(&oid, &obj, min) {

@@ -324,6 +324,112 @@ fn foreign_records() -> Vec<(String, Vec<u8>)> {
 }
 
 #[test]
+fn an_object_can_be_stored_if_it_can_be_read() {
+    let t = Scratch::new();
+    let s = t.store();
+    // Each of these maps weighs 752 bytes, and the rest of the object less than 2000.
+    let most = (avcs_core::MAX_WEIGHT - 2000) / 752;
+    let of = |n: usize| {
+        let mut v = op(1);
+        let Value::Obj(m) = &mut v else { panic!() };
+        m.insert("n".into(), Value::Arr(vec![obj(r#"{"":0}"#); n]));
+        v
+    };
+    let oid = s.put(&of(most)).unwrap();
+    assert!(s.get(&oid).is_ok());
+    s.pack().unwrap();
+    assert!(s.get(&oid).is_ok() && s.fsck(false).unwrap().ok());
+    let refused = s.put(&of(most + 3));
+    let too_large = StoreError::Core(avcs_core::CoreError::TooLarge);
+    assert_eq!(refused.unwrap_err().to_string(), too_large.to_string());
+    assert_eq!(s.list_oids(None).unwrap(), [oid]);
+    // However long, a text is no reason to refuse.
+    let mut long = op(2);
+    let Value::Obj(m) = &mut long else { panic!() };
+    m.insert("s".into(), "x".repeat(avcs_core::MAX_WEIGHT + 1).into());
+    assert!(s.get(&s.put(&long).unwrap()).is_ok());
+}
+
+/// An object as it is stored, with more in it than is read, in either form. `signer` signs it, and
+/// `in_sig` tells whether the rest is next to that.
+fn heavy_records(kind: &str, signer: Option<&Keypair>, in_sig: bool) -> [(String, Vec<u8>); 2] {
+    // Each of these maps weighs 752 bytes.
+    let heavy = Value::Arr(vec![obj(r#"{"":0}"#); avcs_core::MAX_WEIGHT / 752]);
+    let mut v = obj(&format!(
+        r#"{{"type":"{kind}","actorId":"human:x","role":"admin"}}"#
+    ));
+    let Value::Obj(m) = &mut v else { panic!() };
+    if !in_sig {
+        m.insert("n".into(), heavy.clone());
+    }
+    let oid = compute_oid(kind, m).unwrap();
+    m.insert("oid".into(), oid.as_str().into());
+    if let Some(key) = signer {
+        let sig = identity::sign_message(&key.private_key, &oid).unwrap();
+        let mut sig = obj(&format!(r#"{{"keyId":"k","alg":"ed25519","sig":"{sig}"}}"#));
+        if let (Value::Obj(sig), true) = (&mut sig, in_sig) {
+            sig.insert("a".into(), heavy);
+        }
+        m.insert("sig".into(), sig);
+    }
+    let cbor = avcs_core::encode_cbor(&v).unwrap();
+    [(oid.clone(), cbor), (oid, serde_json::to_vec(&v).unwrap())]
+}
+
+#[test]
+fn what_is_too_heavy_to_read_is_told_and_stops_only_if_a_root_signed_it() {
+    let other = keypair();
+    // By whom, whether that is next to the signature, whether the store may be used.
+    let cases = [
+        (None, false, true),
+        (Some(false), false, true),
+        (Some(false), true, true),
+        (Some(true), true, true),
+        (Some(true), false, false),
+    ];
+    let other = &other;
+    let check =
+        &|(by_root, in_sig, usable): (Option<bool>, bool, bool), form: usize, packed: bool| {
+            let case = format!("{by_root:?} {in_sig} {form} {packed}");
+            let g = Governed::new();
+            g.member("human:a", &keypair(), ADMIN, Some(&g.root));
+            let signer = by_root.map(|by_root| if by_root { &g.root } else { other });
+            let records = ["membership", "operation"]
+                .map(|kind| heavy_records(kind, signer, in_sig)[form].clone());
+            for (oid, raw) in &records {
+                let file = object_file(&g.store, oid);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, raw).unwrap();
+            }
+            if packed {
+                g.store.pack().unwrap();
+            }
+            let trusted = PublicKey::from_pem(&g.root.public_key).unwrap();
+            let s = ObjectStore::new(&g._dir.0).with_roots([trusted]);
+            assert!(s.compare_copies().unwrap().lost.is_empty(), "{case}");
+            assert_eq!(Admins::load(&s).is_ok(), usable, "{case}");
+            let r = s.fsck(true).unwrap();
+            assert_eq!(r.is_damaged(), !usable, "{case}: {r:?}");
+            let told: Vec<_> = r.corrupt.iter().chain(&r.foreign.first).collect();
+            for (oid, _) in &records {
+                let told = told.iter().find(|c| c.oid == *oid);
+                assert_eq!(s.get(oid).is_ok(), in_sig, "{case}");
+                assert_eq!(told.is_none(), in_sig, "{case}");
+                assert_eq!(s.unread(oid).unwrap().is_none(), in_sig, "{case}");
+                let reason = told.map(|c| c.reason.as_str());
+                assert!(reason.is_none_or(|r| r == "takes too much memory to read"));
+            }
+        };
+    std::thread::scope(|scope| {
+        for case in cases {
+            for (form, packed) in [(0, false), (0, true), (1, false), (1, true)] {
+                scope.spawn(move || check(case, form, packed));
+            }
+        }
+    });
+}
+
+#[test]
 fn the_check_tells_what_is_foreign_from_what_is_damaged() {
     let g = Governed::new();
     let key = keypair();

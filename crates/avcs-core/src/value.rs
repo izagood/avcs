@@ -1,11 +1,14 @@
 //! The JSON-compatible value space AVCS objects live in.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::fmt;
 
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, DeserializeSeed, Error, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::CoreError;
+use crate::weight::Room;
 
 /// Largest integer every implementation represents exactly: 2^53 - 1.
 pub const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
@@ -37,8 +40,14 @@ pub enum Value {
 
 impl Value {
     /// Parse JSON text. A duplicated key keeps its last value, as `JSON.parse` does.
+    /// What weighs more than [`MAX_WEIGHT`](crate::MAX_WEIGHT) is an error.
     pub fn from_json(text: &str) -> Result<Value, CoreError> {
-        serde_json::from_str(text).map_err(|e| match e.to_string() {
+        let room = RefCell::new(Ok(Room::full()));
+        let mut from = serde_json::Deserializer::from_str(text);
+        let read = Weighed(&room).deserialize(&mut from);
+        let read = read.and_then(|value| from.end().map(|()| value));
+        room.into_inner()?;
+        read.map_err(|e| match e.to_string() {
             // It has no other way to tell.
             e if e.starts_with("recursion limit exceeded") => CoreError::TooDeep,
             e => CoreError::Json(e),
@@ -146,6 +155,92 @@ impl Serialize for Value {
 impl<'de> Deserialize<'de> for Value {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         serde_json::Value::deserialize(d).map(Into::into)
+    }
+}
+
+/// Reads a value for as long as there is room for it.
+#[derive(Clone, Copy)]
+struct Weighed<'r>(&'r RefCell<Result<Room, CoreError>>);
+
+impl Weighed<'_> {
+    fn take<E: Error>(
+        self,
+        weight: impl FnOnce(&mut Room) -> Result<(), CoreError>,
+    ) -> Result<(), E> {
+        let mut room = self.0.borrow_mut();
+        let taken = room.as_mut().map_err(|e| e.clone()).and_then(weight);
+        taken.map_err(|e| {
+            let error = E::custom(&e);
+            *room = Err(e);
+            error
+        })
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for Weighed<'_> {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, from: D) -> Result<Value, D::Error> {
+        self.take(Room::value)?;
+        from.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Weighed<'_> {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any valid JSON value")
+    }
+
+    fn visit_unit<E: Error>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E: Error>(self, b: bool) -> Result<Value, E> {
+        Ok(Value::Bool(b))
+    }
+
+    fn visit_i64<E: Error>(self, n: i64) -> Result<Value, E> {
+        Ok(Value::Num(n as f64))
+    }
+
+    fn visit_u64<E: Error>(self, n: u64) -> Result<Value, E> {
+        Ok(Value::Num(n as f64))
+    }
+
+    fn visit_f64<E: Error>(self, n: f64) -> Result<Value, E> {
+        Ok(Value::Num(n))
+    }
+
+    fn visit_str<E: Error>(self, text: &str) -> Result<Value, E> {
+        self.take(Room::text)?;
+        Ok(Value::Str(text.to_owned()))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<Value, A::Error> {
+        let mut out = Vec::new();
+        while let Some(v) = list.next_element_seed(self)? {
+            out.push(v);
+        }
+        Ok(Value::Arr(out))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut out = Map::new();
+        for n in 0.. {
+            // The key weighs as much as the same text elsewhere.
+            let Some(key) = map.next_key::<String>()? else {
+                break;
+            };
+            self.take(|room| {
+                room.entry(n)?;
+                room.value()?;
+                room.text()
+            })?;
+            out.insert(key, map.next_value_seed(self)?);
+        }
+        Ok(Value::Obj(out))
     }
 }
 
