@@ -35,6 +35,9 @@ pub enum Limit {
     /// Bytes of the contents of files with concurrent edits, as the text a conflict may quote,
     /// and of the lists of who changed what.
     ConflictBytes,
+    /// Bytes that the records of a view take up in memory: its operations and what was said about
+    /// them, without contents. The reduction itself does not count them; whoever reads them does.
+    ObjectBytes,
     /// Edits looked at to settle lines that a later one changes too, counted for each place.
     SettledEdits,
 }
@@ -51,6 +54,7 @@ impl Limit {
             Limit::MergedBytes => "merged_bytes",
             Limit::ReadBytes => "read_bytes",
             Limit::ConflictBytes => "conflict_bytes",
+            Limit::ObjectBytes => "object_bytes",
             Limit::SettledEdits => "settled_edits",
         }
     }
@@ -66,6 +70,7 @@ impl Limit {
             Limit::MergedBytes => 256 << 20,
             Limit::ReadBytes => 5 << 28,
             Limit::ConflictBytes => 256 << 20,
+            Limit::ObjectBytes => 3 << 29,
             Limit::SettledEdits => 100_000_000,
         }
     }

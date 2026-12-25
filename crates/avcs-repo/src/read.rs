@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use avcs_core::Value;
 use avcs_core::base64::decode_lenient;
+use avcs_core::{Value, compute_oid};
 use avcs_objects::{Blob, Operation, OperationStatus, Policy, View, ViewQuery};
 use avcs_reducer::policy::default_policy;
 use avcs_reducer::{Limit, ReduceError};
@@ -11,9 +11,6 @@ use avcs_store::{ObjectStore, StoreError};
 use serde::de::DeserializeOwned;
 
 use crate::RepoError;
-
-/// How deep the parts of a content may have parts themselves. They have none in practice.
-const MAX_PARTS_DEPTH: usize = 4;
 
 /// `obj`, stored as `oid`, as the type it says it has.
 pub(crate) fn typed<T: DeserializeOwned>(oid: &str, obj: &Value) -> Result<T, RepoError> {
@@ -26,11 +23,19 @@ pub(crate) fn read_typed<T: DeserializeOwned>(
     oid: &str,
     kind: &str,
 ) -> Result<T, RepoError> {
-    let obj = store.get(oid)?;
+    as_typed(oid, &store.get(oid)?, kind)
+}
+
+/// `obj`, stored as `oid`, which has to be of type `kind`.
+pub(crate) fn as_typed<T: DeserializeOwned>(
+    oid: &str,
+    obj: &Value,
+    kind: &str,
+) -> Result<T, RepoError> {
     if obj.str_field("type") != Some(kind) {
         return Err(RepoError::malformed(oid, format!("not a {kind}")));
     }
-    typed(oid, &obj)
+    typed(oid, obj)
 }
 
 /// `None` in place of an object that is not there, or cannot be because `oid` is not one.
@@ -85,10 +90,21 @@ pub fn landed_workspaces(store: &ObjectStore) -> Result<BTreeSet<String>, RepoEr
     serde_json::from_slice(&content).map_err(|e| RepoError::malformed(&oid, e))
 }
 
+/// Fail unless `obj` is what `oid` stands for.
+pub(crate) fn check_oid(oid: &str, obj: &Value) -> Result<(), RepoError> {
+    let kind = obj.str_field("type").unwrap_or_default();
+    match obj.as_obj().map(|m| compute_oid(kind, m)) {
+        Some(Ok(actual)) if actual == oid => Ok(()),
+        _ => Err(RepoError::Mismatch(oid.to_owned())),
+    }
+}
+
 /// The operations that `heads` were built on, and `heads` themselves, as far as they are stored.
+/// If `checked`, each has to be what its oid stands for.
 pub(crate) fn closure(
     store: &ObjectStore,
     heads: impl IntoIterator<Item = String>,
+    checked: bool,
 ) -> Result<HashSet<String>, RepoError> {
     let mut seen = HashSet::new();
     let mut todo: Vec<String> = heads.into_iter().collect();
@@ -96,39 +112,129 @@ pub(crate) fn closure(
         if seen.contains(&oid) {
             continue;
         }
-        if let Some(op) = if_present(store.get(&oid))?
-            && let Some(Value::Arr(deps)) = op.get("causalDeps")
-        {
-            todo.extend(deps.iter().filter_map(Value::as_str).map(str::to_owned));
+        if let Some(op) = if_present(store.get(&oid))? {
+            if checked {
+                check_oid(&oid, &op)?;
+            }
+            todo.extend(deps(&op).map(str::to_owned));
         }
         seen.insert(oid);
     }
     Ok(seen)
 }
 
+/// The operations that `op` was built on.
+pub(crate) fn deps(op: &Value) -> impl Iterator<Item = &str> {
+    let deps = match op.get("causalDeps") {
+        Some(Value::Arr(deps)) => deps.as_slice(),
+        _ => &[],
+    };
+    deps.iter().filter_map(Value::as_str)
+}
+
+/// Something found in a repository, as a number and the first few. There can be any number of
+/// them, so not all are kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed<T> {
+    /// How many there are.
+    pub count: usize,
+    /// Some of them, at most [`MAX`](Self::MAX).
+    pub first: Vec<T>,
+}
+
+impl<T> Listed<T> {
+    /// How many are kept.
+    pub const MAX: usize = 1000;
+
+    /// Whether there is none.
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub(crate) fn push(&mut self, item: T) {
+        self.count += 1;
+        if self.first.len() < Self::MAX {
+            self.first.push(item);
+        }
+    }
+}
+
+impl<T> Default for Listed<T> {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            first: Vec::new(),
+        }
+    }
+}
+
+/// About how many bytes `v` takes up in memory. Encoded it can be hundreds of times smaller.
+pub(crate) fn footprint(v: &Value) -> u64 {
+    const VALUE: u64 = size_of::<Value>() as u64;
+    /// The least a map with entries takes, and the most it takes for each once there are many.
+    const NODE: u64 = 640;
+    const ENTRY: u64 = 128;
+    VALUE
+        + match v {
+            Value::Null | Value::Bool(_) | Value::Num(_) => 0,
+            Value::Str(s) => s.len() as u64,
+            Value::Arr(items) => items.iter().map(footprint).sum(),
+            Value::Obj(map) if map.is_empty() => 0,
+            Value::Obj(map) => {
+                let entries = map.iter().map(|(k, v)| k.len() as u64 + footprint(v));
+                NODE.max(ENTRY * map.len() as u64) + entries.sum::<u64>()
+            }
+        }
+}
+
+/// Counts something against a limit.
+pub(crate) struct Meter {
+    limit: Limit,
+    pub max: u64,
+    sum: u64,
+}
+
+impl Meter {
+    pub fn new(limit: Limit) -> Self {
+        Self {
+            limit,
+            max: limit.max(),
+            sum: 0,
+        }
+    }
+
+    pub fn add(&mut self, more: u64) -> Result<(), RepoError> {
+        self.sum = self.sum.saturating_add(more);
+        let (limit, max, actual) = (self.limit, self.max, self.sum);
+        if actual > max {
+            return Err(ReduceError::LimitExceeded { limit, max, actual }.into());
+        }
+        Ok(())
+    }
+}
+
 /// Contents read so far, by the oid of the blob.
 pub(crate) struct Contents {
     pub blobs: HashMap<String, Vec<u8>>,
-    bytes: u64,
-    max: u64,
+    read: Meter,
 }
+
+/// The least that reading one part of a content counts for. Parts are 64 KiB, except for the last,
+/// but a few objects can name a small one any number of times.
+const LEAST_PART: u64 = 16 << 10;
+/// What a blob may hold besides its data before that counts.
+const BLOB_FIELDS: u64 = 4 << 10;
 
 impl Default for Contents {
     fn default() -> Self {
-        Self::within(Limit::ReadBytes.max())
+        Self {
+            blobs: HashMap::new(),
+            read: Meter::new(Limit::ReadBytes),
+        }
     }
 }
 
 impl Contents {
-    /// To hold up to `max` bytes.
-    fn within(max: u64) -> Self {
-        Self {
-            blobs: HashMap::new(),
-            bytes: 0,
-            max,
-        }
-    }
-
     /// Read the contents that `ops` name.
     pub fn of(store: &ObjectStore, ops: &[Operation]) -> Result<Self, RepoError> {
         let mut contents = Self::default();
@@ -138,7 +244,14 @@ impl Contents {
                     continue;
                 };
                 if !contents.blobs.contains_key(oid) {
-                    let content = contents.read(store, oid)?;
+                    let content = contents.read(store, oid);
+                    let content = content.map_err(|e| match e.limit() {
+                        Some(_) => e,
+                        None => RepoError::Content {
+                            operation: op.oid.clone().unwrap_or_default(),
+                            source: e.into(),
+                        },
+                    })?;
                     contents.blobs.insert(oid.clone(), content);
                 }
             }
@@ -148,47 +261,38 @@ impl Contents {
 
     /// Read one content.
     fn read(&mut self, store: &ObjectStore, oid: &str) -> Result<Vec<u8>, RepoError> {
+        let whole = self.blob(store, oid, 0)?;
+        let Some(parts) = parts(&whole) else {
+            return Ok(decode_lenient(&whole.data));
+        };
         let mut out = Vec::new();
-        self.append(store, oid, &mut out, 0)?;
+        for oid in parts {
+            let part = self.blob(store, oid, LEAST_PART)?;
+            // Nothing writes such a content, and each level would multiply the parts to read.
+            if part.chunked == Some(true) {
+                return Err(RepoError::malformed(oid, "a part that has parts itself"));
+            }
+            out.extend(decode_lenient(&part.data));
+        }
         Ok(out)
     }
 
-    fn append(
-        &mut self,
-        store: &ObjectStore,
-        oid: &str,
-        out: &mut Vec<u8>,
-        depth: usize,
-    ) -> Result<(), RepoError> {
-        if depth > MAX_PARTS_DEPTH {
-            return Err(RepoError::malformed(oid, "parts nest too deeply"));
-        }
-        let blob: Blob = read_typed(store, oid, "blob")?;
-        match blob.chunks {
-            Some(parts) if blob.chunked == Some(true) => {
-                for part in &parts {
-                    self.append(store, part, out, depth + 1)?;
-                }
-            }
-            _ => {
-                let part = decode_lenient(&blob.data);
-                // A few small objects can name the same part many times, so what counts is what
-                // is held in memory.
-                self.bytes += part.len() as u64;
-                check(Limit::ReadBytes, self.bytes, self.max)?;
-                out.extend(part);
-            }
-        }
-        Ok(())
+    /// Read one blob, which counts for `least` bytes or more: for the size of its data, or of
+    /// everything else in it if that is larger.
+    fn blob(&mut self, store: &ObjectStore, oid: &str, least: u64) -> Result<Blob, RepoError> {
+        let obj = store.get(oid)?;
+        let data = obj.str_field("data").unwrap_or_default().len() as u64;
+        let rest = footprint(&obj) - data;
+        let bytes = (data / 4 * 3).max(rest.saturating_sub(BLOB_FIELDS));
+        self.read.add(bytes.max(least))?;
+        as_typed(oid, &obj, "blob")
     }
 }
 
-/// Fail if `actual` is more than `max`.
-pub(crate) fn check(limit: Limit, actual: u64, max: u64) -> Result<(), RepoError> {
-    if actual > max {
-        return Err(ReduceError::LimitExceeded { limit, max, actual }.into());
-    }
-    Ok(())
+/// The parts of a content that is stored in parts.
+fn parts(blob: &Blob) -> Option<&[String]> {
+    let parts = blob.chunks.as_deref();
+    parts.filter(|_| blob.chunked == Some(true))
 }
 
 #[cfg(test)]
@@ -197,27 +301,94 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn a_content_counts_each_time_it_is_held() {
-        let dir = std::env::temp_dir().join(format!("avcs-repo-read-{}", std::process::id()));
+    fn store(name: &str) -> (std::path::PathBuf, ObjectStore) {
+        let dir = format!("avcs-repo-{name}-{}", std::process::id());
+        let dir = std::env::temp_dir().join(dir);
         let store = ObjectStore::new(&dir);
         store.init().unwrap();
-        let put = |blob: serde_json::Value| store.put(&blob.into()).unwrap();
-        let part = put(json!({ "type": "blob", "data": "YWJj", "encoding": "base64" }));
-        let whole = |parts: Vec<&String>| {
-            put(
-                json!({ "type": "blob", "data": "", "encoding": "base64", "chunked": true,
-                "chunks": parts }),
-            )
-        };
-        let twice = whole(vec![&part, &part]);
-        assert_eq!(Contents::within(6).read(&store, &twice).unwrap(), b"abcabc");
-        let err = Contents::within(5).read(&store, &twice).unwrap_err();
-        assert_eq!(err.limit(), Some(Limit::ReadBytes));
+        (dir, store)
+    }
 
-        let deep = (0..=MAX_PARTS_DEPTH).fold(part, |oid, _| whole(vec![&oid]));
-        let err = Contents::default().read(&store, &deep).unwrap_err();
-        assert!(matches!(err, RepoError::Malformed { .. }));
+    fn put(store: &ObjectStore, data: &str) -> String {
+        let blob = json!({ "type": "blob", "data": data, "encoding": "base64" });
+        store.put(&blob.into()).unwrap()
+    }
+
+    fn whole(store: &ObjectStore, parts: &[&String]) -> String {
+        let blob = json!({ "type": "blob", "data": "", "encoding": "base64", "chunked": true,
+            "chunks": parts });
+        store.put(&blob.into()).unwrap()
+    }
+
+    fn within(max: u64) -> Contents {
+        let mut contents = Contents::default();
+        contents.read.max = max;
+        contents
+    }
+
+    #[test]
+    fn a_content_counts_each_time_it_is_held() {
+        let (dir, store) = store("content");
+        // As large as parts are.
+        let part = put(&store, &"YWJj".repeat(20_000));
+        let twice = whole(&store, &[&part, &part]);
+        let content = within(120_000).read(&store, &twice).unwrap();
+        assert_eq!(content, b"abc".repeat(40_000));
+        let err = within(119_999).read(&store, &twice).unwrap_err();
+        assert_eq!(err.limit(), Some(Limit::ReadBytes));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_part_counts_for_a_least_size() {
+        let (dir, store) = store("part");
+        let part = put(&store, "YWJj");
+        let twice = whole(&store, &[&part, &part]);
+        let max = 2 * LEAST_PART;
+        assert_eq!(within(max).read(&store, &twice).unwrap(), b"abcabc");
+        let err = within(max - 1).read(&store, &twice).unwrap_err();
+        assert_eq!(err.limit(), Some(Limit::ReadBytes));
+        // A content that is not in parts counts as it is.
+        assert_eq!(within(3).read(&store, &part).unwrap(), b"abc");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn parts_have_no_parts() {
+        let (dir, store) = store("parts");
+        let part = whole(&store, &[&put(&store, "YWJj")]);
+        let err = Contents::default().read(&store, &whole(&store, &[&part]));
+        assert!(matches!(err, Err(RepoError::Malformed { oid, .. }) if oid == part));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn what_a_blob_holds_besides_its_data_counts() {
+        let (dir, store) = store("fields");
+        let blob = json!({ "type": "blob", "data": "YWJj", "encoding": "base64",
+            "more": vec![0; 1000] });
+        let blob = store.put(&blob.into()).unwrap();
+        let err = within(20_000).read(&store, &blob).unwrap_err();
+        assert_eq!(err.limit(), Some(Limit::ReadBytes));
+        assert_eq!(within(40_000).read(&store, &blob).unwrap(), b"abc");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_meter_allows_its_maximum_and_no_more() {
+        let mut meter = Meter::new(Limit::ObjectBytes);
+        meter.max = 5;
+        meter.add(5).unwrap();
+        let err = meter.add(1).unwrap_err();
+        assert_eq!(err.limit(), Some(Limit::ObjectBytes));
+    }
+
+    #[test]
+    fn a_list_counts_all_and_keeps_the_first() {
+        let mut list = Listed::default();
+        assert!(list.is_empty());
+        (0..Listed::<usize>::MAX + 5).for_each(|n| list.push(n));
+        assert_eq!(list.count, Listed::<usize>::MAX + 5);
+        assert_eq!(list.first, (0..Listed::<usize>::MAX).collect::<Vec<_>>());
     }
 }

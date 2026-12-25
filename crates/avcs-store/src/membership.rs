@@ -26,8 +26,8 @@ pub enum Governance {
 pub struct Admins {
     /// Tells "nobody is an admin" from "no root key is registered".
     pub governance: Governance,
-    /// Memberships and revocations without effect: no root key signed them, or the key they
-    /// name cannot be used. A revocation among them may still have to be signed by a root.
+    /// Memberships and revocations without effect: no root key signed them, they name no actor or
+    /// role, or the key they name cannot be used. A revocation among them may still have to be signed by a root.
     pub unverified: Vec<String>,
     /// The keys of every member that a root vouches for, by actor, with the role of each.
     keys: HashMap<String, Vec<(PublicKey, RoleName)>>,
@@ -82,6 +82,8 @@ impl Admins {
                     Ok(key) => granted.push((actor.to_owned(), key, role.into())),
                     Err(_) => unverified.push(oid),
                 }
+            } else {
+                unverified.push(oid);
             }
         }
 

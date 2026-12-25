@@ -7,7 +7,7 @@ use avcs_core::identity::{self, Keypair, PublicKey};
 use avcs_core::{Value, base64, compute_oid};
 use avcs_objects::OperationStatus::{self, Accepted, Quarantined, Rejected};
 use avcs_repo::{Fold, FoldOptions, RepoError, fold_view, get_view};
-use avcs_store::ObjectStore;
+use avcs_store::{ObjectStore, StoreError};
 use serde_json::{Value as Json, json};
 
 struct Dir(PathBuf);
@@ -115,6 +115,38 @@ impl Repo {
                 "producedBy": { "kind": "ci_bot", "id": by }, "createdAt": by }),
             signer,
         )
+    }
+
+    /// Make `ops` the protected head of `main`.
+    fn protect(&self, ops: &[&str]) -> String {
+        let head = self.put(
+            json!({ "type": "checkpoint", "viewOid": "v", "headOps": ops, "treeHash": "h",
+                "policyOid": "p", "materializerVersion": "m", "evidence": {}, "status": "verified",
+                "summary": "", "createdAt": "t" }),
+            None,
+        );
+        self.store.set_ref("head:main", &head).unwrap();
+        head
+    }
+
+    fn promote(&self, op: &str, by: &str, signer: &Keypair) {
+        self.put(
+            json!({ "type": "promotion", "ops": [op], "by": by, "createdAt": "t" }),
+            Some(signer),
+        );
+    }
+
+    /// Set a field of the stored object `oid`, which keeps its oid.
+    fn alter(&self, oid: &str, field: &str, value: Json) {
+        let mut obj = self.store.get(oid).unwrap();
+        if let Value::Obj(m) = &mut obj {
+            m.insert(field.into(), value.into());
+        }
+        self.store.overwrite_at(oid, &obj).unwrap();
+    }
+
+    fn try_fold(&self) -> Result<Fold, RepoError> {
+        fold_view(&self.store, "main", &FoldOptions::default())
     }
 
     fn fold(&self) -> Fold {
@@ -239,11 +271,7 @@ fn a_signature_vouches_only_for_what_was_signed() {
     let ai = r.member("ai:a", "proposer");
     let op = r.write("a", "ai:a", Some(&ai), json!({}));
     assert_eq!(r.status(&op), Accepted);
-    let mut changed = r.store.get(&op).unwrap();
-    if let Value::Obj(m) = &mut changed {
-        m.insert("lamport".into(), json!(2).into());
-    }
-    r.store.overwrite_at(&op, &changed).unwrap();
+    r.alter(&op, "lamport", json!(2));
     assert_eq!(r.status(&op), Quarantined);
 }
 
@@ -253,13 +281,7 @@ fn a_protected_head_outlives_the_keys_it_was_signed_with() {
     let ai = r.member("ai:a", "proposer");
     let old = r.write("old", "ai:a", Some(&ai), json!({}));
     let new = r.write("new", "ai:a", Some(&ai), json!({}));
-    let head = r.put(
-        json!({ "type": "checkpoint", "viewOid": "v", "headOps": [old], "treeHash": "h",
-            "policyOid": "p", "materializerVersion": "m", "evidence": {}, "status": "verified",
-            "summary": "", "createdAt": "t" }),
-        None,
-    );
-    r.store.set_ref("head:main", &head).unwrap();
+    r.protect(&[&old]);
     r.revoke("ai:a", "proposer", &ai);
     assert_eq!((r.status(&old), r.status(&new)), (Accepted, Quarantined));
 }
@@ -285,7 +307,9 @@ fn members_without_a_root_key_are_an_error_and_no_members_are_not() {
     // Nobody to tell apart, unless a root key says that there should be.
     let open = fold(&r.unrooted()).unwrap();
     assert_eq!(open.reduction.statuses[&op], Accepted);
+    assert!(!open.governed);
     assert_eq!(r.status(&op), Quarantined);
+    assert!(r.fold().governed);
 
     r.member("ai:a", "proposer");
     assert!(matches!(fold(&r.unrooted()), Err(RepoError::NoRoot)));
@@ -316,4 +340,157 @@ fn main_is_a_view_before_it_is_stored_and_reading_writes_nothing() {
     r.fold();
     assert!(r.store.list_refs().unwrap().is_empty());
     assert!(r.store.list_oids(None).unwrap().is_empty());
+}
+
+#[test]
+fn what_counts_by_its_oid_has_to_have_the_content_of_it() {
+    let changed = |r: &Repo, oid: &str| match r.try_fold() {
+        Err(RepoError::Mismatch(found)) => assert_eq!(found, oid),
+        other => panic!("{other:?}"),
+    };
+    // Promoted.
+    let r = Repo::new();
+    let reviewer = r.member("human:r", "reviewer");
+    let op = r.write("a", "human:out", None, json!({}));
+    r.promote(&op, "human:r", &reviewer);
+    assert_eq!(r.status(&op), Accepted);
+    r.alter(&op, "lamport", json!(2));
+    changed(&r, &op);
+
+    // Part of a protected head, also if it is not in the view that is looked at.
+    for line in ["main", "side"] {
+        let r = Repo::new();
+        let op = r.write("a", "human:out", None, json!({}));
+        r.protect(&[&op]);
+        assert_eq!(r.status(&op), Accepted);
+        r.alter(&op, "line", json!(line));
+        let other = r.write("b", "human:out", None, json!({}));
+        r.alter(&op, "causalDeps", json!([other]));
+        changed(&r, &op);
+    }
+
+    // The head itself.
+    let r = Repo::new();
+    let op = r.write("a", "human:out", None, json!({}));
+    let head = r.protect(&[]);
+    assert_eq!(r.status(&op), Quarantined);
+    r.alter(&head, "headOps", json!([op]));
+    changed(&r, &head);
+}
+
+#[test]
+fn a_malformed_record_is_reported_and_leaves_the_rest_as_it_is() {
+    let r = Repo::new();
+    let ai = r.member("ai:a", "proposer");
+    let reviewer = r.member("human:r", "reviewer");
+    let op = r.write("a", "ai:a", Some(&ai), json!({}));
+    let outside = r.write("b", "human:out", None, json!({}));
+    r.promote(&outside, "human:r", &reviewer);
+    let tree = r.fold().reduction.tree;
+    assert_eq!(tree.len(), 2);
+
+    let actor = |id: &str| json!({ "kind": "human", "id": id });
+    let mut bad = vec![
+        r.put(
+            json!({ "type": "operation", "actor": actor("ai:a") }),
+            Some(&ai),
+        ),
+        r.put(
+            json!({ "type": "evidence", "producedBy": actor("ai:a"), "forOps": op }),
+            Some(&ai),
+        ),
+        r.put(
+            json!({ "type": "decision", "decidedBy": actor("human:r"), "rejectedOps": [op] }),
+            Some(&reviewer),
+        ),
+        r.put(
+            json!({ "type": "promotion", "by": "human:r", "ops": op }),
+            Some(&reviewer),
+        ),
+    ];
+    // Of somebody whose word does not count anyway, it does not matter.
+    r.put(
+        json!({ "type": "evidence", "producedBy": actor("ai:a") }),
+        None,
+    );
+    let fold = r.fold();
+    assert_eq!(fold.reduction.tree, tree);
+    assert_eq!(fold.reduction.statuses[&bad[0]], Quarantined);
+    assert_eq!((fold.malformed.count, fold.untrusted), (4, 1));
+    let mut listed = fold.malformed.first;
+    listed.sort();
+    bad.sort();
+    assert_eq!(listed, bad);
+}
+
+#[test]
+fn a_malformed_intent_holds_back_only_what_it_could_forbid() {
+    let r = Repo::new();
+    let ai = r.member("ai:a", "proposer");
+    let intent = r.put(json!({ "type": "intent", "title": 1 }), None);
+    let write = |path: &str, effects: Json| {
+        let blob = r.blob(path);
+        r.put(
+            json!({ "type": "operation", "sessionOid": "s", "intentOid": intent,
+                "actor": { "kind": "ai_agent", "id": "ai:a" },
+                "target": { "entityKind": "file", "entityId": path },
+                "body": { "kind": "put_file", "path": path, "blobOid": blob },
+                "causalDeps": [], "declaredPurpose": "p", "lamport": 1, "createdAt": "t",
+                "effects": effects }),
+            Some(&ai),
+        )
+    };
+    let plain = write("a", json!({}));
+    let breaking = write("b", json!({ "breaksPublicApi": true }));
+    let fold = r.fold();
+    assert_eq!(fold.reduction.statuses[&plain], Accepted);
+    assert_eq!(fold.reduction.statuses[&breaking], Quarantined);
+    assert_eq!(fold.malformed.first, [intent]);
+}
+
+#[test]
+fn a_malformed_rule_is_an_error() {
+    for (name, kind) in [
+        ("policy", "policy"),
+        ("view:main", "view"),
+        ("line:main", "line"),
+        ("head:main", "checkpoint"),
+    ] {
+        let r = Repo::new();
+        r.write("a", "ai:a", None, json!({}));
+        r.try_fold().unwrap();
+        let bad = r.put(json!({ "type": kind, "broken": true }), None);
+        r.store.set_ref(name, &bad).unwrap();
+        let err = r.try_fold().unwrap_err();
+        assert!(
+            matches!(err, RepoError::Malformed { oid, .. } if oid == bad),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_membership_that_says_too_little_is_reported() {
+    let r = Repo::new();
+    let mut m = r.membership("ai:a", "proposer", &keypair());
+    m.as_object_mut().unwrap().remove("role");
+    let m = r.put(m, Some(&r.root));
+    assert_eq!(r.fold().unverified_memberships, [m]);
+}
+
+#[test]
+fn a_missing_content_is_an_error_that_names_the_operation() {
+    let r = Repo::new();
+    let ai = r.member("ai:a", "proposer");
+    let op = r.write("a", "ai:a", Some(&ai), json!({}));
+    let blob = r.blob("a");
+    r.store.delete_object(&blob).unwrap();
+    let err = r.try_fold().unwrap_err();
+    assert!(err.to_string().contains(&blob));
+    let RepoError::Content { operation, source } = err else {
+        panic!("{err:?}")
+    };
+    assert_eq!(operation, op);
+    let missing = matches!(*source, RepoError::Store(StoreError::NotFound(oid)) if oid == blob);
+    assert!(missing);
 }

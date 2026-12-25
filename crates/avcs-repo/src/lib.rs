@@ -11,6 +11,6 @@ mod trust;
 mod view;
 
 pub use error::RepoError;
-pub use read::{active_policy, get_view, landed_workspaces};
+pub use read::{Listed, active_policy, get_view, landed_workspaces};
 pub use trust::Trust;
 pub use view::{Fold, FoldOptions, fold_view};

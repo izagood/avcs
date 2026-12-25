@@ -18,6 +18,18 @@ pub enum RepoError {
         /// What is wrong with it.
         reason: String,
     },
+    /// An object that counts because of its oid does not have the content that the oid stands for.
+    #[error("object {0} does not have the content it was stored with")]
+    Mismatch(String),
+    /// A content that an operation names cannot be read. If `source` is
+    /// [`StoreError::NotFound`], it may still arrive.
+    #[error("content of operation {operation}: {source}")]
+    Content {
+        /// The operation.
+        operation: String,
+        /// Why, naming the blob.
+        source: Box<RepoError>,
+    },
     /// The operations could not be reduced.
     #[error(transparent)]
     Reduce(#[from] ReduceError),

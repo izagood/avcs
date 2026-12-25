@@ -4,10 +4,13 @@ use std::collections::HashMap;
 
 use avcs_core::Value;
 use avcs_objects::RoleName;
+use avcs_reducer::Limit;
+use avcs_store::ObjectStore;
 use avcs_store::membership::{Admins, Governance};
-use avcs_store::{ObjectStore, StoreError};
+use serde::de::DeserializeOwned;
 
-use crate::RepoError;
+use crate::read::{Meter, footprint, if_present};
+use crate::{Listed, RepoError};
 
 /// Who may say what in a repository.
 ///
@@ -58,28 +61,64 @@ impl Trust {
             .as_ref()
             .map_or_else(HashMap::new, Admins::weights)
     }
+}
 
-    /// Read the objects of type `kind` that count, and how many do not. If `signed`, nothing
-    /// counts without a member's signature, whether or not there are members.
-    pub(crate) fn read<T: serde::de::DeserializeOwned>(
-        &self,
-        store: &ObjectStore,
+/// Reads what a store has to say about the operations of a view.
+pub(crate) struct Records<'a> {
+    pub store: &'a ObjectStore,
+    pub trust: &'a Trust,
+    /// The bytes of everything that is kept.
+    pub held: Meter,
+    /// The operations that count.
+    pub operations: Meter,
+    /// What would count if it had the form its type has.
+    pub malformed: Listed<String>,
+}
+
+impl<'a> Records<'a> {
+    pub fn new(store: &'a ObjectStore, trust: &'a Trust) -> Self {
+        Self {
+            store,
+            trust,
+            held: Meter::new(Limit::ObjectBytes),
+            operations: Meter::new(Limit::Operations),
+            malformed: Listed::default(),
+        }
+    }
+
+    /// `obj`, stored as `oid`, to be kept. If it does not have the form its type has, it is listed
+    /// instead: whoever may store something must not be able to stop everybody else with it.
+    pub fn keep<T: DeserializeOwned>(
+        &mut self,
+        oid: &str,
+        obj: &Value,
+    ) -> Result<Option<T>, RepoError> {
+        self.held.add(footprint(obj))?;
+        let kept = obj.to_typed().ok();
+        if kept.is_none() {
+            self.malformed.push(oid.to_owned());
+        }
+        Ok(kept)
+    }
+
+    /// Read the objects of type `kind` that count, and how many do not for lack of a signature. If
+    /// `signed`, nothing counts without a member's signature, whether or not there are members.
+    pub fn read<T: DeserializeOwned>(
+        &mut self,
         kind: &str,
         min: &RoleName,
         signed: bool,
     ) -> Result<(Vec<T>, usize), RepoError> {
         let (mut kept, mut dropped) = (Vec::new(), 0);
-        for oid in store.list_oids(Some(kind))? {
-            let obj = match store.get(&oid) {
-                Err(StoreError::NotFound(_)) => continue,
-                obj => obj?,
+        for oid in self.store.list_oids(Some(kind))? {
+            let Some(obj) = if_present(self.store.get(&oid))? else {
+                continue;
             };
-            if (signed && !self.is_governed()) || !self.counts(&oid, &obj, min) {
+            if (signed && !self.trust.is_governed()) || !self.trust.counts(&oid, &obj, min) {
                 dropped += 1;
                 continue;
             }
-            // Only now: what does not count need not even be well-formed.
-            kept.push(crate::read::typed(&oid, &obj)?);
+            kept.extend(self.keep(&oid, &obj)?);
         }
         Ok((kept, dropped))
     }

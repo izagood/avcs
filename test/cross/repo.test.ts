@@ -113,7 +113,7 @@ async function build(seed: number, dir: string): Promise<{ repo: Repo; governed:
 
   for (let n = int(6), i = 0; i < n; i++) {
     const by = pick(members);
-    // 자기 작업에 스스로 낸 증거는 일부러 다르게 다룬다 — crates/README.md
+    // 자기 작업에 스스로 낸 증거는 넣지 않는다
     const forOps = some(ops, 0.4).filter((o) => author.get(o) !== by.actor.id);
     await put({ type: "evidence", forOps, kind: pick(["unit_test", "lint"]), result: pick(["pass", "pass", "fail"]), producedBy: by.actor, createdAt: at(i) }, by);
   }
