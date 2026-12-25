@@ -757,6 +757,29 @@ export class ObjectStore {
   }
 
   /**
+   * Take the name of the next pack by creating its `.pack` file, empty, and return the name
+   * without the extension. The number is one more than the greatest in use by either file of a
+   * pack, and a file that exists is never taken over. Without an index the file counts for
+   * nothing, so one that is never filled does no harm.
+   */
+  async #reservePack(packDir: string): Promise<string> {
+    let n = 0;
+    for (const f of await readdir(packDir)) {
+      const used = Number(/^pack-(\d+)\.(?:pack|idx)$/.exec(f)?.[1] ?? -1);
+      if (used < Number.MAX_SAFE_INTEGER) n = Math.max(n, used + 1);
+    }
+    for (; ; n++) {
+      const base = `pack-${n}`;
+      try {
+        await (await open(join(packDir, `${base}.pack`), "wx")).close();
+        return base;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+      }
+    }
+  }
+
+  /**
    * Fold all loose NON-blob objects into a new packfile (+ index), then delete the loose
    * copies. Idempotent in effect (already-packed objects have no loose file). Reads stay
    * correct throughout (loose-first, then packs). Returns how many objects were packed.
@@ -778,8 +801,7 @@ export class ObjectStore {
       entries.sort((a, b) => (a.oid < b.oid ? -1 : a.oid > b.oid ? 1 : 0)); // deterministic layout
       const packDir = join(this.root, "packs");
       await mkdir(packDir, { recursive: true });
-      const n = (await readdir(packDir)).filter((f) => f.endsWith(".pack")).length;
-      const base = `pack-${n}`;
+      const base = await this.#reservePack(packDir);
       const idxLines: string[] = [];
       let offset = 0;
       for (const e of entries) {

@@ -372,6 +372,32 @@ test("TS 가 묶은 팩이 망가져도 Rust 가 읽을 수 있는 것을 옮기
   }
 });
 
+test("두 구현이 번갈아 묶어도 새 팩은 언제나 맨 뒤 번호이고 앞의 팩은 그대로다", async () => {
+  for (const first of [0, 7]) {
+    const [dir, roots] = [await newDir(), [generateKeypair().publicKey]];
+    const s = new ObjectStore(dir);
+    await s.init();
+    const packs = join(dir, ".avcs", "packs");
+    const oids: string[] = [];
+    for (let n = 0; n < 6; n++) {
+      const before = n === 0 ? new Map<string, string>() : await files(packs);
+      oids.push(await s.put({ type: "note", n } as unknown as AnyObject));
+      assert.equal(n % 2 === 0 ? (await s.pack()).packed : await rust<number>("pack", { dir }), 1);
+      if (n === 0) {
+        for (const ext of ["pack", "idx"]) await fsp.rename(join(packs, `pack-0.${ext}`), join(packs, `pack-${first}.${ext}`));
+        continue;
+      }
+      const after = await files(packs);
+      for (const [name, bytes] of before) assert.equal(after.get(name), bytes, name);
+      assert.deepEqual([...after.keys()].filter((name) => !before.has(name)).sort(), [`pack-${first + n}.idx`, `pack-${first + n}.pack`]);
+    }
+    const again = new ObjectStore(dir);
+    for (const oid of oids) assert.ok(await again.get(oid));
+    assert.equal((await again.fsck()).ok, true);
+    assert.deepEqual(await rust("open", { dir, roots }), { usable: true, noAdmin: true });
+  }
+});
+
 test("Rust 가 나눠 묶은 저장소를 TS 가 읽고 이어서 묶는다", async () => {
   const [dir, roots] = [await newDir(), [generateKeypair().publicKey]];
   const s = new ObjectStore(dir);

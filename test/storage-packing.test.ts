@@ -4,7 +4,7 @@
 // loose so redaction can always scrub their bytes; we assert that explicitly.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, readdir } from "node:fs/promises";
+import { mkdtemp, rm, readdir, readFile, rename } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { existsSync } from "node:fs";
@@ -87,3 +87,58 @@ test("redaction still scrubs plaintext after a pack (blobs were never packed)", 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+/** Store one more object and fold it into a pack; returns its oid and the names in `packs`. */
+async function packOne(repo: Repo, dir: string, title: string): Promise<{ oid: string; files: string[] }> {
+  const oid = await repo.createIntent({ title, owner: "human:h" });
+  assert.ok((await repo.pack()).packed > 0);
+  return { oid, files: (await readdir(join(dir, ".avcs", "packs"))).sort() };
+}
+
+test("packs are numbered one after another", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "avcs-packnum-"));
+  try {
+    const repo = await Repo.init(dir);
+    const want: string[] = [];
+    for (let n = 0; n < 12; n++) {
+      want.push(`pack-${n}.idx`, `pack-${n}.pack`);
+      assert.deepEqual((await packOne(repo, dir, `t${n}`)).files, [...want].sort());
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+for (const [name, kept] of [
+  ["both files", [".pack", ".idx"]],
+  ["a pack", [".pack"]],
+  ["an index", [".idx"]],
+] as const) {
+  test(`a new pack is numbered after all others: ${name}`, async () => {
+    const dir = await mkdtemp(join(tmpdir(), "avcs-packnum-"));
+    try {
+      const repo = await Repo.init(dir);
+      const packs = join(dir, ".avcs", "packs");
+      const { oid, files } = await packOne(repo, dir, "first");
+      const last = files.filter((f) => f.endsWith(".pack")).length - 1;
+      const was: Record<string, Buffer> = {};
+      for (const ext of [".pack", ".idx"]) {
+        const [from, to] = [join(packs, `pack-${last}${ext}`), join(packs, `pack-10${ext}`)];
+        if (!(kept as readonly string[]).includes(ext)) await rm(from);
+        else {
+          await rename(from, to);
+          was[to] = await readFile(to);
+        }
+      }
+      for (const n of [11, 12]) {
+        const next = await packOne(await Repo.open(dir), dir, `t${n}`);
+        for (const ext of [".pack", ".idx"]) assert.ok(next.files.includes(`pack-${n}${ext}`), `${next.files}`);
+        for (const [file, bytes] of Object.entries(was)) assert.deepEqual(await readFile(file), bytes);
+        assert.ok(await (await Repo.open(dir)).store.get(next.oid));
+      }
+      if (kept.length === 2) assert.ok(await (await Repo.open(dir)).store.get(oid));
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+}
