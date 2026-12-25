@@ -635,7 +635,10 @@ pub fn materialize_until(
     materialize_within(input, &Limit::max, stop)
 }
 
-pub(crate) fn materialize_within(
+/// [`materialize_until`] with other limits, for tests: whoever has others does not agree with the
+/// rest on what can be reduced.
+#[doc(hidden)]
+pub fn materialize_within(
     input: ReduceInput,
     max: &dyn Fn(Limit) -> u64,
     stop: &dyn Fn() -> bool,

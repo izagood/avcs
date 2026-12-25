@@ -900,7 +900,7 @@ mod tests {
 
     use super::*;
     use crate::finalize::common::Repo;
-    use crate::read::OBJECT_BYTES;
+    use crate::read::OTHER_MAX;
     use crate::{Finalize, Verdict, finalize, finalize_message, fold_view, fold_view_until};
 
     #[test]
@@ -1184,9 +1184,9 @@ mod tests {
         r.revoke("ci:g", "proposer", &gone);
         let options = FoldOptions::default();
         let fold = |max| {
-            OBJECT_BYTES.set(Some(max));
+            OTHER_MAX.set(Some((Limit::ObjectBytes, max)));
             let fold = fold_view(&r.store, "main", &options);
-            OBJECT_BYTES.set(None);
+            OTHER_MAX.set(None);
             fold
         };
         let whole = fold(1 << 20).unwrap();
@@ -1223,9 +1223,9 @@ mod tests {
             by: "human:m",
             signature: Some(&signature),
         };
-        OBJECT_BYTES.set(Some(least));
+        OTHER_MAX.set(Some((Limit::ObjectBytes, least)));
         let verdict = finalize(&r.store, &request);
-        OBJECT_BYTES.set(None);
+        OTHER_MAX.set(None);
         let Err(RepoError::TooMuch { shares, .. }) = verdict else {
             panic!("{verdict:?}")
         };
@@ -1260,9 +1260,9 @@ mod tests {
             signature: Some(&signature),
             ..request
         };
-        OBJECT_BYTES.set(Some(1 << 20));
+        OTHER_MAX.set(Some((Limit::ObjectBytes, 1 << 20)));
         let verdict = finalize(&r.store, &request);
-        OBJECT_BYTES.set(None);
+        OTHER_MAX.set(None);
         assert_eq!(verdict.unwrap(), Verdict::Finalized);
     }
 }

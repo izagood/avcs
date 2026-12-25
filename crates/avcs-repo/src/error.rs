@@ -32,11 +32,12 @@ pub struct Share {
 }
 
 impl Share {
-    /// How much it is of what `limit` is about.
+    /// How much it is of what `limit` is about. The names of what operations were built on stand
+    /// for what is read to follow them.
     pub(crate) fn of(&self, limit: Limit) -> u64 {
         match limit {
             Limit::Operations => self.operations,
-            Limit::CausalDeps => self.deps,
+            Limit::CausalDeps | Limit::MergedAncestorBytes => self.deps,
             _ => self.bytes,
         }
     }
@@ -45,6 +46,13 @@ impl Share {
 /// Whose the largest of `shares` is, to go with `source`.
 fn most(source: &ReduceError, shares: &[Share]) -> String {
     match (source, shares.first()) {
+        // Counted in something else than the shares are.
+        (ReduceError::LimitExceeded { limit, .. }, Some(s))
+            if *limit == Limit::MergedAncestorBytes =>
+        {
+            let (names, by) = (s.of(*limit), &s.actor);
+            format!(", {names} names of what operations were built on signed by {by}")
+        }
         (ReduceError::LimitExceeded { limit, .. }, Some(s)) => {
             format!(", {} of them signed by {}", s.of(*limit), s.actor)
         }
@@ -100,13 +108,15 @@ pub enum RepoError {
     #[error("lost the lock {0}")]
     LockLost(String),
     /// There are too many records of a view: [`Limit::Operations`], [`Limit::CausalDeps`], or
-    /// [`Limit::ObjectBytes`] if they take up too much memory, without contents.
+    /// [`Limit::ObjectBytes`] if they take up too much memory, without contents. Or it is too much
+    /// work to follow what they were built on: [`Limit::MergedAncestorBytes`].
     #[error("{source}{}", most(source, shares))]
     TooMuch {
         /// The limit.
         source: ReduceError,
         /// Who signed most of what was read until then, at most [`MAX_SHARES`](Self::MAX_SHARES)
-        /// keys, the largest share of what there is too much of first. An
+        /// keys, the largest share of what there is too much of first, or the most
+        /// [names](Share::deps) for [`Limit::MergedAncestorBytes`]. An
         /// intent belongs to whoever signed the first operation that names it.
         shares: Vec<Share>,
     },
