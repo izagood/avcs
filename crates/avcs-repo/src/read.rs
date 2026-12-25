@@ -378,21 +378,22 @@ pub(crate) struct Meter {
     sum: u64,
 }
 
+/// The most that is allowed.
 #[cfg(not(test))]
-fn max_of(limit: Limit) -> u64 {
+pub(crate) fn max_of(limit: Limit) -> u64 {
     limit.max()
 }
 
 #[cfg(test)]
 thread_local! {
-    /// The most bytes of records in the tests of this thread, if not the usual ones.
-    pub(crate) static OBJECT_BYTES: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// A limit that is another one in the tests of this thread.
+    pub(crate) static OTHER_MAX: std::cell::Cell<Option<(Limit, u64)>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
-fn max_of(limit: Limit) -> u64 {
-    let max = OBJECT_BYTES.get().filter(|_| limit == Limit::ObjectBytes);
-    max.unwrap_or(limit.max())
+pub(crate) fn max_of(limit: Limit) -> u64 {
+    let other = OTHER_MAX.get().filter(|(other, _)| *other == limit);
+    other.map_or(limit.max(), |(_, max)| max)
 }
 
 impl Meter {
