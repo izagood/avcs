@@ -5,11 +5,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use avcs_core::Value;
 use avcs_objects::{
     ActorKind, Approval, Checkpoint, Evidence, EvidenceKind, EvidenceResult, Operation,
-    OperationStatus, Override, Protection, RoleName,
+    OperationKind, OperationStatus, Override, Protection, RoleName,
 };
-use avcs_reducer::cmp_utf16;
+use avcs_reducer::{ReduceError, cmp_utf16};
 use avcs_store::ObjectStore;
 use avcs_store::lock::LockOptions;
 use avcs_store::membership::role_weight;
@@ -19,7 +20,7 @@ use crate::read::{
     read, read_typed,
 };
 use crate::trust::{Records, Said};
-use crate::view::{Scope, fold, intents, is_unclear};
+use crate::view::{Scope, cut, fold, intents, is_unclear};
 use crate::{Fold, FoldOptions, Listed, RepoError, Trust};
 
 /// A request to make a checkpoint the protected head of a view.
@@ -230,7 +231,8 @@ const ATTEMPTS: usize = 5;
 ///   lets a lower role than maintainer finalize and a malformed approval of this checkpoint, which
 ///   may be a request for changes. An approval in a form that is not read here (see
 ///   [`ObjectStore::unread`]) is malformed, too, but only a reviewer's holds the checkpoint up.
-/// - An operation of the history that is stored in such a form is an error that tells why.
+/// - An operation of the history that is stored in such a form is an error that tells why, and so is
+///   one of a kind that this version does not know.
 ///
 /// The head is written last and at once, under a lock that other processes and the reference
 /// implementation respect. Just before that the members, revocations and rules are read again, and
@@ -513,6 +515,13 @@ fn history(
     if !no_content.is_empty() {
         return Ok(Err(Refusal::MissingContents(no_content)));
     }
+    // It would be left out of the tree, and nobody could look at the view with this version.
+    for op in &ops {
+        if let OperationKind::Other(kind) = &op.body.kind {
+            let (oid, kind) = (op.oid.clone().unwrap_or_default(), kind.clone());
+            return Err(ReduceError::UnknownKind { oid, kind }.into());
+        }
+    }
     let history = ops.into_iter().filter_map(|op| {
         let oid = op.oid?;
         let promoters = records.promoters(&oid).map(<[_]>::to_vec);
@@ -629,8 +638,19 @@ impl Case<'_> {
         }
         let mut records = Records::new(self.store, self.trust, self.view);
         let signed = active_policy(&self.store)?.require_signed_evidence == Some(true);
+        let tree = &fold.reduction.tree_hash;
+        let needed = |_: &Value, e: &mut Evidence| {
+            let (stamp, at) = (e.tree_hash.take(), std::mem::take(&mut e.created_at));
+            let stamp = stamp.filter(|h| !h.is_empty());
+            if stamp.as_ref().is_some_and(|h| h != tree) {
+                return None;
+            }
+            let bytes = cut(e, |op| history.contains_key(op))? + at.len() as u64;
+            (e.tree_hash, e.created_at) = (stamp, at);
+            Some(bytes)
+        };
         let (mut evidence, _) =
-            records.read::<Evidence>("evidence", &RoleName::Proposer, signed)?;
+            records.read_parts("evidence", &RoleName::Proposer, signed, needed)?;
         evidence.sort_by(|a, b| in_order(a, b, |e| &e.created_at));
 
         let statuses = &fold.reduction.statuses;
@@ -640,12 +660,8 @@ impl Case<'_> {
         let mut results: HashMap<&EvidenceKind, (bool, &Said<Evidence>)> = HashMap::new();
         for said in &evidence {
             let e = &said.what;
-            let stamp = e.tree_hash.as_deref().filter(|h| !h.is_empty());
-            let bound = stamp.is_some();
-            if e.produced_by.kind == ActorKind::AiAgent
-                || !e.for_ops.iter().any(accepted)
-                || stamp.is_some_and(|h| h != fold.reduction.tree_hash)
-            {
+            let bound = e.tree_hash.is_some();
+            if e.produced_by.kind == ActorKind::AiAgent || !e.for_ops.iter().any(accepted) {
                 continue;
             }
             // A failure counts whoever reports it.

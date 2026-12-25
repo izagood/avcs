@@ -4,14 +4,15 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use avcs_core::Value;
+use avcs_core::identity::PublicKey;
 use avcs_objects::{Operation, Promotion, RoleName};
-use avcs_reducer::Limit;
+use avcs_reducer::{Limit, ReduceError};
 use avcs_store::ObjectStore;
-use avcs_store::membership::{Admins, Governance, role_weight};
+use avcs_store::membership::{Admins, Governance, Voucher, role_weight};
 use serde::de::DeserializeOwned;
 
 use crate::read::{Meter, Source, check_oid, footprint, if_present, protected, read, typed};
-use crate::{Listed, RepoError};
+use crate::{Listed, RepoError, Share};
 
 /// Who may say what in a repository.
 ///
@@ -80,11 +81,22 @@ impl Trust {
         }
     }
 
+    /// Who vouches for `obj`, stored as `oid`, if only members count: whoever it names, with
+    /// whatever role.
+    pub(crate) fn voucher(&self, oid: &str, obj: &Value) -> Option<Voucher<'_>> {
+        self.members.as_ref().and_then(|m| m.voucher(oid, obj))
+    }
+
+    /// Whether what `voucher` signed counts, or what nobody did, if it takes the role `min` or a
+    /// higher one.
+    pub(crate) fn suffices(&self, voucher: Option<Voucher>, min: &RoleName) -> bool {
+        !self.is_governed() || voucher.is_some_and(|v| role_weight(v.role) >= role_weight(min))
+    }
+
     /// The weight of `obj`, stored as `oid`: that of the role which goes with the key that signed
     /// it. 0 if everything counts.
     pub(crate) fn weight(&self, oid: &str, obj: &Value) -> i64 {
-        let role = self.members.as_ref().and_then(|m| m.voucher_role(oid, obj));
-        role.map_or(0, |r| role_weight(&r) as i64)
+        weight(self.voucher(oid, obj))
     }
 
     /// Whether `actor` made `signature`, of `message`, with a key that goes with the role `min` or
@@ -108,6 +120,10 @@ impl Trust {
     }
 }
 
+fn weight(voucher: Option<Voucher>) -> i64 {
+    voucher.map_or(0, |v| role_weight(v.role) as i64)
+}
+
 /// Something that counts.
 pub(crate) struct Said<T> {
     pub oid: String,
@@ -126,6 +142,8 @@ pub(crate) struct Records<'a> {
     pub head: Option<&'a HashSet<String>>,
     /// The bytes of everything that is kept.
     pub held: Meter,
+    /// How many of them each member signed with each key.
+    signed: HashMap<(&'a str, &'a PublicKey), u64>,
     /// The operations that count.
     pub operations: Meter,
     /// What would count if it had the form its type has.
@@ -154,11 +172,42 @@ impl<'a> Records<'a> {
             view,
             head: None,
             held: Meter::new(Limit::ObjectBytes),
+            signed: HashMap::new(),
             operations: Meter::new(Limit::Operations),
             malformed: Listed::default(),
             accepted: None,
             unsigned: HashSet::new(),
         }
+    }
+
+    /// Count `bytes` that are kept of what `by` signed.
+    pub fn hold(&mut self, bytes: u64, by: Option<Voucher<'a>>) -> Result<(), RepoError> {
+        if let Some(by) = by {
+            *self.signed.entry((by.actor, by.key)).or_default() += bytes;
+        }
+        self.held.add(bytes).map_err(|e| match e {
+            RepoError::Reduce(source @ ReduceError::LimitExceeded { .. }) => RepoError::TooMuch {
+                source,
+                shares: self.shares(),
+            },
+            e => e,
+        })
+    }
+
+    /// Who signed most of what is kept.
+    fn shares(&self) -> Vec<Share> {
+        let shares = self.signed.iter().map(|((actor, key), bytes)| Share {
+            actor: (*actor).to_owned(),
+            public_key: key.to_pem(),
+            bytes: *bytes,
+        });
+        let mut shares: Vec<Share> = shares.collect();
+        shares.sort_by(|a, b| {
+            let names = |s: &Share| (s.actor.clone(), s.public_key.clone());
+            b.bytes.cmp(&a.bytes).then_with(|| names(a).cmp(&names(b)))
+        });
+        shares.truncate(RepoError::MAX_SHARES);
+        shares
     }
 
     /// `obj`, stored as `oid`, to be kept. If it does not have the form its type has, it is listed
@@ -167,8 +216,9 @@ impl<'a> Records<'a> {
         &mut self,
         oid: &str,
         obj: &Value,
+        by: Option<Voucher<'a>>,
     ) -> Result<Option<T>, RepoError> {
-        self.held.add(footprint(obj))?;
+        self.hold(footprint(obj), by)?;
         let kept = typed(oid, obj).ok();
         if kept.is_none() {
             self.malformed.push(oid.to_owned());
@@ -184,6 +234,18 @@ impl<'a> Records<'a> {
         min: &RoleName,
         signed: bool,
     ) -> Result<(Vec<Said<T>>, usize), RepoError> {
+        self.read_parts(kind, min, signed, |obj, _| Some(footprint(obj)))
+    }
+
+    /// [`read`](Self::read), where `cut` takes out of each what is not needed. It says how many
+    /// bytes the rest takes up, or `None` if nothing is needed.
+    pub fn read_parts<T: DeserializeOwned>(
+        &mut self,
+        kind: &str,
+        min: &RoleName,
+        signed: bool,
+        cut: impl Fn(&Value, &mut T) -> Option<u64>,
+    ) -> Result<(Vec<Said<T>>, usize), RepoError> {
         let (mut kept, mut dropped) = (Vec::new(), 0);
         for oid in self.store.list_oids(Some(kind))? {
             let obj = match if_present(read(self.store, &oid)) {
@@ -197,12 +259,18 @@ impl<'a> Records<'a> {
             let Some(obj) = obj else {
                 continue;
             };
-            if (signed && !self.trust.is_governed()) || !self.trust.counts(&oid, &obj, min) {
+            let by = self.trust.voucher(&oid, &obj);
+            if (signed && !self.trust.is_governed()) || !self.trust.suffices(by, min) {
                 dropped += 1;
                 continue;
             }
-            if let Some(what) = self.keep(&oid, &obj)? {
-                let weight = self.trust.weight(&oid, &obj);
+            let Ok(mut what) = typed(&oid, &obj) else {
+                self.malformed.push(oid);
+                continue;
+            };
+            if let Some(bytes) = cut(&obj, &mut what) {
+                self.hold(bytes, by)?;
+                let weight = weight(by);
                 kept.push(Said { oid, what, weight });
             }
         }
@@ -212,7 +280,8 @@ impl<'a> Records<'a> {
     /// `obj`, the operation stored as `oid`, unless it is to be held back: somebody has to vouch
     /// for it, and it has to have the form of one.
     pub fn operation(&mut self, oid: &str, obj: &Value) -> Result<Option<Operation>, RepoError> {
-        if !self.trust.counts(oid, obj, &RoleName::Proposer) {
+        let by = self.trust.voucher(oid, obj);
+        if !self.trust.suffices(by, &RoleName::Proposer) {
             if !self.is_accepted(oid)? {
                 return Ok(None);
             }
@@ -220,7 +289,7 @@ impl<'a> Records<'a> {
             self.unsigned.insert(oid.to_owned());
         }
         self.operations.add(1)?;
-        let op: Option<Operation> = self.keep(oid, obj)?;
+        let op: Option<Operation> = self.keep(oid, obj, by)?;
         Ok(op.map(|op| Operation {
             oid: Some(oid.to_owned()),
             ..op

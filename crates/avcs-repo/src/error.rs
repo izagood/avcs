@@ -10,6 +10,17 @@ pub struct Absent {
     pub oid: String,
 }
 
+/// How much of what is read somebody signed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Share {
+    /// The member.
+    pub actor: String,
+    /// The key it is signed with, as a membership holds it. Revoking it takes this away.
+    pub public_key: String,
+    /// About how many bytes of memory it takes up.
+    pub bytes: u64,
+}
+
 /// Why a question about a repository has no answer.
 #[derive(Debug, thiserror::Error)]
 pub enum RepoError {
@@ -57,6 +68,16 @@ pub enum RepoError {
     /// changed; try again.
     #[error("lost the lock {0}")]
     LockLost(String),
+    /// The records of a view, without contents, take up too much memory:
+    /// [`Limit::ObjectBytes`].
+    #[error("{source}{}", .shares.first().map_or(String::new(), |s| format!(", {} of them signed by {}", s.bytes, s.actor)))]
+    TooMuch {
+        /// The limit.
+        source: ReduceError,
+        /// Who signed most of what was read until then, at most [`MAX_SHARES`](Self::MAX_SHARES)
+        /// keys, the largest share first. Intents belong to nobody.
+        shares: Vec<Share>,
+    },
     /// The operations could not be reduced, or whoever asked for it did not want to wait any
     /// longer: [`ReduceError::Stopped`].
     #[error(transparent)]
@@ -67,10 +88,16 @@ pub enum RepoError {
 }
 
 impl RepoError {
+    /// How many keys [`TooMuch`](Self::TooMuch) names.
+    pub const MAX_SHARES: usize = 10;
+
     /// The limit that was exceeded, if that is why.
     pub fn limit(&self) -> Option<Limit> {
         match self {
-            RepoError::Reduce(ReduceError::LimitExceeded { limit, .. }) => Some(*limit),
+            RepoError::Reduce(source) | RepoError::TooMuch { source, .. } => match source {
+                ReduceError::LimitExceeded { limit, .. } => Some(*limit),
+                _ => None,
+            },
             _ => None,
         }
     }

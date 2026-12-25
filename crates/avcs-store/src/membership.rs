@@ -154,12 +154,17 @@ impl Admins {
     /// somebody that `obj` names as its author; see [`vouched`](Self::vouched). Other keys of the
     /// same member may go with a higher role, which does not count here.
     pub fn voucher_role(&self, oid: &str, obj: &Value) -> Option<RoleName> {
+        self.voucher(oid, obj).map(|v| v.role.clone())
+    }
+
+    /// The key that [`voucher_role`](Self::voucher_role) is about, and whose it is.
+    pub fn voucher(&self, oid: &str, obj: &Value) -> Option<Voucher<'_>> {
         let kind = obj.str_field("type").unwrap_or_default();
         let (_, sig) = signature(obj, kind).filter(|(signed, _)| signed == oid)?;
         signers(kind, obj)
             .into_iter()
-            .filter_map(|actor| self.role_of(actor, oid, sig))
-            .max_by_key(role_weight)
+            .filter_map(|actor| self.key_of(actor, oid, sig))
+            .max_by_key(|v| (role_weight(v.role), v.actor))
     }
 
     /// Whether two members are the same person as far as their keys tell: they have the same name,
@@ -171,11 +176,29 @@ impl Admins {
     /// The highest role of `actor_id` that goes with a key which made `sig`, a signature of
     /// `message`. What is signed of an object is its oid.
     pub fn role_of(&self, actor_id: &str, message: &str, sig: &str) -> Option<RoleName> {
-        let keys = self.keys.get(actor_id)?.iter();
-        keys.filter(|(key, _)| key.verify(message, sig))
-            .map(|(_, role)| role.clone())
-            .max_by_key(role_weight)
+        self.key_of(actor_id, message, sig).map(|v| v.role.clone())
     }
+
+    /// The key of `actor_id` which made `sig`, a signature of `message`, and goes with the highest
+    /// role.
+    fn key_of(&self, actor_id: &str, message: &str, sig: &str) -> Option<Voucher<'_>> {
+        let (actor, keys) = self.keys.get_key_value(actor_id)?;
+        keys.iter()
+            .filter(|(key, _)| key.verify(message, sig))
+            .map(|(key, role)| Voucher { actor, key, role })
+            .max_by_key(|v| role_weight(v.role))
+    }
+}
+
+/// Who vouches for an object.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Voucher<'a> {
+    /// The member.
+    pub actor: &'a str,
+    /// Which of their keys signed it.
+    pub key: &'a PublicKey,
+    /// The role that goes with the key.
+    pub role: &'a RoleName,
 }
 
 /// The types of object, besides `redaction`, that somebody they name has to sign.
