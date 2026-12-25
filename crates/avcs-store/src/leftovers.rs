@@ -54,7 +54,7 @@ pub(crate) fn remove(path: &Path) -> Result<bool, StoreError> {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[must_use = "it tells whether to call again"]
 pub struct Leftovers {
-    /// How many files are gone.
+    /// How many files are gone, or empty in the case of packs that were never finished.
     pub removed: usize,
     /// Temporary files were left because they are not old enough. They may hold the original of
     /// a blob that was redacted since. After this long, the ones there are now will be old
@@ -102,7 +102,8 @@ pub(crate) fn needs_roots(oid: &str) -> bool {
 impl ObjectStore {
     /// Remove the temporary files of writers that were killed, if they are at least `older_than`
     /// old, and finish what a killed [`pack`](Self::pack) had begun. Nothing else removes the
-    /// files.
+    /// files. A pack of that age that never got an index is emptied if the store has all that is in
+    /// it; otherwise [`fsck`](Self::fsck) tells about it.
     ///
     /// Give the store its root keys first, by [`with_roots`](Self::with_roots). Without them, a
     /// copy that may be the better one is left where nobody reads it.
@@ -134,8 +135,9 @@ impl ObjectStore {
                 break;
             }
         }
+        let emptied = self.empty_orphans(older_than)?;
         Ok(Leftovers {
-            removed: removed + settled.gone,
+            removed: removed + settled.gone + emptied,
             again_in,
             undecided: settled.undecided,
         })

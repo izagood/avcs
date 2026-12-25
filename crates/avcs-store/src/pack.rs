@@ -16,6 +16,7 @@ use crate::error::AtPath;
 use crate::fsio::{mkdir, names, random, read_opt, read_text};
 use crate::leftovers::{Settled, aside_path, needs_roots, remove};
 use crate::oid::{folded, has_type, is_oid};
+use crate::orphan::size_of;
 use crate::store::{Judge, decode_object};
 use crate::{ObjectStore, StoreError};
 
@@ -200,7 +201,7 @@ impl Record {
     }
 
     /// Its bytes in the pack `data`.
-    fn raw<'d>(&self, data: &'d [u8]) -> &'d [u8] {
+    pub(crate) fn raw<'d>(&self, data: &'d [u8]) -> &'d [u8] {
         &data[self.offset as usize..(self.offset + self.length) as usize]
     }
 }
@@ -421,13 +422,8 @@ impl ObjectStore {
             offset,
             length,
         };
-        let size = match fs::metadata(&file) {
-            Ok(meta) => Some(meta.len()),
-            // Reading from it tells.
-            Err(e) if e.kind() == ErrorKind::NotFound => None,
-            Err(e) => return Err(e).at(&file),
-        };
-        if let Some(lines) = sound_lines(&text, size) {
+        // Without the pack, all that the index names may be gone, which is no error but damage.
+        if let Some(lines) = sound_lines(&text, Some(size_of(&file)?)) {
             let lines = lines.into_iter();
             let locs = lines.map(|l| (l.name.to_owned(), loc(l.offset, l.length)));
             return Ok((locs.collect(), None));
@@ -758,7 +754,7 @@ impl ObjectStore {
 
     /// Create the next `.pack` file, empty, and return its number and its path without the
     /// extension. A pack counts only once it has an index, so one that is never finished does no
-    /// harm.
+    /// harm; [`remove_leftovers`](Self::remove_leftovers) empties it.
     pub(crate) fn reserve_pack(&self) -> Result<(u64, PathBuf), StoreError> {
         let dir = self.root.join("packs");
         mkdir(&dir)?;

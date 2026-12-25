@@ -530,7 +530,7 @@ impl ObjectStore {
     }
 
     /// Whether a redaction or an undo names this blob. One that cannot be read might.
-    fn may_be_evicted(&self, blob: &str) -> Result<bool, StoreError> {
+    pub(crate) fn may_be_evicted(&self, blob: &str) -> Result<bool, StoreError> {
         for kind in ["redaction", "undo"] {
             for record in self.list(Some(kind))? {
                 let record = match record {

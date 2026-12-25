@@ -3403,11 +3403,17 @@ fn a_damaged_pack_is_replaced_once_nothing_of_it_is_missing() {
                     !done.is_complete() && done.set_aside.is_empty(),
                     "{n}: {done:?}"
                 );
-                assert!(done.missing.contains(&revoked), "{n}: {done:?}");
+                assert!(done.memberships.contains(&revoked), "{n}: {done:?}");
                 assert_eq!(done.unnamed.is_empty(), n < 3, "{n}: {done:?}");
                 assert_eq!(pack_files(&s, "packs"), damaged);
                 assert!(opened(&g).1.is_damaged());
-                told = [done.missing, done.unconfirmed, done.unnamed].concat();
+                told = [
+                    done.memberships,
+                    done.missing,
+                    done.unconfirmed,
+                    done.unnamed,
+                ]
+                .concat();
             }
             if given_up {
                 let done = g.store.salvage(&told).unwrap();
@@ -3502,8 +3508,8 @@ fn an_index_with_a_wrong_name_loses_nothing() {
     assert!(opened(&g).1.is_damaged());
     let done = g.store.salvage(&[]).unwrap();
     // There may have been an object of that name.
-    assert_eq!(done.missing.len(), 1, "{done:?}");
-    let done = g.store.salvage(&done.missing).unwrap();
+    assert_eq!(done.memberships.len(), 1, "{done:?}");
+    let done = g.store.salvage(&done.memberships).unwrap();
     assert_eq!((done.is_complete(), done.recovered), (true, 2), "{done:?}");
     assert!(!opened(&g).1.is_damaged() && Admins::load(&g.store).unwrap().is_empty());
 }
@@ -3581,17 +3587,14 @@ fn an_object_out_of_place_is_put_in_its_place_and_its_file_set_aside() {
         assert!(!opened(&g).1.is_damaged());
     }
     // A damaged one stays as long as it may be the only one that a root signed.
-    for (there, list) in [(None, 0), (Some(&lesser), 1)] {
+    for there in [None, Some(&lesser)] {
         fs::remove_file(&place).unwrap_or_default();
         there
             .iter()
             .for_each(|raw| write_object(&g.store, &revoked, raw));
         let file = put(&good[..good.len() - 1]);
         let done = g.store.salvage(&[]).unwrap();
-        assert_eq!(
-            [&done.missing, &done.unconfirmed][list],
-            std::slice::from_ref(&revoked)
-        );
+        assert_eq!(&done.memberships, std::slice::from_ref(&revoked));
         assert!(file.exists() && opened(&g).1.is_damaged());
     }
     write_object(&g.store, &revoked, &good);
@@ -3620,8 +3623,255 @@ fn a_membership_that_was_given_up_does_not_keep_others_from_being_confirmed() {
     write_pack(&g.store, 0, &damaged);
     g.store.put(&decision).unwrap();
     let done = g.store.salvage(&[]).unwrap();
-    assert_eq!(done.missing, std::slice::from_ref(&unsigned));
+    assert_eq!(done.memberships, std::slice::from_ref(&unsigned));
     let done = g.store.salvage(&[unsigned]).unwrap();
     assert!(done.is_complete() && done.set_aside.len() == 2, "{done:?}");
     assert!(!opened(&g).1.is_damaged());
+}
+
+/// The stored form of the object `v`: its oid and its bytes.
+fn as_stored(v: &Value) -> (String, Vec<u8>) {
+    let (oid, mut m) = (oid_of(v), v.as_obj().unwrap().clone());
+    m.insert("oid".into(), oid.as_str().into());
+    (oid, FORMS[0](&Value::Obj(m)))
+}
+
+#[test]
+fn a_membership_that_may_have_lost_its_signature_is_listed_apart() {
+    // How the pack is damaged, given where its last object starts, and whether the lesser copy is
+    // in a pack.
+    let damage: [Damage; 3] = [
+        |data, index, [start, _]| {
+            data[start..].fill(0xff);
+            index.truncate(index[..index.len() - 1].rfind('\n').unwrap() + 30);
+        },
+        |data, index, [start, _]| {
+            data[start..].fill(0xff);
+            index.truncate(index[..index.len() - 1].rfind('\n').unwrap() + 1);
+        },
+        // The line has another name.
+        |data, index, [start, _]| {
+            data[start..].fill(0xff);
+            let line = index[..index.len() - 1].rfind('\n').unwrap() + 1;
+            let digit = line + index[line..].find(' ').unwrap() - 1;
+            let other = if index.as_bytes()[digit] == b'0' {
+                "1"
+            } else {
+                "0"
+            };
+            index.replace_range(digit..=digit, other);
+        },
+    ];
+    for (n, damage) in damage.iter().enumerate() {
+        for packed in [false, true] {
+            let g = Governed::new();
+            let key = keypair();
+            g.member("human:a", &key, ADMIN, Some(&g.root));
+            let body = membership("human:a", &key.public_key, REVOKED);
+            let [good, lesser] =
+                [Some(&g.root), None].map(|signer| as_stored(&signed(&body, signer)));
+            let revoked = &good.0;
+            let (ours, others) = (as_stored(&op(1)), as_stored(&op(2)));
+            g.store.put(&op(2)).unwrap();
+            match packed {
+                true => write_pack(&g.store, 0, std::slice::from_ref(&lesser)),
+                false => write_object(&g.store, revoked, &lesser.1),
+            }
+            let objects = [ours.clone(), good.clone()];
+            write_pack(&g.store, 1, &objects);
+            _ = g.store.fsck(true).unwrap();
+            let base = g.store.root().join("packs/pack-1");
+            let mut data = fs::read(base.with_extension("pack")).unwrap();
+            let mut index = fs::read_to_string(base.with_extension("idx")).unwrap();
+            let at = ours.1.len();
+            let end = data.len();
+            damage(&mut data, &mut index, [at, end]);
+            fs::write(base.with_extension("pack"), data).unwrap();
+            fs::write(base.with_extension("idx"), index).unwrap();
+            let damaged = pack_files(&g.store, "packs");
+
+            // Whatever else is given up, this one stays.
+            let mut give_up = Vec::new();
+            for _ in 0..3 {
+                let (s, r) = opened(&g);
+                assert!(r.is_damaged(), "{n} {packed}");
+                let done = s.salvage(&give_up).unwrap();
+                assert!(!done.is_complete(), "{n} {packed}: {done:?}");
+                assert!(done.memberships.contains(revoked), "{n} {packed}: {done:?}");
+                let others = [&done.missing, &done.unconfirmed].into_iter().flatten();
+                assert!(others.clone().all(|oid| !oid.starts_with("membership_")));
+                give_up.extend(others.cloned());
+                give_up.extend(done.unnamed);
+                give_up.extend(done.memberships.into_iter().filter(|oid| oid != revoked));
+                assert_eq!(pack_files(&s, "packs"), damaged);
+            }
+            // The other objects may have had a signature in this pack, too.
+            assert_eq!(give_up.contains(&others.0), n < 2, "{give_up:?}");
+
+            g.store.put(&signed(&body, Some(&g.root))).unwrap();
+            let done = opened(&g).0.salvage(&give_up).unwrap();
+            assert!(done.is_complete(), "{n} {packed}: {done:?}");
+            let (s, r) = opened(&g);
+            assert!(!r.is_damaged(), "{n} {packed}: {r:?}");
+            assert!(Admins::load(&s).unwrap().is_empty());
+            assert!(s.get(&ours.0).is_ok());
+        }
+    }
+}
+
+#[test]
+fn an_index_without_its_pack_is_damage_and_no_error() {
+    let g = Governed::new();
+    let key = keypair();
+    g.member("human:a", &key, ADMIN, Some(&g.root));
+    let revoked = g.member("human:a", &key, REVOKED, Some(&g.root));
+    let other = g.store.put(&op(1)).unwrap();
+    g.store.pack().unwrap();
+    fs::remove_file(g.store.root().join("packs/pack-0.pack")).unwrap();
+    // One that was open all along, and one that is opened now.
+    for s in [&g.store, &opened(&g).0] {
+        let done = s.salvage(&[]).unwrap();
+        assert_eq!(done.memberships.len(), 2, "{done:?}");
+        assert!(done.memberships.contains(&revoked) && done.set_aside.is_empty());
+        assert_eq!(done.missing, std::slice::from_ref(&other));
+        assert!(matches!(Admins::load(s), Err(StoreError::Corrupt { .. })));
+        assert!(opened(&g).1.is_damaged());
+    }
+    g.member("human:a", &key, REVOKED, Some(&g.root));
+    g.member("human:a", &key, ADMIN, Some(&g.root));
+    let done = g.store.salvage(std::slice::from_ref(&other)).unwrap();
+    assert!(done.is_complete() && done.set_aside.len() == 1, "{done:?}");
+    let (s, r) = opened(&g);
+    assert!(
+        !r.is_damaged() && Admins::load(&s).unwrap().is_empty(),
+        "{r:?}"
+    );
+}
+
+#[test]
+fn a_pack_without_an_index_is_told_if_it_has_something_of_its_own() {
+    for lesser in [false, true] {
+        let g = Governed::new();
+        let key = keypair();
+        g.member("human:a", &key, ADMIN, Some(&g.root));
+        let revoked = g.member("human:a", &key, REVOKED, Some(&g.root));
+        let note = g.put(r#"{"type":"note","n":1}"#, None);
+        g.store.pack().unwrap();
+        fs::remove_file(g.store.root().join("packs/pack-0.idx")).unwrap();
+        let data = pack_files(&g.store, "packs");
+        if lesser {
+            // A copy without its signature is not as good.
+            for body in [REVOKED, ADMIN] {
+                let v = signed(&membership("human:a", &key.public_key, body), None);
+                let (oid, raw) = as_stored(&v);
+                write_object(&g.store, &oid, &raw);
+            }
+            g.put(r#"{"type":"note","n":1}"#, None);
+        }
+        let (s, r) = opened(&g);
+        assert_eq!(r.corrupt.len(), 1, "{r:?}");
+        assert_eq!(r.corrupt[0].oid, "pack-0.pack");
+        assert_eq!(pack_files(&s, "packs"), data);
+        let done = s.salvage(&[]).unwrap();
+        assert!(done.is_complete() && done.set_aside.len() == 1, "{done:?}");
+        assert_eq!(pack_files(&s, "damaged"), data);
+        let (s, r) = opened(&g);
+        assert!(!r.is_damaged(), "{r:?}");
+        assert!(Admins::load(&s).unwrap().is_empty());
+        assert!(s.get(&revoked).is_ok() && s.get(&note).is_ok());
+    }
+}
+
+#[test]
+fn a_pack_that_was_never_finished_is_no_damage_and_gets_emptied() {
+    let g = Governed::new();
+    let key = keypair();
+    g.member("human:a", &key, ADMIN, Some(&g.root));
+    let body = membership("human:a", &key.public_key, REVOKED);
+    let lesser = as_stored(&signed(&body, None));
+    let note = as_stored(&obj(r#"{"type":"note","n":1}"#));
+    g.put(r#"{"type":"note","n":1}"#, None);
+    // A better copy came since.
+    g.member("human:a", &key, REVOKED, Some(&g.root));
+    write_pack(&g.store, 0, &[lesser.clone(), note.clone()]);
+    fs::remove_file(g.store.root().join("packs/pack-0.idx")).unwrap();
+    let files = pack_files(&g.store, "packs");
+    assert!(!g.store.fsck(false).unwrap().is_damaged());
+    assert_eq!(g.store.salvage(&[]).unwrap(), Default::default());
+    // It may still be written.
+    _ = g.store.remove_leftovers(Duration::from_secs(3600)).unwrap();
+    assert_eq!(pack_files(&g.store, "packs"), files);
+    let done = g.store.remove_leftovers(Duration::ZERO).unwrap();
+    assert_eq!(done.removed, 1);
+    let empty = [("pack-0.pack".to_owned(), Vec::new())];
+    assert_eq!(pack_files(&g.store, "packs"), empty);
+    assert_eq!(g.store.remove_leftovers(Duration::ZERO).unwrap().removed, 0);
+
+    // Without root keys nobody can tell which copy is the better one.
+    write_pack(&g.store, 1, &[lesser]);
+    fs::remove_file(g.store.root().join("packs/pack-1.idx")).unwrap();
+    let files = pack_files(&g.store, "packs");
+    let s = ObjectStore::new(&g._dir.0);
+    assert_eq!(s.remove_leftovers(Duration::ZERO).unwrap().removed, 0);
+    assert_eq!(pack_files(&s, "packs"), files);
+}
+
+#[test]
+fn the_names_of_packs_that_were_replaced_stay_taken() {
+    let g = Governed::new();
+    for n in 1..4 {
+        g.store.put(&op(n)).unwrap();
+        g.store.pack().unwrap();
+    }
+    for n in [0, 1] {
+        let pack = g.store.root().join(format!("packs/pack-{n}.pack"));
+        fs::write(pack, [0xff; 9]).unwrap();
+        // The reference implementation takes the number of packs for the name of the next one.
+        let done = g.store.salvage(&[]).unwrap();
+        let give_up = [done.missing, done.unconfirmed, done.unnamed].concat();
+        assert!(g.store.salvage(&give_up).unwrap().is_complete());
+        let files = pack_files(&g.store, "packs");
+        let packs = files.iter().filter(|(name, _)| name.ends_with(".pack"));
+        let next = packs.count();
+        assert!(
+            !files
+                .iter()
+                .any(|(name, _)| *name == format!("pack-{next}.pack"))
+        );
+        // As if it was stopped before the name was taken again.
+        let name = g.store.root().join(format!("packs/pack-{n}.pack"));
+        fs::remove_file(&name).unwrap();
+        _ = g.store.salvage(&[]).unwrap();
+        assert!(name.exists());
+    }
+}
+
+#[test]
+fn a_blob_that_may_have_been_evicted_is_not_put_in_its_place() {
+    for (record, withheld) in [("undo", true), ("redaction", true), ("note", false)] {
+        let g = Governed::new();
+        let blob = &g.blob;
+        g.put(
+            &format!(
+                r#"{{"type":"{record}","purged":["{blob}"],"blobOid":"{blob}","reason":"r","by":"human:a"}}"#
+            ),
+            None,
+        );
+        let file = object_file(&g.store, blob);
+        let raw = fs::read(&file).unwrap();
+        let stray = g.store.root().join(format!("objects/zz/{blob}.json"));
+        fs::create_dir_all(stray.parent().unwrap()).unwrap();
+        fs::rename(&file, &stray).unwrap();
+        let done = g.store.salvage(&[]).unwrap();
+        assert_eq!(done.withheld.contains(blob), withheld, "{record}: {done:?}");
+        assert_eq!((file.exists(), stray.exists()), (!withheld, false));
+        assert_eq!(fs::read(&done.set_aside[0]).unwrap(), raw);
+        // A person may still want it back.
+        g.store
+            .put(&obj(
+                r#"{"type":"blob","data":"c2VjcmV0","encoding":"base64"}"#,
+            ))
+            .unwrap();
+        assert_eq!(g.content(), b"secret");
+    }
 }

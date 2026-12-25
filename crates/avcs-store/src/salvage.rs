@@ -1,10 +1,11 @@
 //! Getting a store to pass [`fsck`](ObjectStore::fsck) again after files in it were damaged or
 //! moved around.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::PoisonError;
 
 use crate::condition::{Condition, condition, object_in};
 use crate::error::AtPath;
@@ -13,18 +14,20 @@ use crate::fsio::{is_taken, mkdir, names, random, read_opt, read_text};
 use crate::leftovers::needs_roots;
 use crate::lock::LockGuard;
 use crate::oid::{has_type, is_oid};
+use crate::orphan::{Orphan, size_of};
 use crate::pack::{Line, Sorted, pack_number, records, sort_out, sound_lines};
 use crate::store::{Judge, Prepared, decode_object};
 use crate::unread::Unread;
 use crate::{ObjectStore, StoreError};
 
 /// Where the files go that were replaced, under the store root. Nothing reads them there.
-const DAMAGED: &str = "damaged";
+pub(crate) const DAMAGED: &str = "damaged";
 
 /// What [`ObjectStore::salvage`] did, and what it had to leave.
 ///
 /// A file stays as it is, and so does what [`fsck`](ObjectStore::fsck) says about it, as long as
-/// anything of it is in one of the three lists.
+/// anything of it is in [`memberships`](Self::memberships), [`missing`](Self::missing),
+/// [`unconfirmed`](Self::unconfirmed) or [`unnamed`](Self::unnamed).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[must_use = "it tells what is still missing"]
 pub struct Salvage {
@@ -34,22 +37,35 @@ pub struct Salvage {
     /// Where the files are that were replaced. They are for a person to look into and to delete.
     /// **Content that was evicted since may still be in them.**
     pub set_aside: Vec<PathBuf>,
-    /// Objects of which there is no copy. Get them from a peer again, the memberships first. If an
+    /// Memberships of which there is no copy that a root signed. **Each may be a revocation**, so
+    /// get these from a peer again before all else, and decide about them one by one. They are in
+    /// none of the other lists. As long as any pack is damaged, this has every one that the store
+    /// or the object log names.
+    pub memberships: Vec<String>,
+    /// Other objects of which there is no copy. Get them from a peer again. If an
     /// index does not tell all that was in its pack, this has every object that the object log
     /// names and that is not there, except blobs. Some may have been deleted on purpose.
     pub missing: Vec<String>,
-    /// Objects of which there is a copy, but none with a signature that is confirmed, so the
-    /// damaged one may have had it. Get them from a peer again, the memberships first. Those that
-    /// never had a signature stay here, until a person gives them up.
+    /// Other objects of which there is a copy, but none with a signature that is confirmed, so the
+    /// damaged one may have had it. Get them from a peer again. Those that
+    /// never had a signature stay here, until a person gives them up. If an index does not tell all
+    /// that was in its pack, this has all such objects of the store, which can be many.
     pub unconfirmed: Vec<String>,
-    /// The index files of packs with objects that nobody can tell the oids of.
+    /// The files of packs with objects that nobody can tell the oids of: the index, or the pack if
+    /// it has none.
     pub unnamed: Vec<String>,
+    /// Blobs that were found out of place only and that a redaction or an undo names, or one that
+    /// cannot be read may name. They were not put in their place, as that could undo an eviction.
+    /// The files are in [`set_aside`](Self::set_aside), and nothing tells of them later. To
+    /// have the content back, store the blob again.
+    pub withheld: Vec<String>,
 }
 
 impl Salvage {
     /// Whether nothing had to be left.
     pub fn is_complete(&self) -> bool {
-        self.missing.is_empty() && self.unconfirmed.is_empty() && self.unnamed.is_empty()
+        let open = [&self.memberships, &self.missing, &self.unconfirmed];
+        open.iter().all(|oids| oids.is_empty()) && self.unnamed.is_empty()
     }
 }
 
@@ -84,22 +100,35 @@ impl ObjectStore {
     /// 1. call this with nothing in `give_up`;
     /// 2. store the objects that [`Salvage`] lists again, from a peer, and call this again;
     /// 3. if nobody has them, decide about each one that is left, and call this with those in
-    ///    `give_up`: oids, and names of index files for [`Salvage::unnamed`];
+    ///    `give_up`: oids, and file names for [`Salvage::unnamed`];
     /// 4. open the store from the start: [`remove_leftovers`](Self::remove_leftovers),
-    ///    [`compare_copies`](Self::compare_copies), [`fsck`](Self::fsck).
+    ///    [`compare_copies`](Self::compare_copies), [`fsck`](Self::fsck) with `rebuild`,
+    ///    [`apply_redactions`](crate::redaction::apply_redactions), and `remove_leftovers` again.
+    ///    Until redactions are applied, content that was evicted may be read again.
     ///
     /// **Giving up a membership can bring a revoked key back**, as it may have been the revocation.
     ///
     /// Only files that nothing is missing of are replaced, so this never hides that something is.
     /// It can be repeated at any time, also after it failed or was killed on the way.
     ///
+    /// It takes about three times as much memory as the largest pack that it has to replace.
+    ///
     /// A damaged object in its place is left there: storing it again replaces it, and
     /// [`Put::unreadable`](crate::Put::unreadable) tells about those where that is not so.
     pub fn salvage(&self, give_up: &[String]) -> Result<Salvage, StoreError> {
         let given_up: HashSet<&str> = give_up.iter().map(String::as_str).collect();
         let mut done = Salvage::default();
+        // Files may have come or gone since they were read.
+        *self.packs.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.finish_setting_aside(&mut done)?;
-        for name in self.index_files()? {
+        let mut packs = self.index_files()?;
+        let judge = Judge::without(self, &given_up)?;
+        for orphan in self.orphans()? {
+            if self.look_at_orphan(&judge, &orphan)? == Orphan::Unique {
+                packs.push(orphan);
+            }
+        }
+        for name in packs {
             // Losing the lock on the way takes a suspended process, so this ends.
             while !self.salvage_pack(&self.lock_copies()?, &name, &given_up, &mut done)? {}
         }
@@ -107,13 +136,22 @@ impl ObjectStore {
             self.salvage_stray(&stray, &given_up, &mut done)?;
         }
         for oids in [&mut done.missing, &mut done.unconfirmed] {
+            let members = oids.extract_if(.., |oid| has_type(oid, "membership"));
+            done.memberships.extend(members);
+        }
+        for oids in [
+            &mut done.memberships,
+            &mut done.missing,
+            &mut done.unconfirmed,
+        ] {
             oids.sort();
             oids.dedup();
         }
         Ok(done)
     }
 
-    /// Replace the pack with the index file `name` if it is damaged and nothing is missing of it.
+    /// Replace the pack with the file `name`, which is its index or, if it has none, the pack
+    /// itself, if it is damaged and nothing is missing of it.
     /// Returns `false` if the lock was lost before that was done.
     fn salvage_pack(
         &self,
@@ -127,24 +165,37 @@ impl ObjectStore {
             judge: Judge::without(self, given_up)?,
             given_up,
         };
-        let index = self.root.join("packs").join(name);
-        let pack = index.with_extension("pack");
+        let file = self.root.join("packs").join(name);
+        let (index, pack) = (file.with_extension("idx"), file.with_extension("pack"));
         let Some(remains) = self.examine(&terms.judge, &index, &pack)? else {
             return Ok(true);
         };
         let mut complete = true;
         for oid in &remains.lost {
-            complete &= self.is_there(&terms, oid, Some(&pack), done)?;
+            complete &= self.is_there(&terms, oid, Some(&pack), &[], done)?;
         }
         if remains.unnamed && !given_up.contains(name) {
             done.unnamed.push(name.to_owned());
             complete = false;
         }
-        if remains.untold {
-            for oid in self.logged_objects()?.into_iter().flatten() {
-                if is_oid(&oid) && !has_type(&oid, "blob") && !self.has(&oid)? {
-                    complete &= self.is_there(&terms, &oid, Some(&pack), done)?;
-                }
+        // A name in the index can be wrong as well, so the memberships are always looked at.
+        let mut known: BTreeSet<String> = self.list_oids(None)?.into_iter().collect();
+        known.extend(self.logged_objects()?.into_iter().flatten());
+        known.retain(|oid| {
+            is_oid(oid)
+                && !has_type(oid, "blob")
+                && !remains.lost.contains(oid)
+                && (remains.untold || has_type(oid, "membership"))
+        });
+        if !known.is_empty() {
+            let mut good: HashMap<&str, Vec<&[u8]>> = HashMap::new();
+            for (oid, raw) in &remains.good {
+                good.entry(oid).or_default().push(raw);
+            }
+            for oid in &known {
+                // Another copy than the one that was lost does not make up for its signature.
+                let here = good.get(oid.as_str()).map_or(&[][..], Vec::as_slice);
+                complete &= self.is_there(&terms, oid, Some(&pack), here, done)?;
             }
         }
         if !complete {
@@ -185,6 +236,7 @@ impl ObjectStore {
             step::reached();
             // Another pack may have come since, with better copies.
             if !lock.is_held() {
+                self.empty_pack(&base.with_extension("pack"))?;
                 return Ok(false);
             }
             self.disk
@@ -198,6 +250,8 @@ impl ObjectStore {
             self.set_aside(file, &place, done)?;
             step::reached();
         }
+        // Its name stays taken; see `empty_orphans`.
+        self.empty_pack(&pack)?;
         Ok(true)
     }
 
@@ -284,13 +338,14 @@ impl ObjectStore {
     }
 
     /// Whether the store can do without a damaged copy of `oid`: there is another one that is as
-    /// good for sure, or a person gave it up. If not, `done` gets it. Nothing in the pack `except`
-    /// counts.
+    /// good for sure, or a person gave it up. If not, `done` gets it. Of the pack `except` nothing
+    /// counts but the copies `here`.
     fn is_there(
         &self,
         terms: &Terms,
         oid: &str,
         except: Option<&Path>,
+        here: &[&[u8]],
         done: &mut Salvage,
     ) -> Result<bool, StoreError> {
         if terms.given_up.contains(oid) {
@@ -302,6 +357,7 @@ impl ObjectStore {
                 copies.extend(read_place(loc.read(oid))?);
             }
         }
+        copies.extend(here.iter().map(|raw| raw.to_vec()));
         copies.retain(|raw| !matches!(condition(oid, raw), Condition::Damaged(_)));
         if copies.is_empty() {
             done.missing.push(oid.to_owned());
@@ -338,7 +394,8 @@ impl ObjectStore {
     }
 
     /// Put the object in the file `stray`, one of [`strays`](Self::strays), in its place if there is
-    /// no better copy, and set the file aside. What was never an object stays.
+    /// no better copy, and set the file aside. What was never an object stays, and a blob that may
+    /// have been evicted is only set aside.
     fn salvage_stray(
         &self,
         stray: &str,
@@ -355,6 +412,11 @@ impl ObjectStore {
             return Ok(());
         };
         if object_in(&raw).is_some() {
+            if has_type(&oid, "blob") && !self.has(&oid)? && self.may_be_evicted(&oid)? {
+                self.set_aside(&file, &format!("{stray}.json"), done)?;
+                done.withheld.push(oid);
+                return Ok(());
+            }
             let object = Prepared {
                 oid: oid.clone(),
                 value: decode_object(&raw, &oid)?,
@@ -371,7 +433,7 @@ impl ObjectStore {
             judge: Judge::without(self, given_up)?,
             given_up,
         };
-        match self.is_there(&terms, &oid, None, done)? {
+        match self.is_there(&terms, &oid, None, &[], done)? {
             true => self.set_aside(&file, &format!("{stray}.json"), done),
             false => Ok(()),
         }
@@ -400,13 +462,18 @@ impl ObjectStore {
     /// Set the packs aside of which the index was when this was killed.
     fn finish_setting_aside(&self, done: &mut Salvage) -> Result<(), StoreError> {
         let packs = self.root.join("packs");
-        for index in names(&self.root.join(DAMAGED), false)? {
-            if !index.starts_with("pack-") || !index.ends_with(".idx") {
+        for file in names(&self.root.join(DAMAGED), false)? {
+            let index = Path::new(&file).with_extension("idx");
+            if pack_number(&file).is_none() || is_taken(&packs.join(&index)) {
                 continue;
             }
-            let pack = Path::new(&index).with_extension("pack");
-            if !is_taken(&packs.join(&index)) && is_taken(&packs.join(&pack)) {
-                self.set_aside(&packs.join(&pack), &pack.to_string_lossy(), done)?;
+            let name = index.with_extension("pack");
+            let pack = packs.join(&name);
+            if file.ends_with(".idx") && size_of(&pack)? > 0 {
+                self.set_aside(&pack, &name.to_string_lossy(), done)?;
+            }
+            if !is_taken(&pack) {
+                self.empty_pack(&pack)?;
             }
         }
         Ok(())
@@ -554,6 +621,45 @@ mod tests {
                 assert!(kept.iter().any(has), "{stop:?}");
             }
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_lock_that_is_lost_leaves_no_filled_pack_behind() {
+        let dir = std::env::temp_dir().join(format!("avcs-rs-relock-{}", std::process::id()));
+        let store = ObjectStore::new(&dir);
+        store.init().unwrap();
+        let (note, gone) = (
+            stored(r#"{"type":"note"}"#, None),
+            stored(r#"{"type":"note","n":1}"#, None).0,
+        );
+        let base = store.root().join("packs/pack-0");
+        mkdir(base.parent().unwrap()).unwrap();
+        fs::write(
+            base.with_extension("pack"),
+            [&note.1[..], &[0xff; 9]].concat(),
+        )
+        .unwrap();
+        let len = note.1.len();
+        let index = format!("{} 0 {len}\n{gone} {len} 9\n", note.0);
+        fs::write(base.with_extension("idx"), index).unwrap();
+        let (mut losses, locks) = (3, store.root().join("locks"));
+        step::on(move || {
+            if losses > 0 {
+                losses -= 1;
+                fs::remove_dir_all(locks.join("pack.lock")).unwrap();
+            }
+        });
+        let done = store.salvage(&[gone]);
+        step::off();
+        assert!(done.unwrap().is_complete());
+        let packs = store.root().join("packs");
+        let files = names(&packs, false).unwrap();
+        let filled = files
+            .iter()
+            .filter(|name| name.ends_with(".pack") && size_of(&packs.join(name)).unwrap() > 0);
+        assert_eq!((filled.count(), files.len()), (1, 6), "{files:?}");
+        assert_eq!(store.read_raw(&note.0).unwrap(), note.1);
         fs::remove_dir_all(dir).unwrap();
     }
 }

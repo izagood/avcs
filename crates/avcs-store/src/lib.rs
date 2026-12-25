@@ -25,6 +25,7 @@ pub mod lock;
 mod logs;
 pub mod membership;
 mod oid;
+mod orphan;
 mod pack;
 pub mod redaction;
 mod refs;

@@ -5,6 +5,7 @@ use serde::Serialize;
 use crate::condition::{Condition, condition, is_evicted, object_in};
 use crate::fsio::read_opt;
 use crate::oid::{has_type, is_oid, oid_like};
+use crate::orphan::Orphan;
 use crate::redaction::CHANGED;
 use crate::store::{Judge, decode_object};
 use crate::unread::{Checked, Unread};
@@ -14,7 +15,8 @@ use crate::{Listed, ObjectStore, StoreError};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Corrupt {
     /// Where it is stored: the oid. For a file among the objects that is not one, its place in the
-    /// objects directory without the extension, and for the index of a pack its file name.
+    /// objects directory without the extension, and for a pack the file name of its index, or its
+    /// own if it has none.
     pub oid: String,
     /// What is wrong.
     pub reason: String,
@@ -27,8 +29,8 @@ pub struct FsckReport {
     /// How many objects were read.
     pub objects_checked: usize,
     /// Damage: objects that cannot be read or do not match their address, objects in the wrong
-    /// place, whether or not there is another copy in the right one, and pack indexes that do not
-    /// fit their pack.
+    /// place, whether or not there is another copy in the right one, pack indexes that do not
+    /// fit their pack, and packs without an index that have something which is nowhere else.
     pub corrupt: Vec<Corrupt>,
     /// What is not an object to this implementation, but not damaged either: it was stored the way
     /// it is. That is records with a type that is not one or
@@ -174,6 +176,12 @@ impl ObjectStore {
             oid,
             reason: "the index does not fit its pack".into(),
         }));
+        for oid in self.orphans()? {
+            if self.look_at_orphan(&judge, &oid)? == Orphan::Unique {
+                let reason = "the pack has no index, and something in it is nowhere else".into();
+                corrupt.push(Corrupt { oid, reason });
+            }
+        }
         for oid in self.foreign_indexes()? {
             let reason = "the index names something that is not an object".into();
             foreign.push(Corrupt { oid, reason });
