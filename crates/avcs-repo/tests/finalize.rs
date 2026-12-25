@@ -10,9 +10,10 @@ use avcs_objects::OperationStatus::{Accepted, NeedsDecision, Quarantined, Reject
 use avcs_reducer::ReduceError;
 use avcs_repo::{
     Finalize, FoldOptions, Named, Refusal, RepoError, Verdict, finalize, finalize_message,
-    fold_view,
+    finalize_until, fold_view,
 };
 use avcs_store::ObjectStore;
+use avcs_store::lock::LockOptions;
 use avcs_store::redaction::{apply_redactions, purged_stub, redacted_stub};
 use common::{Repo, keypair};
 use serde_json::{Value as Json, json};
@@ -2474,4 +2475,269 @@ fn an_approval_counts_if_any_copy_is_signed() {
     assert_eq!(t.code(&cp), "changes_requested");
     t.r.revoke("human:r", "reviewer", &t.reviewer);
     assert_eq!(t.refusal(&cp), None);
+}
+
+/// Write `path` as an actor of the given kind.
+fn write_of(t: &Team, path: &str, content: &str, kind: &str, by: &str, key: &Keypair) -> String {
+    t.r.put(
+        json!({ "type": "operation", "sessionOid": "s", "intentOid": t.r.intent(),
+            "actor": { "kind": kind, "id": by },
+            "target": { "entityKind": "file", "entityId": path },
+            "body": { "kind": "put_file", "path": path, "blobOid": t.r.blob(content) },
+            "causalDeps": [], "declaredPurpose": "p", "lamport": 2, "createdAt": "t" }),
+        Some(key),
+    )
+}
+
+/// Say something about one of two operations, and later something else.
+#[derive(Clone, Copy, Debug)]
+enum Say {
+    Pick,
+    PickOnly,
+    RejectOther,
+    Pass,
+}
+
+impl Say {
+    /// In favor of `this` against `that`.
+    fn of(self, t: &Team, by: &str, key: &Keypair, [this, that]: [&String; 2], at: &str) {
+        let mut said = match self {
+            Say::Pick => decision(by, &[this], &[]),
+            Say::PickOnly => decision(by, &[this], &[that]),
+            Say::RejectOther => decision(by, &[], &[that]),
+            Say::Pass => {
+                t.result(this, by, Some(key), json!({ "createdAt": at }));
+                return;
+            }
+        };
+        said["createdAt"] = json!(at);
+        t.r.put(said, Some(key));
+    }
+}
+
+#[test]
+fn whoever_said_something_else_before_answers_for_what_counts_now() {
+    use Say::{Pass, Pick, PickOnly, RejectOther};
+    let cases = [
+        (Pick, Pick),
+        (Pick, PickOnly),
+        (PickOnly, PickOnly),
+        (Pick, RejectOther),
+        (PickOnly, RejectOther),
+        (Pass, Pass),
+        (Pass, Pick),
+        (Pass, RejectOther),
+    ];
+    for (first, then) in cases {
+        // Who wrote the second one, and how often it is said.
+        for (own, times) in [(false, 1), (true, 1), (false, 2)] {
+            // What somebody passes of their own does not count.
+            if own && matches!(then, Pass) {
+                continue;
+            }
+            // Somebody else may say it instead.
+            for same in [true, false] {
+                let t = Team::new(json!({ "requiredApprovals": 1 }));
+                let second = t.r.member("human:w", "reviewer");
+                let one = t.r.write_blob("a", &t.r.blob("one"), &[], &t.ai);
+                // It wins as long as nobody says anything.
+                let (by, key) = match own {
+                    true => ("human:r", &t.reviewer),
+                    false => ("ci:x", &t.ci),
+                };
+                let other = write_of(&t, "a", "other", "ci_bot", by, key);
+                t.after("b", &[&one, &other], Some(&t.ai));
+                assert_eq!(content(&t, "a"), "other", "{first:?} {then:?} {own}");
+                first.of(&t, "human:r", &t.reviewer, [&one, &other], "1");
+                advance(&t);
+                assert_eq!(content(&t, "a"), "one", "{first:?}");
+                let (by, key, may, may_key) = match same {
+                    true => ("human:r", &t.reviewer, "human:w", &second),
+                    false => ("human:w", &second, "human:r", &t.reviewer),
+                };
+                for n in 0..times {
+                    then.of(&t, by, key, [&other, &one], &format!("2{n}"));
+                }
+                let what = format!("{first:?} {then:?} {own} {times} {same}");
+                // Once both are rejected there is no such file.
+                let gone = matches!((first, then), (PickOnly, RejectOther));
+                assert_eq!(paths(&t).contains(&"a".into()), !gone, "{what}");
+                assert!(gone || content(&t, "a") == "other", "{what}");
+                assert_eq!(approved_by(&t, by, key), "approvals", "{what}");
+                // It takes both to do without the file.
+                let expected = if gone && !same {
+                    "approvals"
+                } else {
+                    "finalized"
+                };
+                assert_eq!(approved_by(&t, may, may_key), expected, "{what}");
+            }
+        }
+    }
+}
+
+#[test]
+fn whoever_said_the_same_as_others_answers_for_it_whatever_they_said_before() {
+    let t = Team::new(json!({ "requiredApprovals": 1 }));
+    let second = t.r.member("human:w", "reviewer");
+    let one = t.r.write_blob("a", &t.r.blob("one"), &[], &t.ai);
+    let other = write_of(&t, "a", "other", "ci_bot", "ci:x", &t.ci);
+    t.after("b", &[&one, &other], Some(&t.ai));
+    Say::Pick.of(&t, "human:r", &t.reviewer, [&one, &other], "1");
+    advance(&t);
+    Say::Pick.of(&t, "human:r", &t.reviewer, [&other, &one], "2");
+    Say::Pick.of(&t, "human:w", &second, [&other, &one], "3");
+    assert_eq!(content(&t, "a"), "other");
+    assert_eq!(approved_by(&t, "human:r", &t.reviewer), "approvals");
+    assert_eq!(approved_by(&t, "human:w", &second), "approvals");
+    assert_eq!(approved_by(&t, "human:m", &t.maintainer), "finalized");
+}
+
+#[test]
+fn whoever_decided_before_may_approve_what_others_change() {
+    let t = Team::new(json!({ "requiredApprovals": 1 }));
+    let second = t.r.member("human:w", "reviewer");
+    let risky = t.r.risky("a", "ai:a", Some(&t.ai));
+    let pairs = ["c", "d"]
+        .map(|path| ["one", "other"].map(|c| t.r.write_blob(path, &t.r.blob(c), &[], &t.ai)));
+    let [[one, other], [left, right]] = &pairs;
+    t.after("b", &[&risky, one, other, left, right], Some(&t.ai));
+    // Others have overruled all that they said.
+    Say::PickOnly.of(&t, "human:r", &t.reviewer, [one, other], "1");
+    Say::PickOnly.of(&t, "human:m", &t.maintainer, [other, one], "2");
+    Say::RejectOther.of(&t, "human:r", &t.reviewer, [left, right], "3");
+    Say::PickOnly.of(&t, "human:m", &t.maintainer, [right, left], "4");
+    Say::Pass.of(&t, "human:r", &t.reviewer, [one, other], "5");
+    advance(&t);
+    t.r.put(decision("human:w", &[&risky], &[]), Some(&second));
+    assert_eq!(paths(&t), ["a", "b", "c", "d"]);
+    assert_eq!(approved_by(&t, "human:w", &second), "approvals");
+    assert_eq!(approved_by(&t, "human:r", &t.reviewer), "finalized");
+}
+
+#[test]
+fn results_that_a_rule_demands_are_answered_for_whatever_they_are() {
+    for demanded in ["fail", "pass"] {
+        let (t, risky, second) = without_a();
+        let policy = json!({ "type": "policy", "version": "v", "createdAt": "t",
+            "actorTrust": ["ai_agent", "ci_bot", "human"],
+            "rules": [{ "name": "n", "when": { "changesBehavior": true },
+                "effect": { "type": "require_evidence", "evidence": "lint",
+                    "result": demanded } }] });
+        let policy = t.r.put(policy, None);
+        t.r.store.set_ref("policy", &policy).unwrap();
+        advance(&t);
+        assert_eq!(paths(&t), ["b"], "{demanded}");
+        // The other result changes nothing, whoever reports it.
+        let other = if demanded == "fail" { "pass" } else { "fail" };
+        let report = |by: &str, key: &Keypair, result: &str| {
+            let fields = json!({ "kind": "lint", "result": result });
+            t.result(&risky, by, Some(key), fields);
+        };
+        report("human:m", &t.maintainer, other);
+        assert_eq!(paths(&t), ["b"], "{demanded}");
+        report("human:r", &t.reviewer, demanded);
+        report("human:w", &second, demanded);
+        assert_eq!(paths(&t), ["a", "b"], "{demanded}");
+        assert_eq!(
+            approved_by(&t, "human:r", &t.reviewer),
+            "approvals",
+            "{demanded}"
+        );
+        assert_eq!(
+            approved_by(&t, "human:w", &second),
+            "approvals",
+            "{demanded}"
+        );
+        assert_eq!(
+            approved_by(&t, "human:m", &t.maintainer),
+            "finalized",
+            "{demanded}"
+        );
+    }
+}
+
+#[test]
+fn a_result_that_no_rule_demands_keeps_nobody_from_approving() {
+    let (t, risky, second) = without_a();
+    advance(&t);
+    t.r.put(decision("human:r", &[&risky], &[]), Some(&t.reviewer));
+    t.result(
+        &risky,
+        "human:w",
+        Some(&second),
+        json!({ "result": "fail" }),
+    );
+    assert_eq!(paths(&t), ["a", "b"]);
+    assert_eq!(approved_by(&t, "human:r", &t.reviewer), "approvals");
+    assert_eq!(approved_by(&t, "human:w", &second), "finalized");
+}
+
+#[test]
+fn finalizing_stops_wherever_it_is_told_to() {
+    use std::cell::Cell;
+
+    let (t, risky, second) = without_a();
+    advance(&t);
+    let gone = t.r.member("ci:g", "proposer");
+    t.result(&risky, "ci:g", Some(&gone), json!({}));
+    t.r.revoke("ci:g", "proposer", &gone);
+    t.r.put(decision("human:r", &[&risky], &[]), Some(&t.reviewer));
+    t.r.put(decision("human:w", &[&risky], &[]), Some(&second));
+    t.result(&risky, "ci:x", Some(&t.ci), json!({}));
+    let cp = t.now();
+    t.approve(&cp, "human:m", Some(&t.maintainer), "approve", "1");
+    let parent = t.head();
+    let message = finalize_message("main", &cp, parent.as_deref());
+    let signature = sign_message(&t.maintainer.private_key, &message).unwrap();
+    let request = Finalize {
+        view: "main",
+        checkpoint: &cp,
+        parent: parent.as_deref(),
+        by: "human:m",
+        signature: Some(&signature),
+    };
+    let asked = Cell::new(0);
+    let until = |times: usize| {
+        asked.set(0);
+        let stop = || asked.replace(asked.get() + 1) >= times;
+        finalize_until(&t.r.store, &request, &stop)
+    };
+    let stored = || {
+        let refs = t.r.store.list_refs().unwrap();
+        (refs, t.r.store.list_oids(None).unwrap())
+    };
+    let before = stored();
+    let at_once = LockOptions {
+        max_wait: Duration::ZERO,
+        ..LockOptions::default()
+    };
+    let mut times = 0;
+    loop {
+        let e = match until(times) {
+            Ok(verdict) => {
+                assert_eq!(verdict, Verdict::Finalized);
+                break;
+            }
+            Err(e) => e,
+        };
+        assert!(e.is_stopped(), "{times}: {e}");
+        assert_eq!(asked.get(), times + 1);
+        assert_eq!(stored(), before);
+        // Nobody has to wait for it.
+        drop(t.r.store.lock("finalize:main", &at_once).unwrap());
+        times += 1;
+    }
+    // Up to the moment that the head was written.
+    assert!(times > 100 && asked.get() == times, "{times}");
+    assert_eq!(t.head(), Some(cp.clone()));
+
+    // Also while somebody else holds the lock.
+    let lock = t.r.store.lock("finalize:main", &at_once).unwrap();
+    let since = std::time::Instant::now();
+    let stop = || since.elapsed() > Duration::from_millis(300);
+    let e = finalize_until(&t.r.store, &request, &stop).unwrap_err();
+    assert!(e.is_stopped(), "{e}");
+    assert!(since.elapsed() < Duration::from_secs(5));
+    assert!(lock.is_held());
 }

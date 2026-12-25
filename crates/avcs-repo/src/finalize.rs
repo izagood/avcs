@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use avcs_core::{Outline, Value, Wanted};
 use avcs_objects::{
@@ -11,9 +11,9 @@ use avcs_objects::{
     Operation, OperationKind, OperationStatus, Override, Protection, RoleName,
 };
 use avcs_reducer::{ReduceError, cmp_utf16, keys_of};
-use avcs_store::ObjectStore;
-use avcs_store::lock::LockOptions;
+use avcs_store::lock::{LockGuard, LockOptions};
 use avcs_store::membership::role_weight;
+use avcs_store::{ObjectStore, StoreError};
 
 use crate::head::{self, named_in};
 use crate::read::{
@@ -212,10 +212,12 @@ impl Refusal {
 /// Judging a large repository can take longer than others wait before they take a lock for
 /// abandoned.
 const LOCK: LockOptions = LockOptions {
-    max_wait: Duration::from_secs(10),
+    max_wait: Duration::from_millis(100),
     stale: Duration::from_secs(30),
     heartbeat: Some(Duration::from_secs(5)),
 };
+/// How long to wait for the lock. That is done in steps of `LOCK.max_wait`, to be able to stop.
+const PATIENCE: Duration = Duration::from_secs(10);
 /// How often to judge again when the members or the rules have changed meanwhile.
 const ATTEMPTS: usize = 5;
 
@@ -245,7 +247,10 @@ const ATTEMPTS: usize = 5;
 ///   - If the operations of the head do not give its tree any more, those who decided about them, and
 ///     those who promoted any that no member signed and that only their own word lets pass. Those
 ///     without whose evidence they would give yet another tree do not approve it either, but the
-///     checks that they report count.
+///     checks that they report count. Somebody who said different things
+///     answers for what of it counts now.
+/// - As many people as the approvals that it takes can agree to approve what one of them did. If no
+///   approval is required, a maintainer finalizes alone.
 /// - Whoever promoted a new operation that no member signed is taken for one of its authors. If
 ///   nobody did, a view with a protection refuses it, also if it is part of another view's head.
 ///   If the protection asks for approvals or checks, such an operation has to be accepted, or
@@ -266,26 +271,42 @@ const ATTEMPTS: usize = 5;
 /// if they have changed the checkpoint is judged anew. A revocation that is stored later than that
 /// takes effect with the next checkpoint.
 pub fn finalize(store: &ObjectStore, request: &Finalize) -> Result<Verdict, RepoError> {
-    finalize_with(store, request, || ())
+    finalize_until(store, request, &|| false)
 }
 
-/// [`finalize`]; `judged` is called each time that the checkpoint was found to be fine.
-fn finalize_with(
+/// [`finalize`], which gives up soon after `stop` returns true; [`RepoError::is_stopped`] tells that
+/// this is why there is no answer. The head is what it was then, and others can finalize at once.
+///
+/// `stop` is asked as by [`fold_view_until`](crate::fold_view_until), and also while another process
+/// holds the lock and just before the head is written. It is not asked while the members are checked
+/// and the objects are listed.
+pub fn finalize_until(
     store: &ObjectStore,
+    request: &Finalize,
+    stop: &dyn Fn() -> bool,
+) -> Result<Verdict, RepoError> {
+    finalize_with(Source::until(store, stop), request, || ())
+}
+
+/// [`finalize_until`]; `judged` is called each time that the checkpoint was found to be fine.
+fn finalize_with(
+    store: Source,
     request: &Finalize,
     mut judged: impl FnMut(),
 ) -> Result<Verdict, RepoError> {
     let name = format!("finalize:{}", request.view);
-    let lock = store.lock(&name, &LOCK)?;
+    let lock = lock(store, &name)?;
     for _ in 0..ATTEMPTS {
-        let basis = Basis::read(store, request.view)?;
-        if let Some(refusal) = judge(Source::new(store), request, &basis)? {
+        store.go_on()?;
+        let basis = Basis::read(&store, request.view)?;
+        if let Some(refusal) = judge(store, request, &basis)? {
             return Ok(Verdict::Refused(refusal));
         }
         judged();
-        if Basis::read(store, request.view)? != basis {
+        if Basis::read(&store, request.view)? != basis {
             continue;
         }
+        store.go_on()?;
         if !lock.renew() {
             return Err(RepoError::LockLost(name));
         }
@@ -293,6 +314,18 @@ fn finalize_with(
         return Ok(Verdict::Finalized);
     }
     Err(RepoError::Unsettled)
+}
+
+/// Take the lock `name`, as long as `store` goes on.
+fn lock(store: Source, name: &str) -> Result<LockGuard, RepoError> {
+    let since = Instant::now();
+    loop {
+        store.go_on()?;
+        match store.lock(name, &LOCK) {
+            Err(StoreError::LockTimeout(_)) if since.elapsed() < PATIENCE => (),
+            lock => return Ok(lock?),
+        }
+    }
 }
 
 /// What a judgment rests on that must not change before it is carried out.
@@ -464,8 +497,12 @@ fn decisions_are_read(
 ) -> Result<(), RepoError> {
     let mut either = None;
     for oid in store.list_oids(Some("decision"))? {
-        let Err(e @ RepoError::Malformed { .. }) = if_present(read(store, &oid)) else {
-            continue;
+        let e = match if_present(read(store, &oid)) {
+            Err(e @ RepoError::Malformed { .. }) => e,
+            read => {
+                read?;
+                continue;
+            }
         };
         let wanted = Wanted {
             inner: &[],
@@ -1141,7 +1178,7 @@ mod tests {
             signature: Some(&signature),
         };
         let mut times = 0;
-        let verdict = finalize_with(&r.store, &request, || {
+        let verdict = finalize_with(Source::new(&r.store), &request, || {
             times += 1;
             meanwhile(times, &r, &op, [&ai, &m]);
         });
@@ -1217,6 +1254,31 @@ mod tests {
         });
         assert!(matches!(verdict, Err(RepoError::Unsettled)));
         assert_eq!((times, head), (ATTEMPTS, None));
+    }
+
+    #[test]
+    fn nothing_is_written_once_it_is_told_to_stop() {
+        let r = Repo::new();
+        let (ai, m) = (
+            r.member("ai:a", "proposer"),
+            r.member("human:m", "maintainer"),
+        );
+        let op = r.write("a", "ai:a", Some(&ai), json!({}));
+        let checkpoint = r.checkpoint(&[&op], &r.tree_hash());
+        let message = finalize_message("main", &checkpoint, None);
+        let signature = sign_message(&m.private_key, &message).unwrap();
+        let request = Finalize {
+            view: "main",
+            checkpoint: &checkpoint,
+            parent: None,
+            by: "human:m",
+            signature: Some(&signature),
+        };
+        let told = std::cell::Cell::new(false);
+        let stop = || told.get();
+        let verdict = finalize_with(Source::until(&r.store, &stop), &request, || told.set(true));
+        assert!(verdict.unwrap_err().is_stopped());
+        assert_eq!(r.store.get_ref("head:main").unwrap(), None);
     }
 
     #[test]

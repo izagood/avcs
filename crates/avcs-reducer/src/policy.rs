@@ -240,6 +240,17 @@ pub fn compute_reliability(
     evidence: &[Evidence],
     decisions: &[Decision],
 ) -> HashMap<String, i64> {
+    compute_reliability_with(ops, evidence, decisions, &HashMap::new())
+}
+
+/// [`compute_reliability`], where each operation in `more` passed that many times more than
+/// `evidence` says.
+pub fn compute_reliability_with(
+    ops: &[Operation],
+    evidence: &[Evidence],
+    decisions: &[Decision],
+    more: &HashMap<String, i64>,
+) -> HashMap<String, i64> {
     let author: HashMap<&str, &Actor> = ops
         .iter()
         .filter_map(|o| Some((o.oid.as_deref()?, &o.actor)))
@@ -252,7 +263,8 @@ pub fn compute_reliability(
         .iter()
         .flat_map(|d| d.rejected_ops.iter().map(|o| (o, -1)));
     let mut out: HashMap<String, i64> = HashMap::new();
-    for (op, by) in passed.chain(rejected) {
+    let more = more.iter().map(|(op, times)| (op, *times));
+    for (op, by) in passed.chain(rejected).chain(more) {
         if let Some(a) = author.get(op.as_str()).filter(|a| !a.id.is_empty()) {
             *out.entry(a.id.clone()).or_default() += by;
         }

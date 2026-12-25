@@ -107,7 +107,8 @@ impl RepoError {
         }
     }
 
-    /// Whether [`fold_view_until`](crate::fold_view_until) was told to stop.
+    /// Whether [`fold_view_until`](crate::fold_view_until) or
+    /// [`finalize_until`](crate::finalize_until) was told to stop.
     pub fn is_stopped(&self) -> bool {
         matches!(self, RepoError::Reduce(ReduceError::Stopped))
     }
