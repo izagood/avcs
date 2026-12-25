@@ -365,7 +365,8 @@ fn judge(store: Source, request: &Finalize, basis: &Basis) -> Result<Option<Refu
         Err(refusal) => return Ok(Some(refusal)),
     };
     let mut authors: BTreeSet<String> = BTreeSet::new();
-    if !replaced.is_subset(&within) {
+    // What the whole view gives can leave out something of the head although the history names it.
+    if whole || !replaced.is_subset(&within) {
         let other = match whole {
             true => None,
             false => Some(folds.fold(true, None)?),
@@ -376,13 +377,12 @@ fn judge(store: Source, request: &Finalize, basis: &Basis) -> Result<Option<Refu
             return Ok(Some(Refusal::Rollback(lost)));
         }
         if protection.is_some() {
-            authors = folds.displaced_by(&replaced, now)?;
+            authors = folds.displaced_by(&replaced, head.as_ref(), now)?;
         }
     }
     if let Some(head) = &head {
-        let passes = head::revoked_passes(store, trust)?;
         let tree = protection.is_some().then_some(head.tree_hash.as_str());
-        let review = head::review(store, trust, request.view, &replaced, passes, tree)?;
+        let review = head::review(store, trust, request.view, &replaced, tree)?;
         if !review.weakened.is_empty() {
             return Ok(Some(Refusal::Weakened(review.weakened)));
         }
@@ -651,12 +651,41 @@ impl Folds<'_> {
         Ok(lost.into_iter().collect())
     }
 
-    /// Who may have brought about that operations among `replaced`, those of the head, are not in the
-    /// history: whoever wrote or promoted others in `now`, the whole view, that are about the same
+    /// The operations among `replaced`, those of `head`, that `now`, the whole view, does without. Not
+    /// those that the files of the head were already without.
+    fn left_out(
+        &self,
+        replaced: &HashSet<String>,
+        head: Option<&Checkpoint>,
+        now: &Fold,
+    ) -> Result<HashSet<String>, RepoError> {
+        let without = |fold: &Fold, oid: &String| {
+            use OperationStatus::{Accepted, Superseded};
+            let status = fold.reduction.statuses.get(oid);
+            !matches!(status, Some(Accepted | Superseded))
+        };
+        let out = replaced.iter().filter(|oid| without(now, oid));
+        let mut out: HashSet<String> = out.cloned().collect();
+        if let Some(head) = head.filter(|_| !out.is_empty()) {
+            let itself = Folds {
+                within: replaced,
+                ..*self
+            };
+            let before = itself.fold(false, Some(replaced))?;
+            if before.reduction.tree_hash == head.tree_hash {
+                out.retain(|oid| !without(&before, oid));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Who may have brought about that operations among `replaced`, those of `head`, are not in the
+    /// history or [left out](Self::left_out): whoever wrote or promoted others in `now`, the whole view, that are about the same
     /// files, and whoever decided about either.
     fn displaced_by(
         &self,
         replaced: &HashSet<String>,
+        head: Option<&Checkpoint>,
         now: &Fold,
     ) -> Result<BTreeSet<String>, RepoError> {
         let mut records = Records::new(self.store, self.trust, self.view);
@@ -668,7 +697,12 @@ impl Folds<'_> {
             }
             None => Ok(None),
         };
+        let left_out = self.left_out(replaced, head, now)?;
         let mut gone: HashSet<&String> = replaced.difference(self.within).collect();
+        gone.extend(&left_out);
+        if gone.is_empty() {
+            return Ok(BTreeSet::new());
+        }
         let mut files = HashSet::new();
         for oid in &gone {
             if let Some((op, _)) = read_op(oid)? {

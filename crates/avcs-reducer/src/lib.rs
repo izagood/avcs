@@ -16,7 +16,7 @@ mod regions;
 pub use limits::Limit;
 pub use reducer::{
     AutoDecision, Conflict, ConflictKind, ConflictOption, OptionScore, ReduceError, ReduceInput,
-    Reduction, RegionSpan, conflict_id_for, keys_of, reduce,
+    Reduction, RegionSpan, conflict_id_for, contenders, keys_of, reduce, verdicts,
 };
 pub use regions::{FileConflict, materialize, materialize_until};
 

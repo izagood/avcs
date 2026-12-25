@@ -297,6 +297,11 @@ impl Meter {
         }
     }
 
+    /// How much it was so far.
+    pub fn sum(&self) -> u64 {
+        self.sum
+    }
+
     pub fn add(&mut self, more: u64) -> Result<(), RepoError> {
         self.sum = self.sum.saturating_add(more);
         let (limit, max, actual) = (self.limit, self.max, self.sum);

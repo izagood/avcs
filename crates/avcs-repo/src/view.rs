@@ -157,13 +157,12 @@ pub fn fold_view_until(
     source.go_on()?;
     let trust = Trust::load(store)?;
     let mut fold = fold(source, &trust, name, options, Scope::default())?;
-    let passes = head::revoked_passes(source, &trust)?;
-    if !passes.is_empty()
+    if trust.has_revoked()
         && let Some(oid) = store.get_ref(&format!("head:{name}"))?
     {
         let heads = checkpoint(source, &oid)?.head_ops;
         let head = closure(source, heads, false, &HashSet::new())?;
-        fold.weakened = head::review(source, &trust, name, &head, passes, None)?.weakened;
+        fold.weakened = head::review(source, &trust, name, &head, None)?.weakened;
     }
     Ok(fold)
 }
@@ -645,7 +644,7 @@ pub(crate) struct Heard {
     pub evidence: Vec<Evidence>,
     pub decisions: Vec<Decision>,
     /// See [`ReduceInput::authority`].
-    authority: Vec<i64>,
+    pub authority: Vec<i64>,
     pub lifting: Lifting,
     /// How much does not count for lack of a signature.
     untrusted: usize,

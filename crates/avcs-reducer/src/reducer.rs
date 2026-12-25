@@ -300,10 +300,10 @@ impl<'a> Evaluator<'a> {
     }
 }
 
-/// What people decided, by operation: `true` accepts.
-fn verdicts<'a>(input: &ReduceInput<'a>) -> HashMap<&'a str, bool> {
-    let weights = input.authority.iter().copied().chain(std::iter::repeat(0));
-    let mut decisions: Vec<(i64, &Decision)> = weights.zip(input.decisions).collect();
+/// What `decisions` come down to, by operation: `true` accepts. See [`ReduceInput::authority`].
+pub fn verdicts<'a>(decisions: &'a [Decision], authority: &[i64]) -> HashMap<&'a str, bool> {
+    let weights = authority.iter().copied().chain(std::iter::repeat(0));
+    let mut decisions: Vec<(i64, &Decision)> = weights.zip(decisions).collect();
     // The strongest claim comes last and overwrites the others: weight, then time, then
     // accepting over rejecting. Equal claims say the same thing.
     decisions.sort_by(|(v, a), (w, b)| {
@@ -323,6 +323,44 @@ fn verdicts<'a>(input: &ReduceInput<'a>) -> HashMap<&'a str, bool> {
         }
     }
     out
+}
+
+/// The operations by what they contend for, see [`keys_of`], in order of the first of each group:
+/// that is the order conflicts come out in.
+fn groups(g: &Graph) -> Result<Vec<(String, Vec<usize>)>, ReduceError> {
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    for (i, op) in g.ops.iter().enumerate() {
+        let mut keys = keys_of(op)?;
+        if keys.is_empty() {
+            keys.push(format!("op:{}", oid(op)));
+        }
+        for key in keys {
+            let at = *index.entry(key.clone()).or_insert(groups.len());
+            if at == groups.len() {
+                groups.push((key, Vec::new()));
+            }
+            groups[at].1.push(i);
+        }
+    }
+    Ok(groups)
+}
+
+/// The operations among `ops` that a decision can matter for, those together that contend for the
+/// same thing: what others were built on is history, whatever is decided about it.
+pub fn contenders(
+    ops: &[Operation],
+    stop: &dyn Fn() -> bool,
+) -> Result<Vec<Vec<String>>, ReduceError> {
+    let meter = Meter::new(&Limit::max, stop);
+    let g = Graph::new(ops, &meter)?;
+    let mut all = Vec::new();
+    for (_, group) in groups(&g)? {
+        meter.go_on()?;
+        let heads = g.heads(&group).into_iter();
+        all.push(heads.map(|i| oid(g.ops[i]).to_owned()).collect());
+    }
+    Ok(all)
 }
 
 /// An operation can belong to two groups; the strictest status counts.
@@ -367,23 +405,8 @@ impl<'a> Run<'a> {
             blocked: BTreeMap::new(),
             g,
         };
-        // Groups in order of their first operation, which is the order conflicts come out in.
-        let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
-        let mut index: HashMap<String, usize> = HashMap::new();
-        for i in 0..run.g.ops.len() {
-            let mut keys = keys_of(run.g.ops[i])?;
-            if keys.is_empty() {
-                keys.push(format!("op:{}", run.oid(i)));
-            }
-            for key in keys {
-                let at = *index.entry(key.clone()).or_insert(groups.len());
-                if at == groups.len() {
-                    groups.push((key, Vec::new()));
-                }
-                groups[at].1.push(i);
-            }
-        }
-        let verdicts = verdicts(&input);
+        let groups = groups(&run.g)?;
+        let verdicts = verdicts(input.decisions, input.authority);
         for (key, group) in &groups {
             run.meter.go_on()?;
             run.decide(key, group, &verdicts)?;
