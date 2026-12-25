@@ -99,11 +99,23 @@ impl Durability {
 }
 
 /// The `n`th name for a file that is to become `path`. The reference store names its own
-/// `<path>.tmp-<pid>-<n>` and writes over what is there, so these must differ.
+/// `<path>.tmp-<pid>-<n>` and writes over what is there, so these must differ. A repository that
+/// keeps its store in git ignores `*.tmp*`.
 fn tmp_path(path: &Path, n: u64) -> PathBuf {
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".new-{}-{n}", std::process::id()));
+    tmp.push(format!(".tmp.new-{}-{n}", std::process::id()));
     PathBuf::from(tmp)
+}
+
+/// Whether a file name is one that [`tmp_path`] or the reference store gives to a file that is
+/// not complete yet.
+pub(crate) fn is_temporary(name: &str) -> bool {
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    [".tmp-", ".tmp.new-"].iter().any(|mark| {
+        name.rsplit_once(mark)
+            .and_then(|(_, numbers)| numbers.split_once('-'))
+            .is_some_and(|(pid, n)| number(pid) && number(n))
+    })
 }
 
 /// Create a file that is to become `path`, under the first free one of the names that `next`
@@ -248,6 +260,28 @@ mod tests {
             assert_eq!(fs::read(kept).unwrap(), b"stored");
         }
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_names_of_temporary_files_are_taken_for_one() {
+        let ours = tmp_path(Path::new("f"), 3);
+        for name in [
+            ours.to_str().unwrap(),
+            "f.tmp-12-3",
+            "view:a.tmp-1-2.tmp-3-4",
+        ] {
+            assert!(is_temporary(name), "{name}");
+        }
+        for name in [
+            "f",
+            "f.tmp",
+            "f.tmp-1",
+            "f.tmp-1-",
+            "f.tmp-a-1",
+            "f.tmp-1-2.json",
+        ] {
+            assert!(!is_temporary(name), "{name}");
+        }
     }
 
     #[test]

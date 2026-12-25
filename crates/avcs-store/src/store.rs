@@ -1,7 +1,6 @@
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
@@ -12,8 +11,8 @@ use avcs_core::{
 };
 
 use crate::StoreError;
-use crate::error::AtPath;
-use crate::fsio::{Durability, is_taken, mkdir, names, read_opt};
+use crate::fsio::{Durability, is_taken, is_temporary, mkdir, names, read_opt};
+use crate::leftovers::remove;
 use crate::lock::{COPIES, LockGuard, LockOptions};
 use crate::logs::op_log_line;
 use crate::membership::{Admins, backing, endorsement};
@@ -249,6 +248,15 @@ impl<'a> Judge<'a> {
             _ => Ok(false),
         }
     }
+
+    /// Whether `new`, which is not a blob, should take the place of a copy that cannot be read.
+    /// A damaged membership may have been one a root signed, so only another of those does.
+    pub(crate) fn replaces_damaged(&self, new: &Prepared) -> Result<bool, StoreError> {
+        match new.value.str_field("type") {
+            Some("membership") => self.supersedes(new, &Value::Null),
+            _ => Ok(true),
+        }
+    }
 }
 
 impl ObjectStore {
@@ -403,13 +411,10 @@ impl ObjectStore {
         }
         match self.get(&p.oid) {
             Ok(old) => Ok(wanted_if(judge.supersedes(p, &old)?, Standing::Settled)),
-            // A damaged copy is replaced. A damaged membership may have been one a root signed,
-            // so only another of those takes its place.
             Err(StoreError::Corrupt { .. }) => {
                 let replace = match p.value.str_field("type") {
-                    Some("membership") => judge.supersedes(p, &Value::Null)?,
                     Some("blob") => !evicted.contains(&p.oid) && !self.may_be_evicted(&p.oid)?,
-                    _ => true,
+                    _ => judge.replaces_damaged(p)?,
                 };
                 Ok(wanted_if(replace, Standing::Unreadable))
             }
@@ -688,11 +693,7 @@ impl ObjectStore {
     /// Delete a loose object: garbage collection of an unreachable one, or a copy that cannot be
     /// read and that a person decided to replace (see [`Put::unreadable`]).
     pub fn delete_object(&self, oid: &str) -> Result<(), StoreError> {
-        let path = self.path_for(oid)?;
-        match fs::remove_file(&path) {
-            Err(e) if e.kind() != ErrorKind::NotFound => Err(e).at(path),
-            _ => Ok(()),
-        }
+        remove(&self.path_for(oid)?).map(drop)
     }
 
     /// Read an object. A loose copy shadows a packed one.
@@ -764,6 +765,11 @@ impl ObjectStore {
         if rel.is_empty() || !inside {
             return Err(StoreError::Invalid(format!(
                 "auxiliary path must stay inside the store: {rel:?}"
+            )));
+        }
+        if is_temporary(rel) {
+            return Err(StoreError::Invalid(format!(
+                "auxiliary path is named like a temporary file: {rel:?}"
             )));
         }
         Ok(self.root.join(rel))

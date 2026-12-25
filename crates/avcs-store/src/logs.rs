@@ -62,7 +62,11 @@ pub(crate) fn op_meta(op: &Value) -> Option<OpMeta> {
 
 /// `<oid>\t<lamport>\t<line>\t<workspace>`, or a bare oid when there is no metadata.
 pub(crate) fn op_log_line(oid: &str, op: &Value) -> String {
-    match op_meta(op) {
+    log_line(oid, op_meta(op).as_ref())
+}
+
+fn log_line(oid: &str, meta: Option<&OpMeta>) -> String {
+    match meta {
         Some(m) => format!(
             "{oid}\t{}\t{}\t{}\n",
             m.lamport,
@@ -188,8 +192,9 @@ impl ObjectStore {
         }
 
         let stored: HashSet<String> = self.list_oids(Some("operation"))?.into_iter().collect();
-        // What the line of an operation has to say, or `None` if the operation cannot be read.
-        let mut known: HashMap<String, Option<Value>> = HashMap::new();
+        // What the line of an operation has to say, or `None` if the operation cannot be read. The
+        // operations themselves can be too large to hold all at once.
+        let mut known: HashMap<String, Option<Option<OpMeta>>> = HashMap::new();
         let mut damaged = Vec::new();
         let (mut mentioned, mut described) = (HashSet::new(), HashSet::new());
         let mut bare = Vec::new();
@@ -210,18 +215,18 @@ impl ObjectStore {
             }
             if !known.contains_key(&entry.oid) {
                 let op = match self.get(&entry.oid) {
-                    Ok(op) => Some(op),
+                    Ok(op) => Some(op_meta(&op)),
                     Err(StoreError::Corrupt { .. } | StoreError::NotFound(_)) => None,
                     Err(e) => return Err(e),
                 };
                 known.insert(entry.oid.clone(), op);
             }
             mentioned.insert(entry.oid.clone());
-            let Some(op) = &known[&entry.oid] else {
+            let Some(expected) = &known[&entry.oid] else {
                 continue;
             };
             match entry.meta {
-                Some(meta) if Some(&meta) == op_meta(op).as_ref() => {
+                meta if meta.is_some() && meta == *expected => {
                     described.insert(entry.oid);
                 }
                 Some(_) => {
@@ -239,8 +244,8 @@ impl ObjectStore {
             if described.contains(&oid) || !seen.insert(oid.clone()) {
                 continue;
             }
-            if let Some(op) = &known[&oid] {
-                again.push_str(&op_log_line(&oid, op));
+            if let Some(meta) = &known[&oid] {
+                again.push_str(&log_line(&oid, meta.as_ref()));
                 added += 1;
             }
         }

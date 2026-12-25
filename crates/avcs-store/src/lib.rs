@@ -17,6 +17,7 @@ mod error;
 mod fsck;
 mod fsio;
 pub mod keystore;
+mod leftovers;
 pub mod lock;
 mod logs;
 pub mod membership;

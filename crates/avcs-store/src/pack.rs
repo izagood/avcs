@@ -8,7 +8,21 @@ use std::sync::{MutexGuard, PoisonError};
 
 use crate::error::AtPath;
 use crate::fsio::{mkdir, names, read_opt, read_text};
+use crate::leftovers::{aside_path, remove};
 use crate::{ObjectStore, StoreError};
+
+/// A point in packing, for tests to step in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// The loose copies were read.
+    Read,
+    /// The pack is complete.
+    Written,
+    /// The lock was still held and a loose copy is what is in the pack; it is moved aside next.
+    Moving,
+    /// It was moved.
+    Moved,
+}
 
 #[derive(Debug, Clone)]
 struct Loc {
@@ -90,12 +104,11 @@ impl ObjectStore {
     /// Fold every loose non-blob object into a new packfile; returns how many. Blobs stay
     /// loose so that redaction can always overwrite their bytes in place.
     pub fn pack(&self) -> Result<usize, StoreError> {
-        self.pack_then(|| (), || ())
+        self.pack_at(|_| ())
     }
 
-    /// [`pack`](Self::pack), calling `read` once the loose copies were read, and `written`
-    /// between writing the pack and removing them.
-    fn pack_then(&self, read: impl FnOnce(), written: impl FnOnce()) -> Result<usize, StoreError> {
+    /// [`pack`](Self::pack), calling `at` on the way.
+    fn pack_at(&self, mut at: impl FnMut(Step)) -> Result<usize, StoreError> {
         let lock = self.lock_copies()?;
         let mut oids = self.loose_oids()?;
         oids.retain(|o| !o.starts_with("blob_"));
@@ -105,7 +118,7 @@ impl ObjectStore {
         }
         // The number is taken before anything is read, so that a later pack always holds what
         // was read later, even if this one loses its lock on the way.
-        let base = self.reserve_pack()?;
+        let (number, base) = self.reserve_pack()?;
         // This pack is going to win over the earlier ones, so it must not take in a copy that is
         // worse than theirs. One that is put in place from here on is not in `oids`.
         // Without the lock that cannot be told, and the copies wait for the next pack.
@@ -121,13 +134,14 @@ impl ObjectStore {
             data.extend(raw);
             packed.push((oid, start..data.len()));
         }
-        read();
+        at(Step::Read);
         // Both files land before any loose copy goes: a crash leaves duplicates, never a loss.
         self.disk
             .write_atomic(&base.with_extension("pack"), &data)?;
         self.disk
             .write_atomic(&base.with_extension("idx"), index.as_bytes())?;
-        written();
+        at(Step::Written);
+        let mut other = None;
         for (oid, range) in packed {
             // Without the lock, a copy could change between comparing and removing it. The ones
             // left behind go with the next pack.
@@ -136,20 +150,40 @@ impl ObjectStore {
             }
             let path = self.path_for(oid)?;
             // Only what is in the pack may go. Anything else stays and shadows it.
-            if read_opt(&path)?.is_none_or(|loose| loose != data[range]) {
+            let is_packed = |copy: &Vec<u8>| *copy == data[range.clone()];
+            if !read_opt(&path)?.is_some_and(|loose| is_packed(&loose)) {
                 continue;
             }
-            match fs::remove_file(&path) {
-                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e).at(path),
-                _ => {}
+            // The lock may be lost right now, and a better copy come. So take whatever is there
+            // out of the way in one step, and look at it before it is gone for good.
+            at(Step::Moving);
+            let aside = aside_path(&path, number);
+            match fs::rename(&path, &aside) {
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                moved => moved.at(&path)?,
             }
+            at(Step::Moved);
+            if read_opt(&aside)?.is_none_or(|copy| is_packed(&copy)) {
+                remove(&aside)?;
+                continue;
+            }
+            // Back at once if that is possible. Which copy stays is decided below.
+            let _ = fs::hard_link(&aside, &path);
+            other = Some((oid, aside));
+            break;
+        }
+        // Somebody else has the lock now, or is done with it.
+        drop(lock);
+        if let Some((oid, aside)) = other {
+            self.settle_aside(oid, &aside)?;
         }
         Ok(oids.len())
     }
 
-    /// Create the next `.pack` file, empty, and return its path without the extension. A pack
-    /// counts only once it has an index, so one that is never finished does no harm.
-    fn reserve_pack(&self) -> Result<PathBuf, StoreError> {
+    /// Create the next `.pack` file, empty, and return its number and its path without the
+    /// extension. A pack counts only once it has an index, so one that is never finished does no
+    /// harm.
+    fn reserve_pack(&self) -> Result<(u64, PathBuf), StoreError> {
         let dir = self.root.join("packs");
         mkdir(&dir)?;
         let number = |f: &String| {
@@ -161,7 +195,7 @@ impl ObjectStore {
             let base = dir.join(format!("pack-{}", n.unwrap_or(0)));
             let path = base.with_extension("pack");
             match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(_) => return Ok(base),
+                Ok(_) => return Ok((n.unwrap_or(0), base)),
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => n = Some(n.unwrap_or(0) + 1),
                 Err(e) => return Err(e).at(path),
             }
@@ -214,6 +248,23 @@ mod tests {
         let mut store = open(dir, root);
         store.copies.heartbeat = None;
         store
+    }
+
+    impl ObjectStore {
+        /// [`pack`](ObjectStore::pack), stepping in once the loose copies were read and once the
+        /// pack is complete.
+        fn pack_then(
+            &self,
+            read: impl FnOnce(),
+            written: impl FnOnce(),
+        ) -> Result<usize, StoreError> {
+            let (mut read, mut written) = (Some(read), Some(written));
+            self.pack_at(|step| match step {
+                Step::Read => read.take().unwrap()(),
+                Step::Written => written.take().unwrap()(),
+                Step::Moving | Step::Moved => {}
+            })
+        }
     }
 
     fn lose_lock(store: &ObjectStore) {
@@ -619,6 +670,112 @@ mod tests {
         store.put(&better).unwrap();
         store.pack().unwrap();
         assert_eq!(store.get(&oid).unwrap().get("sig"), better.get("sig"));
+    }
+
+    #[test]
+    fn a_copy_that_comes_right_before_the_packed_one_is_removed_stays() {
+        // Stored only, or packed as well; and with yet another one after it was moved.
+        for (packs, then) in [(false, false), (true, false), (false, true), (true, true)] {
+            let dir = Scratch::new(&format!("moving-{packs}-{then}"));
+            let root = generate_keypair().unwrap();
+            let (a, b) = (open_quiet(&dir.0, &root), open(&dir.0, &root));
+            let (plain, signed) = copies(&root);
+            let oid = a.put(&plain).unwrap();
+            let last = a.put(&operation(1)).unwrap();
+            a.pack_at(|step| match step {
+                Step::Moving => {
+                    lose_lock(&a);
+                    b.put(&signed).unwrap();
+                    if packs {
+                        b.pack().unwrap();
+                    }
+                }
+                Step::Moved if then => _ = b.put(&signed).unwrap(),
+                _ => {}
+            })
+            .unwrap();
+            for _ in 0..2 {
+                assert_eq!(a.get(&oid).unwrap().get("sig"), signed.get("sig"));
+                assert!(a.get(&last).is_ok());
+                assert_eq!(a.remove_leftovers(Duration::ZERO).unwrap(), 0);
+                a.pack().unwrap();
+            }
+            assert!(a.loose_oids().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_pack_that_was_stopped_after_moving_a_copy_is_finished() {
+        let root = generate_keypair().unwrap();
+        let (plain, signed) = copies(&root);
+        // What was moved is the packed copy, or a better one that came in between.
+        for better in [false, true] {
+            // Afterwards nothing happens, or the same object comes again and is packed.
+            for later in [None, Some(&plain), Some(&signed)] {
+                let dir = Scratch::new(&format!("stopped-{better}"));
+                let (a, b) = (open_quiet(&dir.0, &root), open(&dir.0, &root));
+                let oid = a.put(&plain).unwrap();
+                let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    a.pack_at(|step| match step {
+                        Step::Moving if better => {
+                            lose_lock(&a);
+                            b.put(&signed).unwrap();
+                        }
+                        Step::Moved => std::panic::resume_unwind(Box::new(())),
+                        _ => {}
+                    })
+                }));
+                assert!(stopped.is_err());
+                assert!(!a.path_for(&oid).unwrap().exists());
+                assert!(a.has(&oid).unwrap());
+                if let Some(copy) = later {
+                    b.put(copy).unwrap();
+                    b.pack().unwrap();
+                }
+                // It does not matter how old it is.
+                assert_eq!(b.remove_leftovers(Duration::MAX).unwrap(), 1);
+                assert_eq!(b.remove_leftovers(Duration::ZERO).unwrap(), 0);
+                let expect_signed = better || later == Some(&signed);
+                for _ in 0..2 {
+                    let sig = a.get(&oid).unwrap().get("sig").cloned();
+                    assert_eq!(sig.as_ref(), signed.get("sig").filter(|_| expect_signed));
+                    a.pack().unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_copy_that_was_moved_aside_never_replaces_a_better_one() {
+        let (dir, root) = (Scratch::new("aside"), generate_keypair().unwrap());
+        let store = open(&dir.0, &root);
+        let (plain, signed) = copies(&root);
+        let raw = |v: &Value| {
+            let p = ObjectStore::prepare(v).unwrap();
+            avcs_core::encode_cbor(&p.value).unwrap()
+        };
+        let oid = store.put(&signed).unwrap();
+        let path = store.path_for(&oid).unwrap();
+        for packed in [false, true] {
+            for left in [raw(&plain), raw(&signed), vec![0xff]] {
+                fs::write(aside_path(&path, 7), left).unwrap();
+                assert_eq!(store.remove_leftovers(Duration::ZERO).unwrap(), 1);
+                assert_eq!(path.exists(), !packed);
+                assert_eq!(store.get(&oid).unwrap().get("sig"), signed.get("sig"));
+            }
+            store.pack().unwrap();
+        }
+        // And it is all there is, or better than what is there.
+        for there in [None, Some(raw(&plain)), Some(vec![0xff])] {
+            fs::remove_dir_all(store.root().join("packs")).unwrap_or_default();
+            remove(&path).unwrap();
+            if let Some(there) = there {
+                fs::write(&path, there).unwrap();
+            }
+            fs::write(aside_path(&path, 7), raw(&signed)).unwrap();
+            assert_eq!(store.remove_leftovers(Duration::ZERO).unwrap(), 1);
+            assert_eq!(store.get(&oid).unwrap().get("sig"), signed.get("sig"));
+        }
     }
 
     /// A damaged blob, and the records that name it, stored together while the lock is taken.

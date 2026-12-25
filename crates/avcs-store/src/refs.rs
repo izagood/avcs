@@ -3,12 +3,17 @@
 
 use std::collections::BTreeMap;
 
-use crate::fsio::{decode_segment, encode_segment, names, read_opt, read_text};
+use crate::fsio::{decode_segment, encode_segment, is_temporary, names, read_opt, read_text};
 use crate::{ObjectStore, StoreError};
 
 impl ObjectStore {
-    /// Point `name` at `oid`.
+    /// Point `name` at `oid`. A name that ends like that of a temporary file is refused.
     pub fn set_ref(&self, name: &str, oid: &str) -> Result<(), StoreError> {
+        if is_temporary(name) {
+            return Err(StoreError::Invalid(format!(
+                "ref is named like a temporary file: {name:?}"
+            )));
+        }
         let path = self.root.join("refs").join(encode_segment(name));
         self.disk.write_atomic(&path, oid.as_bytes())
     }
@@ -24,6 +29,7 @@ impl ObjectStore {
         let dir = self.root.join("refs");
         names(&dir, false)?
             .into_iter()
+            .filter(|f| !is_temporary(f))
             .map(|f| {
                 let oid = read_text(&dir.join(&f))?.trim().to_owned();
                 Ok((decode_segment(&f), oid))
