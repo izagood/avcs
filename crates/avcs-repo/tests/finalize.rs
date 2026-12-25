@@ -9,8 +9,8 @@ use avcs_core::identity::{Keypair, sign_message};
 use avcs_objects::OperationStatus::{Accepted, NeedsDecision, Quarantined, Rejected, Superseded};
 use avcs_reducer::ReduceError;
 use avcs_repo::{
-    Finalize, FoldOptions, Named, Refusal, RepoError, Verdict, finalize, finalize_message,
-    finalize_until, fold_view,
+    Finalize, FoldOptions, Leaving, Listed, Named, Refusal, RepoError, Verdict, finalize,
+    finalize_message, finalize_until, fold_view, leaving,
 };
 use avcs_store::ObjectStore;
 use avcs_store::lock::LockOptions;
@@ -118,6 +118,7 @@ impl Team {
         self.refusal(checkpoint).map_or("finalized", |r| r.code())
     }
 
+    /// Approve `cp` in place of the head there is now.
     fn approve(
         &self,
         cp: &str,
@@ -126,11 +127,11 @@ impl Team {
         verdict: &str,
         at: &str,
     ) -> String {
-        self.r.put(
-            json!({ "type": "approval", "checkpointOid": cp, "by": by, "verdict": verdict,
-                "createdAt": at }),
-            key,
-        )
+        let mut approval = approval(cp, by, verdict, at);
+        if let Some(head) = self.head() {
+            approval["replaces"] = json!(head);
+        }
+        self.r.put(approval, key)
     }
 
     /// Evidence for `op`, besides what `fields` say.
@@ -141,6 +142,12 @@ impl Team {
         set.extend(fields.as_object().unwrap().clone());
         self.r.put(e, key)
     }
+}
+
+/// An approval that names no head.
+fn approval(cp: &str, by: &str, verdict: &str, at: &str) -> Json {
+    json!({ "type": "approval", "checkpointOid": cp, "by": by, "verdict": verdict,
+        "createdAt": at })
 }
 
 fn ask(
@@ -2832,4 +2839,303 @@ fn finalizing_stops_wherever_it_is_told_to() {
     assert!(e.is_stopped(), "{e}");
     assert!(since.elapsed() < Duration::from_secs(5));
     assert!(lock.is_held());
+}
+
+/// Make a head of `b`, and then one of `a`, `b` and `c`. Returns a checkpoint without `a`, the
+/// operation that wrote `a`, and the head. `meanwhile` happens to the first of these before the
+/// last is the head.
+fn replaced(t: &Team, meanwhile: impl Fn(&str)) -> [String; 3] {
+    let b = t.write("b");
+    advance(t);
+    let c = t.write("c");
+    let without = t.r.checkpoint(&[&b, &c], &t.r.tree_hash());
+    let old = t.r.write_blob("a", &t.r.blob("base"), &[], &t.ai);
+    let cp = t.now();
+    t.approve(&cp, "human:m", Some(&t.maintainer), "approve", "1");
+    meanwhile(&without);
+    assert_eq!(t.refusal(&cp), None);
+    [without, old, cp]
+}
+
+/// `body` in an operation of the reviewer, for `a`.
+fn contend(t: &Team, body: Json) -> String {
+    t.r.put(
+        json!({ "type": "operation", "sessionOid": "s", "intentOid": t.r.intent(),
+            "actor": { "kind": "human", "id": "human:r" },
+            "target": { "entityKind": "file", "entityId": "a" }, "body": body,
+            "causalDeps": [], "declaredPurpose": "p", "lamport": 1, "createdAt": "t" }),
+        Some(&t.reviewer),
+    )
+}
+
+fn approval_for(cp: &str, by: &str, at: &str, replaces: Json) -> Json {
+    let mut approval = approval(cp, by, "approve", at);
+    approval["replaces"] = replaces;
+    approval
+}
+
+#[test]
+fn an_approval_says_which_head_it_replaces() {
+    // However an operation of the head comes to leave.
+    for n in 0..7 {
+        let t = Team::new(json!({ "requiredApprovals": 1 }));
+        let was = std::cell::RefCell::new(Vec::new());
+        let [without, old, head] = replaced(&t, |cp| {
+            let maintainer = Some(&t.maintainer);
+            // One that names the head of then, and one that names none.
+            let named = t.approve(cp, "human:m", maintainer, "approve", "2");
+            let unnamed = t.r.put(approval(cp, "human:m", "approve", "3"), maintainer);
+            was.borrow_mut().extend([named, unnamed]);
+        });
+        let none = Leaving {
+            head: Some(head.clone()),
+            operations: Listed::default(),
+        };
+        assert_eq!(leaving(&t.r.store, "main", &head).unwrap(), Ok(none));
+        let lost = [old.clone()].into_iter().collect();
+        let refused = Refusal::Rollback(lost);
+        assert_eq!(leaving(&t.r.store, "main", &without).unwrap(), Err(refused));
+
+        let base = t.r.blob("base");
+        let other = t.r.blob("other");
+        match n {
+            0 => {
+                _ = contend(
+                    &t,
+                    json!({ "kind": "put_file", "path": "a", "blobOid": other }),
+                )
+            }
+            1 => _ = contend(&t, json!({ "kind": "delete_file", "path": "a" })),
+            2 => {
+                _ = contend(
+                    &t,
+                    json!({ "kind": "rename_file", "fromPath": "z", "path": "a" }),
+                )
+            }
+            3 => {
+                _ = contend(
+                    &t,
+                    json!({ "kind": "rename_file", "fromPath": "a", "path": "z" }),
+                )
+            }
+            4 => {
+                let body = json!({ "kind": "edit_file", "path": "a", "blobOid": other,
+                    "baseBlobOid": base });
+                contend(&t, body);
+            }
+            5 => {
+                // One of two others was picked, so that neither the head nor the pick is there.
+                contend(
+                    &t,
+                    json!({ "kind": "put_file", "path": "a", "blobOid": other }),
+                );
+                write_of(&t, "a", "third", "human", "human:r", &t.reviewer);
+            }
+            _ => {
+                _ =
+                    t.r.put(decision("human:r", &[], &[&old]), Some(&t.reviewer))
+            }
+        }
+        let gone = Leaving {
+            head: Some(head.clone()),
+            operations: [old.clone()].into_iter().collect(),
+        };
+        assert_eq!(
+            leaving(&t.r.store, "main", &without).unwrap(),
+            Ok(gone),
+            "{n}"
+        );
+        let refused = Refusal::Replaces {
+            head: head.clone(),
+            needs: 1,
+            approvals: Listed::default(),
+            others: [was.borrow()[1].clone()].into_iter().collect(),
+        };
+        assert_eq!(t.refusal(&without), Some(refused), "{n}");
+        // Whoever brought it about does not approve it with that either.
+        t.approve(&without, "human:r", Some(&t.reviewer), "approve", "4");
+        assert_eq!(t.code(&without), "replaces", "{n}");
+        t.approve(&without, "human:m", Some(&t.maintainer), "approve", "1");
+        assert_eq!(t.refusal(&without), None, "{n}");
+    }
+}
+
+#[test]
+fn an_approval_says_so_too_if_the_history_stays() {
+    let t = Team::new(json!({ "requiredApprovals": 1 }));
+    let old = t.write("a");
+    let above = t.after("b", &[&old], Some(&t.ai));
+    advance(&t);
+    t.r.put(decision("human:r", &[], &[&old]), Some(&t.reviewer));
+    assert_eq!(paths(&t), ["b"]);
+    let cp = t.r.checkpoint(&[&above], &t.r.tree_hash());
+    let gone = leaving(&t.r.store, "main", &cp).unwrap().unwrap();
+    assert_eq!(gone.operations, [old].into_iter().collect());
+    let unnamed = approval(&cp, "human:m", "approve", "1");
+    t.r.put(unnamed, Some(&t.maintainer));
+    assert_eq!(t.code(&cp), "replaces");
+    t.approve(&cp, "human:m", Some(&t.maintainer), "approve", "1");
+    assert_eq!(t.refusal(&cp), None);
+    // From now on the files of the head are without it, so it does not leave again.
+    let c = t.after("c", &[&above], Some(&t.ai));
+    let next = t.r.checkpoint(&[&c], &t.r.tree_hash());
+    let gone = leaving(&t.r.store, "main", &next).unwrap().unwrap();
+    assert_eq!(gone.operations, Listed::default());
+    let unnamed = approval(&next, "human:m", "approve", "1");
+    t.r.put(unnamed, Some(&t.maintainer));
+    assert_eq!(t.refusal(&next), None);
+}
+
+#[test]
+fn an_approval_may_name_anything_if_nothing_leaves() {
+    let odd = [
+        None,
+        Some(json!("checkpoint_00000000000000000000000000000000")),
+        Some(json!("no oid")),
+        Some(json!(1)),
+        Some(json!([{}])),
+        Some(json!(null)),
+    ];
+    let t = Team::new(json!({ "requiredApprovals": 1 }));
+    t.write("a");
+    advance(&t);
+    for (n, odd) in odd.into_iter().enumerate() {
+        t.write(&format!("b{n}"));
+        let cp = t.now();
+        let approval = match odd {
+            Some(odd) => approval_for(&cp, "human:m", "1", odd),
+            None => approval(&cp, "human:m", "approve", "1"),
+        };
+        t.r.put(approval, Some(&t.maintainer));
+        assert_eq!(t.refusal(&cp), None, "{n}");
+    }
+}
+
+#[test]
+fn only_an_approval_that_names_the_head_counts_if_something_leaves() {
+    let t = Team::new(json!({ "requiredApprovals": 1 }));
+    let [cp, _, head] = replaced(&t, |_| ());
+    contend(&t, json!({ "kind": "delete_file", "path": "a" }));
+    assert_eq!(t.code(&cp), "approvals");
+    let maintainer = Some(&t.maintainer);
+    let odd = [
+        json!("checkpoint_00000000000000000000000000000000"),
+        json!(cp),
+        json!("no oid"),
+        json!(""),
+        json!(format!("{head} ")),
+        json!([head]),
+        json!({ "oid": head }),
+        json!(1),
+        json!(null),
+    ];
+    for odd in odd {
+        t.r.put(approval_for(&cp, "human:m", "2", odd.clone()), maintainer);
+        assert_eq!(t.code(&cp), "replaces", "{odd}");
+    }
+    // One that says so only since it was signed.
+    let mut changed = approval_for(&cp, "human:m", "3", json!(null));
+    let signed = t.r.put(changed.clone(), maintainer);
+    let sig = serde_json::to_value(t.r.store.get(&signed).unwrap()).unwrap();
+    changed["replaces"] = json!(head);
+    changed["sig"] = sig["sig"].clone();
+    t.r.put(changed, None);
+    assert_eq!(t.code(&cp), "replaces");
+
+    // A request for changes always counts, whatever it names, and only what counts takes it back.
+    let mut request = approval_for(&cp, "human:m", "4", json!(1));
+    request["verdict"] = json!("request_changes");
+    t.r.put(request, maintainer);
+    assert_eq!(t.code(&cp), "changes_requested");
+    t.r.put(approval(&cp, "human:m", "approve", "5"), maintainer);
+    assert_eq!(t.code(&cp), "changes_requested");
+    t.approve(&cp, "human:m", maintainer, "approve", "6");
+    // What does not count does not take back what does either.
+    t.r.put(approval(&cp, "human:m", "approve", "7"), maintainer);
+    assert_eq!(t.refusal(&cp), None);
+}
+
+#[test]
+fn an_approval_that_was_changed_in_place_does_not_count() {
+    let t = Team::new(json!({ "requiredApprovals": 1 }));
+    let [cp, _, head] = replaced(&t, |_| ());
+    contend(&t, json!({ "kind": "delete_file", "path": "a" }));
+    let unnamed = approval(&cp, "human:m", "approve", "1");
+    let oid = t.r.put(unnamed, Some(&t.maintainer));
+    t.r.alter(&oid, "replaces", json!(head));
+    let verdict = t.try_as("human:m", &t.maintainer, &cp);
+    assert!(!matches!(verdict, Ok(Verdict::Finalized)), "{verdict:?}");
+    assert_eq!(t.head(), Some(head));
+}
+
+#[test]
+fn approvals_name_no_head_if_the_view_allows_to_force() {
+    let t = Team::new(json!({ "requiredApprovals": 1 }));
+    let [cp, _, _] = replaced(&t, |_| ());
+    contend(&t, json!({ "kind": "delete_file", "path": "a" }));
+    t.r.put(
+        approval(&cp, "human:m", "approve", "1"),
+        Some(&t.maintainer),
+    );
+    assert_eq!(t.code(&cp), "replaces");
+    t.r.protection(json!({ "requiredApprovals": 1, "allowForcePush": true }));
+    assert_eq!(t.refusal(&cp), None);
+}
+
+#[test]
+fn whose_approvals_do_not_name_the_head_is_told() {
+    let t = Team::new(json!({ "requiredApprovals": 1 }));
+    let [cp, _, head] = replaced(&t, |_| ());
+    let w = t.r.member("human:w", "reviewer");
+    contend(&t, json!({ "kind": "delete_file", "path": "a" }));
+    let unnamed = |by: &str, key: &Keypair| t.r.put(approval(&cp, by, "approve", "1"), Some(key));
+    let refusal = |needs: i64, by_owner: bool| {
+        t.r.protection(json!({ "requiredApprovals": needs, "requireOwnerApproval": by_owner }));
+        t.refusal(&cp)
+    };
+    let replaces = |needs: i64, approvals: &[&String], others: &[&String]| {
+        let list = |oids: &[&String]| oids.iter().map(|o| (*o).clone()).collect();
+        Some(Refusal::Replaces {
+            head: head.clone(),
+            needs,
+            approvals: list(approvals),
+            others: list(others),
+        })
+    };
+    // The reviewer wrote what contends, so theirs would not count anyway.
+    unnamed("human:r", &t.reviewer);
+    assert_eq!(refusal(1, false).unwrap().code(), "approvals");
+    let of_w = unnamed("human:w", &w);
+    assert_eq!(refusal(1, false), replaces(1, &[], &[&of_w]));
+    assert_eq!(refusal(0, true), Some(Refusal::OwnerApproval));
+    let of_m = unnamed("human:m", &t.maintainer);
+    assert_eq!(refusal(0, true), replaces(0, &[], &[&of_m]));
+    let named = t.approve(&cp, "human:w", Some(&w), "approve", "2");
+    assert_eq!(refusal(2, false), replaces(2, &[&named], &[&of_m]));
+    assert_eq!(refusal(1, true), replaces(1, &[&named], &[&of_m]));
+    assert_eq!(refusal(1, false), None);
+}
+
+#[test]
+fn an_approval_that_names_the_head_counts_if_any_copy_is_signed() {
+    for named in [false, true] {
+        let t = Team::new(json!({ "requiredApprovals": 1 }));
+        let [cp, _, _] = replaced(&t, |_| ());
+        contend(&t, json!({ "kind": "delete_file", "path": "a" }));
+        let maintainer = Some(&t.maintainer);
+        let oid = match named {
+            true => t.approve(&cp, "human:m", maintainer, "approve", "1"),
+            false => {
+                t.r.put(approval(&cp, "human:m", "approve", "1"), maintainer)
+            }
+        };
+        t.r.store.pack().unwrap();
+        let mut copy = t.r.store.get(&oid).unwrap();
+        let avcs_core::Value::Obj(fields) = &mut copy else {
+            panic!()
+        };
+        fields.remove("sig").unwrap();
+        t.r.put_raw(&oid, &avcs_core::encode_cbor(&copy).unwrap());
+        assert_eq!(t.code(&cp), if named { "finalized" } else { "replaces" });
+    }
 }
