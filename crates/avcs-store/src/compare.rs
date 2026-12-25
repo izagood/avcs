@@ -97,8 +97,9 @@ impl ObjectStore {
     /// with what is left. Others may write to the store meanwhile. When there is nothing to
     /// change it writes nothing and does not wait for the lock.
     ///
-    /// Who is an admin does not depend on this: [`Admins::load`](crate::membership::Admins::load)
-    /// looks at all copies itself. Whether it is needed, [`fsck`](Self::fsck) tells.
+    /// This does not change who is an admin, as [`Admins::load`](crate::membership::Admins::load)
+    /// looks at all copies itself. Rely on that only once [`fsck`](Self::fsck) has passed, all the
+    /// same. It also tells whether this is needed.
     ///
     /// [`Comparison::lost`] tells whether the store may be used afterwards.
     pub fn compare_copies(&self) -> Result<Comparison, StoreError> {

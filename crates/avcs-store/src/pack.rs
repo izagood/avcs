@@ -198,6 +198,11 @@ impl Record {
             name: name.and_then(|name| name.rsplit('/').next().map(str::to_owned)),
         }
     }
+
+    /// Its bytes in the pack `data`.
+    fn raw<'d>(&self, data: &'d [u8]) -> &'d [u8] {
+        &data[self.offset as usize..(self.offset + self.length) as usize]
+    }
 }
 
 /// The objects in a pack, up to the first bytes that are none, and where that is.
@@ -210,19 +215,39 @@ fn records(data: &[u8]) -> (Vec<Record>, usize) {
     (out, at)
 }
 
-/// How many of `records`, from the first on, the index `text` has the very entries of, and what
-/// follows these in it.
-fn agreeing<'t>(text: &'t str, records: &[Record]) -> (usize, &'t str) {
+/// What the index `text` calls each of `records`, the objects in `data`, from the first on as long
+/// as it has the entries of them, and what follows these in it.
+fn agreeing<'t>(text: &'t str, records: &[Record], data: &[u8]) -> (Vec<&'t str>, &'t str) {
     let mut rest = text;
-    for (n, r) in records.iter().enumerate() {
-        let entry = r.name.as_ref();
-        let entry = entry.map(|name| format!("{name} {} {}\n", r.offset, r.length));
-        match entry.and_then(|entry| rest.strip_prefix(&entry)) {
-            Some(others) => rest = others,
-            None => return (n, rest),
-        }
+    let mut names = Vec::new();
+    for r in records {
+        let Some(written) = &r.name else { break };
+        let place = format!(" {} {}\n", r.offset, r.length);
+        let after = rest.strip_prefix(written.as_str());
+        let name = match after.is_some_and(|after| after.starts_with(&place)) {
+            true => written.len(),
+            false => match rest.find(&place) {
+                Some(end) if is_alias(&rest[..end], written, r.raw(data)) => end,
+                _ => break,
+            },
+        };
+        names.push(&rest[..name]);
+        rest = &rest[name + place.len()..];
     }
-    (records.len(), rest)
+    (names, rest)
+}
+
+/// Whether the record `raw`, in which `written` is written, can have been in a file called `name`:
+/// a file system that takes both for the same keeps the name that was there first.
+fn is_alias(name: &str, written: &str, raw: &[u8]) -> bool {
+    let folded = |name: &str| name.to_lowercase().to_uppercase();
+    // There can be more to other letters than their case.
+    let same = folded(name) == folded(written) || !name.is_ascii() && !written.is_ascii();
+    same && name.contains('\n') <= written.contains('\n')
+        && match is_oid(written) {
+            true => !matches!(condition(written, raw), Condition::Damaged(_)),
+            false => matches!(condition(name, raw), Condition::Foreign(_)),
+        }
 }
 
 /// What an index that is not sound comes to.
@@ -246,7 +271,8 @@ struct Sorted {
 fn sort_out(text: &str, data: &[u8]) -> Sorted {
     let (records, end) = records(data);
     let complete = end == data.len();
-    let (agreed, rest) = agreeing(text, &records);
+    let (names, rest) = agreeing(text, &records, data);
+    let agreed = names.len();
     let same = complete && agreed == records.len() && rest.is_empty();
     let whole = same || complete && records.iter().all(|r| r.intact);
     let lines: Vec<Line> = text.split('\n').filter_map(Line::parse).collect();
@@ -268,13 +294,14 @@ fn sort_out(text: &str, data: &[u8]) -> Sorted {
     if same {
         sorted.fits = true;
         let found: HashSet<String> = sorted.found.iter().map(|(oid, ..)| oid.clone()).collect();
-        for r in &records {
+        for (r, name) in records.iter().zip(names) {
             // The index names nothing else, whatever a name in it looks like.
-            let name = r.name.as_deref().filter(|name| is_oid(name));
+            let mut names = r.name.as_deref().into_iter().chain([name]);
+            let name = names.find(|name| is_oid(name));
             let Some(name) = name.filter(|name| !found.contains(*name)) else {
                 continue;
             };
-            let raw = &data[r.offset as usize..(r.offset + r.length) as usize];
+            let raw = r.raw(data);
             // What was stored like this is there. Reading it tells what it is.
             if matches!(condition(name, raw), Condition::Damaged(_)) {
                 sorted.doubtful.push((name.to_owned(), None));

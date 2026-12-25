@@ -4,7 +4,7 @@ use serde::Serialize;
 
 use crate::condition::{Condition, condition, is_evicted, object_in};
 use crate::fsio::read_opt;
-use crate::oid::has_type;
+use crate::oid::{has_type, is_oid};
 use crate::store::decode_object;
 use crate::{Listed, ObjectStore, StoreError};
 
@@ -24,8 +24,9 @@ pub struct Corrupt {
 pub struct FsckReport {
     /// How many objects were read.
     pub objects_checked: usize,
-    /// Damage: objects that cannot be read or do not match their address, objects that are only
-    /// in the wrong place, and pack indexes that do not fit their pack.
+    /// Damage: objects that cannot be read or do not match their address, objects in the wrong
+    /// place, whether or not there is another copy in the right one, and pack indexes that do not
+    /// fit their pack.
     pub corrupt: Vec<Corrupt>,
     /// What is not an object to this implementation, but not damaged either: it was stored the way
     /// it is. That is records with a type that is not one or
@@ -115,13 +116,28 @@ impl ObjectStore {
         let objects_checked = oids.len() + strays.len();
         for stray in strays {
             let raw = read_opt(&self.objects_dir().join(format!("{stray}.json")))?;
-            let object = raw.and_then(|raw| object_in(&raw));
-            let stray = |reason: String| Corrupt { oid: stray, reason };
-            match object {
-                Some(oid) if !self.has(&oid)? => {
-                    corrupt.push(stray(format!("{oid} is here instead of in its place")));
-                }
-                _ => foreign.push(stray("not named or placed like an object".into())),
+            let Some(raw) = raw else {
+                continue; // deleted meanwhile
+            };
+            let name = stray.rsplit('/').next().unwrap_or(&stray);
+            // Only something else than storing a record puts an object, or what is left of one,
+            // where it is not found. It may be a better copy than the one that is.
+            let oid = name.to_lowercase();
+            let reason = match object_in(&raw) {
+                Some(oid) => Some(format!("{oid} is here instead of in its place")),
+                None if !is_oid(&oid) => None,
+                // The record may have been stored under either name.
+                None => match (condition(name, &raw), condition(&oid, &raw)) {
+                    (Condition::Damaged(reason), Condition::Damaged(_)) => Some(reason),
+                    _ => None,
+                },
+            };
+            match reason {
+                Some(reason) => corrupt.push(Corrupt { oid: stray, reason }),
+                None => foreign.push(Corrupt {
+                    oid: stray,
+                    reason: "not named or placed like an object".into(),
+                }),
             }
         }
         corrupt.extend(self.damaged_indexes()?.into_iter().map(|oid| Corrupt {
