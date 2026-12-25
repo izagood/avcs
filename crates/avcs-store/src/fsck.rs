@@ -5,7 +5,9 @@ use serde::Serialize;
 use crate::condition::{Condition, condition, is_evicted, object_in};
 use crate::fsio::read_opt;
 use crate::oid::{has_type, is_oid};
-use crate::store::decode_object;
+use crate::redaction::CHANGED;
+use crate::store::{Judge, decode_object};
+use crate::unread::{Checked, Unread};
 use crate::{Listed, ObjectStore, StoreError};
 
 /// An object whose content does not match its address, or a file that does not belong here.
@@ -32,6 +34,9 @@ pub struct FsckReport {
     /// it is. That is records with a type that is not one or
     /// that nest too deeply, other files among the objects, and pack indexes that name such
     /// records. They hide no object, so they are for a person to know and no reason to stop.
+    /// A redaction that an admin signed counts even so, once
+    /// [`apply_redactions`](crate::redaction::apply_redactions) is called; if its content is not
+    /// what was signed, it is in [`corrupt`](Self::corrupt).
     pub foreign: Listed<Corrupt>,
     /// Operations absent from the op-log: real drift, a log reader would skip them.
     pub ops_missing_from_log: Vec<String>,
@@ -84,6 +89,16 @@ impl ObjectStore {
         let oids = self.list_oids(None)?;
         let (mut corrupt, mut foreign) = (Vec::new(), Listed::default());
         let mut marks = HashSet::new();
+        let judge = Judge::new(self);
+        // Without admins, no redaction is known to be one that counts. If a membership is damaged,
+        // the report has that.
+        let unread = judge.admins()?.map(|admins| Unread::new(self, admins));
+        let is_changed = |oid: &str, raw: &[u8]| match &unread {
+            Some(unread) if has_type(oid, "redaction") => {
+                Ok::<_, StoreError>(unread.stored(oid, raw)? == Checked::Changed)
+            }
+            _ => Ok(false),
+        };
         for oid in &oids {
             // A bad object is a finding; a failing disk is an error.
             let reason = match self.read_raw(oid) {
@@ -93,6 +108,7 @@ impl ObjectStore {
                     }
                     match condition(oid, &raw) {
                         Condition::Good => None,
+                        Condition::Foreign(_) if is_changed(oid, &raw)? => Some(CHANGED.into()),
                         Condition::Foreign(reason) if !self.is_lost(oid, &raw) => {
                             foreign.push(Corrupt {
                                 oid: oid.clone(),
@@ -132,6 +148,10 @@ impl ObjectStore {
                     _ => None,
                 },
             };
+            let reason = reason.or_else(|| {
+                let (_, checked) = unread.as_ref()?.stray(&stray, &raw)?;
+                (checked == Checked::Changed).then(|| CHANGED.into())
+            });
             match reason {
                 Some(reason) => corrupt.push(Corrupt { oid: stray, reason }),
                 None => foreign.push(Corrupt {
