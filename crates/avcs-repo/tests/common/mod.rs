@@ -66,6 +66,31 @@ impl Repo {
         self.store.put(&obj).unwrap()
     }
 
+    /// Store `obj` with more in it than is read; returns its oid.
+    pub fn put_heavy(&self, obj: Json, signer: Option<&Keypair>) -> String {
+        let Value::Obj(mut m) = Value::from(obj) else {
+            panic!()
+        };
+        // Each of these maps weighs 752 bytes.
+        let one = Value::from(json!({ "": 0 }));
+        let heavy = vec![one; avcs_core::MAX_WEIGHT / 752];
+        m.insert("more".into(), Value::Arr(heavy));
+        let kind = m["type"].as_str().unwrap().to_owned();
+        let oid = compute_oid(&kind, &m).unwrap();
+        m.insert("oid".into(), oid.as_str().into());
+        if let Some(key) = signer {
+            let sig = identity::sign_message(&key.private_key, &oid).unwrap();
+            let sig = json!({ "keyId": "k", "alg": "ed25519", "sig": sig });
+            m.insert("sig".into(), sig.into());
+        }
+        let hex = &oid[kind.len() + 1..][..2];
+        let dir = self.store.root().join("objects").join(hex);
+        std::fs::create_dir_all(&dir).unwrap();
+        let raw = avcs_core::encode_cbor(&Value::Obj(m)).unwrap();
+        std::fs::write(dir.join(format!("{oid}.json")), raw).unwrap();
+        oid
+    }
+
     pub fn membership(&self, actor: &str, role: &str, key: &Keypair) -> Json {
         json!({ "type": "membership", "actorId": actor, "publicKey": key.public_key,
             "role": role, "issuedBy": "root", "createdAt": "t" })

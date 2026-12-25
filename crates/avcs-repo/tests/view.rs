@@ -688,6 +688,60 @@ fn a_malformed_record_is_reported_and_leaves_the_rest_as_it_is() {
 }
 
 #[test]
+fn a_record_that_is_not_read_holds_back_only_what_needs_it() {
+    let r = Repo::new();
+    let ai = r.member("ai:a", "proposer");
+    let reviewer = r.member("human:r", "reviewer");
+    let plain = r.write("a", "ai:a", Some(&ai), json!({}));
+    let actor = json!({ "kind": "human", "id": "human:out" });
+    let op = r.put_heavy(json!({ "type": "operation", "actor": actor }), None);
+    let evidence = r.put_heavy(json!({ "type": "evidence", "producedBy": actor }), None);
+    let blob = r.put_heavy(
+        json!({ "type": "blob", "data": "", "encoding": "base64" }),
+        None,
+    );
+    let names_it = r.write_blob("b", &blob, &[], &ai);
+    let part_of_it = r.in_parts(&[&r.blob("first"), &blob]);
+    let names_part = r.write_blob("c", &part_of_it, &[], &ai);
+    // It is there, so nothing waits for it as for one that has not arrived.
+    let gone = r.blob("gone");
+    let waits = r.write_blob("d", &gone, &[], &ai);
+    r.take(&gone);
+    let fold = r.fold();
+    assert_eq!(fold.pending, [waits.as_str()]);
+    let missing = Missing {
+        operation: waits,
+        blob: gone,
+    };
+    assert_eq!(fold.missing, [missing]);
+    assert_eq!(fold.reduction.statuses[&plain], Accepted);
+    assert_eq!(fold.reduction.statuses[&names_it], Quarantined);
+    assert_eq!(fold.reduction.statuses[&names_part], Quarantined);
+    let mut listed = fold.malformed.first;
+    listed.sort();
+    let mut expected = vec![op.clone(), evidence, names_it, names_part];
+    expected.sort();
+    assert_eq!(listed, expected);
+    // Where it counts, there is no tree without it.
+    r.promote(&op, "human:r", &reviewer);
+    let e = r.try_fold().unwrap_err();
+    assert!(
+        matches!(&e, RepoError::Malformed { oid, .. } if *oid == op),
+        "{e}"
+    );
+
+    let r = Repo::new();
+    r.member("ai:a", "proposer");
+    let op = r.put_heavy(json!({ "type": "operation", "actor": actor }), None);
+    r.protect(&[&op]);
+    let e = r.try_fold().unwrap_err();
+    assert!(
+        matches!(&e, RepoError::Malformed { oid, .. } if *oid == op),
+        "{e}"
+    );
+}
+
+#[test]
 fn a_malformed_intent_holds_back_only_what_it_could_forbid() {
     let r = Repo::new();
     let ai = r.member("ai:a", "proposer");

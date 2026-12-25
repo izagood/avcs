@@ -43,7 +43,19 @@ pub(crate) fn read_typed<T: DeserializeOwned>(
     oid: &str,
     kind: &str,
 ) -> Result<T, RepoError> {
-    as_typed(oid, &store.get(oid)?, kind)
+    as_typed(oid, &read(store, oid)?, kind)
+}
+
+/// Read the object `oid`. One that is stored in a form that is not read here is
+/// [malformed](RepoError::Malformed): it is the same wherever it is stored.
+pub(crate) fn read(store: &ObjectStore, oid: &str) -> Result<Value, RepoError> {
+    match store.get(oid) {
+        Err(e @ StoreError::Corrupt { .. }) => Err(match store.unread(oid)? {
+            Some(reason) => RepoError::malformed(oid, reason),
+            None => e.into(),
+        }),
+        got => Ok(got?),
+    }
 }
 
 /// `obj`, stored as `oid`, which has to be of type `kind`.
@@ -59,10 +71,10 @@ pub(crate) fn as_typed<T: DeserializeOwned>(
 }
 
 /// `None` in place of an object that is not there, or cannot be because `oid` is not one.
-pub(crate) fn if_present<T>(got: Result<T, StoreError>) -> Result<Option<T>, StoreError> {
-    match got {
+pub(crate) fn if_present<T>(got: Result<T, impl Into<RepoError>>) -> Result<Option<T>, RepoError> {
+    match got.map_err(Into::into) {
         Ok(found) => Ok(Some(found)),
-        Err(StoreError::NotFound(_) | StoreError::InvalidOid(_)) => Ok(None),
+        Err(RepoError::Store(StoreError::NotFound(_) | StoreError::InvalidOid(_))) => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -141,7 +153,7 @@ pub(crate) fn closure(
         if !is_oid_of("operation", &oid) || seen.contains(&oid) || known.contains(&oid) {
             continue;
         }
-        if let Some(op) = if_present(store.get(&oid))? {
+        if let Some(op) = if_present(read(store, &oid))? {
             if checked {
                 check_oid(&oid, &op)?;
             }
@@ -180,7 +192,7 @@ pub(crate) fn protected(
 
 /// The checkpoint `oid`, which has to be what its oid stands for.
 pub(crate) fn checkpoint(store: &ObjectStore, oid: &str) -> Result<Checkpoint, RepoError> {
-    let obj = store.get(oid)?;
+    let obj = read(store, oid)?;
     check_oid(oid, &obj)?;
     as_typed(oid, &obj, "checkpoint")
 }
@@ -339,7 +351,7 @@ impl Contents {
         if !is_oid_of("blob", oid) {
             return Err(RepoError::malformed(oid, "not the oid of a blob"));
         }
-        let obj = store.get(oid)?;
+        let obj = read(store, oid)?;
         let data = obj.str_field("data").unwrap_or_default().len() as u64;
         let rest = footprint(&obj) - data;
         let bytes = (data / 4 * 3).max(rest.saturating_sub(BLOB_FIELDS));
@@ -412,7 +424,11 @@ fn inspect(store: &ObjectStore, oid: &str) -> Result<(Condition, Option<Vec<Stri
     if !is_oid_of("blob", oid) {
         return Ok((Condition::Malformed, None));
     }
-    let Some(obj) = if_present(store.get(oid))? else {
+    let obj = match if_present(read(store, oid)) {
+        Err(RepoError::Malformed { .. }) => return Ok((Condition::Malformed, None)),
+        obj => obj?,
+    };
+    let Some(obj) = obj else {
         return Ok((Condition::Missing, None));
     };
     if check_oid(oid, &obj).is_err() {
@@ -438,7 +454,7 @@ fn is_redacted(store: &ObjectStore, oid: &str, obj: &Value) -> Result<bool, Repo
     if !is_oid_of("redaction", by) {
         return Ok(false);
     }
-    let Some(redaction) = if_present(store.get(by))? else {
+    let Some(redaction) = if_present(read(store, by))? else {
         return Ok(false);
     };
     let reason = redaction.str_field("reason");

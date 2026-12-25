@@ -125,6 +125,20 @@ impl Admins {
         keys.any(|(key, role)| *role == RoleName::Admin && key.verify(oid, sig))
     }
 
+    /// Whether `sig` is a signature of `oid` made with a key of anybody that goes with the role
+    /// `min` or a higher one.
+    pub(crate) fn anybody_signed(&self, oid: &str, sig: &str, min: &RoleName) -> bool {
+        let mut keys = self.keys.values().flatten();
+        keys.any(|(key, role)| role_weight(role) >= role_weight(min) && key.verify(oid, sig))
+    }
+
+    /// Whether `sig` is a signature of `oid` made with a key of `actor_id` that goes with the role
+    /// `min` or a higher one.
+    pub(crate) fn has_signed(&self, actor_id: &str, oid: &str, sig: &str, min: &RoleName) -> bool {
+        self.role_of(actor_id, oid, sig)
+            .is_some_and(|role| role_weight(&role) >= role_weight(min))
+    }
+
     /// Whether somebody that `obj`, stored as `oid`, names as its author signed it, with a key
     /// that goes with the role `min` or a higher one. Who that is depends on the type, e.g.
     /// `producedBy` for evidence. The content has to be that of `oid`.

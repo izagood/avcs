@@ -1,6 +1,6 @@
 //! Whose word counts.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use avcs_core::Value;
@@ -10,7 +10,7 @@ use avcs_store::ObjectStore;
 use avcs_store::membership::{Admins, Governance, role_weight};
 use serde::de::DeserializeOwned;
 
-use crate::read::{Meter, check_oid, footprint, if_present, protected, typed};
+use crate::read::{Meter, check_oid, footprint, if_present, protected, read, typed};
 use crate::{Listed, RepoError};
 
 /// Who may say what in a repository.
@@ -63,6 +63,21 @@ impl Trust {
     pub(crate) fn counts(&self, oid: &str, obj: &Value, min: &RoleName) -> bool {
         let members = self.members.as_ref();
         members.is_none_or(|m| m.vouched(oid, obj, min))
+    }
+
+    /// The fields that are texts of the object `oid` of `store`, which is not read, if it counts as
+    /// said by a member with the role `min` or a higher one; see [`Admins::vouched_texts`]. `None`
+    /// if everything counts, as nobody can be told apart then.
+    pub(crate) fn vouched_texts(
+        &self,
+        store: &ObjectStore,
+        oid: &str,
+        min: &RoleName,
+    ) -> Result<Option<BTreeMap<String, String>>, RepoError> {
+        match &self.members {
+            Some(members) => Ok(members.vouched_texts(store, oid, min)?),
+            None => Ok(None),
+        }
     }
 
     /// The weight of `obj`, stored as `oid`: that of the role which goes with the key that signed
@@ -171,7 +186,15 @@ impl<'a> Records<'a> {
     ) -> Result<(Vec<Said<T>>, usize), RepoError> {
         let (mut kept, mut dropped) = (Vec::new(), 0);
         for oid in self.store.list_oids(Some(kind))? {
-            let Some(obj) = if_present(self.store.get(&oid))? else {
+            let obj = match if_present(read(self.store, &oid)) {
+                // Nobody can tell whose it is.
+                Err(RepoError::Malformed { .. }) => {
+                    self.malformed.push(oid);
+                    continue;
+                }
+                obj => obj?,
+            };
+            let Some(obj) = obj else {
                 continue;
             };
             if (signed && !self.trust.is_governed()) || !self.trust.counts(&oid, &obj, min) {
@@ -190,7 +213,7 @@ impl<'a> Records<'a> {
     /// for it, and it has to have the form of one.
     pub fn operation(&mut self, oid: &str, obj: &Value) -> Result<Option<Operation>, RepoError> {
         if !self.trust.counts(oid, obj, &RoleName::Proposer) {
-            if !self.is_settled(oid)? && !self.accepted_by_others()?.promoters.contains_key(oid) {
+            if !self.is_accepted(oid)? {
                 return Ok(None);
             }
             check_oid(oid, obj)?;
@@ -231,6 +254,12 @@ impl<'a> Records<'a> {
             }
         };
         Ok(self.accepted.insert(accepted))
+    }
+
+    /// Whether the operation `oid` counts although no member vouches for it: a reviewer promoted
+    /// it, or it is part of a protected head.
+    pub fn is_accepted(&mut self, oid: &str) -> Result<bool, RepoError> {
+        Ok(self.is_settled(oid)? || self.accepted_by_others()?.promoters.contains_key(oid))
     }
 
     /// Whether the operation `oid` is part of a protected head, of whatever view.

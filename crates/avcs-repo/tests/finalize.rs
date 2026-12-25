@@ -745,6 +745,115 @@ fn malformed_rules_and_approvals_are_errors() {
     malformed(&t.r.protection(json!({ "requiredChecks": "unit_test" })));
 }
 
+/// Whether `verdict` is an error that tells why `oid` is not read.
+fn is_unread(t: &Team, verdict: Result<Verdict, RepoError>, oid: &str) -> bool {
+    let why = t.r.store.unread(oid).unwrap().unwrap();
+    let err = verdict.unwrap_err();
+    matches!(&err, RepoError::Malformed { oid: o, .. } if o == oid) && err.to_string().contains(why)
+}
+
+#[test]
+fn an_operation_that_is_not_read_does_not_become_part_of_the_head() {
+    for protected in [true, false] {
+        let t = Team::new(json!({}));
+        if !protected {
+            t.unprotect();
+        }
+        t.write("a");
+        let head = t.now();
+        assert_eq!(t.refusal(&head), None);
+        let actor = json!({ "kind": "ai_agent", "id": "ai:a" });
+        let op = json!({ "type": "operation", "actor": actor });
+        let heavy = t.r.put_heavy(op, Some(&t.ai));
+        let on_it = t.after("b", &[&heavy], Some(&t.ai));
+        for of in [&heavy, &on_it] {
+            let cp = t.r.checkpoint(&[of], &t.r.tree_hash());
+            let verdict = t.try_as("human:m", &t.maintainer, &cp);
+            assert!(is_unread(&t, verdict, &heavy));
+            assert_eq!(t.head().as_deref(), Some(&*head));
+        }
+    }
+}
+
+#[test]
+fn an_approval_that_is_not_read_matters_only_if_a_reviewer_gave_it() {
+    let t = Team::new(json!({ "requiredApprovals": 1 }));
+    t.write("a");
+    let cp = t.now();
+    t.approve(&cp, "human:r", Some(&t.reviewer), "approve", "1");
+    let heavy = |of: &str, by: &str, verdict: &str, key: Option<&Keypair>| {
+        let approval = json!({ "type": "approval", "checkpointOid": of, "by": by,
+            "verdict": verdict, "createdAt": "2" });
+        t.r.put_heavy(approval, key)
+    };
+    let changes = "request_changes";
+    // Nobody signed these, or not who they name, or somebody without the role.
+    heavy(&cp, "human:x", changes, None);
+    heavy(&cp, "human:y", changes, Some(&keypair()));
+    heavy(&cp, "human:m", changes, Some(&t.reviewer));
+    heavy(&cp, "ai:a", changes, Some(&t.ai));
+    // This one is about something else.
+    heavy("checkpoint_0", "human:r", changes, Some(&t.reviewer));
+    let first = t.now();
+    assert_eq!(first, cp);
+    assert_eq!(t.refusal(&cp), None);
+
+    t.write("b");
+    let next = t.now();
+    t.approve(&next, "human:r", Some(&t.reviewer), "approve", "1");
+    let other = t.r.member("human:o", "reviewer");
+    let asked = heavy(&next, "human:o", changes, Some(&other));
+    let stopped = || {
+        let verdict = t.try_as("human:m", &t.maintainer, &next);
+        assert!(is_unread(&t, verdict, &asked));
+        assert_eq!(t.head().as_deref(), Some(&*cp));
+    };
+    stopped();
+    // Also if only a copy in a pack has the signature.
+    t.r.store.pack().unwrap();
+    assert_eq!(heavy(&next, "human:o", changes, None), asked);
+    stopped();
+    // It says nothing any more once the key is revoked.
+    t.r.revoke("human:o", "reviewer", &other);
+    assert_eq!(t.refusal(&next), None);
+}
+
+#[test]
+fn an_approval_that_was_changed_is_an_error_if_a_reviewer_signed_it() {
+    let t = Team::new(json!({ "requiredApprovals": 1 }));
+    t.write("a");
+    let cp = t.now();
+    let changed = |by: &str, key: &Keypair| {
+        let approval = json!({ "type": "approval", "checkpointOid": cp, "by": by,
+            "verdict": "request_changes", "createdAt": "2" });
+        let oid = t.r.put_heavy(approval, Some(key));
+        let hex = &oid["approval_".len()..][..2];
+        let file = t.r.store.root().join(format!("objects/{hex}/{oid}.json"));
+        let mut raw = std::fs::read(&file).unwrap();
+        let at = raw.windows(cp.len()).position(|w| w == cp.as_bytes());
+        let last = at.unwrap() + cp.len() - 1;
+        raw[last] = if raw[last] == b'0' { b'1' } else { b'0' };
+        std::fs::write(&file, raw).unwrap();
+    };
+    changed("ai:a", &t.ai);
+    assert_eq!(t.code(&cp), "approvals");
+    t.approve(&cp, "human:r", Some(&t.reviewer), "approve", "1");
+    changed("human:m", &t.maintainer);
+    let verdict = t.try_as("human:m", &t.maintainer, &cp);
+    assert!(matches!(verdict, Err(RepoError::Store(_))), "{verdict:?}");
+    assert_eq!(t.head(), None);
+}
+
+#[test]
+fn contents_that_are_not_read_hold_the_operation_back() {
+    let t = Team::new(json!({}));
+    let blob = json!({ "type": "blob", "data": "", "encoding": "base64" });
+    let blob = t.r.put_heavy(blob, None);
+    let op = t.r.write_blob("a", &blob, &[], &t.ai);
+    let cp = t.r.checkpoint(&[&op], &t.r.tree_hash());
+    assert_eq!(t.code(&cp), "quarantined");
+}
+
 #[test]
 fn without_members_only_an_unprotected_view_is_finalized() {
     let r = Repo::new();

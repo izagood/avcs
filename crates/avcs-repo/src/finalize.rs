@@ -15,7 +15,7 @@ use avcs_store::lock::LockOptions;
 use avcs_store::membership::role_weight;
 
 use crate::read::{
-    Condition, Inspection, active_policy, as_typed, checkpoint, closure, deps, if_present,
+    Condition, Inspection, active_policy, as_typed, checkpoint, closure, deps, if_present, read,
     read_typed,
 };
 use crate::trust::{Records, Said};
@@ -228,7 +228,9 @@ const ATTEMPTS: usize = 5;
 ///   looked at, and a view with a protection cannot be finalized: nobody has a role.
 /// - A protection, policy, view or head that is malformed is an error, and so are a protection that
 ///   lets a lower role than maintainer finalize and a malformed approval of this checkpoint, which
-///   may be a request for changes.
+///   may be a request for changes. An approval in a form that is not read here (see
+///   [`ObjectStore::unread`]) is malformed, too, but only a reviewer's holds the checkpoint up.
+/// - An operation of the history that is stored in such a form is an error that tells why.
 ///
 /// The head is written last and at once, under a lock that other processes and the reference
 /// implementation respect. Just before that the members, revocations and rules are read again, and
@@ -446,7 +448,7 @@ fn history(
     let mut todo: Vec<String> = seen.iter().cloned().collect();
     todo.sort();
     while let Some(oid) = todo.pop() {
-        let Some(obj) = if_present(store.get(&oid))? else {
+        let Some(obj) = if_present(read(store, &oid))? else {
             missing.push(oid);
             continue;
         };
@@ -696,7 +698,21 @@ impl Case<'_> {
         }
         let mut said: Vec<Said<Approval>> = Vec::new();
         for oid in self.store.list_oids(Some("approval"))? {
-            let Some(obj) = if_present(self.store.get(&oid))? else {
+            let obj = match if_present(read(self.store, &oid)) {
+                // Anybody can store one, so it is left out. But one of this checkpoint that counts
+                // may be a request for changes, so it must not get lost.
+                Err(e @ RepoError::Malformed { .. }) => {
+                    let reviewer = &RoleName::Reviewer;
+                    let texts = self.trust.vouched_texts(self.store, &oid, reviewer)?;
+                    let of = texts.as_ref().and_then(|t| t.get("checkpointOid"));
+                    if of.is_some_and(|of| of == self.checkpoint) {
+                        return Err(e);
+                    }
+                    continue;
+                }
+                obj => obj?,
+            };
+            let Some(obj) = obj else {
                 continue;
             };
             if obj.str_field("checkpointOid") == Some(self.checkpoint)

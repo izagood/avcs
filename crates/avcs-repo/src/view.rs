@@ -12,7 +12,7 @@ use avcs_reducer::{FileConflict, ReduceInput, Reduction, materialize};
 use avcs_store::{ObjectStore, StoreError};
 
 use crate::read::{
-    Contents, Reading, active_policy, closure, deps, get_view, if_present, landed_workspaces,
+    Contents, Reading, active_policy, closure, deps, get_view, if_present, landed_workspaces, read,
     read_typed,
 };
 use crate::trust::Records;
@@ -77,9 +77,11 @@ pub struct Missing {
 ///   reviewer promoted them or they are part of a protected head. The latter keeps the files of
 ///   somebody whose key was revoked. As nobody has to have signed them, their content has to be
 ///   the one their oid stands for: otherwise this is [`RepoError::Mismatch`].
-/// - A record of these types that is malformed is left out and listed in [`Fold::malformed`], and
-///   so is an operation that names a malformed content. A policy, view, line or protected head
-///   that is malformed is an error, because leaving it out would loosen a rule or change the view.
+/// - A record of these types that is malformed, or that is stored in a form which is not read here
+///   (see [`ObjectStore::unread`]), is left out and listed in [`Fold::malformed`], and so is an
+///   operation that names a malformed content. An operation in such a form that was promoted or is
+///   part of a protected head is an error. So is a policy, view, line or protected head that is
+///   malformed, because leaving it out would loosen a rule or change the view.
 /// - An operation that names a content that has not arrived is left out for now, together with
 ///   what was built on it; see [`Fold::missing`]. If it is part of a protected head this is
 ///   [`RepoError::Content`], so that a file that was settled does not disappear.
@@ -203,7 +205,19 @@ fn select(
         if skip || outside || excluded.contains(&oid) {
             continue;
         }
-        let Some(op) = if_present(store.get(&oid))? else {
+        let op = match if_present(read(store, &oid)) {
+            // Left out like any other malformed one, unless it counts: then the tree would not be
+            // the right one without it.
+            Err(e @ RepoError::Malformed { .. }) => {
+                if records.is_accepted(&oid)? {
+                    return Err(e);
+                }
+                records.malformed.push(oid);
+                continue;
+            }
+            op => op?,
+        };
+        let Some(op) = op else {
             continue;
         };
         let on = op.str_field("line").unwrap_or("main");
@@ -305,7 +319,15 @@ pub(crate) fn intents<'a>(
         if intents.contains_key(oid) {
             continue;
         }
-        if let Some(intent) = if_present(records.store.get(oid))?
+        let intent = match if_present(read(records.store, oid)) {
+            Err(RepoError::Malformed { .. }) => {
+                records.malformed.push(oid.clone());
+                intents.insert(oid.clone(), None);
+                continue;
+            }
+            intent => intent?,
+        };
+        if let Some(intent) = intent
             && intent.str_field("type") == Some("intent")
         {
             let intent = records.keep(oid, &intent)?;

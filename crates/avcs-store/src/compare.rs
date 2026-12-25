@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use avcs_core::Value;
+use avcs_core::{MAX_WEIGHT, Value};
 use serde::Serialize;
 
 use crate::membership::endorsement;
@@ -116,16 +116,21 @@ impl ObjectStore {
         let oids: Vec<String> = self.with_several_copies()?.into_iter().collect();
         // Who is a member does not change by this, as all copies of a membership count.
         let judge = Judge::new(self);
-        for chunk in oids.chunks(CHUNK) {
-            let mut better = Vec::new();
-            for oid in chunk {
+        let mut oids = oids.iter().peekable();
+        while oids.peek().is_some() {
+            let (mut better, mut weight) = (Vec::new(), 0);
+            for oid in oids.by_ref().take(CHUNK) {
                 let look = self.look_at_copies(&judge, oid)?;
+                weight += look.better.as_ref().map_or(0, |p| p.value.weight());
                 better.extend(look.better);
                 if look.lost {
                     done.lost.push(oid.clone());
                 }
                 if look.undecided {
                     done.undecided.push(oid.clone());
+                }
+                if weight > MAX_WEIGHT {
+                    break;
                 }
             }
             // Compares them once more, under the lock.

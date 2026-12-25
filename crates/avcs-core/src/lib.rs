@@ -13,11 +13,13 @@ pub mod clock;
 pub mod identity;
 mod outline;
 pub mod value;
+pub mod weight;
 
 pub use canonical::{assert_interop_safe, canonicalize, compute_oid, sha256_hex};
-pub use cbor::{cbor_fields, cbor_len, cbor_text, decode_cbor, encode_cbor, looks_like_cbor};
+pub use cbor::{cbor_each_field, cbor_len, cbor_text, decode_cbor, encode_cbor, looks_like_cbor};
 pub use outline::Outline;
 pub use value::Value;
+pub use weight::MAX_WEIGHT;
 
 /// How deeply arrays and objects may nest.
 ///
@@ -47,6 +49,9 @@ pub enum CoreError {
     /// CBOR or JSON that nests deeper than [`MAX_DEPTH`]. It need not be malformed.
     #[error("nested deeper than {MAX_DEPTH} levels")]
     TooDeep,
+    /// A value that takes more memory than [`MAX_WEIGHT`]. It need not be malformed.
+    #[error("takes more than {} MiB of memory", MAX_WEIGHT >> 20)]
+    TooLarge,
     /// Malformed JSON.
     #[error("JSON: {0}")]
     Json(String),
