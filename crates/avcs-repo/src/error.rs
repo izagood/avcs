@@ -30,6 +30,14 @@ pub enum RepoError {
         /// Why, naming the blob.
         source: Box<RepoError>,
     },
+    /// The members or the rules of the repository changed each time that something was judged by
+    /// them. Nothing was changed; try again.
+    #[error("the members or rules of the repository keep changing")]
+    Unsettled,
+    /// The process was suspended for so long that another one may have taken its lock. Nothing was
+    /// changed; try again.
+    #[error("lost the lock {0}")]
+    LockLost(String),
     /// The operations could not be reduced.
     #[error(transparent)]
     Reduce(#[from] ReduceError),

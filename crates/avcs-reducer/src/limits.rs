@@ -313,7 +313,7 @@ mod tests {
             project: &[OperationStatus::Accepted],
             blobs,
             reliability: &HashMap::new(),
-            authority: &HashMap::new(),
+            authority: &[],
         };
         let only = |l| if l == limit { max } else { u64::MAX };
         let r = materialize_within(input, &only).map(|r| r.0);
@@ -466,7 +466,7 @@ mod tests {
                 project: &[OperationStatus::Accepted],
                 blobs: &blobs,
                 reliability: &HashMap::new(),
-                authority: &HashMap::new(),
+                authority: &[],
             };
             let full = materialize_within(input, &limits).map(|r| r.0.tree);
             assert_eq!(full, reduce_within(input, &limits).map(|r| r.tree));

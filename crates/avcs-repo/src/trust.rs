@@ -1,15 +1,15 @@
 //! Whose word counts.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 
 use avcs_core::Value;
-use avcs_objects::RoleName;
+use avcs_objects::{Operation, Promotion, RoleName};
 use avcs_reducer::Limit;
 use avcs_store::ObjectStore;
-use avcs_store::membership::{Admins, Governance};
+use avcs_store::membership::{Admins, Governance, role_weight};
 use serde::de::DeserializeOwned;
 
-use crate::read::{Meter, footprint, if_present};
+use crate::read::{Meter, check_oid, footprint, if_present, protected};
 use crate::{Listed, RepoError};
 
 /// Who may say what in a repository.
@@ -20,7 +20,7 @@ use crate::{Listed, RepoError};
 ///   that one person uses alone, and everything counts.
 /// - With memberships but no root key nobody can be told apart although it matters, so there is
 ///   no answer: [`RepoError::NoRoot`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Trust {
     /// `None` if everything counts.
     members: Option<Admins>,
@@ -55,12 +55,40 @@ impl Trust {
         members.is_none_or(|m| m.vouched(oid, obj, min))
     }
 
-    /// The weight of each member's decisions.
-    pub(crate) fn weights(&self) -> HashMap<String, i64> {
+    /// The weight of `obj`, stored as `oid`: that of the role which goes with the key that signed
+    /// it. 0 if everything counts.
+    pub(crate) fn weight(&self, oid: &str, obj: &Value) -> i64 {
+        let role = self.members.as_ref().and_then(|m| m.voucher_role(oid, obj));
+        role.map_or(0, |r| role_weight(&r) as i64)
+    }
+
+    /// Whether `actor` made `signature`, of `message`, with a key that goes with the role `min` or
+    /// a higher one. If everything counts nobody has a role, as nobody was given one.
+    pub(crate) fn signed(
+        &self,
+        actor: &str,
+        message: &str,
+        signature: &str,
+        min: &RoleName,
+    ) -> bool {
         self.members
             .as_ref()
-            .map_or_else(HashMap::new, Admins::weights)
+            .and_then(|m| m.role_of(actor, message, signature))
+            .is_some_and(|role| role_weight(&role) >= role_weight(min))
     }
+
+    /// Whether two actors are the same person; see [`Admins::same_person`].
+    pub(crate) fn same_person(&self, a: &str, b: &str) -> bool {
+        a == b || self.members.as_ref().is_some_and(|m| m.same_person(a, b))
+    }
+}
+
+/// Something that counts.
+pub(crate) struct Said<T> {
+    pub oid: String,
+    pub what: T,
+    /// See [`Trust::weight`].
+    pub weight: i64,
 }
 
 /// Reads what a store has to say about the operations of a view.
@@ -73,6 +101,8 @@ pub(crate) struct Records<'a> {
     pub operations: Meter,
     /// What would count if it had the form its type has.
     pub malformed: Listed<String>,
+    /// See [`accepted_by_others`](Self::accepted_by_others).
+    accepted: Option<HashSet<String>>,
 }
 
 impl<'a> Records<'a> {
@@ -83,6 +113,7 @@ impl<'a> Records<'a> {
             held: Meter::new(Limit::ObjectBytes),
             operations: Meter::new(Limit::Operations),
             malformed: Listed::default(),
+            accepted: None,
         }
     }
 
@@ -108,7 +139,7 @@ impl<'a> Records<'a> {
         kind: &str,
         min: &RoleName,
         signed: bool,
-    ) -> Result<(Vec<T>, usize), RepoError> {
+    ) -> Result<(Vec<Said<T>>, usize), RepoError> {
         let (mut kept, mut dropped) = (Vec::new(), 0);
         for oid in self.store.list_oids(Some(kind))? {
             let Some(obj) = if_present(self.store.get(&oid))? else {
@@ -118,8 +149,41 @@ impl<'a> Records<'a> {
                 dropped += 1;
                 continue;
             }
-            kept.extend(self.keep(&oid, &obj)?);
+            if let Some(what) = self.keep(&oid, &obj)? {
+                let weight = self.trust.weight(&oid, &obj);
+                kept.push(Said { oid, what, weight });
+            }
         }
         Ok((kept, dropped))
+    }
+
+    /// `obj`, the operation stored as `oid`, unless it is to be held back: somebody has to vouch
+    /// for it, and it has to have the form of one.
+    pub fn operation(&mut self, oid: &str, obj: &Value) -> Result<Option<Operation>, RepoError> {
+        if !self.trust.counts(oid, obj, &RoleName::Proposer) {
+            if !self.accepted_by_others()?.contains(oid) {
+                return Ok(None);
+            }
+            check_oid(oid, obj)?;
+        }
+        self.operations.add(1)?;
+        let op: Option<Operation> = self.keep(oid, obj)?;
+        Ok(op.map(|op| Operation {
+            oid: Some(oid.to_owned()),
+            ..op
+        }))
+    }
+
+    /// The operations that count although no member vouches for them: a reviewer promoted them, or
+    /// they are part of a protected head.
+    fn accepted_by_others(&mut self) -> Result<&HashSet<String>, RepoError> {
+        if self.accepted.is_none() {
+            let (promotions, _) =
+                self.read::<Promotion>("promotion", &RoleName::Reviewer, false)?;
+            let mut accepted = protected(self.store)?;
+            accepted.extend(promotions.into_iter().flat_map(|p| p.what.ops));
+            self.accepted = Some(accepted);
+        }
+        Ok(self.accepted.get_or_insert_default())
     }
 }

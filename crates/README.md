@@ -1,7 +1,7 @@
 # Rust 구현
 
 AVCS의 Rust 구현이다. TypeScript 구현(`src/`)과 **형식으로만** 맞물린다 — 같은 `.avcs` 디렉터리를
-서로 읽고 쓰고, 같은 이력을 같은 트리로 접는다. `Repo` 계층은 뷰를 골라 접는 것까지 있다. finalize·integrate 와
+서로 읽고 쓰고, 같은 이력을 같은 트리로 접는다. `Repo` 계층은 뷰를 골라 접는 것과 finalize 판정까지 있다. integrate 와
 허브, CLI, MCP 는 아직 TypeScript 에만 있고, npm 패키지에도 Rust 코드는 들어가지 않는다.
 
 | crate | 맡은 것 | 대응하는 TS |
@@ -10,7 +10,7 @@ AVCS의 Rust 구현이다. TypeScript 구현(`src/`)과 **형식으로만** 맞�
 | `avcs-objects` | 오브젝트 타입 | `src/objects` |
 | `avcs-reducer` | 상태 접기·줄 단위 3-way 머지·정책 | `src/reducer`, `src/merge`, `src/policy` |
 | `avcs-store` | 디스크 저장소·로그·팩·ref·잠금·redaction·키 파일 | `src/store`, `src/api/keystore.ts` |
-| `avcs-repo` | 뷰의 작업 고르기·서명 관문·격리 | `src/api/repo.ts` 의 일부 |
+| `avcs-repo` | 뷰의 작업 고르기·서명 관문·격리·finalize 판정 | `src/api/repo.ts` 의 일부 |
 
 ```sh
 cargo test --workspace   # 단위 시험 + spec/canonical-vectors.json
@@ -54,7 +54,8 @@ AVCS_CROSS_SEED=<seed> npm run cross   # 차분 시험이 어긋났을 때 그 s
 - 멤버십도 root 키도 없으면 가릴 사람이 없으므로 모두 인정한다. 정책이 서명을 요구하면 확인할 키가 없어 인정하지 않는다.
 - 인정하지 않는 작업은 격리한다(`quarantined`). reviewer 가 승격했거나 보호된 head 에 든 작업은 그대로 둔다. 그래서 키를
   폐기해도 이미 head 에 든 파일은 남고, 아직 들지 않은 작업은 reviewer 가 승격해야 다시 나온다.
-- 자기 작업에 스스로 낸 증거는 증거 규칙에도 신뢰도에도 넣지 않는다.
+- 자기 작업에 스스로 낸 증거는 증거 규칙에도 신뢰도에도 넣지 않는다. 이름이 달라도 키를 함께 쓴 멤버는 같은 사람으로 본다.
+- 엇갈린 결정은 서명한 키의 역할이 높은 쪽이 이긴다. 그 사람의 다른 키가 더 높은 역할이어도 세지 않는다.
 - 모두 인정한 결과인지는 `Fold::governed` 가 알려 준다. `false` 면 멤버십도 root 키도 없었다. 멤버가 있어야 하는 곳에서는
   root 키를 빠뜨린 것일 수 있으니 부르는 쪽이 확인한다.
 - 승격이나 보호된 head 때문에 인정하는 작업은 내용이 oid 와 맞는지 다시 계산한다. 다르면 오류(`RepoError::Mismatch`)다.
@@ -69,6 +70,21 @@ AVCS_CROSS_SEED=<seed> npm run cross   # 차분 시험이 어긋났을 때 그 s
 - 나누어 저장한 내용의 조각은 한 단만 있다. 조각 하나는 작아도 16 KiB 로 센다.
 - 접는 동안 저장소에 아무것도 쓰지 않는다. `view:main` 이 없으면 기본 뷰로 접고 저장하지 않는다.
 - 작업 목록은 `oplog` 가 아니라 저장된 오브젝트에서 구한다. `oplog` 는 볼 필요가 없는 작업을 거르는 데만 쓴다.
+
+체크포인트를 뷰의 보호된 head 로 만들 때(`avcs-repo` 의 `finalize`):
+
+- 요청한 사람이 `finalize_message` 에 서명해야 한다. 보호 설정이 있으면 거기 적힌 역할, 없으면 proposer 이상의 키여야 한다.
+- 체크포인트의 `headOps` 에서 거슬러 올라간 모든 작업이 도착했고 인정되어야 한다. 격리될 작업이 하나라도 있으면 거절한다.
+  보호 설정이 없는 뷰도 같다. 한 번 보호된 head 에 든 작업은 그 뒤로 계속 인정되기 때문이다.
+- 그 작업들을 접은 트리가 체크포인트의 `treeHash` 와 같아야 한다. 결정을 기다리는 작업이 있던 체크포인트는 그 뒤에 작업이
+  더 오면 거절될 수 있다. 다시 만들면 된다.
+- 필요한 검사는 체크포인트의 `evidence` 칸이 아니라 저장된 증거에서 다시 구한다. 면제(`override`)는 admin 의 서명이 있어야 한다.
+- 새로 드는 작업을 쓴 사람의 승인과 `pass` 는 세지 않는다. 키를 함께 쓴 이름 여럿의 승인은 하나로 센다.
+- 멤버십도 root 키도 없으면 parent·워크스페이스·이력만 본다. 그런 저장소에서 보호 설정이 있는 뷰는 finalize 할 수 없다.
+- 형식이 틀린 보호 설정과, 이 체크포인트에 대한 형식이 틀린 승인은 오류다.
+- head 는 `finalize:<뷰>` 잠금을 쥐고 맨 마지막에 한 번에 쓴다. 쓰기 직전에 멤버십·폐기·규칙을 다시 읽고, 바뀌었으면 처음부터
+  다시 판정한다.
+- 거절한 까닭과 관련된 oid 는 `Refusal` 에, 넘은 상한은 `RepoError::limit` 에 실린다.
 
 일부러 TS 와 다르게 한 것:
 

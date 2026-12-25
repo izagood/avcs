@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use avcs_core::base64::decode_lenient;
 use avcs_core::{Value, compute_oid};
-use avcs_objects::{Blob, Operation, OperationStatus, Policy, View, ViewQuery};
+use avcs_objects::{Blob, Checkpoint, Operation, OperationStatus, Policy, View, ViewQuery};
 use avcs_reducer::policy::default_policy;
 use avcs_reducer::{Limit, ReduceError};
 use avcs_store::{ObjectStore, StoreError};
@@ -123,6 +123,24 @@ pub(crate) fn closure(
     Ok(seen)
 }
 
+/// Every operation that is part of a protected head.
+pub(crate) fn protected(store: &ObjectStore) -> Result<HashSet<String>, RepoError> {
+    let mut heads = Vec::new();
+    for (name, oid) in store.list_refs()? {
+        if name.starts_with("head:") {
+            heads.extend(checkpoint(store, &oid)?.head_ops);
+        }
+    }
+    closure(store, heads, true)
+}
+
+/// The checkpoint `oid`, which has to be what its oid stands for.
+pub(crate) fn checkpoint(store: &ObjectStore, oid: &str) -> Result<Checkpoint, RepoError> {
+    let obj = store.get(oid)?;
+    check_oid(oid, &obj)?;
+    as_typed(oid, &obj, "checkpoint")
+}
+
 /// The operations that `op` was built on.
 pub(crate) fn deps(op: &Value) -> impl Iterator<Item = &str> {
     let deps = match op.get("causalDeps") {
@@ -165,6 +183,14 @@ impl<T> Default for Listed<T> {
             count: 0,
             first: Vec::new(),
         }
+    }
+}
+
+impl<T> FromIterator<T> for Listed<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(items: I) -> Self {
+        let mut listed = Self::default();
+        items.into_iter().for_each(|item| listed.push(item));
+        listed
     }
 }
 

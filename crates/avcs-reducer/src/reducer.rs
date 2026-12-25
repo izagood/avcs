@@ -35,9 +35,9 @@ pub struct ReduceInput<'a> {
     pub blobs: &'a HashMap<String, Vec<u8>>,
     /// Each actor's standing, from [`compute_reliability`](crate::policy::compute_reliability).
     pub reliability: &'a HashMap<String, i64>,
-    /// Weight of each decider. Between contradictory decisions the heavier one counts, then
-    /// the later one.
-    pub authority: &'a HashMap<String, i64>,
+    /// The weight of each of `decisions`, in their order; one that is missing weighs 0. Between
+    /// contradictory decisions the heavier one counts, then the later one.
+    pub authority: &'a [i64],
 }
 
 /// Why an operation set could not be reduced.
@@ -272,23 +272,23 @@ impl<'a> Evaluator<'a> {
 
 /// What people decided, by operation: `true` accepts.
 fn verdicts<'a>(input: &ReduceInput<'a>) -> HashMap<&'a str, bool> {
-    let mut decisions: Vec<&Decision> = input.decisions.iter().collect();
+    let weights = input.authority.iter().copied().chain(std::iter::repeat(0));
+    let mut decisions: Vec<(i64, &Decision)> = weights.zip(input.decisions).collect();
     // The strongest claim comes last and overwrites the others: weight, then time, then
     // accepting over rejecting. Equal claims say the same thing.
-    let weight = |d: &Decision| input.authority.get(&d.decided_by.id).copied().unwrap_or(0);
-    decisions.sort_by(|a, b| {
-        weight(a)
-            .cmp(&weight(b))
+    decisions.sort_by(|(v, a), (w, b)| {
+        v.cmp(w)
             .then_with(|| cmp_utf16(&a.created_at, &b.created_at))
     });
-    let same_rank =
-        |a: &&Decision, b: &&Decision| weight(a) == weight(b) && a.created_at == b.created_at;
+    let same_rank = |(v, a): &(i64, &Decision), (w, b): &(i64, &Decision)| {
+        v == w && a.created_at == b.created_at
+    };
     let mut out = HashMap::new();
     for rank in decisions.chunk_by(same_rank) {
-        for op in rank.iter().flat_map(|d| &d.rejected_ops) {
+        for op in rank.iter().flat_map(|(_, d)| &d.rejected_ops) {
             out.insert(op.as_str(), false);
         }
-        for op in rank.iter().flat_map(|d| &d.chosen_ops) {
+        for op in rank.iter().flat_map(|(_, d)| &d.chosen_ops) {
             out.insert(op.as_str(), true);
         }
     }

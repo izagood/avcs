@@ -4,16 +4,15 @@ use std::collections::{HashMap, HashSet};
 
 use avcs_core::Value;
 use avcs_objects::{
-    Checkpoint, Decision, Evidence, Intent, Line, Operation, OperationStatus, Policy, Promotion,
-    RoleName, ViewQuery,
+    Checkpoint, Decision, Evidence, Intent, Line, Operation, OperationStatus, Policy, RoleName,
+    ViewQuery,
 };
 use avcs_reducer::policy::compute_reliability;
 use avcs_reducer::{FileConflict, ReduceInput, Reduction, materialize};
 use avcs_store::ObjectStore;
 
 use crate::read::{
-    Contents, active_policy, as_typed, check_oid, closure, deps, get_view, if_present,
-    landed_workspaces, read_typed,
+    Contents, active_policy, closure, deps, get_view, if_present, landed_workspaces, read_typed,
 };
 use crate::trust::Records;
 use crate::{Listed, RepoError, Trust};
@@ -64,8 +63,10 @@ pub struct Fold {
 /// - A record of these types that is malformed is left out and listed in [`Fold::malformed`]. A
 ///   policy, view, line or protected head that is malformed is an error, because leaving it out
 ///   would loosen a rule or change the view.
-/// - Passing evidence says nothing about the standing of somebody who produced it for their own
-///   operation.
+/// - Evidence that somebody produced for their own operation says nothing, neither about it nor
+///   about their standing. Members who share a key are the same person.
+/// - Of contradictory decisions the one counts that was signed with the key of the higher role,
+///   whatever other keys its author has.
 /// - Nothing is written, not even what the reference implementation fills in on the way.
 ///
 /// A store that another implementation writes to has to be prepared first; see
@@ -75,10 +76,20 @@ pub fn fold_view(
     name: &str,
     options: &FoldOptions,
 ) -> Result<Fold, RepoError> {
-    let trust = Trust::load(store)?;
+    fold(store, &Trust::load(store)?, name, options, None)
+}
+
+/// [`fold_view`], by the word of `trust`. If `within` is given, there are no operations but these.
+pub(crate) fn fold(
+    store: &ObjectStore,
+    trust: &Trust,
+    name: &str,
+    options: &FoldOptions,
+    within: Option<&HashSet<String>>,
+) -> Result<Fold, RepoError> {
     let query = get_view(store, name)?.query;
-    let mut records = Records::new(store, &trust);
-    let found = select(&mut records, &query, options.workspace.as_deref())?;
+    let mut records = Records::new(store, trust);
+    let found = select(&mut records, &query, options.workspace.as_deref(), within)?;
     let (found, pending) = causally_complete(store, found)?;
     let (mut ops, mut quarantined) = (Vec::new(), Vec::new());
     for found in found {
@@ -114,8 +125,9 @@ fn select(
     records: &mut Records,
     query: &ViewQuery,
     workspace: Option<&str>,
+    within: Option<&HashSet<String>>,
 ) -> Result<Vec<Found>, RepoError> {
-    let (store, trust) = (records.store, records.trust);
+    let store = records.store;
     let line = query.line.as_deref().unwrap_or("main");
     let landed = landed_workspaces(store)?;
     let inherited = inherited(store, line)?;
@@ -137,12 +149,12 @@ fn select(
     let logged = store.read_op_log()?.into_iter();
     let logged: HashMap<String, _> = logged.filter_map(|e| Some((e.oid, e.meta?))).collect();
     let mut found = Vec::new();
-    let mut accepted: Option<HashSet<String>> = None;
     for oid in store.list_oids(Some("operation"))? {
         let skip = logged
             .get(&oid)
             .is_some_and(|m| !visible(&oid, &m.line, m.workspace.as_deref()));
-        if skip || excluded.contains(&oid) {
+        let outside = within.is_some_and(|w| !w.contains(&oid));
+        if skip || outside || excluded.contains(&oid) {
             continue;
         }
         let Some(op) = if_present(store.get(&oid))? else {
@@ -153,30 +165,11 @@ fn select(
             && asked(&intents, &op, "intentOid")
             && asked(&sessions, &op, "sessionOid")
         {
-            let counts = trust.counts(&oid, &op, &RoleName::Proposer) || {
-                let accepted = match &mut accepted {
-                    Some(accepted) => accepted,
-                    none => none.insert(accepted_by_others(records)?),
-                };
-                accepted.contains(&oid) && check_oid(&oid, &op).map(|()| true)?
-            };
             let deps: Vec<String> = deps(&op).map(str::to_owned).collect();
-            let kept: Option<Operation> = if counts {
-                records.operations.add(1)?;
-                records.keep(&oid, &op)?
-            } else {
-                None
-            };
+            let op = records.operation(&oid, &op)?;
             let held = deps.iter().map(|d| (size_of::<String>() + d.len()) as u64);
             records.held.add(held.sum::<u64>() + 128)?;
-            found.push(Found {
-                op: kept.map(|op| Operation {
-                    oid: Some(oid.clone()),
-                    ..op
-                }),
-                deps,
-                oid,
-            });
+            found.push(Found { oid, deps, op });
         }
     }
     Ok(found)
@@ -250,33 +243,11 @@ fn causally_complete(
     Ok((complete, pending))
 }
 
-/// The operations that count although no member vouches for them: a reviewer promoted them, or
-/// they are part of a protected head.
-fn accepted_by_others(records: &mut Records) -> Result<HashSet<String>, RepoError> {
-    let (promotions, _) = records.read::<Promotion>("promotion", &RoleName::Reviewer, false)?;
-    let mut accepted = protected(records.store)?;
-    accepted.extend(promotions.into_iter().flat_map(|p| p.ops));
-    Ok(accepted)
-}
-
-/// Every operation that is part of a protected head.
-fn protected(store: &ObjectStore) -> Result<HashSet<String>, RepoError> {
-    let mut heads = Vec::new();
-    for (name, oid) in store.list_refs()? {
-        if name.starts_with("head:") {
-            let head = store.get(&oid)?;
-            check_oid(&oid, &head)?;
-            heads.extend(as_typed::<Checkpoint>(&oid, &head, "checkpoint")?.head_ops);
-        }
-    }
-    closure(store, heads, true)
-}
-
 /// The intents of `ops`, as far as they are stored.
 ///
 /// An intent can forbid to break the public API. If it is malformed nobody can tell, so operations
 /// that do break it are moved to `quarantined`. It says nothing about the others.
-fn intents(
+pub(crate) fn intents(
     records: &mut Records,
     ops: &mut Vec<Operation>,
     quarantined: &mut Vec<String>,
@@ -323,8 +294,13 @@ fn reduce_ops(
     let (decisions, no_decisions) =
         records.read::<Decision>("decision", &RoleName::Reviewer, signed)?;
 
+    let authority: Vec<i64> = decisions.iter().map(|d| d.weight).collect();
+    let decisions: Vec<Decision> = decisions.into_iter().map(|d| d.what).collect();
+    let evidence: Vec<Evidence> = evidence.into_iter().map(|e| e.what).collect();
+    let evidence = by_others(trust, ops, evidence);
+
     let contents = Contents::of(store, ops)?;
-    let reliability = compute_reliability(ops, &by_others(ops, &evidence), &decisions);
+    let reliability = compute_reliability(ops, &evidence, &decisions);
     let (reduction, file_conflicts) = materialize(ReduceInput {
         ops,
         evidence: &evidence,
@@ -334,7 +310,7 @@ fn reduce_ops(
         project,
         blobs: &contents.blobs,
         reliability: &reliability,
-        authority: &trust.weights(),
+        authority: &authority,
     })?;
     Ok(Fold {
         reduction,
@@ -347,15 +323,17 @@ fn reduce_ops(
     })
 }
 
-/// `evidence` without what its producers say about their own operations.
-fn by_others(ops: &[Operation], evidence: &[Evidence]) -> Vec<Evidence> {
+/// `evidence` without what its producers say about their own operations, under whatever name.
+fn by_others(trust: &Trust, ops: &[Operation], mut evidence: Vec<Evidence>) -> Vec<Evidence> {
     let authors = ops.iter().filter_map(|op| Some((op.oid.as_deref()?, op)));
     let authors: HashMap<&str, &str> = authors.map(|(oid, op)| (oid, &*op.actor.id)).collect();
-    let mut evidence = evidence.to_vec();
     for e in &mut evidence {
         let producer = &e.produced_by.id;
-        e.for_ops
-            .retain(|op| authors.get(op.as_str()) != Some(&producer.as_str()));
+        let own = |op: &str| {
+            let author = authors.get(op);
+            author.is_some_and(|a| trust.same_person(a, producer))
+        };
+        e.for_ops.retain(|op| !own(op));
     }
     evidence
 }
@@ -384,7 +362,7 @@ mod tests {
         let run = |operations, bytes| {
             let mut records = Records::new(&store, &trust);
             (records.operations.max, records.held.max) = (operations, bytes);
-            let found = select(&mut records, &query, None);
+            let found = select(&mut records, &query, None, None);
             found.map(|f| f.len()).map_err(|e| e.limit())
         };
         assert_eq!(run(2, 1 << 20), Ok(2));
