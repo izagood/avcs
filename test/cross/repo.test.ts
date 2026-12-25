@@ -69,10 +69,10 @@ async function build(seed: number, dir: string): Promise<{ repo: Repo; governed:
   const members = PEOPLE.filter((p) => p.role);
   const reviewers = PEOPLE.filter((p) => p.role === "maintainer" || p.role === "reviewer");
 
-  const intents = [
-    await repo.createIntent({ title: "one", owner: "human:h" }),
-    await repo.createIntent({ title: "two", owner: "human:h", constraints: ["public API: no break"] }),
-  ];
+  // createIntent 는 지금 시각을 적어서, 같은 seed 라도 작업의 oid 가 달라진다.
+  const intent = (title: string, constraints: string[]): Promise<string> =>
+    repo.store.put({ type: "intent", title, owner: "human:h", kind: "feature", priority: "normal", constraints, successCriteria: [], allowedScopes: [], createdAt: at(0) });
+  const intents = [await intent("one", []), await intent("two", ["public API: no break"])];
   const lines = ["main", "side"];
   const spaces = ["w1", "w2"];
   const base = "a\nb\nc\nd\ne";

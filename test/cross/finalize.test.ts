@@ -65,10 +65,11 @@ test("같은 요청에 같은 답을 한다", async () => {
     if (guarded) await repo.setProtection({
       view: "main", requiredApprovals: int(4), requireOwnerApproval: chance(0.3), requiredChecks: some<EvidenceKind>(["unit_test", "lint"], 0.3),
       finalizeRole: pick(["maintainer", "maintainer", "admin"]), requireSignedOps: chance(0.5), requireUpToDate: true, allowForcePush: chance(0.2),
-      ...(chance(0.3) ? { requireBoundEvidence: true } : {}),
+      ...(chance(0.5) ? { requireBoundEvidence: true } : {}),
     });
 
-    const intent = await repo.createIntent({ title: "one", owner: "human:h" });
+    // createIntent 는 지금 시각을 적어서, 같은 seed 라도 작업의 oid 가 달라진다.
+    const intent = await repo.store.put({ type: "intent", title: "one", owner: "human:h", kind: "feature", priority: "normal", constraints: [], successCriteria: [], allowedScopes: [], createdAt: at(0) });
     const ops: string[] = [];
     const operate = async (n: number): Promise<void> => {
       for (; n > 0; n--) {
@@ -84,6 +85,7 @@ test("같은 요청에 같은 답을 한다", async () => {
       }
     };
     const checkpoints: string[] = [];
+    const bound = pick([0.1, 0.6]); // 증거에 트리를 적는 비율
     let previous: string | null = null;
     for (let round = 0; round < 4; round++) {
       await operate(1 + int(3));
@@ -95,7 +97,7 @@ test("같은 요청에 같은 답을 한다", async () => {
       for (let n = int(5); n > 0; n--) {
         await put({
           type: "evidence", forOps: some(ops, 0.7), kind: pick(["unit_test", "unit_test", "lint"]), result: pick(["pass", "pass", "pass", "fail"]), producedBy: CI.actor,
-          ...(chance(0.5) ? { treeHash: chance(0.8) ? treeHash : "another" } : {}),
+          ...(chance(bound) ? { treeHash: chance(0.8) ? treeHash : "another" } : {}),
         }, CI);
       }
       if (chance(0.15)) await put({ type: "override", view: "main", waiveChecks: ["unit_test"], reason: "r", by: "human:z", expiresAt: chance(0.7) ? "2999-01-01T00:00:00.000Z" : at(0) }, REVIEWERS[3]!);
