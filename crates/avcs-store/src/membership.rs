@@ -26,8 +26,8 @@ pub enum Governance {
 pub struct Admins {
     /// Tells "nobody is an admin" from "no root key is registered".
     pub governance: Governance,
-    /// Memberships and revocations without effect: no root key signed them, or the key they
-    /// name cannot be used. A revocation among them may still have to be signed by a root.
+    /// Memberships and revocations without effect: no root key signed them, they name no actor or
+    /// role, or the key they name cannot be used. A revocation among them may still have to be signed by a root.
     pub unverified: Vec<String>,
     /// The keys of every member that a root vouches for, by actor, with the role of each.
     keys: HashMap<String, Vec<(PublicKey, RoleName)>>,
@@ -82,6 +82,8 @@ impl Admins {
                     Ok(key) => granted.push((actor.to_owned(), key, role.into())),
                     Err(_) => unverified.push(oid),
                 }
+            } else {
+                unverified.push(oid);
             }
         }
 
@@ -111,6 +113,33 @@ impl Admins {
     pub fn signed(&self, actor_id: &str, kind: &str, obj: &Value) -> bool {
         signature(obj, kind)
             .is_some_and(|(oid, sig)| self.role_of(actor_id, &oid, sig) == Some(RoleName::Admin))
+    }
+
+    /// Whether somebody that `obj`, stored as `oid`, names as its author signed it, with a key
+    /// that goes with the role `min` or a higher one. Who that is depends on the type, e.g.
+    /// `producedBy` for evidence. The content has to be that of `oid`.
+    ///
+    /// Of several copies of an object only the one given counts. See
+    /// [`ObjectStore::compare_copies`] for having the best one read.
+    pub fn vouched(&self, oid: &str, obj: &Value, min: &RoleName) -> bool {
+        let kind = obj.str_field("type").unwrap_or_default();
+        let Some((_, sig)) = signature(obj, kind).filter(|(signed, _)| signed == oid) else {
+            return false;
+        };
+        signers(kind, obj)
+            .into_iter()
+            .filter_map(|actor| self.role_of(actor, oid, sig))
+            .any(|role| weight(&role) >= weight(min))
+    }
+
+    /// How much each member's word weighs: 0 for a reader up to 4 for an admin. Of an actor with
+    /// several keys the highest role counts.
+    pub fn weights(&self) -> HashMap<String, i64> {
+        let highest = |keys: &[(PublicKey, RoleName)]| keys.iter().map(|(_, r)| weight(r)).max();
+        self.keys
+            .iter()
+            .map(|(actor, keys)| (actor.clone(), highest(keys).unwrap_or(0) as i64))
+            .collect()
     }
 
     /// The highest role of `actor_id` that goes with a key which made `sig`, a signature of

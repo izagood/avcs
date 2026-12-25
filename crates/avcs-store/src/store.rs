@@ -343,6 +343,11 @@ impl ObjectStore {
         self
     }
 
+    /// Whether the store was given root keys; see [`with_roots`](Self::with_roots).
+    pub fn has_roots(&self) -> bool {
+        !self.roots.is_empty()
+    }
+
     /// The `.avcs` directory.
     pub fn root(&self) -> &Path {
         &self.root
