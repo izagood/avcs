@@ -242,7 +242,19 @@ pub(crate) struct Contents {
     pub blobs: HashMap<String, Vec<u8>>,
     /// The blobs that are malformed, or have a part that is.
     malformed: HashSet<String>,
+    /// The blobs that have not arrived, or have a part that has not, and which blob that is.
+    missing: HashMap<String, String>,
     read: Meter,
+}
+
+/// What became of the contents that an operation names.
+pub(crate) enum Named {
+    /// They were read.
+    Read,
+    /// One is malformed.
+    Malformed,
+    /// One has not arrived, for lack of this blob.
+    Missing(String),
 }
 
 /// The least that reading one part of a content counts for. Parts are 64 KiB, except for the last,
@@ -256,20 +268,24 @@ impl Default for Contents {
         Self {
             blobs: HashMap::new(),
             malformed: HashSet::new(),
+            missing: HashMap::new(),
             read: Meter::new(Limit::ReadBytes),
         }
     }
 }
 
 impl Contents {
-    /// Read the contents that `op` names. `false` if one of them is malformed.
-    pub fn add(&mut self, store: &ObjectStore, op: &Operation) -> Result<bool, RepoError> {
+    /// Read the contents that `op` names, up to the first that is malformed or has not arrived.
+    pub fn add(&mut self, store: &ObjectStore, op: &Operation) -> Result<Named, RepoError> {
         for oid in [&op.body.blob_oid, &op.body.base_blob_oid] {
             let Some(oid) = oid.as_ref().filter(|oid| !oid.is_empty()) else {
                 continue;
             };
             if self.malformed.contains(oid) {
-                return Ok(false);
+                return Ok(Named::Malformed);
+            }
+            if let Some(blob) = self.missing.get(oid) {
+                return Ok(Named::Missing(blob.clone()));
             }
             if self.blobs.contains_key(oid) {
                 continue;
@@ -280,7 +296,11 @@ impl Contents {
                 }
                 Err(RepoError::Malformed { .. }) => {
                     self.malformed.insert(oid.clone());
-                    return Ok(false);
+                    return Ok(Named::Malformed);
+                }
+                Err(RepoError::Store(StoreError::NotFound(blob))) => {
+                    self.missing.insert(oid.clone(), blob.clone());
+                    return Ok(Named::Missing(blob));
                 }
                 Err(e) if e.limit().is_some() => return Err(e),
                 Err(e) => {
@@ -291,7 +311,7 @@ impl Contents {
                 }
             }
         }
-        Ok(true)
+        Ok(Named::Read)
     }
 
     /// Read one content.
