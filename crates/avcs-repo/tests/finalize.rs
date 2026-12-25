@@ -1194,3 +1194,24 @@ fn which_operations_have_to_be_accepted() {
         assert_eq!(t.refusal(&cp), None);
     }
 }
+
+#[test]
+fn what_waits_for_its_content_holds_up_only_what_needs_it() {
+    let t = Team::new(json!({}));
+    let first = t.write("a");
+    let blob = t.r.blob("late");
+    let late = t.r.write_blob("late", &blob, &[], &t.ai);
+    t.r.store.delete_object(&blob).unwrap();
+    let fold = || fold_view(&t.r.store, "main", &FoldOptions::default());
+    assert_eq!(fold().unwrap().pending, std::slice::from_ref(&late));
+    assert_eq!(t.refusal(&t.now()), None);
+    let hash = t.r.tree_hash();
+    let refused = t.refusal(&t.r.checkpoint(&[&first, &late], &hash)).unwrap();
+    assert_eq!(refused.code(), "missing_contents");
+
+    // Once it is part of a head, also that of another view, it is not left out in silence.
+    t.view("other");
+    let head = t.r.checkpoint(&[&late], &hash);
+    t.r.store.set_ref("head:other", &head).unwrap();
+    assert!(matches!(fold(), Err(RepoError::Content { operation, .. }) if operation == late));
+}

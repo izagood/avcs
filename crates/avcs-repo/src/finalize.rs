@@ -19,7 +19,7 @@ use crate::read::{
     read_typed,
 };
 use crate::trust::{Records, Said};
-use crate::view::{fold, hold_back, intents};
+use crate::view::{fold, intents, is_unclear};
 use crate::{Fold, FoldOptions, Listed, RepoError, Trust};
 
 /// A request to make a checkpoint the protected head of a view.
@@ -425,7 +425,13 @@ fn history(
         return Ok(Err(Refusal::Missing(missing)));
     }
     let intents = intents(&mut records, &ops)?;
-    hold_back(&intents, &mut ops, &mut held);
+    ops.retain_mut(|op| {
+        let unclear = is_unclear(op, &intents);
+        if unclear {
+            held.extend(op.oid.take());
+        }
+        !unclear
+    });
 
     let mut inspection = Inspection::default();
     let (mut no_intent, mut no_content) = (Listed::default(), Listed::default());

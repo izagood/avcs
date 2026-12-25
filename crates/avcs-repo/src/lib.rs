@@ -19,4 +19,4 @@ pub use error::RepoError;
 pub use finalize::{Finalize, Named, Refusal, Verdict, finalize, finalize_message};
 pub use read::{active_policy, get_view, landed_workspaces};
 pub use trust::Trust;
-pub use view::{Fold, FoldOptions, fold_view};
+pub use view::{Fold, FoldOptions, Missing, fold_view};

@@ -9,10 +9,11 @@ use avcs_objects::{
 };
 use avcs_reducer::policy::compute_reliability;
 use avcs_reducer::{FileConflict, ReduceInput, Reduction, materialize};
-use avcs_store::ObjectStore;
+use avcs_store::{ObjectStore, StoreError};
 
 use crate::read::{
-    Contents, active_policy, closure, deps, get_view, if_present, landed_workspaces, read_typed,
+    Contents, Reading, active_policy, closure, deps, get_view, if_present, landed_workspaces,
+    read_typed,
 };
 use crate::trust::Records;
 use crate::{Listed, RepoError, Trust};
@@ -34,8 +35,13 @@ pub struct Fold {
     pub reduction: Reduction,
     /// Files with edits that overlap.
     pub file_conflicts: Vec<FileConflict>,
-    /// Operations left out because something they were built on has not arrived.
+    /// Operations left out for now because something has not arrived: an operation they were
+    /// built on, or a content that they name or that one they were built on does.
     pub pending: Vec<String>,
+    /// The operations among `pending` that name a content that has not arrived. Those that are
+    /// not here wait for another operation. If one waits for an operation as well, its contents
+    /// are not looked at until that has arrived.
+    pub missing: Vec<Missing>,
     /// Whether only members count. If not, there is neither a membership nor a root key, and
     /// everything was taken at its word. Whoever expects members has to check this: the root key
     /// may have been forgotten.
@@ -52,6 +58,16 @@ pub struct Fold {
     pub unverified_memberships: Vec<String>,
 }
 
+/// An operation that waits for a content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Missing {
+    /// The operation.
+    pub operation: String,
+    /// The first blob that was looked for in vain: one that the operation names, or a part of it.
+    /// Others may be missing too.
+    pub blob: String,
+}
+
 /// Reduce the view `name`.
 ///
 /// - Evidence, decisions and promotions count if a member signed them that has the role for it:
@@ -62,9 +78,11 @@ pub struct Fold {
 ///   somebody whose key was revoked. As nobody has to have signed them, their content has to be
 ///   the one their oid stands for: otherwise this is [`RepoError::Mismatch`].
 /// - A record of these types that is malformed is left out and listed in [`Fold::malformed`], and
-///   so is an operation that names a malformed content. One that has not arrived is an error. A
-///   policy, view, line or protected head that is malformed is an error, because leaving it out
-///   would loosen a rule or change the view.
+///   so is an operation that names a malformed content. A policy, view, line or protected head
+///   that is malformed is an error, because leaving it out would loosen a rule or change the view.
+/// - An operation that names a content that has not arrived is left out for now, together with
+///   what was built on it; see [`Fold::missing`]. If it is part of a protected head this is
+///   [`RepoError::Content`], so that a file that was settled does not disappear.
 /// - Evidence that somebody produced for their own operation says nothing, neither about it nor
 ///   about their standing. Members who share a key are the same person. For an operation that no
 ///   member signed, the same goes for whoever promoted it, except that a failure counts. Once it
@@ -94,8 +112,19 @@ pub(crate) fn fold(
 ) -> Result<Fold, RepoError> {
     let query = get_view(store, name)?.query;
     let mut records = Records::new(store, trust, name);
-    let found = select(&mut records, &query, options.workspace.as_deref(), within)?;
-    let (found, pending) = causally_complete(store, found)?;
+    let mut found = select(&mut records, &query, options.workspace.as_deref(), within)?;
+    let mut pending = Vec::new();
+    let waiting = not_arrived(store, &found)?;
+    hold_back(&mut found, &waiting, &mut pending);
+    let intents = intents(&mut records, found.iter().filter_map(|f| f.op.as_ref()))?;
+    for f in &mut found {
+        f.op.take_if(|op| is_unclear(op, &intents));
+    }
+    let intents = intents.into_iter();
+    let intents = intents.filter_map(|(oid, i)| Some((oid, i?))).collect();
+    let (contents, waiting, missing) = contents(&mut records, &mut found)?;
+    hold_back(&mut found, &waiting, &mut pending);
+    pending.sort();
     let (mut ops, mut quarantined) = (Vec::new(), Vec::new());
     for found in found {
         match found.op {
@@ -103,16 +132,11 @@ pub(crate) fn fold(
             None => quarantined.push(found.oid),
         }
     }
-    let intents = intents(&mut records, &ops)?;
-    hold_back(&intents, &mut ops, &mut quarantined);
-    let intents = intents.into_iter();
-    let intents = intents.filter_map(|(oid, i)| Some((oid, i?))).collect();
-    let contents = contents(&mut records, &mut ops, &mut quarantined)?;
 
     let statuses = options.include_statuses.as_ref();
     let project = statuses.unwrap_or(&query.include_statuses);
     let mut fold = reduce_ops(records, &ops, &intents, &contents, project)?;
-    fold.pending = pending;
+    (fold.pending, fold.missing) = (pending, missing);
     let held = quarantined.into_iter();
     let held = held.map(|oid| (oid, OperationStatus::Quarantined));
     fold.reduction.statuses.extend(held);
@@ -197,28 +221,13 @@ fn inherited(store: &ObjectStore, name: &str) -> Result<HashSet<String>, RepoErr
     closure(store, fork.head_ops, false, &HashSet::new())
 }
 
-/// Split off the operations that were built, however indirectly, on one that has not arrived.
-/// Applied without it, they would give a tree that never was. One that is stored but not among
-/// `found`, such as an operation of another line, has arrived.
-fn causally_complete(
-    store: &ObjectStore,
-    found: Vec<Found>,
-) -> Result<(Vec<Found>, Vec<String>), RepoError> {
-    let index: HashMap<&str, usize> = found
-        .iter()
-        .enumerate()
-        .map(|(i, f)| (f.oid.as_str(), i))
-        .collect();
-    let mut arrived: HashMap<&str, bool> = HashMap::new();
-    let mut built_on: Vec<Vec<usize>> = vec![Vec::new(); found.len()];
-    let mut waiting = vec![false; found.len()];
-    let mut todo = Vec::new();
+/// Which of `found` were built on an operation that has not arrived. One that is stored but not
+/// among `found`, such as an operation of another line, has arrived.
+fn not_arrived(store: &ObjectStore, found: &[Found]) -> Result<Vec<usize>, RepoError> {
+    let mut arrived: HashMap<&str, bool> = found.iter().map(|f| (f.oid.as_str(), true)).collect();
+    let mut waiting = Vec::new();
     for (i, f) in found.iter().enumerate() {
         for dep in f.deps.iter().map(String::as_str) {
-            if let Some(&d) = index.get(dep) {
-                built_on[d].push(i);
-                continue;
-            }
             let here = match arrived.get(dep) {
                 Some(here) => *here,
                 None => {
@@ -227,36 +236,56 @@ fn causally_complete(
                     here
                 }
             };
-            if !here && !waiting[i] {
-                waiting[i] = true;
-                todo.push(i);
+            if !here {
+                waiting.push(i);
+                break;
             }
         }
     }
+    Ok(waiting)
+}
+
+/// Move `waiting`, which are places in `found`, to `pending`, and with them everything that was
+/// built on them, however indirectly. Applied without them, it would give a tree that never was.
+fn hold_back(found: &mut Vec<Found>, waiting: &[usize], pending: &mut Vec<String>) {
+    if waiting.is_empty() {
+        return;
+    }
+    let places = found.iter().enumerate();
+    let index: HashMap<&str, usize> = places.map(|(i, f)| (f.oid.as_str(), i)).collect();
+    let mut built_on: Vec<Vec<usize>> = vec![Vec::new(); found.len()];
+    for (i, f) in found.iter().enumerate() {
+        for dep in &f.deps {
+            if let Some(&d) = index.get(dep.as_str()) {
+                built_on[d].push(i);
+            }
+        }
+    }
+    let mut waits = vec![false; found.len()];
+    let mut todo = waiting.to_vec();
     while let Some(i) = todo.pop() {
-        for &later in &built_on[i] {
-            if !waiting[later] {
-                waiting[later] = true;
-                todo.push(later);
-            }
+        if !std::mem::replace(&mut waits[i], true) {
+            todo.append(&mut built_on[i]);
         }
     }
-    let (mut complete, mut pending) = (Vec::new(), Vec::new());
-    for (op, waits) in found.into_iter().zip(waiting) {
-        match waits {
-            true => pending.push(op.oid),
-            false => complete.push(op),
+    let mut waits = waits.into_iter();
+    found.retain_mut(|f| {
+        let waits = waits.next() == Some(true);
+        if waits {
+            pending.push(std::mem::take(&mut f.oid));
         }
-    }
-    pending.sort();
-    Ok((complete, pending))
+        !waits
+    });
 }
 
 /// The intents of `ops`, as far as they are stored, with `None` in place of a malformed one.
 pub(crate) type Intents = HashMap<String, Option<Intent>>;
 
 /// Read the intents of `ops`.
-pub(crate) fn intents(records: &mut Records, ops: &[Operation]) -> Result<Intents, RepoError> {
+pub(crate) fn intents<'a>(
+    records: &mut Records,
+    ops: impl IntoIterator<Item = &'a Operation>,
+) -> Result<Intents, RepoError> {
     let mut intents = Intents::new();
     for op in ops {
         let oid = &op.intent_oid;
@@ -273,41 +302,46 @@ pub(crate) fn intents(records: &mut Records, ops: &[Operation]) -> Result<Intent
     Ok(intents)
 }
 
-/// An intent can forbid to break the public API. If it is malformed nobody can tell, so operations
-/// that do break it are moved from `ops` to `quarantined`. It says nothing about the others.
-pub(crate) fn hold_back(
-    intents: &Intents,
-    ops: &mut Vec<Operation>,
-    quarantined: &mut Vec<String>,
-) {
-    ops.retain_mut(|op| {
-        let breaks = op.effects.as_ref().and_then(|e| e.breaks_public_api);
-        let held = breaks == Some(true) && matches!(intents.get(&op.intent_oid), Some(None));
-        if held {
-            quarantined.extend(op.oid.take());
-        }
-        !held
-    });
+/// Whether `op` has to be held back for its intent. An intent can forbid to break the public API.
+/// If it is malformed nobody can tell, so an operation that does break it does not count. It says
+/// nothing about the others.
+pub(crate) fn is_unclear(op: &Operation, intents: &Intents) -> bool {
+    let breaks = op.effects.as_ref().and_then(|e| e.breaks_public_api);
+    breaks == Some(true) && matches!(intents.get(&op.intent_oid), Some(None))
 }
 
-/// The contents that `ops` name. Operations that name a malformed one are moved to `quarantined`.
+/// The contents that `found` name. An operation that names a malformed one is held back. One that
+/// names one that has not arrived is returned, by its place in `found` and with what is missing,
+/// unless it is part of a protected head: then this is an error.
 fn contents(
     records: &mut Records,
-    ops: &mut Vec<Operation>,
-    quarantined: &mut Vec<String>,
-) -> Result<Contents, RepoError> {
+    found: &mut [Found],
+) -> Result<(Contents, Vec<usize>, Vec<Missing>), RepoError> {
     let mut contents = Contents::default();
-    let mut kept = Vec::with_capacity(ops.len());
-    for op in ops.drain(..) {
-        if contents.add(records.store, &op)? {
-            kept.push(op);
-        } else if let Some(oid) = op.oid {
-            records.malformed.push(oid.clone());
-            quarantined.push(oid);
+    let (mut waiting, mut missing) = (Vec::new(), Vec::new());
+    for (i, f) in found.iter_mut().enumerate() {
+        let Some(op) = &f.op else {
+            continue;
+        };
+        match contents.add(records.store, op)? {
+            Reading::Read => {}
+            Reading::Malformed => {
+                f.op = None;
+                records.malformed.push(f.oid.clone());
+            }
+            Reading::Missing(blob) => {
+                let operation = f.oid.clone();
+                if records.is_settled(&operation)? {
+                    let source = Box::new(StoreError::NotFound(blob).into());
+                    return Err(RepoError::Content { operation, source });
+                }
+                waiting.push(i);
+                missing.push(Missing { operation, blob });
+            }
         }
     }
-    *ops = kept;
-    Ok(contents)
+    missing.sort_by(|a, b| a.operation.cmp(&b.operation));
+    Ok((contents, waiting, missing))
 }
 
 /// Reduce `ops` with everything the store has to say about them.
@@ -351,6 +385,7 @@ fn reduce_ops(
         reduction,
         file_conflicts,
         pending: Vec::new(),
+        missing: Vec::new(),
         governed: trust.is_governed(),
         malformed: records.malformed,
         untrusted: no_evidence + no_decisions,

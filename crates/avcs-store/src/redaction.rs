@@ -1,11 +1,15 @@
 //! Evicting a blob's bytes while keeping its oid valid.
 
+use std::collections::BTreeMap;
+
 use avcs_core::{Value, base64};
 use avcs_objects::{AnyObject, Blob};
 
+use crate::condition::{Condition, condition};
 use crate::membership::Admins;
 use crate::oid::{has_type, is_oid};
-use crate::{ObjectStore, StoreError};
+use crate::store::decode_object;
+use crate::{Corrupt, Listed, ObjectStore, StoreError};
 
 fn stub(text: String) -> Blob {
     Blob {
@@ -45,18 +49,30 @@ pub fn purge_tombstone_of(blob: &Blob) -> Option<&str> {
 }
 
 /// What [`apply_redactions`] did.
+///
+/// Every redaction in the store is applied, or is in one of `refused`, `damaged`, `foreign` and
+/// `invalid`. The blobs of those are as they were: with their content, evicted earlier, or missing.
 #[derive(Debug, Clone)]
 pub struct Redactions {
     /// How many blobs changed.
     pub applied: usize,
-    /// Redactions left out because the stored copy is not signed by the admin it names. Their
-    /// blobs are as they were: with their content, evicted earlier, or missing.
+    /// Redactions left out because the stored copy is not signed by the admin it names.
     ///
     /// `admins` tells whether anybody is an admin. If a membership or a root key is added, or the
     /// key that signed the stored copy is revoked, get these redactions again from where they came from: another copy of the same redaction may
     /// have been signed by an admin, and it is stored in place of this one once that can be
     /// checked.
     pub refused: Vec<String>,
+    /// Redactions left out because the stored copy is damaged. **Content that was to be evicted may
+    /// still be there.** Get them from a peer again, then call [`apply_redactions`] again.
+    pub damaged: Listed<Corrupt>,
+    /// Redactions left out because what is stored is not an object to this implementation, though
+    /// it is not damaged; the same as in [`FsckReport::foreign`](crate::FsckReport::foreign).
+    /// Getting them again does not help.
+    pub foreign: Listed<Corrupt>,
+    /// Redactions that an admin signed but that do not say what to evict and why: `blobOid` is not
+    /// the oid of a blob, or there is no `reason`. An admin has to make another one.
+    pub invalid: Listed<Corrupt>,
     /// The admins the redactions were checked against.
     pub admins: Admins,
 }
@@ -64,34 +80,60 @@ pub struct Redactions {
 /// Apply every redaction in the store to its blob. Repeating the call changes nothing.
 ///
 /// Only redactions signed by an admin count, so in a store without memberships none does;
-/// [`Admins::load`] says who is an admin.
+/// [`Admins::load`] says who is an admin. If several count for one blob, the one with the greatest
+/// oid is applied, whatever order they came in.
+///
+/// One that cannot be applied does not keep the others from it: [`Redactions`] tells which were
+/// left out and why. A failing disk is an error, and so is a damaged membership.
 ///
 /// A writer that was killed may have left the original in a temporary file. Call
 /// [`ObjectStore::remove_leftovers`] afterwards, and again for as long as it says so.
 pub fn apply_redactions(store: &ObjectStore) -> Result<Redactions, StoreError> {
-    let admins = Admins::load(store)?;
-    let mut applied = 0;
-    let mut refused = Vec::new();
-    for oid in store.list_oids(Some("redaction"))? {
-        let red = store.get(&oid)?;
-        let (Some(blob_oid), Some(reason)) = (red.str_field("blobOid"), red.str_field("reason"))
-        else {
-            continue;
+    let mut done = Redactions {
+        applied: 0,
+        refused: Vec::new(),
+        damaged: Listed::default(),
+        foreign: Listed::default(),
+        invalid: Listed::default(),
+        admins: Admins::load(store)?,
+    };
+    // By blob, the oid of the redaction and its reason.
+    let mut evictions: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut oids = store.list_oids(Some("redaction"))?;
+    oids.sort();
+    for oid in oids {
+        let red = match read(store, &oid)? {
+            Ok(red) => red,
+            Err(Unread::Damaged(reason)) => {
+                done.damaged.push(Corrupt { oid, reason });
+                continue;
+            }
+            Err(Unread::Foreign(reason)) => {
+                done.foreign.push(Corrupt { oid, reason });
+                continue;
+            }
         };
         let authorized = red
             .str_field("by")
-            .is_some_and(|by| admins.signed(by, "redaction", &red));
+            .is_some_and(|by| done.admins.signed(by, "redaction", &red));
         if !authorized {
-            refused.push(oid);
+            done.refused.push(oid);
             continue;
         }
-        // The target is a peer's claim. One that is not a blob oid is skipped, so that it
-        // cannot keep the other redactions from being applied.
-        if !(is_oid(blob_oid) && has_type(blob_oid, "blob")) {
-            continue;
+        match eviction(&red) {
+            Ok((blob, reason)) => {
+                // The last one is the greatest.
+                evictions.insert(blob.to_owned(), (oid, reason.to_owned()));
+            }
+            Err(reason) => done.invalid.push(Corrupt {
+                oid,
+                reason: reason.into(),
+            }),
         }
-        if store.has(blob_oid)? {
-            let current = match store.get(blob_oid) {
+    }
+    for (blob, (oid, reason)) in evictions {
+        if store.has(&blob)? {
+            let current = match store.get(&blob) {
                 Ok(v) => v,
                 // Unreadable bytes still have to be evicted.
                 Err(StoreError::Corrupt { .. }) => Value::Null,
@@ -103,13 +145,40 @@ pub fn apply_redactions(store: &ObjectStore) -> Result<Redactions, StoreError> {
                 continue;
             }
         }
-        let stub = AnyObject::from(redacted_stub(reason, &oid)).to_value()?;
-        store.overwrite_at(blob_oid, &stub)?;
-        applied += 1;
+        let stub = AnyObject::from(redacted_stub(&reason, &oid)).to_value()?;
+        store.overwrite_at(&blob, &stub)?;
+        done.applied += 1;
     }
-    Ok(Redactions {
-        applied,
-        refused,
-        admins,
+    Ok(done)
+}
+
+/// Why a stored redaction was not read.
+enum Unread {
+    Damaged(String),
+    Foreign(String),
+}
+
+/// Read the redaction `oid`, if that is what is stored there. A failing disk is the outer error.
+fn read(store: &ObjectStore, oid: &str) -> Result<Result<Value, Unread>, StoreError> {
+    let raw = match store.read_raw(oid) {
+        Ok(raw) => raw,
+        Err(StoreError::Corrupt { reason, .. }) => return Ok(Err(Unread::Damaged(reason))),
+        Err(e) => return Err(e),
+    };
+    Ok(match condition(oid, &raw) {
+        Condition::Good => Ok(decode_object(&raw, oid)?),
+        Condition::Foreign(reason) => Err(Unread::Foreign(reason.into())),
+        Condition::Damaged(reason) => Err(Unread::Damaged(reason)),
     })
+}
+
+/// The blob that `red` says to evict, and the reason it gives.
+fn eviction(red: &Value) -> Result<(&str, &str), &'static str> {
+    // The target becomes a file name, so it is checked whoever signed it.
+    let blob = red
+        .str_field("blobOid")
+        .filter(|blob| is_oid(blob) && has_type(blob, "blob"))
+        .ok_or("`blobOid` is not the oid of a blob")?;
+    let reason = red.str_field("reason").ok_or("there is no `reason`")?;
+    Ok((blob, reason))
 }

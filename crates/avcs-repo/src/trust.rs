@@ -178,9 +178,7 @@ impl<'a> Records<'a> {
     /// for it, and it has to have the form of one.
     pub fn operation(&mut self, oid: &str, obj: &Value) -> Result<Option<Operation>, RepoError> {
         if !self.trust.counts(oid, obj, &RoleName::Proposer) {
-            let accepted = self.accepted_by_others()?;
-            let protected = accepted.head.contains(oid) || accepted.elsewhere.contains(oid);
-            if !protected && !accepted.promoters.contains_key(oid) {
+            if !self.is_settled(oid)? && !self.accepted_by_others()?.promoters.contains_key(oid) {
                 return Ok(None);
             }
             check_oid(oid, obj)?;
@@ -221,6 +219,12 @@ impl<'a> Records<'a> {
             }
         };
         Ok(self.accepted.insert(accepted))
+    }
+
+    /// Whether the operation `oid` is part of a protected head, of whatever view.
+    pub fn is_settled(&mut self, oid: &str) -> Result<bool, RepoError> {
+        let accepted = self.accepted_by_others()?;
+        Ok(accepted.head.contains(oid) || accepted.elsewhere.contains(oid))
     }
 
     /// Who promoted the operation `oid`, which was read before, or `None` if a member vouches for
