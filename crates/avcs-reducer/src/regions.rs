@@ -133,6 +133,8 @@ impl Incumbent {
 /// The content of a merged file.
 pub(crate) struct Synth {
     pub content: Vec<u8>,
+    /// Its bytes as text, see [`text_of`].
+    text: u64,
     /// How many times a merge put it in the tree and nothing replaced it since.
     holders: usize,
 }
@@ -156,14 +158,15 @@ impl Projection<'_> {
         }
     }
 
-    /// Set the content of `path` to the result of a merge.
-    fn put_merged(&mut self, path: String, content: Vec<u8>) {
+    /// Set the content of `path` to the result of a merge, which has `text` bytes as text.
+    fn put_merged(&mut self, path: String, content: Vec<u8>, text: u64) {
         let oid = synth_oid(&content);
         let size = &mut self.synth_bytes;
         let new = || {
             *size += content.len() as u64;
             Synth {
                 content,
+                text,
                 holders: 0,
             }
         };
@@ -321,6 +324,10 @@ fn edit<'a>(
         merged.or_else(|| run.input.blobs.get(oid))
     };
     let content = |oid: &str| -> &[u8] { find(oid).map_or(&[], |b| b) };
+    let size = |oid: &str| {
+        let merged = p.synth.get(oid).map(|s| s.text);
+        merged.unwrap_or_else(|| run.shapes.get(Some(oid)).text)
+    };
     let present = |oid: &'a Option<String>| oid.as_deref().filter(|o| find(o).is_some());
     let op: &'a Operation = run.g.ops[i];
     let base_oid = present(&op.body.base_blob_oid);
@@ -328,17 +335,20 @@ fn edit<'a>(
     let new = content(blob);
     let held = p.tree.get(&path);
     let current = held.map_or(base, |oid| content(oid));
-    run.meter.read(base.len() + new.len() + current.len())?;
+    let base_size = base_oid.map_or(0, size);
+    let new_size = size(blob);
+    let current_size = held.map_or(base_size, |oid| size(oid));
+    run.meter.read(base_size + new_size + current_size)?;
 
-    let merged = if [base, new, current].into_iter().any(is_binary) {
+    let (merged, merged_size) = if [base, new, current].into_iter().any(is_binary) {
         // Bytes cannot be merged by line. What is there stays.
         if held.is_some() {
             return Ok(());
         }
         trails.insert(path.clone(), Trail::default());
-        new.to_vec()
+        (new.to_vec(), new_size)
     } else {
-        let base = text_of(base);
+        let base = text_of(base, base_size);
         let trail = trails.entry(path.clone()).or_default();
         let applied = &trail.ops[..];
         let base_lines: Vec<&str> = base.split('\n').collect();
@@ -346,9 +356,9 @@ fn edit<'a>(
             let op: &'a Operation = run.g.ops[incumbent];
             let blob = present(&op.body.blob_oid);
             let spans = memo.get([base_oid, blob], || {
-                let blob = blob.map_or(&[][..], content);
-                run.meter.read(base.len() + blob.len())?;
-                let text = text_of(blob);
+                let blob_size = blob.map_or(0, size);
+                run.meter.read(base_size + blob_size)?;
+                let text = text_of(blob.map_or(&[][..], content), blob_size);
                 let lines: Vec<&str> = text.split('\n').collect();
                 run.meter.compare(base_lines.len(), lines.len())?;
                 let hunks = diff_hunks(&base_lines, &lines);
@@ -395,16 +405,17 @@ fn edit<'a>(
             };
             Ok(pick(region.options.iter().map(|o| weight(o.sides[0]))))
         };
-        let sides = [text_of(current), text_of(new)];
+        let sides = [text_of(current, current_size), text_of(new, new_size)];
         let sides = [sides[0].as_ref(), sides[1].as_ref()];
         let compare = |a, b| run.meter.compare(a, b);
         let m = merge3_metered(&base, &sides, OnConflict::First, arbitrate, compare)?;
         if keep {
             trail.seen = Some((base_oid, incumbents));
         }
-        m.merged.into_bytes()
+        let merged_size = m.merged.len() as u64;
+        (m.merged.into_bytes(), merged_size)
     };
-    p.put_merged(path.clone(), merged);
+    p.put_merged(path.clone(), merged, merged_size);
     trails.entry(path).or_default().ops.push(i);
     run.meter.check(Limit::MergedBytes, p.synth_bytes)
 }
@@ -484,10 +495,10 @@ fn check_contended(run: &Run, files: &[Contended]) -> Result<(), ReduceError> {
         run.meter.check_file(&run.shapes, &run.g, &f.ops)?;
         // A conflict quotes each distinct content at most once.
         let base = content(run, f.base);
-        let quoted = f.variants.iter().map(|v| text_len(content(run, v.blob)));
-        run.meter.quote(text_len(base) + quoted.sum::<u64>())?;
+        let shape = |b: &Option<String>| run.shapes.get(b.as_deref());
+        let quoted = f.variants.iter().map(|v| shape(v.blob).text);
+        run.meter.quote(shape(f.base).text + quoted.sum::<u64>())?;
 
-        let shape = |b| run.shapes.get(b);
         let changed: Vec<&Variant> = f
             .variants
             .iter()
@@ -508,12 +519,12 @@ fn check_contended(run: &Run, files: &[Contended]) -> Result<(), ReduceError> {
 }
 
 /// `content` as text, where whatever is not UTF-8 is replaced. Same as
-/// [`String::from_utf8_lossy`], but takes no more memory than the text needs.
-fn text_of(content: &[u8]) -> Cow<'_, str> {
+/// [`String::from_utf8_lossy`], but takes no more memory than the `size` bytes of the text.
+fn text_of(content: &[u8], size: u64) -> Cow<'_, str> {
     if let Ok(text) = std::str::from_utf8(content) {
         return text.into();
     }
-    let mut text = String::with_capacity(text_len(content) as usize);
+    let mut text = String::with_capacity(size as usize);
     for chunk in content.utf8_chunks() {
         text.push_str(chunk.valid());
         if !chunk.invalid().is_empty() {
@@ -521,20 +532,6 @@ fn text_of(content: &[u8]) -> Cow<'_, str> {
         }
     }
     text.into()
-}
-
-/// How many bytes `content` has as text, where whatever is not UTF-8 is replaced.
-fn text_len(content: &[u8]) -> u64 {
-    let replacement = char::REPLACEMENT_CHARACTER.len_utf8();
-    let len = |c: std::str::Utf8Chunk| {
-        c.valid().len()
-            + if c.invalid().is_empty() {
-                0
-            } else {
-                replacement
-            }
-    };
-    content.utf8_chunks().map(|c| len(c) as u64).sum()
 }
 
 /// A content by oid; a missing one reads as empty.
@@ -558,12 +555,12 @@ fn file_conflict(
 ) -> Result<Option<(FileConflict, Vec<usize>)>, ReduceError> {
     let base = content(run, f.base);
     let atomic = is_binary(base) || f.variants.iter().any(|v| is_binary(content(run, v.blob)));
-    let base = text_of(base);
-    let texts: Vec<_> = f
-        .variants
-        .iter()
-        .map(|v| text_of(content(run, v.blob)))
-        .collect();
+    let text = |oid: &Option<String>| {
+        let size = run.shapes.get(oid.as_deref()).text;
+        text_of(content(run, oid), size)
+    };
+    let base = text(f.base);
+    let texts: Vec<_> = f.variants.iter().map(|v| text(v.blob)).collect();
     let texts: Vec<&str> = texts.iter().map(|t| t.as_ref()).collect();
     let regions = if atomic {
         let distinct = dedup_in_order(texts.into_iter().filter(|t| *t != base));

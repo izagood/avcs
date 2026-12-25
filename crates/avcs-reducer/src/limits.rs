@@ -30,7 +30,7 @@ pub enum Limit {
     ComparedLines,
     /// Bytes of merged files held at one time.
     MergedBytes,
-    /// Bytes of the contents read to apply edits, counted each time.
+    /// Bytes of the contents read to apply edits, as text, counted each time.
     ReadBytes,
     /// Bytes of the contents of files with concurrent edits, as the text a conflict may quote,
     /// and of the lists of who changed what.
@@ -64,7 +64,7 @@ impl Limit {
             Limit::LinesTimesEdits => 500_000,
             Limit::ComparedLines => 100_000_000,
             Limit::MergedBytes => 256 << 20,
-            Limit::ReadBytes => 16 << 30,
+            Limit::ReadBytes => 3 << 30,
             Limit::ConflictBytes => 256 << 20,
             Limit::SettledEdits => 100_000_000,
         }
@@ -84,6 +84,8 @@ pub(crate) struct Meter<'a> {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Shape {
     pub lines: usize,
+    /// Its bytes as text, see [`text_len`].
+    pub text: u64,
     /// It can be merged by line: it is text, and not too long.
     pub mergeable: bool,
 }
@@ -93,6 +95,7 @@ impl Shape {
         let lines = 1 + content.iter().filter(|b| **b == b'\n').count();
         Self {
             lines,
+            text: text_len(content),
             mergeable: lines <= MAX_LINES && !content.contains(&0),
         }
     }
@@ -120,10 +123,27 @@ impl<'a> Shapes<'a> {
     }
 
     /// The shape of a content; a missing one reads as empty.
-    pub fn get(&self, oid: &Option<String>) -> Shape {
-        let known = oid.as_ref().and_then(|o| self.0.get(o.as_str()));
+    pub fn get(&self, oid: Option<&str>) -> Shape {
+        let known = oid.and_then(|o| self.0.get(o));
         known.copied().unwrap_or_else(|| Shape::of(&[]))
     }
+}
+
+/// How many bytes `content` has as text, where whatever is not UTF-8 is replaced.
+fn text_len(content: &[u8]) -> u64 {
+    if std::str::from_utf8(content).is_ok() {
+        return content.len() as u64;
+    }
+    let replacement = char::REPLACEMENT_CHARACTER.len_utf8();
+    let len = |c: std::str::Utf8Chunk| {
+        let replaced = if c.invalid().is_empty() {
+            0
+        } else {
+            replacement
+        };
+        c.valid().len() + replaced
+    };
+    content.utf8_chunks().map(|c| len(c) as u64).sum()
 }
 
 impl<'a> Meter<'a> {
@@ -157,9 +177,9 @@ impl<'a> Meter<'a> {
         self.add(&self.compared, cost, Limit::ComparedLines)
     }
 
-    /// Account for reading `bytes` of content, before doing it.
-    pub fn read(&self, bytes: usize) -> Result<(), ReduceError> {
-        self.add(&self.read, bytes as u64, Limit::ReadBytes)
+    /// Account for reading contents of `bytes` as text, before doing it.
+    pub fn read(&self, bytes: u64) -> Result<(), ReduceError> {
+        self.add(&self.read, bytes, Limit::ReadBytes)
     }
 
     /// Account for `bytes` of a list of conflicts.
@@ -219,7 +239,7 @@ fn lines_times_edits(shapes: &Shapes, g: &Graph, edits: &[usize]) -> u64 {
 
 /// The lines of the longer side of an edit.
 fn lines_of(shapes: &Shapes, op: &Operation) -> u64 {
-    let lines = |oid| shapes.get(oid).lines as u64;
+    let lines = |oid: &Option<String>| shapes.get(oid.as_deref()).lines as u64;
     lines(&op.body.blob_oid).max(lines(&op.body.base_blob_oid))
 }
 
@@ -372,6 +392,70 @@ mod tests {
     }
 
     #[test]
+    fn a_content_that_is_read_counts_as_text() {
+        let mut blobs = contents(&[("base", "1\n2"), ("a", "1\nZ")]);
+        // 4 bytes, and 8 as text.
+        blobs.insert("raw".into(), b"\xff\xff\n2".to_vec());
+        // Applied one after the other: base, edit and current file.
+        let (raw_first, raw_last) = ((3 + 8 + 3) + (3 + 3 + 8), (3 + 3 + 3) + (3 + 8 + 3));
+        assert_limit(&edits(&["raw", "a"]), &blobs, Limit::ReadBytes, raw_first);
+        assert_limit(&edits(&["a", "raw"]), &blobs, Limit::ReadBytes, raw_last);
+        // A merge that has more text than the edit it comes from, and the way to the authors of
+        // its lines: base and each edit.
+        let merged = raw_first + (3 + 3 + 8) + (3 + 8) + (3 + 3);
+        assert_limit(&edits(&["raw", "a", "a"]), &blobs, Limit::ReadBytes, merged);
+        // Two that contend, and the way to the authors of the line: base and the first edit.
+        blobs.insert("b".into(), b"Y\n2".to_vec());
+        let contended = raw_first + 3 + 8;
+        assert_limit(&edits(&["raw", "b"]), &blobs, Limit::ReadBytes, contended);
+        // As a base it counts for the base and, before the first edit, for the current file.
+        blobs.insert("base".into(), b"\xff\xff\n2".to_vec());
+        assert_limit(&edits(&["a"]), &blobs, Limit::ReadBytes, 8 + 3 + 8);
+        // A binary file is not merged, but counts the same way. The first edit puts it there.
+        blobs.insert("bin".into(), b"\0\xff".to_vec());
+        let binary = (8 + 4 + 8) + (8 + 3 + 4);
+        assert_limit(&edits(&["bin", "a"]), &blobs, Limit::ReadBytes, binary);
+    }
+
+    #[test]
+    fn both_ways_to_reduce_stop_at_the_same_read() {
+        let max = Limit::ReadBytes.max();
+        // 1 MiB as text, read twice by an edit that empties a file: as base and current file.
+        let mut raw = vec![0xff; ((1 << 20) - 1) / 3];
+        raw.insert(0, 0);
+        let mut blobs = contents(&[("empty", ""), ("one", "1")]);
+        blobs.insert("base".into(), raw);
+        let count = usize::try_from(max >> 21).unwrap();
+        let mut ops = edits(&vec!["empty"; count]);
+        for (i, op) in ops.iter_mut().enumerate() {
+            op.body.path = Some(format!("f{i}"));
+        }
+        let limits = |l: Limit| l.max();
+        let both = |ops: &[Operation]| {
+            let input = ReduceInput {
+                ops,
+                evidence: &[],
+                decisions: &[],
+                intents: &HashMap::new(),
+                policy: &default_policy("t"),
+                project: &[OperationStatus::Accepted],
+                blobs: &blobs,
+                reliability: &HashMap::new(),
+                authority: &HashMap::new(),
+            };
+            let full = materialize_within(input, &limits).map(|r| r.0.tree);
+            assert_eq!(full, reduce_within(input, &limits).map(|r| r.tree));
+            full
+        };
+        assert_eq!(both(&ops).unwrap().len(), count);
+        // One byte more.
+        ops[0].body.blob_oid = Some("one".into());
+        let (limit, actual) = (Limit::ReadBytes, max + 1);
+        let over = ReduceError::LimitExceeded { limit, max, actual };
+        assert_eq!(both(&ops), Err(over));
+    }
+
+    #[test]
     fn a_content_counts_once_and_only_if_an_operation_names_it() {
         let blobs = contents(&[("base", "1\n2"), ("a", "X\n2"), ("other", "\n\n\n\n")]);
         let ops = edits(&["a", "a", "a"]);
@@ -403,6 +487,9 @@ mod tests {
         assert_limit(&ops, &blobs, Limit::ConflictBytes, 3 + 3 + 11 + listed);
         let quoted = String::from_utf8_lossy(&blobs["raw"]).len();
         assert_eq!(quoted, 11);
+        // The base counts the same way.
+        blobs.insert("base".into(), b"\xff\n2".to_vec());
+        assert_limit(&ops, &blobs, Limit::ConflictBytes, 5 + 3 + 11 + listed);
     }
 
     #[test]
