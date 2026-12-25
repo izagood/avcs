@@ -746,6 +746,185 @@ fn every_verified_key_of_an_actor_counts() {
     assert_eq!(r.refused, [reds[1].clone()], "only the revoked key is out");
 }
 
+/// Bodies of every type of object that somebody it names has to sign, where that is `human:a`.
+const SIGNED: [&str; 7] = [
+    r#""type":"operation","actor":{"kind":"human","id":"human:a"},"lamport":1"#,
+    r#""type":"evidence","producedBy":{"kind":"human","id":"human:a"}"#,
+    r#""type":"decision","decidedBy":{"kind":"human","id":"human:a"}"#,
+    r#""type":"approval","by":"human:a""#,
+    r#""type":"release","signedBy":["human:c","human:a"]"#,
+    r#""type":"override","by":"human:a""#,
+    r#""type":"promotion","by":"human:a""#,
+];
+const REVIEWER: &str = r#""role":"reviewer","createdAt":"2026-01-02""#;
+
+/// Copies of an object: the one that `member` signed, and others that do not count, of which the
+/// last is signed by `other`.
+fn signed_copies(body: &str, member: &Keypair, other: &Keypair) -> (Value, Vec<Value>) {
+    let body = format!("{{{body}}}");
+    let mut unread = obj(&body);
+    if let Value::Obj(m) = &mut unread {
+        m.insert("sig".into(), obj(r#"{"keyId":"human:a","sig":"AAAA"}"#));
+    }
+    let others = vec![
+        signed(&body, None),
+        unread,
+        signed(&body, Some(&keypair())),
+        signed(&body, Some(other)),
+    ];
+    (signed(&body, Some(member)), others)
+}
+
+#[test]
+fn the_copy_that_who_is_named_signed_is_the_one_kept() {
+    for (body, write) in SIGNED.iter().flat_map(|b| WRITERS.map(|w| (b, w))) {
+        for signed_first in [true, false] {
+            for (pack_between, pack_after, member_with) in [
+                (false, false, false),
+                (true, false, false),
+                (false, true, false),
+                (true, true, false),
+                (false, false, true),
+            ] {
+                let g = Governed::new();
+                let (key, other) = (keypair(), keypair());
+                // A member, too, but not the one who is named.
+                g.member("human:b", &other, ADMIN, Some(&g.root));
+                let member = membership("human:a", &key.public_key, REVIEWER);
+                let member = signed(&member, Some(&g.root));
+                let (kept, others) = signed_copies(body, &key, &other);
+                let (first, second) = match signed_first {
+                    true => (vec![kept.clone()], others),
+                    false => (others, vec![kept.clone()]),
+                };
+                if member_with {
+                    // Stored one by one, the membership has to come first.
+                    let mut all = [first, second].concat();
+                    let one_by_one = std::ptr::fn_addr_eq(write, WRITERS[0]);
+                    all.insert(if one_by_one { 0 } else { all.len() }, member);
+                    write(&g.store, &all);
+                } else {
+                    g.store.put(&member).unwrap();
+                    write(&g.store, &first);
+                    if pack_between {
+                        g.store.pack().unwrap();
+                    }
+                    write(&g.store, &second);
+                }
+                if pack_after {
+                    g.store.pack().unwrap();
+                }
+                let oid = oid_of(&kept);
+                assert_eq!(
+                    g.store.get(&oid).unwrap().get("sig"),
+                    kept.get("sig"),
+                    "{body} {signed_first} {pack_between} {pack_after} {member_with}"
+                );
+                let logged = g.store.read_obj_log().unwrap();
+                assert_eq!(logged.iter().filter(|o| **o == oid).count(), 1);
+                assert!(g.store.fsck(false).unwrap().ok());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_signed_copy_is_kept_before_anybody_can_check_it() {
+    for body in SIGNED {
+        let g = Governed::new();
+        let key = keypair();
+        let (kept, others) = signed_copies(body, &key, &keypair());
+        let rootless = ObjectStore::new(&g._dir.0);
+        let sig = || g.store.get(&oid_of(&kept)).unwrap().get("sig").cloned();
+        rootless.put(&others[0]).unwrap();
+        rootless.put(&others[1]).unwrap();
+        assert_eq!(sig().as_ref(), others[1].get("sig"));
+        g.store.put(&kept).unwrap();
+        assert_eq!(sig().as_ref(), others[1].get("sig"));
+        g.member("human:a", &key, REVIEWER, Some(&g.root));
+        let put = &g.store.put_many(std::slice::from_ref(&kept)).unwrap()[0];
+        assert!(put.existed && put.replaced);
+        // Nobody without the root key can tell, so it stays.
+        rootless.put(&others[2]).unwrap();
+        rootless.pack().unwrap();
+        rootless.put(&others[2]).unwrap();
+        assert_eq!(sig().as_ref(), kept.get("sig"));
+    }
+}
+
+#[test]
+fn a_copy_signed_with_the_key_of_a_higher_role_is_preferred() {
+    let g = Governed::new();
+    let [reader, admin, gone, unknown] = [(); 4].map(|()| keypair());
+    let role = |role: &str| format!(r#""role":"{role}","createdAt":"t""#);
+    g.member("human:a", &reader, &role("reader"), Some(&g.root));
+    g.member("human:a", &admin, ADMIN, Some(&g.root));
+    g.member("human:a", &gone, ADMIN, Some(&g.root));
+    g.member("human:a", &gone, REVOKED, Some(&g.root));
+    g.member("human:a", &unknown, &role("owner"), Some(&g.root));
+    let body = format!("{{{}}}", SIGNED[2]);
+    let by = |k| signed(&body, Some(k));
+    // The key id says nothing about who signed, but it has to be the right one for some.
+    let mut named = by(&admin);
+    if let Value::Obj(m) = &mut named
+        && let Some(Value::Obj(sig)) = m.get_mut("sig")
+    {
+        sig.insert("keyId".into(), "human:a".into());
+    }
+    let ranked = [by(&gone), by(&reader), by(&admin), named];
+    for (better, copy) in ranked.iter().enumerate() {
+        let oid = g.store.put(copy).unwrap();
+        for worse in ranked[..better].iter().chain([&by(&unknown)]) {
+            g.store.put(worse).unwrap();
+            if better > 0 {
+                assert_eq!(g.store.get(&oid).unwrap().get("sig"), copy.get("sig"));
+            }
+        }
+        g.store.delete_object(&oid).unwrap();
+    }
+    for copy in &ranked {
+        let oid = g.store.put(copy).unwrap();
+        assert_eq!(g.store.get(&oid).unwrap().get("sig"), copy.get("sig"));
+    }
+}
+
+#[test]
+fn whoever_stores_a_better_copy_is_told_that_it_replaced_another() {
+    for body in SIGNED {
+        let g = Governed::new();
+        let key = keypair();
+        let member = membership("human:a", &key.public_key, REVIEWER);
+        let (kept, others) = signed_copies(body, &key, &keypair());
+        // Only the membership tells which copy it is, so it takes the place of another.
+        let mut objects = others[..2].to_vec();
+        objects.extend([kept.clone(), op(7), signed(&member, Some(&g.root))]);
+        let puts = g.store.put_many(&objects).unwrap();
+        let oids: Vec<String> = puts.iter().map(|p| p.oid.clone()).collect();
+        assert_eq!(oids, objects.iter().map(oid_of).collect::<Vec<_>>());
+        let told: Vec<_> = puts.iter().map(|p| (p.existed, p.replaced)).collect();
+        let copy = |existed| (existed, true);
+        let other = (false, false);
+        assert_eq!(told, [copy(false), copy(true), copy(true), other, other]);
+        let again = g.store.put_many(&objects).unwrap();
+        assert!(again.iter().all(|p| p.existed && !p.replaced));
+    }
+}
+
+#[test]
+fn a_key_with_several_roles_counts_with_the_highest() {
+    // Which membership is read first depends on its oid.
+    for n in 0..8 {
+        let g = Governed::new();
+        let key = keypair();
+        for role in ["reader", "admin", "reviewer"] {
+            let rest = format!(r#""role":"{role}","createdAt":"{n}""#);
+            g.member("human:a", &key, &rest, Some(&g.root));
+        }
+        g.redaction("leak", "human:a", Some(&key));
+        assert_eq!(g.apply().applied, 1);
+    }
+}
+
 #[test]
 fn a_dropped_batch_writes_nothing_and_a_live_one_reads_its_own_writes() {
     let t = Scratch::new();

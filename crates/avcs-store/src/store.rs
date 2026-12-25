@@ -12,10 +12,10 @@ use avcs_core::{
 
 use crate::StoreError;
 use crate::fsio::{Durability, Swaps, is_taken, is_temporary, mkdir, names, read_opt};
-use crate::leftovers::{Supplanted, remove};
+use crate::leftovers::{Supplanted, needs_roots, remove};
 use crate::lock::{COPIES, LockGuard, LockOptions};
 use crate::logs::op_log_line;
-use crate::membership::{Admins, backing, endorsement};
+use crate::membership::{Admins, backing, endorsement, is_signed};
 use crate::pack::PackIndex;
 
 /// Objects per group commit; bounds what a crash between body and log can leave behind.
@@ -41,6 +41,10 @@ pub struct Put {
     pub oid: String,
     /// It was already stored (or repeated within the same call), so it was not logged again.
     pub existed: bool,
+    /// It was already stored, and now another copy is: one that is better vouched for, or that
+    /// can be read. The oid is the same and is not logged again, so whoever has the object
+    /// already does not learn of this from the logs.
+    pub replaced: bool,
     /// The stored copy cannot be read and was left as it is, so the object is still missing.
     /// This is so for a blob that a redaction or an undo names, or might name because the
     /// record cannot be read, and for a membership when the new copy has no root signature.
@@ -89,6 +93,8 @@ struct Fresh<'a> {
     bytes: Vec<u8>,
     /// The loose copy that it is better than, for objects with copies to choose from.
     old: Option<Vec<u8>>,
+    /// Whether the object is stored already.
+    exists: bool,
 }
 
 /// What storing some objects comes down to.
@@ -103,25 +109,27 @@ struct Choice<'a> {
 /// What one attempt at storing some objects came to.
 struct Round<'a> {
     choice: Choice<'a>,
-    /// How many of `choice.fresh` are in place, counted from the first.
-    placed: usize,
+    /// Those of `choice.fresh` that are not in place.
+    rest: HashSet<String>,
     /// The directories with new entries.
     shards: HashSet<PathBuf>,
-    /// The last one in place, if the lock was gone by then or there was another copy than the one
-    /// looked at: a better copy may have come and gone into a pack since, and would be shadowed
-    /// now.
-    doubtful: Option<String>,
+    /// Those in place of which a better copy may have come and gone into a pack meanwhile, and
+    /// would be shadowed now. Under the lock this is at most the last one, if the lock was gone by
+    /// then or there was another copy than the one looked at.
+    doubtful: Vec<String>,
     /// Why it stopped, if not for the lock.
     result: Result<(), StoreError>,
 }
 
-/// A point in storing a membership or a redaction, for tests to step in.
+/// A point in storing objects with copies to choose from, for tests to step in.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Moment {
     /// The lock was refreshed.
     Renewed,
     /// The lock was still held, and the copy goes in place next.
     Placing,
+    /// Objects go in place next, without the lock.
+    PlacingFirst,
 }
 
 /// The blobs whose content `record`, a redaction or an undo, says to evict.
@@ -145,33 +153,49 @@ pub(crate) fn evictions<'v>(objects: impl IntoIterator<Item = &'v Value>) -> Has
     named.map(str::to_owned).collect()
 }
 
-/// The order to store objects of these types in, as chunks of their indices. What a membership
-/// decides comes after it: a redaction must not get in when a revocation did not, and which copy
-/// of it to keep depends on who is an admin.
-fn write_order<'t>(types: impl Iterator<Item = Option<&'t str>>) -> Vec<Vec<usize>> {
-    let [mut others, mut members, mut redactions] = [vec![], vec![], vec![]];
-    for (at, kind) in types.enumerate() {
-        match kind {
+/// The order to store these objects in, as chunks of their indices. What a membership decides
+/// comes after it: a redaction must not get in when a revocation did not, and which copy of it to
+/// keep depends on who is an admin.
+///
+/// The other signed objects keep their place, for the logs to have what an object refers to
+/// before it. Those with a signature come once more after the memberships, to be compared again.
+fn write_order<'v>(objects: impl Iterator<Item = &'v Value>) -> Vec<Vec<usize>> {
+    let [mut others, mut members, mut redactions, mut again] = [const { Vec::new() }; 4];
+    for (at, object) in objects.enumerate() {
+        match object.str_field("type") {
             Some("membership") => members.push(at),
             Some("redaction") => redactions.push(at),
-            _ => others.push(at),
+            kind => {
+                others.push(at);
+                if kind.is_some_and(is_signed) && object.get("sig").is_some() {
+                    again.push(at);
+                }
+            }
         }
     }
-    [others, members, redactions]
+    if members.is_empty() {
+        again.clear();
+    }
+    [others, members, redactions, again]
         .iter()
         .flat_map(|part| part.chunks(CHUNK).map(<[usize]>::to_vec))
         .collect()
 }
 
-/// Put results back in the order of the objects. Of several copies of one object the last
-/// tells whether it can be read now.
+/// Put results back in the order of the objects, one for each. Of several copies of one object
+/// the last tells whether it can be read now, and any whether it took the place of another.
 fn in_place(mut results: Vec<(usize, Put)>) -> Vec<Put> {
-    results.sort_unstable_by_key(|(at, _)| *at);
-    let mut puts: Vec<Put> = results.into_iter().map(|(_, put)| put).collect();
-    let last = puts.iter().map(|p| (p.oid.clone(), p.unreadable));
+    let last = results.iter().map(|(_, p)| (p.oid.clone(), p.unreadable));
     let last: HashMap<String, bool> = last.collect();
-    for put in puts.iter_mut().filter(|p| p.unreadable) {
-        put.unreadable = last[&put.oid];
+    let replaced = results.iter().filter(|(_, p)| p.replaced);
+    let replaced: HashSet<String> = replaced.map(|(_, p)| p.oid.clone()).collect();
+    // Of the results for one object the first tells whether it was there before.
+    results.sort_by_key(|(at, _)| *at);
+    results.dedup_by_key(|(at, _)| *at);
+    let mut puts: Vec<Put> = results.into_iter().map(|(_, put)| put).collect();
+    for put in &mut puts {
+        put.unreadable = put.unreadable && last[&put.oid];
+        put.replaced = replaced.contains(&put.oid);
     }
     puts
 }
@@ -203,10 +227,21 @@ impl Prepared {
         self.value.str_field("type") == Some("redaction")
     }
 
-    /// Whether it matters which copy of the object is kept: a signature is not part of the oid,
-    /// so copies can differ in who vouches for them.
-    fn has_copies(&self) -> bool {
+    /// Whether even the first copy of the object is stored under the lock. What the others rest
+    /// on is.
+    fn needs_lock(&self) -> bool {
         self.is_redaction() || self.value.str_field("type") == Some("membership")
+    }
+
+    /// Whether the object counts because a member signed it; see [`is_signed`].
+    fn is_signed(&self) -> bool {
+        self.value.str_field("type").is_some_and(is_signed)
+    }
+
+    /// Whether this copy, which is no better than another one, could be once more memberships are
+    /// stored.
+    pub(crate) fn may_be_better_later(&self) -> bool {
+        self.is_redaction() || self.is_signed() && self.value.get("sig").is_some()
     }
 }
 
@@ -248,12 +283,12 @@ impl<'a> Judge<'a> {
                     (new, old) => new.is_some() && old.is_none(),
                 })
             }
-            Some("redaction") => {
+            Some(kind) if kind == "redaction" || is_signed(kind) => {
                 if new.value == *old || new.value.get("sig").is_none() {
                     return Ok(false);
                 }
                 let admins = self.admins()?;
-                let rank = |v| backing(admins, "redaction", &new.oid, v);
+                let rank = |v| backing(admins, kind, &new.oid, v);
                 Ok(rank(&new.value) > rank(old))
             }
             _ => Ok(false),
@@ -355,11 +390,12 @@ impl ObjectStore {
     }
 
     /// Store an object and return its oid. Storing the same content again is a no-op, except
-    /// that a membership signed by a root key, or a redaction signed by an admin, replaces a copy
-    /// that is not, and that a copy which can no longer be read is written again. A blob that a
-    /// redaction or an undo names is left as it is: what was there may have been the mark of its
-    /// eviction. If the object cannot be read after all this, the error is
-    /// [`StoreError::Unreadable`]; [`Put::unreadable`] tells what to do then.
+    /// that a membership signed by a root key, a redaction signed by an admin, or another object
+    /// signed by the member it names replaces a copy that is not, and that a copy which can no
+    /// longer be read is written again. A blob that a redaction or an undo names is left as it is:
+    /// what was there may have been the mark of its eviction. If the object cannot be read after
+    /// all this, the error is [`StoreError::Unreadable`]; [`Put::unreadable`] tells what to do
+    /// then.
     pub fn put(&self, obj: &Value) -> Result<String, StoreError> {
         let p = Self::prepare(obj)?;
         let puts = self.write_chunk(&[&p], &HashSet::new(), &mut |_| ())?;
@@ -373,15 +409,17 @@ impl ObjectStore {
     /// does not keep the others from being stored, so check [`Put::unreadable`].
     ///
     /// Memberships are stored after the rest, and redactions after those: if a membership cannot
-    /// be stored, no redaction is.
+    /// be stored, no redaction is. Then the copies of other signed objects, such as operations and
+    /// decisions, are compared again.
     ///
-    /// Until the memberships are there, nobody can tell which copy of a redaction an admin
-    /// signed. The first one with a signature is kept then, and
-    /// [`Redactions::refused`](crate::redaction::Redactions::refused) names those to get again.
+    /// Until the memberships are there, nobody can tell which copy of a signed object is signed by
+    /// who it names. The first one with a signature is kept then, so get those that do not count
+    /// again when memberships were added. For redactions,
+    /// [`Redactions::refused`](crate::redaction::Redactions::refused) names them.
     pub fn put_many(&self, objects: &[Value]) -> Result<Vec<Put>, StoreError> {
         let mut results = Vec::with_capacity(objects.len());
         let evicted = evictions(objects);
-        for chunk in write_order(objects.iter().map(|o| o.str_field("type"))) {
+        for chunk in write_order(objects.iter()) {
             let prepared = chunk
                 .iter()
                 .map(|&at| Self::prepare(&objects[at]))
@@ -401,7 +439,7 @@ impl ObjectStore {
     ) -> Result<Vec<Put>, StoreError> {
         let mut results = Vec::with_capacity(objects.len());
         let evicted = evictions(objects.iter().map(|p| &p.value));
-        for chunk in write_order(objects.iter().map(|p| p.value.str_field("type"))) {
+        for chunk in write_order(objects.iter().map(|p| &p.value)) {
             let prepared: Vec<_> = chunk.iter().map(|&at| &objects[at]).collect();
             let puts = self.write_chunk(&prepared, &evicted, &mut at)?;
             results.extend(chunk.into_iter().zip(puts));
@@ -454,11 +492,13 @@ impl ObjectStore {
         Ok(false)
     }
 
-    /// Compare objects with what is stored.
+    /// Compare objects with what is stored. Only when `locked` may a copy take the place of
+    /// another one that was chosen by who vouches for it.
     fn choose<'a>(
         &self,
         items: &[Item<'a>],
         evicted: &HashSet<String>,
+        locked: bool,
     ) -> Result<Choice<'a>, StoreError> {
         let mut results = Vec::with_capacity(items.len());
         let mut fresh: Vec<Fresh> = Vec::new();
@@ -478,7 +518,7 @@ impl ObjectStore {
             } else {
                 // Read before comparing: if another copy comes in between, that one is compared,
                 // and it is no worse than this. One that was not there is not compared at all.
-                let old = match existed && p.has_copies() {
+                let old = match existed && locked {
                     true => read_opt(&path)?,
                     false => None,
                 };
@@ -493,6 +533,7 @@ impl ObjectStore {
                         path,
                         bytes: encode_cbor(&p.value)?,
                         old,
+                        exists: existed,
                     });
                 }
                 unreadable = standing == Standing::Unreadable;
@@ -502,6 +543,7 @@ impl ObjectStore {
                 Put {
                     oid: p.oid.clone(),
                     existed,
+                    replaced: false,
                     unreadable,
                 },
             ));
@@ -516,9 +558,9 @@ impl ObjectStore {
         })
     }
 
-    /// Group commit of objects of which all have copies to choose from, or none; see
-    /// [`Prepared::has_copies`]. Order is the contract: readers trust every op-log line to
-    /// resolve, so the logs are appended only once every body is durable.
+    /// Group commit of objects of one part of [`write_order`]. Order is the contract: readers
+    /// trust every op-log line to resolve, so the logs are appended only once every body is
+    /// durable.
     ///
     /// `evicted` holds the blobs that the redactions and undos of the whole call name.
     fn write_chunk(
@@ -529,31 +571,39 @@ impl ObjectStore {
     ) -> Result<Vec<Put>, StoreError> {
         let mut results = vec![None; chunk.len()];
         let mut left: Vec<Item> = chunk.iter().copied().enumerate().collect();
+        let mut replaced: HashSet<String> = HashSet::new();
+        let mut locked = false;
         while let Some((_, first)) = left.first() {
-            let round = match first.has_copies() {
+            let round = match first.needs_lock() || locked {
                 true => self.place_copies(&left, evicted, at)?,
-                false => self.place(&left, evicted)?,
+                false => self.place(&left, evicted, at)?,
             };
+            // What the first round leaves are better copies of objects that are stored.
+            locked = true;
             // What is in place has to reach the logs before anything else is waited for: coming
             // again, it would count as logged.
-            let rest: HashSet<&str> = round.choice.fresh[round.placed..]
-                .iter()
-                .map(|f| f.object.oid.as_str())
-                .collect();
+            let rest = round.rest;
+            let placed = round.choice.fresh.iter().filter(|f| f.exists);
+            let placed = placed.map(|f| &f.object.oid);
+            replaced.extend(placed.filter(|oid| !rest.contains(*oid)).cloned());
             let mut logged = round.choice.logged;
-            logged.retain(|(_, p)| !rest.contains(p.oid.as_str()));
+            logged.retain(|(_, p)| !rest.contains(&p.oid));
             self.log(&round.shards, &logged)?;
             round.result?;
-            if let Some(oid) = round.doubtful {
+            if !round.doubtful.is_empty() {
                 // If this lock is lost too, the next pack looks again.
-                self.uncover(&self.lock_copies()?, &[oid])?;
+                self.uncover(&self.lock_copies()?, &round.doubtful)?;
             }
             for (at, put) in round.choice.results {
                 results[at] = Some(put);
             }
-            left.retain(|(_, p)| rest.contains(p.oid.as_str()));
+            left.retain(|(_, p)| rest.contains(&p.oid));
         }
-        Ok(results.into_iter().flatten().collect())
+        let mut results: Vec<Put> = results.into_iter().flatten().collect();
+        for put in &mut results {
+            put.replaced = replaced.contains(&put.oid);
+        }
+        Ok(results)
     }
 
     /// Append objects to the logs, after making their entries in `shards` durable.
@@ -579,25 +629,50 @@ impl ObjectStore {
         Ok(())
     }
 
-    /// Put objects other than memberships and redactions in place.
+    /// Put objects other than memberships and redactions in place, without the lock. Of the signed
+    /// ones only those that are not stored yet, which need not wait for a pack then: the others are
+    /// left to [`place_copies`](Self::place_copies) if they are better than what is there.
+    ///
+    /// A signed one only goes where there is no copy. There is none if the object was never
+    /// stored, or if it is in a pack, because nothing takes a loose copy away before a pack has
+    /// one. So looking for it in the packs afterwards tells whether this one may shadow a better
+    /// one.
     fn place<'a>(
         &self,
         items: &[Item<'a>],
         evicted: &HashSet<String>,
+        at: &mut impl FnMut(Moment),
     ) -> Result<Round<'a>, StoreError> {
-        let choice = self.choose(items, evicted)?;
+        let choice = self.choose(items, evicted, false)?;
         let shards = self.make_shards(&choice)?;
-        in_parallel(&choice.fresh, |f| self.disk.replace(&f.path, &f.bytes))?;
+        at(Moment::PlacingFirst);
+        let placed = in_parallel(&choice.fresh, |f| match f.object.is_signed() {
+            true => Ok(!f.exists && self.disk.stage(&f.path, &f.bytes)?.publish_new()?),
+            false => self.disk.replace(&f.path, &f.bytes).map(|()| true),
+        })?;
+        let (mut rest, mut new) = (HashSet::new(), Vec::new());
+        for (f, placed) in choice.fresh.iter().zip(placed) {
+            match placed {
+                true if f.object.is_signed() => new.push(f.object.oid.clone()),
+                true => {}
+                false => _ = rest.insert(f.object.oid.clone()),
+            }
+        }
+        // What is in place has to reach the logs even if this fails.
+        let (doubtful, result) = match self.packed_among(new) {
+            Ok(oids) => (oids, Ok(())),
+            Err(e) => (Vec::new(), Err(e)),
+        };
         Ok(Round {
-            placed: choice.fresh.len(),
             choice,
+            rest,
             shards,
-            doubtful: None,
-            result: Ok(()),
+            doubtful,
+            result,
         })
     }
 
-    /// Put memberships or redactions in place, as far as the lock lasts. Choosing between copies
+    /// Put copies of signed objects in place, as far as the lock lasts. Choosing between copies
     /// is a read and a write, and `pack` moves copies in between, so it takes the lock; and as
     /// others may take the lock from a process that was suspended, each copy goes in place right
     /// after a look at it. Whoever took it may have stored better copies of the rest, which are
@@ -611,12 +686,12 @@ impl ObjectStore {
         at: &mut impl FnMut(Moment),
     ) -> Result<Round<'a>, StoreError> {
         let lock = self.lock_copies()?;
-        let choice = self.choose(items, evicted)?;
+        let choice = self.choose(items, evicted, true)?;
         let shards = self.make_shards(&choice)?;
         let staged = in_parallel(&choice.fresh, |f| {
             Ok((is_taken(&f.path), self.disk.stage(&f.path, &f.bytes)?))
         })?;
-        let (mut placed, mut doubtful, mut result) = (0, None, Ok(()));
+        let (mut placed, mut doubtful, mut result) = (0, Vec::new(), Ok(()));
         for (replaces, file) in staged {
             if !lock.renew() {
                 break;
@@ -646,13 +721,14 @@ impl ObjectStore {
             placed += 1;
             // Still held, it was held all along, and nobody packed anything.
             if put == Supplanted::Doubtful || !lock.is_held() {
-                doubtful = Some(object.oid.clone());
+                doubtful.push(object.oid.clone());
                 break;
             }
         }
+        let rest = choice.fresh[placed..].iter();
         Ok(Round {
+            rest: rest.map(|f| f.object.oid.clone()).collect(),
             choice,
-            placed,
             shards,
             doubtful,
             result,
@@ -663,10 +739,15 @@ impl ObjectStore {
     /// writer that lost its lock leaves such a copy. Returns `false` if this lock was lost before
     /// all was done.
     pub(crate) fn uncover(&self, lock: &LockGuard, oids: &[String]) -> Result<bool, StoreError> {
-        // The memberships first: they tell which copy of a redaction is the better one.
-        for kind in ["membership_", "redaction_"] {
+        let oids = oids.iter().filter(|oid| needs_roots(oid)).cloned();
+        let oids = self.packed_among(oids.collect())?;
+        // The memberships first: they tell which copy of the others is the better one.
+        let (members, others): (Vec<_>, Vec<_>) = oids
+            .into_iter()
+            .partition(|oid| oid.starts_with("membership_"));
+        for part in [members, others] {
             let judge = Judge::new(self);
-            for oid in oids.iter().filter(|oid| oid.starts_with(kind)) {
+            for oid in &part {
                 let path = self.path_for(oid)?;
                 let (Some(old), Some(raw)) = (read_opt(&path)?, self.read_packed(oid)?) else {
                     continue;

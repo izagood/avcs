@@ -53,9 +53,9 @@ impl Batch<'_> {
                 self.at.insert(oid.clone(), self.objects.len());
                 self.objects.push(p);
             }
-            // Who is an admin may change with the memberships staged here, so every copy of a
-            // redaction is kept until they are stored.
-            Standing::Settled if p.is_redaction() => self.objects.push(p),
+            // Who is a member may change with the memberships staged here, so every copy that may
+            // turn out to be the better one is kept until they are stored.
+            Standing::Settled if p.may_be_better_later() => self.objects.push(p),
             Standing::Settled => {}
             Standing::Unreadable => return Err(StoreError::Unreadable(oid)),
         }
