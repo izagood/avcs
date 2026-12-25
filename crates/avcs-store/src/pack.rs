@@ -4,8 +4,10 @@ use std::collections::btree_map::{BTreeMap, Entry};
 use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{MutexGuard, PoisonError};
+#[cfg(unix)]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use avcs_core::{cbor_len, cbor_text, compute_oid, looks_like_cbor};
 use serde::Deserialize;
@@ -111,6 +113,9 @@ pub(crate) fn pack_number(file: &str) -> Option<u64> {
 #[derive(Debug, Default)]
 pub(crate) struct PackIndex {
     files: Vec<String>,
+    /// What the directory looked like right before `files` were listed, if a later change is sure
+    /// to show.
+    stamp: Option<Stamp>,
     locs: BTreeMap<String, Loc>,
     /// Where the other copies are of objects that need a signature and are in several packs, the
     /// oldest first.
@@ -127,6 +132,54 @@ pub(crate) struct PackIndex {
 impl PackIndex {
     fn contains(&self, oid: &str) -> bool {
         self.locs.contains_key(oid) || self.doubtful.contains_key(oid)
+    }
+}
+
+/// Which directory it is and when it changed last. Every file that comes, goes or gets another name
+/// changes that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    device: u64,
+    inode: u64,
+    /// When its list of files changed, in seconds and nanoseconds.
+    modified: (i64, i64),
+    /// When anything about it changed. Unlike `modified` nobody can set it.
+    changed: (i64, i64),
+}
+
+impl Stamp {
+    /// Some file systems count in steps as long as this, in seconds. A change within the same step
+    /// as the one before does not show.
+    const STEP: i64 = 2;
+
+    /// The stamp of `dir` as it is now, or `None` if a change that comes after this may not show.
+    ///
+    /// This is for file systems of this machine. Whether one on the network tells every change of
+    /// another machine at once was not looked at.
+    #[cfg(unix)]
+    fn of(dir: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+        let dir = fs::metadata(dir).ok()?;
+        let stamp = Self {
+            device: dir.dev(),
+            inode: dir.ino(),
+            modified: (dir.mtime(), dir.mtime_nsec()),
+            changed: (dir.ctime(), dir.ctime_nsec()),
+        };
+        stamp.is_settled(now.as_secs() as i64).then_some(stamp)
+    }
+
+    #[cfg(not(unix))]
+    fn of(_: &Path) -> Option<Self> {
+        None
+    }
+
+    /// Whether a change at `now`, in seconds, or later has another time than the last one,
+    /// however long the steps are. It has not if the last one is in the future.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    fn is_settled(&self, now: i64) -> bool {
+        self.modified.0.max(self.changed.0) < now - Self::STEP
     }
 }
 
@@ -395,19 +448,31 @@ struct Unsound {
 }
 
 impl ObjectStore {
-    /// Run `f` over an up-to-date index. The directory is re-listed each time because another
-    /// process may pack — and delete the loose copies — while this store is open. An index
-    /// file never changes once written, so its name is enough to tell.
+    /// Run `f` over an up-to-date index. The directory is looked at each time because another
+    /// process may pack — and delete the loose copies — while this store is open. It is listed
+    /// again unless it is sure that it did not change; see [`Stamp`]. An index file never changes
+    /// once written, so its name is enough to tell.
     fn with_packs<T>(&self, f: impl FnOnce(&PackIndex) -> T) -> Result<T, StoreError> {
+        // Before the files are listed: what changes in between is then seen the next time.
+        let stamp = Stamp::of(&self.root.join("packs"));
+        let cached = || self.packs.lock().unwrap_or_else(PoisonError::into_inner);
+        if stamp.is_some()
+            && let Some(index) = cached().as_ref().filter(|c| c.stamp == stamp)
+        {
+            return Ok(f(index));
+        }
         // Oldest first, so that the newest copy of an oid wins below. Where another one is better,
         // `compare_copies` puts that in its place.
         let files = self.index_files()?;
-        let mut cache: MutexGuard<'_, Option<PackIndex>> =
-            self.packs.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(index) = cache.as_ref().filter(|c| c.files == files) {
+        let mut cache: MutexGuard<'_, Option<PackIndex>> = cached();
+        if let Some(index) = cache.as_mut().filter(|c| c.files == files) {
+            index.stamp = stamp;
             return Ok(f(index));
         }
-        let mut index = PackIndex::default();
+        let mut index = PackIndex {
+            stamp,
+            ..PackIndex::default()
+        };
         for name in &files {
             let (locs, unsound) = self.read_index(name)?;
             for (oid, loc) in locs {
@@ -442,6 +507,8 @@ impl ObjectStore {
 
     /// The names of the index files, oldest first: pack-10 is after pack-9.
     pub(crate) fn index_files(&self) -> Result<Vec<String>, StoreError> {
+        #[cfg(test)]
+        tests::LISTED.set(tests::LISTED.get() + 1);
         let mut files = names(&self.root.join("packs"), false)?;
         files.retain(|n| n.ends_with(".idx"));
         files.sort_by_key(|n| (n.len(), n.clone()));
@@ -885,7 +952,7 @@ impl ObjectStore {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::cell::Cell;
     use std::thread;
     use std::time::Duration;
 
@@ -898,6 +965,11 @@ mod tests {
     use crate::lock::LockOptions;
     use crate::membership::Admins;
     use crate::store::{Moment, Prepared, decode_object};
+
+    thread_local! {
+        /// How often this thread listed the packs of a store.
+        pub(super) static LISTED: Cell<u32> = const { Cell::new(0) };
+    }
 
     struct Scratch(PathBuf);
 
@@ -1412,6 +1484,135 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, avcs_core::encode_cbor(&p.value).unwrap()).unwrap();
         p.oid
+    }
+
+    /// How often `f` lists the packs.
+    fn listings<T>(f: impl FnOnce() -> T) -> (T, u32) {
+        let before = LISTED.get();
+        let done = f();
+        (done, LISTED.get() - before)
+    }
+
+    /// Wait until a change of the packs of `store` is sure to show.
+    #[cfg(unix)]
+    fn settle(store: &ObjectStore) {
+        while Stamp::of(&store.root().join("packs")).is_none() {
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn a_change_shows_only_after_the_longest_step() {
+        let at = |modified, changed| Stamp {
+            device: 1,
+            inode: 1,
+            modified: (modified, 999_999_999),
+            changed: (changed, 0),
+        };
+        assert!(at(97, 97).is_settled(100));
+        // Either time may be the later one, and a clock may have been set back.
+        for (modified, changed) in [(98, 97), (97, 98), (100, 97), (97, 100), (500, 97)] {
+            assert!(!at(modified, changed).is_settled(100));
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn packs_are_listed_again_only_if_they_may_have_changed() {
+        let (dir, root) = (Scratch::new("listed"), generate_keypair().unwrap());
+        let store = open(&dir.0, &root);
+        let get = |oid: &str| listings(|| store.get(oid));
+        let start = std::time::Instant::now();
+        let first = store.put(&operation(1)).unwrap();
+        store.pack().unwrap();
+        let listed = [&first, &first].map(|oid| get(oid).1);
+        // Something else may change it at the same time.
+        if start.elapsed() < Duration::from_secs(1) {
+            assert_eq!(listed, [1, 1]);
+        }
+        settle(&store);
+        assert_eq!(get(&first).1, 1);
+        assert_eq!([&first, &first].map(|oid| get(oid).1), [0, 0]);
+        assert_eq!(listings(|| store.has(&first).unwrap()), (true, 0));
+    }
+
+    /// Two stores in one directory with a pack, and the first knows that it did not change.
+    #[cfg(unix)]
+    fn settled_twice(name: &str, root: &Keypair) -> (Scratch, ObjectStore, ObjectStore) {
+        let dir = Scratch::new(name);
+        let (store, other) = (open(&dir.0, root), open(&dir.0, root));
+        let first = other.put(&operation(1)).unwrap();
+        other.pack().unwrap();
+        settle(&store);
+        store.get(&first).unwrap();
+        assert_eq!(listings(|| store.get(&first).unwrap()).1, 0);
+        (dir, store, other)
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn what_another_store_packs_is_found_at_once() {
+        let root = generate_keypair().unwrap();
+        let (_dir, store, other) = settled_twice("found", &root);
+        let second = other.put(&operation(2)).unwrap();
+        other.pack().unwrap();
+        assert!(!store.path_for(&second).unwrap().exists());
+        store.get(&second).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_better_copy_is_seen_while_it_moves_to_a_new_pack() {
+        let root = generate_keypair().unwrap();
+        let (_dir, store, other) = settled_twice("moves", &root);
+        let get = |oid: &str| store.get(oid).unwrap().get("sig").cloned();
+        let (plain, signed) = copies_for("a", &root);
+        let oid = other.put(&plain).unwrap();
+        other.pack().unwrap();
+        settle(&store);
+        // The one in this pack has no signature.
+        assert_eq!(get(&oid), None);
+        other.put(&signed).unwrap();
+        assert_eq!(get(&oid).as_ref(), signed.get("sig"));
+        other.pack().unwrap();
+        assert!(!store.path_for(&oid).unwrap().exists());
+        assert_eq!(get(&oid).as_ref(), signed.get("sig"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn what_is_gone_from_the_packs_is_missed_at_once() {
+        // All of them wait at the same time.
+        let cases = ["idx", "pack", "both", "all"].map(|gone| {
+            thread::spawn(move || {
+                let root = generate_keypair().unwrap();
+                let (_dir, store, _) = settled_twice(&format!("gone-{gone}"), &root);
+                let oid = ObjectStore::prepare(&operation(1)).unwrap().oid;
+                let packs = store.root().join("packs");
+                let index = packs.join(store.index_files().unwrap().pop().unwrap());
+                let away = |file: &Path| {
+                    let to = store.root().join(file.file_name().unwrap());
+                    fs::rename(file, to).unwrap();
+                };
+                match gone {
+                    "idx" => away(&index),
+                    "pack" => away(&index.with_extension("pack")),
+                    "both" => _ = (away(&index), away(&index.with_extension("pack"))),
+                    _ => fs::rename(&packs, store.root().join("moved")).unwrap(),
+                }
+                let missed = store.get(&oid);
+                match gone {
+                    "pack" => assert!(matches!(missed, Err(StoreError::Io { .. })), "{missed:?}"),
+                    _ => assert!(
+                        matches!(missed, Err(StoreError::NotFound(_))),
+                        "{gone}: {missed:?}"
+                    ),
+                }
+            })
+        });
+        for case in cases {
+            case.join().unwrap();
+        }
     }
 
     #[test]

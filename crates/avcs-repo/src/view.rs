@@ -10,13 +10,13 @@ use avcs_objects::{
     OperationKind, OperationStatus, Policy, RoleName, ViewQuery,
 };
 use avcs_reducer::policy::compute_reliability_with;
-use avcs_reducer::{FileConflict, ReduceError, ReduceInput, Reduction, materialize_until};
+use avcs_reducer::{FileConflict, Limit, ReduceError, ReduceInput, Reduction, materialize_within};
 use avcs_store::{ObjectStore, StoreError};
 
 use crate::head;
 use crate::read::{
     Contents, Reading, Source, active_policy, checkpoint, closure, deps, get_view, if_present,
-    is_oid_of, is_unusable, landed, read, read_typed, size_of_names,
+    is_oid_of, is_unusable, landed, max_of, read, read_typed, size_of_names,
 };
 use crate::trust::{Records, Said};
 use crate::{Absent, Listed, RepoError, Share, Trust};
@@ -851,7 +851,16 @@ impl Gathered<'_> {
             authority: &heard.authority,
             lifting: &heard.lifting,
         };
-        Ok(materialize_until(input, self.records.store.stop())?)
+        let reduced = materialize_within(input, &max_of, self.records.store.stop());
+        reduced.map_err(|e| match e {
+            // Of the limits that only the reduction finds out about, the one where what is
+            // counted of each key tells whose it is.
+            ReduceError::LimitExceeded {
+                limit: Limit::MergedAncestorBytes,
+                ..
+            } => self.records.too_much(e.into()),
+            e => e.into(),
+        })
     }
 }
 
@@ -984,11 +993,11 @@ pub(crate) fn by_others(
 #[cfg(test)]
 mod tests {
     use avcs_core::identity::Keypair;
-    use avcs_reducer::Limit;
     use serde_json::json;
 
     use super::*;
     use crate::finalize::common::Repo;
+    use crate::read::OTHER_MAX;
 
     #[test]
     fn selecting_stops_at_the_limits() {
@@ -1325,6 +1334,68 @@ mod tests {
         let some = part();
         r.store.pack().unwrap();
         assert_eq!(part(), some);
+    }
+
+    #[test]
+    fn too_much_to_follow_shows_who_names_the_most() {
+        let r = Repo::new();
+        let (a, b) = (r.member("ai:a", "proposer"), r.member("ai:b", "proposer"));
+        let note = |by: &str, key: &Keypair, n: usize, deps: &[String]| {
+            r.put(
+                json!({ "type": "operation", "sessionOid": "s", "intentOid": "i",
+                    "actor": { "kind": "ai_agent", "id": by },
+                    "target": { "entityKind": "file", "entityId": "f" },
+                    "body": { "kind": "note" }, "causalDeps": deps,
+                    "declaredPurpose": "p", "lamport": n, "createdAt": "t" }),
+                Some(key),
+            )
+        };
+        // Many operations with one name each, and few with many.
+        let mut ops = vec![note("ai:a", &a, 0, &[])];
+        for n in 1..12 {
+            ops.push(note("ai:a", &a, n, &ops[n - 1..]));
+        }
+        for n in 0..3 {
+            note("ai:b", &b, 12 + n, &ops[n..]);
+        }
+        let fold = |limit, max| {
+            OTHER_MAX.set(Some((limit, max)));
+            let fold = fold_view(&r.store, "main", &FoldOptions::default());
+            OTHER_MAX.set(None);
+            fold
+        };
+        // 15 operations take one word.
+        let all = 8 * (11 + 12 + 11 + 10);
+        fold(Limit::MergedAncestorBytes, all).unwrap();
+        let too_much = |max| {
+            let e = fold(Limit::MergedAncestorBytes, max).unwrap_err();
+            assert_eq!(e.limit(), Some(Limit::MergedAncestorBytes));
+            let RepoError::TooMuch { shares, .. } = &e else {
+                panic!("{e}")
+            };
+            (e.to_string(), shares.clone())
+        };
+        let before = [all - 1, all / 2, 0].map(too_much);
+        for (text, shares) in &before {
+            let of = |s: &Share| (s.actor.clone(), s.public_key.clone(), s.operations, s.deps);
+            let [first, second] = &shares[..] else {
+                panic!("{shares:?}")
+            };
+            assert_eq!(of(first), ("ai:b".into(), b.public_key.clone(), 3, 33));
+            assert_eq!(of(second), ("ai:a".into(), a.public_key.clone(), 12, 11));
+            let whose = ", 33 names of what operations were built on signed by ai:b";
+            assert!(text.ends_with(whose), "{text}");
+        }
+        // Another limit of the reduction does not depend on what is counted of each key.
+        let e = fold(Limit::AncestorBytes, 0).unwrap_err();
+        assert!(matches!(e, RepoError::Reduce(_)), "{e}");
+        assert_eq!(e.limit(), Some(Limit::AncestorBytes));
+
+        r.store.pack().unwrap();
+        assert_eq!([all - 1, all / 2, 0].map(too_much), before);
+        // Without the key there is less to follow.
+        r.revoke("ai:b", "proposer", &b);
+        fold(Limit::MergedAncestorBytes, 8 * 11).unwrap();
     }
 
     #[test]

@@ -280,7 +280,7 @@ impl<'a> Records<'a> {
     }
 
     /// `e`, with who signed most of what there is too much of.
-    fn too_much(&self, e: RepoError) -> RepoError {
+    pub fn too_much(&self, e: RepoError) -> RepoError {
         match e {
             RepoError::Reduce(source @ ReduceError::LimitExceeded { limit, .. }) => {
                 RepoError::TooMuch {
