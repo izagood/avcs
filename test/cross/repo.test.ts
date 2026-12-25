@@ -114,8 +114,11 @@ async function build(seed: number, dir: string): Promise<{ repo: Repo; governed:
   for (let n = int(6), i = 0; i < n; i++) {
     const by = pick(members);
     // 자기 작업에 스스로 낸 증거는 넣지 않는다
-    const forOps = some(ops, 0.4).filter((o) => author.get(o) !== by.actor.id);
-    await put({ type: "evidence", forOps, kind: pick(["unit_test", "lint"]), result: pick(["pass", "pass", "fail"]), producedBy: by.actor, createdAt: at(i) }, by);
+    const mine = some(ops, 0.4).filter((o) => author.get(o) !== by.actor.id);
+    const kind = pick(["unit_test", "lint"]), result = pick(["pass", "pass", "fail"]);
+    // 멤버가 있으면 승격하는 사람의 pass 도 넣지 않는다. Rust 는 그것을 세지 않는다 (crates/README.md)
+    const forOps = mine.filter((o) => !(governed && result === "pass" && by.actor.id === "human:k" && author.get(o) === "human:out"));
+    await put({ type: "evidence", forOps, kind, result, producedBy: by.actor, createdAt: at(i) }, by);
   }
   for (let n = int(3), i = 0; i < n; i++) {
     const by = pick(reviewers);

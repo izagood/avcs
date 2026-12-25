@@ -32,6 +32,7 @@ const AUTHORS = [person("ai_agent", "ai:a", "proposer"), person("human", "human:
 const CI = person("ci_bot", "ci:x", "proposer");
 const OUTSIDER = person("human", "human:out", null); // 멤버가 아니다
 const REVIEWERS = [person("human", "human:r", "reviewer"), person("human", "human:s", "reviewer"), person("human", "human:m", "maintainer"), person("human", "human:z", "admin")];
+const PROMOTER = person("human", "human:p", "reviewer"); // 승격만 한다
 const PEOPLE = [...AUTHORS, CI, OUTSIDER, ...REVIEWERS];
 const at = (n: number): string => new Date(Date.UTC(2026, 0, 1) + n * 1000).toISOString();
 
@@ -51,7 +52,7 @@ test("같은 요청에 같은 답을 한다", async () => {
     const repo = await Repo.init(dir);
     const governed = chance(0.85);
     if (governed) {
-      for (const p of PEOPLE) if (p.role) await repo.registerMembership({ actorId: p.actor.id, publicKey: p.key.publicKey, role: p.role, actorKind: p.actor.kind, root });
+      for (const p of [...PEOPLE, PROMOTER]) if (p.role) await repo.registerMembership({ actorId: p.actor.id, publicKey: p.key.publicKey, role: p.role, actorKind: p.actor.kind, root });
       await repo.setPolicy({ ...defaultPolicy(), requireSignedEvidence: true, requireSignedDecisions: true });
     }
     let clock = 0;
@@ -60,7 +61,8 @@ test("같은 요청에 같은 답을 한다", async () => {
       if (governed) obj = { ...obj, sig: { keyId: by.actor.id, alg: "ed25519", sig: signMessage(by.key.privateKey, computeOid(obj.type as string, obj)) } };
       return repo.store.put(obj as unknown as AnyObject);
     };
-    if (chance(governed ? 0.85 : 0.3)) await repo.setProtection({
+    const guarded = chance(governed ? 0.85 : 0.3);
+    if (guarded) await repo.setProtection({
       view: "main", requiredApprovals: int(4), requireOwnerApproval: chance(0.3), requiredChecks: some<EvidenceKind>(["unit_test", "lint"], 0.3),
       finalizeRole: pick(["maintainer", "maintainer", "admin"]), requireSignedOps: chance(0.5), requireUpToDate: true, allowForcePush: chance(0.2),
       ...(chance(0.3) ? { requireBoundEvidence: true } : {}),
@@ -85,7 +87,10 @@ test("같은 요청에 같은 답을 한다", async () => {
     let previous: string | null = null;
     for (let round = 0; round < 4; round++) {
       await operate(1 + int(3));
-      if (chance(0.2)) await put({ type: "operation", sessionOid: "session_1", intentOid: intent, actor: OUTSIDER.actor, target: { entityKind: "file", entityId: "o" }, body: { kind: "note" }, causalDeps: [], declaredPurpose: "o", lamport: 1 }, OUTSIDER);
+      if (chance(0.3)) {
+        const op = await put({ type: "operation", sessionOid: "session_1", intentOid: intent, actor: OUTSIDER.actor, target: { entityKind: "file", entityId: "o" }, body: { kind: "note" }, causalDeps: [], declaredPurpose: "o", lamport: 1 }, OUTSIDER);
+        if (chance(0.6)) await put({ type: "promotion", ops: [op], by: PROMOTER.actor.id }, PROMOTER);
+      }
       const { treeHash } = await (await Repo.open(dir)).materialize("main");
       for (let n = int(5); n > 0; n--) {
         await put({
@@ -105,7 +110,8 @@ test("같은 요청에 같은 답을 한다", async () => {
         await operate(1);
       }
 
-      const by = chance(0.8) ? REVIEWERS[3]! : pick(PEOPLE.filter((p) => p.role));
+      // 보호 설정이 없으면 Rust 는 maintainer 이상만 받는다
+      const by = chance(0.8) ? REVIEWERS[3]! : pick(guarded ? PEOPLE.filter((p) => p.role) : REVIEWERS.slice(2));
       const head = await repo.protectedHead("main");
       const parent: string | null = chance(0.85) ? head : pick([null, previous, ...checkpoints]);
       const message = `finalize:main:${checkpoint}:${parent ?? ""}`;

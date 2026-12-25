@@ -4,8 +4,8 @@ use std::collections::{HashMap, HashSet};
 
 use avcs_core::Value;
 use avcs_objects::{
-    Checkpoint, Decision, Evidence, Intent, Line, Operation, OperationStatus, Policy, RoleName,
-    ViewQuery,
+    Checkpoint, Decision, Evidence, EvidenceResult, Intent, Line, Operation, OperationStatus,
+    Policy, RoleName, ViewQuery,
 };
 use avcs_reducer::policy::compute_reliability;
 use avcs_reducer::{FileConflict, ReduceInput, Reduction, materialize};
@@ -66,7 +66,8 @@ pub struct Fold {
 ///   policy, view, line or protected head that is malformed is an error, because leaving it out
 ///   would loosen a rule or change the view.
 /// - Evidence that somebody produced for their own operation says nothing, neither about it nor
-///   about their standing. Members who share a key are the same person.
+///   about their standing. Members who share a key are the same person. For an operation that no
+///   member signed, the same goes for whoever promoted it, except that a failure counts.
 /// - Of contradictory decisions the one counts that was signed with the key of the higher role,
 ///   whatever other keys its author has.
 /// - Nothing is written, not even what the reference implementation fills in on the way.
@@ -327,7 +328,7 @@ fn reduce_ops(
     let authority: Vec<i64> = decisions.iter().map(|d| d.weight).collect();
     let decisions: Vec<Decision> = decisions.into_iter().map(|d| d.what).collect();
     let evidence: Vec<Evidence> = evidence.into_iter().map(|e| e.what).collect();
-    let evidence = by_others(trust, ops, evidence);
+    let evidence = by_others(&records, ops, evidence);
 
     let reliability = compute_reliability(ops, &evidence, &decisions);
     let (reduction, file_conflicts) = materialize(ReduceInput {
@@ -352,8 +353,11 @@ fn reduce_ops(
     })
 }
 
-/// `evidence` without what its producers say about their own operations, under whatever name.
-fn by_others(trust: &Trust, ops: &[Operation], mut evidence: Vec<Evidence>) -> Vec<Evidence> {
+/// `evidence` without what its producers say about their own operations, under whatever name, and
+/// without what they say for those that they promoted and no member signed. That such an operation
+/// failed counts whoever says it.
+fn by_others(records: &Records, ops: &[Operation], mut evidence: Vec<Evidence>) -> Vec<Evidence> {
+    let trust = records.trust;
     let authors = ops.iter().filter_map(|op| Some((op.oid.as_deref()?, op)));
     let authors: HashMap<&str, &str> = authors.map(|(oid, op)| (oid, &*op.actor.id)).collect();
     for e in &mut evidence {
@@ -362,7 +366,12 @@ fn by_others(trust: &Trust, ops: &[Operation], mut evidence: Vec<Evidence>) -> V
             let author = authors.get(op);
             author.is_some_and(|a| trust.same_person(a, producer))
         };
-        e.for_ops.retain(|op| !own(op));
+        let failed = e.result == EvidenceResult::Fail;
+        let promoted = |op: &str| {
+            let mut promoters = records.promoters(op).unwrap_or_default().iter();
+            promoters.any(|p| trust.same_person(p, producer))
+        };
+        e.for_ops.retain(|op| !own(op) && (failed || !promoted(op)));
     }
     evidence
 }

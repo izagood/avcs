@@ -1,6 +1,7 @@
 //! Whose word counts.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use avcs_core::Value;
 use avcs_objects::{Operation, Promotion, RoleName};
@@ -102,7 +103,17 @@ pub(crate) struct Records<'a> {
     /// What would count if it had the form its type has.
     pub malformed: Listed<String>,
     /// See [`accepted_by_others`](Self::accepted_by_others).
-    accepted: Option<HashSet<String>>,
+    accepted: Option<Accepted>,
+    /// The operations among those read so far that count although no member vouches for them.
+    unsigned: HashSet<String>,
+}
+
+/// The operations that others than their authors answer for.
+struct Accepted {
+    /// Those that are part of a protected head.
+    protected: HashSet<String>,
+    /// Those that were promoted, each with everybody who did.
+    promoters: HashMap<String, Vec<Rc<str>>>,
 }
 
 impl<'a> Records<'a> {
@@ -114,6 +125,7 @@ impl<'a> Records<'a> {
             operations: Meter::new(Limit::Operations),
             malformed: Listed::default(),
             accepted: None,
+            unsigned: HashSet::new(),
         }
     }
 
@@ -161,10 +173,12 @@ impl<'a> Records<'a> {
     /// for it, and it has to have the form of one.
     pub fn operation(&mut self, oid: &str, obj: &Value) -> Result<Option<Operation>, RepoError> {
         if !self.trust.counts(oid, obj, &RoleName::Proposer) {
-            if !self.accepted_by_others()?.contains(oid) {
+            let accepted = self.accepted_by_others()?;
+            if !accepted.protected.contains(oid) && !accepted.promoters.contains_key(oid) {
                 return Ok(None);
             }
             check_oid(oid, obj)?;
+            self.unsigned.insert(oid.to_owned());
         }
         self.operations.add(1)?;
         let op: Option<Operation> = self.keep(oid, obj)?;
@@ -176,14 +190,41 @@ impl<'a> Records<'a> {
 
     /// The operations that count although no member vouches for them: a reviewer promoted them, or
     /// they are part of a protected head.
-    fn accepted_by_others(&mut self) -> Result<&HashSet<String>, RepoError> {
-        if self.accepted.is_none() {
-            let (promotions, _) =
-                self.read::<Promotion>("promotion", &RoleName::Reviewer, false)?;
-            let mut accepted = protected(self.store)?;
-            accepted.extend(promotions.into_iter().flat_map(|p| p.what.ops));
-            self.accepted = Some(accepted);
+    fn accepted_by_others(&mut self) -> Result<&Accepted, RepoError> {
+        let accepted = match self.accepted.take() {
+            Some(accepted) => accepted,
+            None => {
+                let (promotions, _) =
+                    self.read::<Promotion>("promotion", &RoleName::Reviewer, false)?;
+                let mut promoters: HashMap<String, Vec<Rc<str>>> = HashMap::new();
+                for promotion in promotions {
+                    let by: Rc<str> = promotion.what.by.into();
+                    for op in promotion.what.ops {
+                        let all = promoters.entry(op).or_default();
+                        if !all.contains(&by) {
+                            all.push(by.clone());
+                        }
+                    }
+                }
+                let protected = protected(self.store)?;
+                Accepted {
+                    protected,
+                    promoters,
+                }
+            }
+        };
+        Ok(self.accepted.insert(accepted))
+    }
+
+    /// Who promoted the operation `oid`, which was read before, or `None` if a member vouches for
+    /// it. The name in an operation that nobody signed proves nothing, so whoever promoted it
+    /// answers for it like an author. There may be nobody: it can be part of a protected head.
+    pub fn promoters(&self, oid: &str) -> Option<&[Rc<str>]> {
+        if !self.unsigned.contains(oid) {
+            return None;
         }
-        Ok(self.accepted.get_or_insert_default())
+        let accepted = self.accepted.as_ref();
+        let promoters = accepted.and_then(|a| a.promoters.get(oid));
+        Some(promoters.map_or(&[], Vec::as_slice))
     }
 }

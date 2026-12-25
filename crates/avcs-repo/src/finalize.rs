@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use avcs_objects::{
@@ -100,6 +101,10 @@ pub enum Refusal {
     /// the first. Whatever else is named as an operation is listed here, too.
     #[error("{} operation(s) in the history are held back", .0.count)]
     Quarantined(Listed<String>),
+    /// New operations that no member signed count only as part of the head of another view. For a
+    /// protected view somebody has to answer for them: a reviewer can promote them.
+    #[error("{} new operation(s) are neither signed by a member nor promoted", .0.count)]
+    Unpromoted(Listed<String>),
     /// The tree of the checkpoint is not the one its operations give. What was said about them may
     /// have changed since; make a new checkpoint.
     #[error("the operations of the checkpoint give the tree {actual}")]
@@ -126,7 +131,8 @@ pub enum Refusal {
     /// Reviewers asked for changes.
     #[error("changes requested in {} approval(s)", .0.count)]
     ChangesRequested(Listed<String>),
-    /// Too few people approved the checkpoint, not counting who wrote what is new in it.
+    /// Too few people approved the checkpoint, not counting who wrote what is new in it, or
+    /// promoted it if no member signed it.
     #[error("needs {needs} approval(s), has {}", approvals.count)]
     Approvals {
         /// How many it takes.
@@ -151,6 +157,7 @@ impl Refusal {
             Refusal::MissingContents(_) => "missing_contents",
             Refusal::DamagedContents(_) => "damaged_contents",
             Refusal::Quarantined(_) => "quarantined",
+            Refusal::Unpromoted(_) => "unpromoted",
             Refusal::Tree { .. } => "tree",
             Refusal::Check { .. } => "check",
             Refusal::Unbound { .. } => "unbound",
@@ -179,14 +186,17 @@ const ATTEMPTS: usize = 5;
 /// - The intents and contents that these operations name have to be here, too, and each content has
 ///   to be the one its oid stands for, unless it was redacted.
 /// - Whoever asks has to be a member and have signed for it: with the role that the view's
-///   protection names, or as a proposer if it has none.
+///   protection names, or as a maintainer if it has none.
 /// - What the checkpoint says about evidence is ignored. The required checks have to have passed
 ///   by what is stored, unless an admin waived them, and the required approvals have to be there.
 ///   The word of somebody who wrote part of what is new does not count for it, under whatever name.
+/// - Whoever promoted a new operation that no member signed is taken for one of its authors. If
+///   nobody did, a view with a protection refuses it, also if it is part of another view's head.
 /// - With neither root keys nor memberships, only the parent, the workspace and the history are
 ///   looked at, and a view with a protection cannot be finalized: nobody has a role.
-/// - A protection, policy, view or head that is malformed is an error, and so is a malformed
-///   approval of this checkpoint: it may be a request for changes.
+/// - A protection, policy, view or head that is malformed is an error, and so are a protection that
+///   lets a lower role than maintainer finalize and a malformed approval of this checkpoint, which
+///   may be a request for changes.
 ///
 /// The head is written last and at once, under a lock that other processes and the reference
 /// implementation respect. Just before that the members, revocations and rules are read again, and
@@ -265,7 +275,7 @@ fn judge(
     if trust.is_governed() || protection.is_some() {
         let needs = protection
             .as_ref()
-            .map_or(RoleName::Proposer, |p| p.finalize_role.clone());
+            .map_or(RoleName::Maintainer, |p| p.finalize_role.clone());
         let message = finalize_message(request.view, request.checkpoint, request.parent);
         let signature = request.signature.unwrap_or_default();
         if !trust.signed(request.by, &message, signature, &needs) {
@@ -297,14 +307,29 @@ fn judge(
         Some(head) => closure(store, checkpoint(store, head)?.head_ops, false)?,
         None => HashSet::new(),
     };
-    let new = history.iter().filter(|(oid, _)| !replaced.contains(*oid));
+    let mut authors: BTreeSet<&str> = BTreeSet::new();
+    let mut unpromoted = Vec::new();
+    for (oid, written) in history.iter().filter(|(oid, _)| !replaced.contains(*oid)) {
+        authors.insert(&written.by);
+        if let Some(promoters) = &written.promoters {
+            authors.extend(promoters.iter().map(|p| &**p));
+            if promoters.is_empty() {
+                unpromoted.push(oid.clone());
+            }
+        }
+    }
+    if !unpromoted.is_empty() {
+        unpromoted.sort();
+        let unpromoted = unpromoted.into_iter().collect();
+        return Ok(Some(Refusal::Unpromoted(unpromoted)));
+    }
     let case = Case {
         store,
         trust,
         view: request.view,
         checkpoint: request.checkpoint,
         protection: &protection,
-        authors: new.map(|(_, author)| author.as_str()).collect(),
+        authors,
     };
     if let Some(refusal) = case.checks(&history, &fold)? {
         return Ok(Some(refusal));
@@ -315,20 +340,32 @@ fn judge(
 /// The rules of a view.
 fn protection(store: &ObjectStore, oid: &str) -> Result<Protection, RepoError> {
     let protection: Protection = read_typed(store, oid, "protection")?;
-    if let RoleName::Other(role) = &protection.finalize_role {
-        let reason = format!("unknown role {role:?}");
+    let role = &protection.finalize_role;
+    if role_weight(role) < role_weight(&RoleName::Maintainer) {
+        let reason = format!("finalizeRole has to be maintainer or admin, not {role}");
         return Err(RepoError::malformed(oid, reason));
     }
     Ok(protection)
 }
 
-/// Every operation that `heads` were built on, and `heads` themselves, with the author of each.
+/// Who answers for an operation.
+struct Written {
+    /// The author that it names.
+    by: String,
+    /// See [`Records::promoters`].
+    promoters: Option<Vec<Rc<str>>>,
+}
+
+/// The operations of a history.
+type History = HashMap<String, Written>;
+
+/// Every operation that `heads` were built on, and `heads` themselves, with who answers for each.
 /// They, their intents and their contents have to be here and in order.
 fn history(
     store: &ObjectStore,
     trust: &Trust,
     heads: &[String],
-) -> Result<Result<HashMap<String, String>, Refusal>, RepoError> {
+) -> Result<Result<History, Refusal>, RepoError> {
     let mut records = Records::new(store, trust);
     let (mut missing, mut held) = (Listed::default(), Vec::new());
     let mut ops: Vec<Operation> = Vec::new();
@@ -399,9 +436,13 @@ fn history(
     if !no_content.is_empty() {
         return Ok(Err(Refusal::MissingContents(no_content)));
     }
-    let authors = ops.into_iter();
-    let authors = authors.filter_map(|op| Some((op.oid?, op.actor.id)));
-    Ok(Ok(authors.collect()))
+    let history = ops.into_iter().filter_map(|op| {
+        let oid = op.oid?;
+        let promoters = records.promoters(&oid).map(<[_]>::to_vec);
+        let by = op.actor.id;
+        Some((oid, Written { by, promoters }))
+    });
+    Ok(Ok(history.collect()))
 }
 
 /// The state that `proposed` stands for, if the operations in `history` give its tree.
@@ -410,7 +451,7 @@ fn tree(
     trust: &Trust,
     view: &str,
     proposed: &Checkpoint,
-    history: &HashMap<String, String>,
+    history: &History,
 ) -> Result<Result<Fold, Refusal>, RepoError> {
     let within: HashSet<String> = history.keys().cloned().collect();
     let options = FoldOptions::default();
@@ -436,12 +477,12 @@ struct Case<'a> {
     view: &'a str,
     checkpoint: &'a str,
     protection: &'a Protection,
-    /// Who wrote what is new in it.
+    /// Who wrote what is new in it, or promoted it if no member signed it.
     authors: BTreeSet<&'a str>,
 }
 
 impl Case<'_> {
-    /// Whether `actor` wrote part of what is new.
+    /// Whether `actor` is among the authors of what is new.
     fn is_author(&self, actor: &str) -> bool {
         self.authors
             .iter()
@@ -450,11 +491,7 @@ impl Case<'_> {
 
     /// Whether the required checks passed. Of several results of one kind the last one counts,
     /// but one that was obtained for this very tree goes before the others.
-    fn checks(
-        &self,
-        history: &HashMap<String, String>,
-        fold: &Fold,
-    ) -> Result<Option<Refusal>, RepoError> {
+    fn checks(&self, history: &History, fold: &Fold) -> Result<Option<Refusal>, RepoError> {
         let required = &self.protection.required_checks;
         if required.is_empty() {
             return Ok(None);

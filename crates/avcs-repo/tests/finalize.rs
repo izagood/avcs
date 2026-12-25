@@ -55,6 +55,29 @@ impl Team {
         )
     }
 
+    /// Another view of the same operations, without a protection.
+    fn view(&self, name: &str) {
+        let view = json!({ "type": "view", "name": name, "baseViewOid": null, "createdAt": "t",
+            "query": { "includeStatuses": ["accepted"] } });
+        let oid = self.r.put(view, None);
+        self.r.store.set_ref(&format!("view:{name}"), &oid).unwrap();
+    }
+
+    /// Finalize the first head of `view`.
+    fn start(&self, view: &str, by: &str, key: &Keypair, checkpoint: &str) -> Verdict {
+        ask_for(&self.r.store, view, by, key, checkpoint, None).unwrap()
+    }
+
+    fn unprotect(&self) {
+        for file in std::fs::read_dir(self.r.store.root().join("refs")).unwrap() {
+            let path = file.unwrap().path();
+            if path.to_string_lossy().contains("protection") {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        assert_eq!(self.r.store.get_ref("protection:main").unwrap(), None);
+    }
+
     /// A checkpoint of `main` as it is.
     fn now(&self) -> String {
         let fold = fold_view(&self.r.store, "main", &FoldOptions::default()).unwrap();
@@ -125,10 +148,21 @@ fn ask(
     checkpoint: &str,
     parent: Option<&str>,
 ) -> Result<Verdict, RepoError> {
-    let message = finalize_message("main", checkpoint, parent);
+    ask_for(store, "main", by, key, checkpoint, parent)
+}
+
+fn ask_for(
+    store: &ObjectStore,
+    view: &str,
+    by: &str,
+    key: &Keypair,
+    checkpoint: &str,
+    parent: Option<&str>,
+) -> Result<Verdict, RepoError> {
+    let message = finalize_message(view, checkpoint, parent);
     let signature = sign_message(&key.private_key, &message).unwrap();
     let request = Finalize {
-        view: "main",
+        view,
         checkpoint,
         parent,
         by,
@@ -203,10 +237,7 @@ fn the_whole_history_has_to_be_here_and_to_count() {
     for protected in [true, false] {
         let t = Team::new(json!({}));
         if !protected {
-            for file in std::fs::read_dir(t.r.store.root().join("refs")).unwrap() {
-                std::fs::remove_file(file.unwrap().path()).unwrap();
-            }
-            assert_eq!(t.r.store.get_ref("protection:main").unwrap(), None);
+            t.unprotect();
         }
         let gone = "operation_00000000000000000000000000000000";
         let waiting = t.after("w", &[gone], Some(&t.ai));
@@ -643,7 +674,9 @@ fn malformed_rules_and_approvals_are_errors() {
         Some(&t.reviewer),
     );
     malformed(&bad);
-    malformed(&t.r.protection(json!({ "finalizeRole": "owner" })));
+    for role in ["owner", "reader", "proposer", "reviewer"] {
+        malformed(&t.r.protection(json!({ "finalizeRole": role })));
+    }
     malformed(&t.r.protection(json!({ "requiredChecks": "unit_test" })));
 }
 
@@ -710,6 +743,169 @@ fn what_was_promoted_stays_once_it_is_part_of_the_head() {
     // And the next head can be built on it.
     t.after("d", &[&top], Some(&t.ai));
     assert_eq!(t.refusal(&t.now()), None);
+}
+
+#[test]
+fn a_view_without_a_protection_takes_a_maintainer() {
+    let t = Team::new(json!({}));
+    t.unprotect();
+    t.view("side");
+    t.write("a");
+    let cp = t.now();
+    let needs = avcs_objects::RoleName::Maintainer;
+    for view in ["main", "side"] {
+        for (by, key) in [("ai:a", &t.ai), ("human:r", &t.reviewer)] {
+            let refused = Refusal::Role {
+                by: by.into(),
+                needs: needs.clone(),
+            };
+            assert_eq!(t.start(view, by, key, &cp), Verdict::Refused(refused));
+        }
+        let head = format!("head:{view}");
+        assert_eq!(t.r.store.get_ref(&head).unwrap(), None);
+        assert_eq!(
+            t.start(view, "human:m", &t.maintainer, &cp),
+            Verdict::Finalized
+        );
+    }
+}
+
+/// Another name for the person who has `key`.
+fn alias(t: &Team, name: &str, role: &str, key: &Keypair) {
+    let membership = t.r.membership(name, role, key);
+    t.r.put(membership, Some(&t.r.root));
+}
+
+#[test]
+fn whoever_promotes_what_no_member_signed_is_an_author_of_it() {
+    let t = Team::new(json!({ "requiredApprovals": 1 }));
+    let second = t.r.member("human:s", "reviewer");
+    alias(&t, "human:t", "reviewer", &t.reviewer);
+    let op = t.r.write("a", "human:out", None, json!({}));
+    t.r.promote(&op, "human:r", &t.reviewer);
+    t.r.promote(&op, "human:s", &second);
+    let cp = t.now();
+    t.approve(&cp, "human:r", Some(&t.reviewer), "approve", "1");
+    t.approve(&cp, "human:t", Some(&t.reviewer), "approve", "1");
+    t.approve(&cp, "human:s", Some(&second), "approve", "1");
+    let none = Refusal::Approvals {
+        needs: 1,
+        approvals: Default::default(),
+    };
+    assert_eq!(t.refusal(&cp), Some(none));
+    t.approve(&cp, "human:m", Some(&t.maintainer), "approve", "1");
+    assert_eq!(t.refusal(&cp), None);
+
+    // For the checks the same goes, but a failure counts.
+    t.r.protection(json!({ "requiredChecks": ["unit_test"] }));
+    let op = t.r.write("b", "human:out", None, json!({}));
+    t.r.promote(&op, "human:r", &t.reviewer);
+    let cp = t.now();
+    t.result(&op, "human:r", Some(&t.reviewer), json!({}));
+    t.result(&op, "human:t", Some(&t.reviewer), json!({}));
+    assert_eq!(t.code(&cp), "check");
+    t.result(&op, "ci:x", Some(&t.ci), json!({}));
+    let fail = json!({ "result": "fail", "createdAt": "2" });
+    let fail = t.result(&op, "human:r", Some(&t.reviewer), fail);
+    assert_eq!(t.code(&cp), "check");
+    t.r.store.delete_object(&fail).unwrap();
+    assert_eq!(t.refusal(&cp), None);
+}
+
+#[test]
+fn a_contribution_takes_one_to_promote_it_and_another_to_approve_it() {
+    let t = Team::new(json!({ "requiredApprovals": 1, "requiredChecks": ["unit_test"] }));
+    let op = t.r.risky("a", "human:out", Some(&keypair()));
+    t.r.promote(&op, "human:r", &t.reviewer);
+    t.result(&op, "ci:x", Some(&t.ci), json!({}));
+    let cp = t.now();
+    assert_eq!(t.code(&cp), "approvals");
+    t.approve(&cp, "human:m", Some(&t.maintainer), "approve", "1");
+    assert_eq!(t.refusal(&cp), None);
+}
+
+#[test]
+fn promoting_what_a_member_signed_makes_nobody_an_author() {
+    let t = Team::new(json!({ "requiredApprovals": 1, "requiredChecks": ["unit_test"] }));
+    let op = t.r.risky("a", "ai:a", Some(&t.ai));
+    t.r.promote(&op, "human:r", &t.reviewer);
+    t.result(&op, "human:r", Some(&t.reviewer), json!({}));
+    let cp = t.now();
+    t.approve(&cp, "human:r", Some(&t.reviewer), "approve", "1");
+    assert_eq!(t.refusal(&cp), None);
+}
+
+#[test]
+fn a_protected_view_takes_only_what_somebody_answers_for() {
+    let t = Team::new(json!({ "requiredApprovals": 1 }));
+    t.view("side");
+    let gone = t.r.member("human:g", "reviewer");
+    let op = t.r.write("a", "human:out", None, json!({}));
+    t.r.promote(&op, "human:g", &gone);
+    let cp = t.now();
+    let start = |view| t.start(view, "human:m", &t.maintainer, &cp);
+    assert_eq!(start("side"), Verdict::Finalized);
+    t.r.revoke("human:g", "reviewer", &gone);
+    let again = t.r.member("human:g", "reviewer");
+    t.approve(&cp, "human:g", Some(&again), "approve", "1");
+    let fold = fold_view(&t.r.store, "main", &FoldOptions::default()).unwrap();
+    assert_eq!(fold.reduction.statuses[&op], Accepted);
+    let unpromoted = [op.clone()].into_iter().collect();
+    assert_eq!(t.refusal(&cp), Some(Refusal::Unpromoted(unpromoted)));
+
+    // Without a protection it is enough to be part of another head.
+    t.view("other");
+    assert_eq!(start("other"), Verdict::Finalized);
+
+    t.r.promote(&op, "human:g", &again);
+    assert_eq!(t.code(&cp), "approvals");
+    t.approve(&cp, "human:r", Some(&t.reviewer), "approve", "1");
+    assert_eq!(t.refusal(&cp), None);
+}
+
+#[test]
+fn an_old_repository_is_moved_by_one_person() {
+    let t = Team::new(json!({}));
+    let old = t.after("a", &[], None);
+    let top = t.after("b", &[&old], None);
+    let promote = |by: &str, key: &Keypair| {
+        let all = json!({ "type": "promotion", "ops": [old, top], "by": by, "createdAt": "t" });
+        t.r.put(all, Some(key));
+    };
+    promote("human:m", &t.maintainer);
+    assert_eq!(t.refusal(&t.now()), None);
+    let moved = t.head().unwrap();
+
+    // What is part of the head is not new, whatever the rules are from now on.
+    t.r.protection(json!({ "requiredApprovals": 1 }));
+    t.after("c", &[&top], Some(&t.ai));
+    let cp = t.now();
+    assert_eq!(t.code(&cp), "approvals");
+    t.approve(&cp, "human:m", Some(&t.maintainer), "approve", "1");
+    assert_eq!(t.refusal(&cp), None);
+
+    // Nor does it matter for this view that the key is revoked. For the first head of another
+    // protected view everything is new, so somebody has to promote it again.
+    let next = t.r.member("human:n", "maintainer");
+    t.r.revoke("human:m", "maintainer", &t.maintainer);
+    t.after("d", &[&top], Some(&t.ai));
+    let cp = t.now();
+    t.approve(&cp, "human:r", Some(&t.reviewer), "approve", "1");
+    let verdict = t.try_as("human:n", &next, &cp).unwrap();
+    assert_eq!(verdict, Verdict::Finalized);
+
+    t.view("release");
+    let protection = t.r.store.get_ref("protection:main").unwrap().unwrap();
+    let name = "protection:release";
+    t.r.store.set_ref(name, &protection).unwrap();
+    let start = || t.start("release", "human:n", &next, &cp);
+    let mut both = [old.clone(), top.clone()];
+    both.sort();
+    let unpromoted = Refusal::Unpromoted(both.into_iter().collect());
+    assert_eq!(start(), Verdict::Refused(unpromoted));
+    promote("human:n", &next);
+    assert_eq!(start(), Verdict::Finalized);
+    assert_ne!(t.head(), Some(moved));
 }
 
 #[test]

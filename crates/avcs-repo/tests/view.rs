@@ -2,6 +2,7 @@
 
 mod common;
 
+use avcs_core::base64;
 use avcs_core::identity::Keypair;
 use avcs_objects::OperationStatus::{self, Accepted, Quarantined, Rejected};
 use avcs_repo::{Fold, FoldOptions, RepoError, fold_view, get_view};
@@ -81,6 +82,104 @@ fn passing_ones_own_change_earns_nothing() {
     assert!(!earned(score(&r, &b1)));
     r.passes(&b2, "ci:other", Some(&r.member("ci:other", "proposer")));
     assert!(earned(score(&r, &b2)));
+}
+
+/// Make a policy with these rules the one in force.
+fn rules(r: &Repo, rules: Json) {
+    let policy = json!({ "type": "policy", "version": "1", "actorTrust": [], "createdAt": "t",
+        "rules": rules });
+    let policy = r.put(policy, None);
+    r.store.set_ref("policy", &policy).unwrap();
+}
+
+#[test]
+fn passing_what_one_promoted_earns_nothing() {
+    let r = Repo::new();
+    let ci = r.member("ci:x", "proposer");
+    let (one, two) = (
+        r.member("human:r", "reviewer"),
+        r.member("human:s", "reviewer"),
+    );
+    r.put(r.membership("human:t", "reviewer", &one), Some(&r.root));
+    let op = r.risky("a", "human:out", None);
+    r.promote(&op, "human:r", &one);
+    r.promote(&op, "human:s", &two);
+    for (by, key) in [("human:r", &one), ("human:t", &one), ("human:s", &two)] {
+        r.passes(&op, by, Some(key));
+        assert_eq!(r.status(&op), Rejected, "{by}");
+        assert!(r.fold().reduction.tree.is_empty());
+    }
+    r.passes(&op, "ci:x", Some(&ci));
+    assert_eq!(r.status(&op), Accepted);
+    // For an operation that a member signed it does not matter who promoted it.
+    let signed = r.risky("b", "ci:x", Some(&ci));
+    r.promote(&signed, "human:r", &one);
+    r.passes(&signed, "human:r", Some(&one));
+    assert_eq!(r.status(&signed), Accepted);
+    // Once the member is gone, it does.
+    r.revoke("ci:x", "proposer", &ci);
+    assert_eq!(r.status(&signed), Rejected);
+}
+
+#[test]
+fn a_failure_counts_also_if_whoever_promoted_it_says_so() {
+    let r = Repo::new();
+    let reviewer = r.member("human:r", "reviewer");
+    let known = |result: &str| {
+        json!([{ "name": "known", "when": {}, "effect":
+            { "type": "require_evidence", "evidence": "unit_test", "result": result } }])
+    };
+    let op = r.write("a", "human:out", None, json!({}));
+    r.promote(&op, "human:r", &reviewer);
+    for (result, status) in [("fail", Accepted), ("partial", Rejected)] {
+        rules(&r, known(result));
+        r.put(
+            json!({ "type": "evidence", "forOps": [op], "kind": "unit_test", "result": result,
+                "producedBy": { "kind": "human", "id": "human:r" }, "createdAt": "t" }),
+            Some(&reviewer),
+        );
+        assert_eq!(r.status(&op), status, "{result}");
+    }
+}
+
+#[test]
+fn passing_what_one_promoted_decides_no_conflict() {
+    let r = Repo::new();
+    rules(&r, json!([]));
+    let (ai, ci) = (r.member("ai:a", "proposer"), r.member("ci:x", "proposer"));
+    let reviewer = r.member("human:r", "reviewer");
+    let winner = |tree: Fold| tree.reduction.tree["f"].clone();
+    let write = |blob: &str, by: &str, key: Option<&Keypair>| {
+        let (blob, intent) = (r.blob(blob), r.intent());
+        r.put(
+            json!({ "type": "operation", "sessionOid": "s", "intentOid": intent,
+                "actor": { "kind": "ai_agent", "id": by },
+                "target": { "entityKind": "file", "entityId": "f" },
+                "body": { "kind": "put_file", "path": "f", "blobOid": blob },
+                "causalDeps": [], "declaredPurpose": "p", "lamport": 1, "createdAt": "t" }),
+            key,
+        )
+    };
+    let outside = write("outside", "human:out", None);
+    let member = write("member", "ai:a", Some(&ai));
+    r.promote(&outside, "human:r", &reviewer);
+    let before = r.fold();
+    r.passes(&outside, "human:r", Some(&reviewer));
+    let after = r.fold();
+    assert_eq!(after.reduction.statuses, before.reduction.statuses);
+    assert_eq!(after.reduction.tree, before.reduction.tree);
+    // The word of somebody else does decide it, for either.
+    r.passes(&outside, "ci:x", Some(&ci));
+    assert_eq!(r.status(&outside), Accepted);
+    let first = winner(r.fold());
+    r.store
+        .list_oids(Some("evidence"))
+        .unwrap()
+        .iter()
+        .for_each(|e| r.store.delete_object(e).unwrap());
+    r.passes(&member, "human:r", Some(&reviewer));
+    assert_eq!(r.status(&member), Accepted);
+    assert_ne!(winner(r.fold()), first);
 }
 
 #[test]
