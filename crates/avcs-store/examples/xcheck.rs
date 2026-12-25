@@ -109,6 +109,7 @@ fn reduction(req: &Json) -> Res<Json> {
         blobs: &blobs,
         reliability: &reliability,
         authority: &authority,
+        lifting: &[],
     };
     let (full, files) = materialize(input)?;
     Ok(json!({

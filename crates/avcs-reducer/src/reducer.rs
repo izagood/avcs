@@ -13,7 +13,7 @@ use serde::Serialize;
 use crate::cmp_utf16;
 use crate::graph::{Graph, has, oid};
 use crate::limits::{Limit, Meter, Shapes};
-use crate::policy::{Evaluation, evaluate_op, owners_for};
+use crate::policy::{Evaluation, evaluate, owners_for};
 use crate::regions::{Projection, file_conflicts, project};
 
 /// Everything a reduction depends on. The order of the slices does not matter.
@@ -38,6 +38,10 @@ pub struct ReduceInput<'a> {
     /// The weight of each of `decisions`, in their order; one that is missing weighs 0. Between
     /// contradictory decisions the heavier one counts, then the later one.
     pub authority: &'a [i64],
+    /// Evidence, by its place in `evidence`, that says something about one more operation, but only
+    /// so much: a rule that demands it does not keep the operation out. It adds nothing to the
+    /// score, and where changes overlap, line by line, it does not count at all.
+    pub lifting: &'a [(usize, String)],
 }
 
 /// Why an operation set could not be reduced.
@@ -233,6 +237,8 @@ fn intent_satisfied(op: &Operation, intents: &HashMap<String, Intent>) -> bool {
 pub(crate) struct Evaluator<'a> {
     input: ReduceInput<'a>,
     evidence: HashMap<&'a str, Vec<&'a Evidence>>,
+    /// See [`ReduceInput::lifting`].
+    lifting: HashMap<&'a str, Vec<&'a Evidence>>,
     memo: RefCell<HashMap<(usize, bool), Rc<Evaluation>>>,
 }
 
@@ -244,29 +250,49 @@ impl<'a> Evaluator<'a> {
                 evidence.entry(op).or_default().push(e);
             }
         }
+        let mut lifting: HashMap<&str, Vec<&Evidence>> = HashMap::new();
+        for (e, op) in input.lifting {
+            lifting
+                .entry(op)
+                .or_default()
+                .extend(input.evidence.get(*e));
+        }
         Self {
             input,
             evidence,
+            lifting,
             memo: Default::default(),
         }
     }
 
+    /// What policy says about the file that operation `i` changes.
     pub fn eval(&self, g: &Graph, i: usize, in_conflict: bool) -> Rc<Evaluation> {
         let mut memo = self.memo.borrow_mut();
         let entry = memo.entry((i, in_conflict)).or_insert_with(|| {
-            let op = g.ops[i];
-            let evidence = self.evidence.get(oid(op)).map_or(&[][..], |v| v);
-            let reliability = self.input.reliability.get(&op.actor.id);
-            Rc::new(evaluate_op(
-                self.input.policy,
-                op,
-                evidence,
-                in_conflict,
-                intent_satisfied(op, self.input.intents),
-                reliability.copied().unwrap_or(0),
-            ))
+            let lifting = self.lifting.get(oid(g.ops[i]));
+            Rc::new(self.evaluate(g.ops[i], lifting.map_or(&[], |v| v), in_conflict))
         });
         entry.clone()
+    }
+
+    /// What policy says about operation `i` where its lines overlap with others.
+    fn eval_lines(&self, g: &Graph, i: usize) -> Rc<Evaluation> {
+        if !self.lifting.contains_key(oid(g.ops[i])) {
+            return self.eval(g, i, true);
+        }
+        Rc::new(self.evaluate(g.ops[i], &[], true))
+    }
+
+    fn evaluate(&self, op: &Operation, lifting: &[&Evidence], in_conflict: bool) -> Evaluation {
+        let reliability = self.input.reliability.get(&op.actor.id);
+        evaluate(
+            self.input.policy,
+            op,
+            [self.evidence.get(oid(op)).map_or(&[], |v| v), lifting],
+            in_conflict,
+            intent_satisfied(op, self.input.intents),
+            reliability.copied().unwrap_or(0),
+        )
     }
 }
 
@@ -367,10 +393,10 @@ impl<'a> Run<'a> {
         oid(self.g.ops[i]).to_owned()
     }
 
-    /// How much operation `i` counts for in a conflict, and whether policy keeps it from being
-    /// chosen.
+    /// How much operation `i` counts for where its lines overlap with others, and whether policy
+    /// keeps it from being chosen.
     pub fn weigh(&self, i: usize) -> (f64, bool) {
-        let e = self.evaluator.eval(&self.g, i, true);
+        let e = self.evaluator.eval_lines(&self.g, i);
         (e.score, e.blocked.is_some() || e.requires_human)
     }
 

@@ -19,7 +19,7 @@ use crate::read::{
     read_typed,
 };
 use crate::trust::{Records, Said};
-use crate::view::{fold, intents, is_unclear};
+use crate::view::{Scope, fold, intents, is_unclear};
 use crate::{Fold, FoldOptions, Listed, RepoError, Trust};
 
 /// A request to make a checkpoint the protected head of a view.
@@ -117,6 +117,23 @@ pub enum Refusal {
         /// The hash of the tree they give.
         actual: String,
     },
+    /// As the head, the checkpoint would not give its own tree: its operations count for more once
+    /// they are part of it. A new checkpoint would be refused as well. Somebody who did not promote
+    /// them has to report that they pass, or a decision has to pick them or turn them down.
+    #[error(
+        "as the head, the operations of the checkpoint would give the tree {actual}; they need the evidence of somebody else, or a decision"
+    )]
+    TreeAsHead {
+        /// The hash of the tree they would give.
+        actual: String,
+        /// The operations that would get another status.
+        changed: Listed<String>,
+    },
+    /// Operations of the head that still count are not part of the checkpoint, or it cannot be
+    /// told because they have not all arrived. Make a new checkpoint of the view as it is now. To
+    /// go back to an old one, the protection has to allow it (`allowForcePush`).
+    #[error("{} operation(s) of the head would be lost", .0.count)]
+    Rollback(Listed<String>),
     /// A check that the view requires did not pass.
     #[error("required check {check} did not pass")]
     Check {
@@ -165,6 +182,8 @@ impl Refusal {
             Refusal::Unpromoted(_) => "unpromoted",
             Refusal::Unaccepted(_) => "unaccepted",
             Refusal::Tree { .. } => "tree",
+            Refusal::TreeAsHead { .. } => "tree_as_head",
+            Refusal::Rollback(_) => "rollback",
             Refusal::Check { .. } => "check",
             Refusal::Unbound { .. } => "unbound",
             Refusal::ChangesRequested(_) => "changes_requested",
@@ -191,6 +210,10 @@ const ATTEMPTS: usize = 5;
 ///   protected head counts from then on. The tree has to be the one that the operations give.
 /// - The intents and contents that these operations name have to be here, too, and each content has
 ///   to be the one its oid stands for, unless it was redacted.
+/// - The tree must still be the same once the checkpoint is the head, which can make an operation
+///   count for more. This holds for every view, too.
+/// - What is part of the head and counts in the view as it is now has to be part of the checkpoint,
+///   unless the protection allows to force. A view without a protection does not.
 /// - Whoever asks has to be a member and have signed for it: with the role that the view's
 ///   protection names, or as a maintainer if it has none.
 /// - What the checkpoint says about evidence is ignored. The required checks have to have passed
@@ -257,7 +280,8 @@ impl Basis {
             protection: store.get_ref(&format!("protection:{view}"))?,
             policy: store.get_ref("policy")?,
             view: store.get_ref(&format!("view:{view}"))?,
-            trust: Trust::load(store)?,
+            // Whoever may store something can add a membership without effect at any time.
+            trust: Trust::load(store)?.effective(),
         })
     }
 }
@@ -303,14 +327,17 @@ fn judge(
     if !trust.is_governed() {
         return Ok(None);
     }
-    let fold = match tree(store, trust, request.view, &proposed, &history)? {
-        Ok(fold) => fold,
+    let within: HashSet<String> = history.keys().cloned().collect();
+    let folds = Folds {
+        store,
+        trust,
+        view: request.view,
+        within: &within,
+    };
+    let (fold, whole) = match folds.matching(&proposed)? {
+        Ok(found) => found,
         Err(refusal) => return Ok(Some(refusal)),
     };
-    let Some(protection) = protection else {
-        return Ok(None);
-    };
-
     let replaced = match &basis.head {
         Some(head) => closure(
             store,
@@ -320,6 +347,19 @@ fn judge(
         )?,
         None => HashSet::new(),
     };
+    if !force && !replaced.is_subset(&within) {
+        let lost = match whole {
+            true => folds.lost(&replaced, &fold)?,
+            false => folds.lost(&replaced, &folds.fold(true, None)?)?,
+        };
+        if !lost.is_empty() {
+            return Ok(Some(Refusal::Rollback(lost)));
+        }
+    }
+    let Some(protection) = protection else {
+        return folds.as_head(&fold, whole);
+    };
+
     let mut authors: BTreeSet<&str> = BTreeSet::new();
     let (mut unpromoted, mut unaccepted) = (Vec::new(), Vec::new());
     for (oid, written) in history.iter().filter(|(oid, _)| !replaced.contains(*oid)) {
@@ -350,6 +390,9 @@ fn judge(
         unaccepted.sort();
         let unaccepted = unaccepted.into_iter().collect();
         return Ok(Some(Refusal::Unaccepted(unaccepted)));
+    }
+    if let Some(refusal) = folds.as_head(&fold, whole)? {
+        return Ok(Some(refusal));
     }
     let case = Case {
         store,
@@ -480,29 +523,80 @@ fn history(
     Ok(Ok(history.collect()))
 }
 
-/// The state that `proposed` stands for, if the operations in `history` give its tree.
-fn tree(
-    store: &ObjectStore,
-    trust: &Trust,
-    view: &str,
-    proposed: &Checkpoint,
-    history: &History,
-) -> Result<Result<Fold, Refusal>, RepoError> {
-    let within: HashSet<String> = history.keys().cloned().collect();
-    let options = FoldOptions::default();
-    let own = fold(store, trust, view, &options, Some(&within))?;
-    if own.reduction.tree_hash == proposed.tree_hash {
-        return Ok(Ok(own));
+/// Folds the view that a checkpoint is for.
+struct Folds<'a> {
+    store: &'a ObjectStore,
+    trust: &'a Trust,
+    view: &'a str,
+    /// The operations in the history of the checkpoint.
+    within: &'a HashSet<String>,
+}
+
+impl Folds<'_> {
+    /// The view, or if not `whole` only what is in the history. `head` is taken for the operations
+    /// of the protected head, if given.
+    fn fold(&self, whole: bool, head: Option<&HashSet<String>>) -> Result<Fold, RepoError> {
+        let within = (!whole).then_some(self.within);
+        let scope = Scope { within, head };
+        let options = FoldOptions::default();
+        fold(self.store, self.trust, self.view, &options, scope)
     }
-    // An operation that is still contended, or lost to another one, is not part of the history, but
-    // can hold back or replace others that are. So the checkpoint is also fine if it is how the
-    // view looks now.
-    let whole = fold(store, trust, view, &options, None)?;
-    if whole.reduction.tree_hash == proposed.tree_hash {
-        return Ok(Ok(whole));
+
+    /// The state that `proposed` stands for, if the operations in its history give its tree, and
+    /// whether it took the whole view for that.
+    fn matching(&self, proposed: &Checkpoint) -> Result<Result<(Fold, bool), Refusal>, RepoError> {
+        let own = self.fold(false, None)?;
+        if own.reduction.tree_hash == proposed.tree_hash {
+            return Ok(Ok((own, false)));
+        }
+        // An operation that is still contended, or lost to another one, is not part of the
+        // history, but can hold back or replace others that are. So the checkpoint is also fine if
+        // it is how the view looks now.
+        let whole = self.fold(true, None)?;
+        if whole.reduction.tree_hash == proposed.tree_hash {
+            return Ok(Ok((whole, true)));
+        }
+        let actual = own.reduction.tree_hash;
+        Ok(Err(Refusal::Tree { actual }))
     }
-    let actual = own.reduction.tree_hash;
-    Ok(Err(Refusal::Tree { actual }))
+
+    /// The operations among `replaced`, those of the head, that are not in the history although
+    /// they count in `now`, the whole view, or cannot be judged yet.
+    fn lost(&self, replaced: &HashSet<String>, now: &Fold) -> Result<Listed<String>, RepoError> {
+        let mut lost = Vec::new();
+        for oid in replaced.difference(self.within) {
+            let counts = matches!(
+                now.reduction.statuses.get(oid),
+                Some(OperationStatus::Accepted | OperationStatus::Superseded)
+            );
+            if counts
+                || now.pending.binary_search(oid).is_ok()
+                || if_present(self.store.has(oid))? != Some(true)
+            {
+                lost.push(oid.clone());
+            }
+        }
+        lost.sort();
+        Ok(lost.into_iter().collect())
+    }
+
+    /// Whether the tree of `fold`, made of the `whole` view or not, stays once the checkpoint is
+    /// the head.
+    fn as_head(&self, fold: &Fold, whole: bool) -> Result<Option<Refusal>, RepoError> {
+        let after = self.fold(whole, Some(self.within))?.reduction;
+        if after.tree_hash == fold.reduction.tree_hash {
+            return Ok(None);
+        }
+        let before = &fold.reduction.statuses;
+        let changed = after
+            .statuses
+            .iter()
+            .filter(|(o, s)| before.get(*o) != Some(s));
+        Ok(Some(Refusal::TreeAsHead {
+            changed: changed.map(|(oid, _)| oid.clone()).collect(),
+            actual: after.tree_hash,
+        }))
+    }
 }
 
 /// A checkpoint that is to become the head of a protected view.
@@ -712,6 +806,17 @@ mod tests {
     fn while_judging(
         meanwhile: impl Fn(&Repo, &str, [&Keypair; 2]),
     ) -> (Result<Verdict, RepoError>, usize, Option<String>) {
+        each_time(|time, r, op, keys| {
+            if time == 1 {
+                meanwhile(r, op, keys);
+            }
+        })
+    }
+
+    /// The same with `meanwhile` happening each time, given how often it was judged by then.
+    fn each_time(
+        meanwhile: impl Fn(usize, &Repo, &str, [&Keypair; 2]),
+    ) -> (Result<Verdict, RepoError>, usize, Option<String>) {
         let r = Repo::new();
         let (ai, m) = (
             r.member("ai:a", "proposer"),
@@ -732,9 +837,7 @@ mod tests {
         let mut times = 0;
         let verdict = finalize_with(&r.store, &request, || {
             times += 1;
-            if times == 1 {
-                meanwhile(&r, &op, [&ai, &m]);
-            }
+            meanwhile(times, &r, &op, [&ai, &m]);
         });
         (verdict, times, r.store.get_ref("head:main").unwrap())
     }
@@ -778,6 +881,36 @@ mod tests {
             verdict.unwrap(),
             Verdict::Refused(Refusal::HeadMoved { current: head })
         );
+    }
+
+    #[test]
+    fn memberships_without_effect_do_not_hold_it_up() {
+        let stray = |r: &Repo, fields: serde_json::Value| {
+            let key = common::keypair();
+            let mut m = r.membership("human:x", "admin", &key);
+            let more = fields.as_object().unwrap().clone();
+            m.as_object_mut().unwrap().extend(more);
+            r.put(m, Some(&key));
+        };
+        let (verdict, times, _) = each_time(|_, r, _, _| {
+            stray(r, json!({}));
+            stray(r, json!({ "revokedAt": "t" }));
+        });
+        assert_eq!((verdict.unwrap(), times), (Verdict::Finalized, 1));
+
+        // One that has an effect is noticed among them.
+        let (verdict, times, _) = each_time(|time, r, _, _| {
+            stray(r, json!({}));
+            if time <= 2 {
+                r.member(&format!("ai:{time}"), "proposer");
+            }
+        });
+        assert_eq!((verdict.unwrap(), times), (Verdict::Finalized, 3));
+        let (verdict, times, head) = each_time(|time, r, _, _| {
+            r.member(&format!("ai:{time}"), "proposer");
+        });
+        assert!(matches!(verdict, Err(RepoError::Unsettled)));
+        assert_eq!((times, head), (ATTEMPTS, None));
     }
 
     #[test]

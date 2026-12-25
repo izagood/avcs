@@ -36,6 +36,18 @@ const PROMOTER = person("human", "human:p", "reviewer"); // 승격만 한다
 const PEOPLE = [...AUTHORS, CI, OUTSIDER, ...REVIEWERS];
 const at = (n: number): string => new Date(Date.UTC(2026, 0, 1) + n * 1000).toISOString();
 
+/** 체크포인트에서 거슬러 올라간 모든 작업. */
+const historyOf = async (repo: Repo, checkpoint: string): Promise<Set<string>> => {
+  const history = new Set<string>();
+  for (const todo = [...(await repo.store.get<Checkpoint>(checkpoint)).headOps]; todo.length; ) {
+    const oid = todo.pop()!;
+    if (history.has(oid)) continue;
+    history.add(oid);
+    todo.push(...(await repo.store.get<Operation>(oid)).causalDeps);
+  }
+  return history;
+};
+
 type Answer = { finalized: boolean; code?: string; reason?: string };
 
 test("같은 요청에 같은 답을 한다", async () => {
@@ -132,20 +144,24 @@ test("같은 요청에 같은 답을 한다", async () => {
         assert.equal(then.finalized, want.finalized, `${what} · 뒤에 온 작업이 없을 때 ${JSON.stringify(then)}`);
         assert.notEqual(then.code, "tree", what);
         const old = await Repo.open(before);
-        const { headOps } = await old.store.get<Checkpoint>(checkpoint);
-        const history = new Set<string>();
-        for (const todo = [...headOps]; todo.length; ) {
-          const oid = todo.pop()!;
-          if (history.has(oid)) continue;
-          history.add(oid);
-          todo.push(...(await old.store.get<Operation>(oid)).causalDeps);
-        }
+        const history = await historyOf(old, checkpoint);
         const outside = [...(await old.materialize("main")).statuses].filter(([oid]) => !history.has(oid)).map(([, status]) => status);
         const folded = outside.filter((s) => s !== "quarantined");
         assert.ok(folded.length > 0 && !folded.includes("accepted"), `${what} · 이력 밖의 작업 ${JSON.stringify(outside)}`);
         const cause = `${folded.includes("needs_decision") ? "결정을 기다림" : [...new Set(folded)].sort().join("+")} · TS 는 ${want.finalized ? "통과" : "거절"}`;
         causes[cause] = (causes[cause] ?? 0) + 1;
         seen.tree = (seen.tree ?? 0) + 1;
+        for (const d of [copy, before]) await rm(d, { recursive: true, force: true });
+        break;
+      }
+      // 지금 head 에 든 작업 가운데 아직 세는 것이 빠지면 Rust 는 거절한다.
+      if (got.code === "rollback") {
+        const now = await Repo.open(copy);
+        const history = await historyOf(now, checkpoint);
+        const { statuses } = await now.materialize("main");
+        const lost = [...(await historyOf(now, head!))].filter((oid) => !history.has(oid)).map((oid) => statuses.get(oid));
+        assert.ok(lost.some((s) => s === "accepted" || s === "superseded"), `${what} · 빠지는 작업 ${JSON.stringify(lost)}`);
+        seen.rollback = (seen.rollback ?? 0) + 1;
         for (const d of [copy, before]) await rm(d, { recursive: true, force: true });
         break;
       }

@@ -42,6 +42,7 @@ fn materialize_all(
         blobs,
         reliability: &HashMap::new(),
         authority: &[],
+        lifting: &[],
     };
     materialize(input).unwrap()
 }

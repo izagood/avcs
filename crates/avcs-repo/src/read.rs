@@ -153,19 +153,27 @@ pub(crate) fn closure(
 }
 
 /// Every operation that is part of the protected head of `view`, and every other one that is part
-/// of the head of another view.
+/// of the head of another view. If `head` is given, it is taken for the former.
 pub(crate) fn protected(
     store: &ObjectStore,
     view: &str,
+    head: Option<&HashSet<String>>,
 ) -> Result<[HashSet<String>; 2], RepoError> {
     let (mut own, mut others) = (Vec::new(), Vec::new());
     for (name, oid) in store.list_refs()? {
         if let Some(of) = name.strip_prefix("head:") {
-            let heads = if of == view { &mut own } else { &mut others };
+            let heads = match of == view {
+                true if head.is_some() => continue,
+                true => &mut own,
+                false => &mut others,
+            };
             heads.extend(checkpoint(store, &oid)?.head_ops);
         }
     }
-    let own = closure(store, own, true, &HashSet::new())?;
+    let own = match head {
+        Some(head) => head.clone(),
+        None => closure(store, own, true, &HashSet::new())?,
+    };
     let others = closure(store, others, true, &own)?;
     Ok([own, others])
 }

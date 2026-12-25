@@ -49,6 +49,15 @@ impl Trust {
         self.members.as_ref().map_or(&[], |m| &m.unverified)
     }
 
+    /// The same without [`unverified`](Self::unverified): two that are equal give every signature
+    /// the same effect.
+    pub(crate) fn effective(mut self) -> Self {
+        if let Some(members) = &mut self.members {
+            members.unverified.clear();
+        }
+        self
+    }
+
     /// Whether `obj`, stored as `oid`, counts as said by who it names: a member with the role
     /// `min` or a higher one.
     pub(crate) fn counts(&self, oid: &str, obj: &Value, min: &RoleName) -> bool {
@@ -98,6 +107,8 @@ pub(crate) struct Records<'a> {
     pub trust: &'a Trust,
     /// The name of the view.
     view: &'a str,
+    /// What to take for the operations of its protected head, instead of what is stored.
+    pub head: Option<&'a HashSet<String>>,
     /// The bytes of everything that is kept.
     pub held: Meter,
     /// The operations that count.
@@ -126,6 +137,7 @@ impl<'a> Records<'a> {
             store,
             trust,
             view,
+            head: None,
             held: Meter::new(Limit::ObjectBytes),
             operations: Meter::new(Limit::Operations),
             malformed: Listed::default(),
@@ -210,7 +222,7 @@ impl<'a> Records<'a> {
                         }
                     }
                 }
-                let [head, elsewhere] = protected(self.store, self.view)?;
+                let [head, elsewhere] = protected(self.store, self.view, self.head)?;
                 Accepted {
                     head,
                     elsewhere,
