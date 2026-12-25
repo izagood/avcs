@@ -4046,6 +4046,22 @@ fn an_index_that_was_set_aside_does_not_answer_for_another_pack() {
 }
 
 #[test]
+fn an_index_that_was_set_aside_tells_what_else_there_was() {
+    let g = Governed::new();
+    let objects = [1, 2].map(|n| as_stored(&obj(&format!(r#"{{"type":"note","n":{n}}}"#))));
+    write_pack(&g.store, 0, &objects);
+    let base = g.store.root().join("packs/pack-0");
+    fs::create_dir_all(g.store.root().join("damaged")).unwrap();
+    let index = g.store.root().join("damaged/pack-0.idx");
+    fs::rename(base.with_extension("idx"), index).unwrap();
+    fs::write(base.with_extension("pack"), &objects[0].1).unwrap();
+    let done = opened(&g).0.salvage(&[]).unwrap();
+    assert_eq!(done.missing, [&objects[1].0[..]], "{done:?}");
+    assert!(g.store.salvage(&done.missing).unwrap().is_complete());
+    assert!(g.store.get(&objects[0].0).is_ok());
+}
+
+#[test]
 fn an_object_with_an_address_that_is_wrong_is_told() {
     // Whether what is written there still looks like an address.
     for is_one in [false, true] {

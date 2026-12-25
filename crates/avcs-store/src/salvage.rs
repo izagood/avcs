@@ -827,6 +827,33 @@ mod tests {
         fs::remove_dir_all(top).unwrap();
     }
 
+    #[test]
+    fn the_name_of_a_pack_that_is_gone_is_taken_before_its_index_goes() {
+        let dir = std::env::temp_dir().join(format!("avcs-rs-gone-{}", std::process::id()));
+        let (live, stops) = (dir.join("live"), dir.join("stops"));
+        let store = ObjectStore::new(&live);
+        store.init().unwrap();
+        for n in 0..2 {
+            let note = format!(r#"{{"type":"note","n":{n}}}"#);
+            store.put(&Value::from_json(&note).unwrap()).unwrap();
+            store.pack().unwrap();
+        }
+        let pack = store.root().join("packs/pack-0.pack");
+        fs::remove_file(&pack).unwrap();
+        let give_up = store.salvage(&[]).unwrap().missing;
+        let done = stopped(&live, &stops, Exchange::Real, || store.salvage(&give_up));
+        assert!(done.unwrap().is_complete());
+        let mut looked = 0;
+        for stop in stops_in(&stops) {
+            if !stop.join(".avcs/packs/pack-0.idx").exists() {
+                assert_no_name_is_free(&stop);
+                looked += 1;
+            }
+        }
+        assert!(looked > 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Make a store in `live` with an object that is in a pack without an index, too.
     fn unfinished(live: &Path) -> Stored {
         let store = ObjectStore::new(live);
