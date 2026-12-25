@@ -2144,6 +2144,68 @@ fn redactions_wait_for_the_members_to_be_read_again_if_another_came() {
     assert!(roster.apply_redactions().is_err_and(corrupt));
 }
 
+/// The example of [`Roster`]. `meanwhile` is called with the lock free, before it is taken, and
+/// `known` tells the revocations that have to be there.
+fn redact_in_order(
+    store: &ObjectStore,
+    mut meanwhile: impl FnMut(usize),
+    known: impl Fn() -> Vec<String>,
+) -> Result<Redactions, String> {
+    for attempt in 0..=5 {
+        let early = (attempt < 5).then(|| Roster::load(store).unwrap());
+        meanwhile(attempt);
+        let roster = early.unwrap_or_else(|| Roster::load(store).unwrap());
+        if !roster.is_current().unwrap() {
+            continue;
+        }
+        if !known().iter().all(|r| roster.revocations().contains(r)) {
+            return Err(format!("gone at {attempt}"));
+        }
+        if let Some(done) = roster.apply_redactions().unwrap() {
+            return Ok(done);
+        }
+    }
+    Err("no end".into())
+}
+
+#[test]
+fn a_revocation_that_just_came_is_told_from_one_that_is_gone() {
+    // How often another one comes; from the sixth time on, the list is read with the lock held.
+    for times in [0, 1, 3, 5, 6] {
+        let g = Governed::new();
+        let admin = keypair();
+        g.member("human:a", &admin, ADMIN, Some(&g.root));
+        g.redaction("leak", "human:a", Some(&admin));
+        let known = std::cell::RefCell::new(Vec::new());
+        let come = |attempt| {
+            if attempt < times {
+                let oid = g.member("human:b", &keypair(), REVOKED, Some(&g.root));
+                known.borrow_mut().push(oid);
+            }
+        };
+        let done = redact_in_order(&g.store, come, || known.borrow().clone()).unwrap();
+        assert_eq!((done.applied, known.borrow().len()), (1, times), "{times}");
+        assert_ne!(g.content(), b"secret", "{times}");
+    }
+    let g = Governed::new();
+    let admin = keypair();
+    g.member("human:a", &admin, ADMIN, Some(&g.root));
+    let gone = g.member("human:a", &admin, REVOKED, Some(&g.root));
+    g.redaction("leak", "human:a", Some(&admin));
+    fs::remove_file(object_file(&g.store, &gone)).unwrap();
+    // Also if another one comes at the same time.
+    for times in [0, 1] {
+        let come = |attempt| {
+            if attempt < times {
+                g.member("human:b", &keypair(), REVOKED, Some(&g.root));
+            }
+        };
+        let told = redact_in_order(&g.store, come, || vec![gone.clone()]);
+        assert_eq!(told.unwrap_err(), format!("gone at {times}"));
+        assert_eq!(g.content(), b"secret");
+    }
+}
+
 #[test]
 fn what_the_root_signed_without_effect_is_told_as_well() {
     let g = Governed::new();

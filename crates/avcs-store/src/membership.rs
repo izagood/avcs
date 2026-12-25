@@ -251,24 +251,37 @@ struct Effective {
 /// that others wait for:
 ///
 /// ```no_run
-/// # use avcs_store::{ObjectStore, StoreError, membership::Roster, redaction::Redactions};
-/// # fn redact(
+/// # use avcs_store::{ObjectStore, membership::Roster, redaction::Redactions};
+/// # fn redact<Guard>(
 /// #     store: &ObjectStore,
-/// #     lock: impl Fn(),
+/// #     lock: impl Fn() -> Guard,
 /// #     is_complete: impl Fn(&[String]) -> bool,
-/// # ) -> Result<Option<Redactions>, StoreError> {
-/// loop {
-///     let roster = Roster::load(store)?;
+/// # ) -> Result<Redactions, Box<dyn std::error::Error>> {
+/// for attempt in 0..=5 {
+///     // The last time, read it with the lock held, so that nothing can come in between.
+///     let early = if attempt < 5 { Some(Roster::load(store)?) } else { None };
 ///     let _guard = lock(); // from here on, no membership is stored
+///     let roster = match early {
+///         Some(roster) => roster,
+///         None => Roster::load(store)?,
+///     };
+///     if !roster.is_current()? {
+///         continue; // another one came: read them again, without the lock
+///     }
 ///     if !is_complete(roster.revocations()) {
-///         return Ok(None); // one that was known is gone
+///         return Err("a revocation that was known is gone".into());
 ///     }
 ///     if let Some(done) = roster.apply_redactions()? {
-///         return Ok(Some(done));
+///         return Ok(done);
 ///     }
 /// }
+/// Err("memberships were stored in spite of the lock".into())
 /// # }
 /// ```
+///
+/// The lock has to keep out every way of storing a membership, until the redactions are applied.
+/// Compare the revocations only with a list that [is current](Self::is_current): an older one lacks
+/// those that came since, which are not lost.
 #[derive(Debug, Clone)]
 pub struct Roster<'s> {
     pub(crate) store: &'s ObjectStore,
@@ -295,8 +308,8 @@ impl<'s> Roster<'s> {
     /// The oids of the revocations that this list goes by, in order. Those without effect are in
     /// [`Admins::unverified`].
     ///
-    /// If one that was here before is missing, it was lost, and its key counts again. Do not go by
-    /// the list then.
+    /// If one that was known before is missing although the list [is current](Self::is_current), it
+    /// was lost, and its key counts again. Do not go by the list then.
     pub fn revocations(&self) -> &[String] {
         &self.effective.revocations
     }

@@ -398,6 +398,48 @@ test("두 구현이 번갈아 묶어도 새 팩은 언제나 맨 뒤 번호이�
   }
 });
 
+test("두 구현이 팩을 번호순으로 읽는다", async () => {
+  // 앞의 것부터 — 번호 꼴이 아닌 이름은 길이, 그다음 바이트 순서다
+  const names = [
+    "가", "old", "pack-0", "pack-1", "pack-2", "pack-9", "pack-a", "\uE000가", "😀가", "pack-007", "pack-10", "pack-11", "pack-99",
+    "pack-100", "pack-1.old", "pack-1000",
+  ].map((name) => ({ name, bytes: Buffer.from(name) }))
+    .sort((a, b) => a.bytes.length - b.bytes.length || Buffer.compare(a.bytes, b.bytes)).map(({ name }) => name);
+  const numbers = names.filter((name) => /^pack-(0|[1-9]\d*)$/.test(name)).map((name) => Number(name.slice(5)));
+  assert.deepEqual(numbers, [0, 1, 2, 9, 10, 11, 99, 100, 1000]);
+
+  // 팩마다 같은 기록이 서명만 다르게 들어 있다
+  const objects = SAMPLES.filter((o) => o.type !== "blob");
+  const dir = await newDir();
+  await new ObjectStore(dir).init();
+  const packs = join(dir, ".avcs", "packs");
+  await mkdir(packs, { recursive: true });
+  for (const name of names) {
+    const one = await newDir();
+    const s = new ObjectStore(one);
+    await s.init();
+    await s.putMany(objects.map((o) => ({ ...o, sig: { keyId: name, alg: "ed25519", sig: "AA==" } }) as unknown as AnyObject));
+    assert.equal((await s.pack()).packed, objects.length);
+    for (const ext of ["pack", "idx"]) await cp(join(one, ".avcs", "packs", `pack-0.${ext}`), join(packs, `${name}.${ext}`));
+  }
+  const oids = objects.map((o) => computeOid(o.type, o as unknown as Json)).sort();
+  for (const newest of names.toReversed()) {
+    const seen = await rust<{ objects: Record<string, { sig: { keyId: string } }> }>("dump", { dir });
+    const s = new ObjectStore(dir);
+    const listed = new Map<string, unknown>();
+    for await (const o of s.list()) listed.set(o.oid as string, o);
+    assert.deepEqual([...listed.keys()].sort(), oids);
+    assert.deepEqual(Object.keys(seen.objects).sort(), oids);
+    for (const oid of oids) {
+      const got = await s.get(oid) as unknown as { sig: { keyId: string } };
+      assert.equal(got.sig.keyId, newest, oid);
+      assert.deepEqual(got, seen.objects[oid]);
+      assert.deepEqual(got, listed.get(oid));
+    }
+    for (const ext of ["pack", "idx"]) await rm(join(packs, `${newest}.${ext}`));
+  }
+});
+
 test("Rust 가 나눠 묶은 저장소를 TS 가 읽고 이어서 묶는다", async () => {
   const [dir, roots] = [await newDir(), [generateKeypair().publicKey]];
   const s = new ObjectStore(dir);
