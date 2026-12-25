@@ -1914,6 +1914,56 @@ fn a_decision_that_changes_the_files_of_the_head_is_approved_by_somebody_else() 
 }
 
 #[test]
+fn what_somebody_said_about_many_files_is_looked_at_together() {
+    let t = Team::new(json!({ "requiredApprovals": 1 }));
+    let other = t.r.member("ai:b", "proposer");
+    let of = |by: &str, key: &Keypair, path: &str, risky: bool| {
+        t.r.put(
+            json!({ "type": "operation", "sessionOid": "s", "intentOid": t.r.intent(),
+                "actor": { "kind": "ai_agent", "id": by },
+                "target": { "entityKind": "file", "entityId": path },
+                "body": { "kind": "put_file", "path": path, "blobOid": t.r.blob(by) },
+                "causalDeps": [], "declaredPurpose": "p", "lamport": 1, "createdAt": "t",
+                "effects": { "changesBehavior": risky } }),
+            Some(key),
+        )
+    };
+    let first = of("ai:a", &t.ai, "f", false);
+    let second = of("ai:b", &other, "f", false);
+    // These lack a test, so they are not accepted either way.
+    let more = |by: &str, key: &Keypair| -> Vec<String> {
+        let paths = (0..3).map(|n| format!("{by}{n}"));
+        paths.map(|path| of(by, key, &path, true)).collect()
+    };
+    let (own, others) = (more("ai:a", &t.ai), more("ai:b", &other));
+    let all = [&first, &second].into_iter().chain(&own).chain(&others);
+    let all: Vec<&str> = all.map(String::as_str).collect();
+    t.after("kept", &all, Some(&t.ai));
+    for by in ["ci:x", "human:m"] {
+        let key = if by == "ci:x" { &t.ci } else { &t.maintainer };
+        t.result(&first, by, Some(key), json!({ "kind": "lint" }));
+    }
+    let status = |op: &String| {
+        let fold = fold_view(&t.r.store, "main", &FoldOptions::default()).unwrap();
+        fold.reduction.statuses[op].clone()
+    };
+    let reject = |ops: &[String]| {
+        for op in ops {
+            t.r.put(decision("human:r", &[], &[op]), Some(&t.reviewer));
+        }
+    };
+    reject(&own);
+    assert_eq!(status(&second), Accepted);
+    advance(&t);
+    reject(&others);
+    assert_eq!(status(&first), Accepted);
+    assert_eq!(approved_by(&t, "human:r", &t.reviewer), "approvals");
+    assert_eq!(approved_by(&t, "ci:x", &t.ci), "approvals");
+    let third = t.r.member("human:z", "reviewer");
+    assert_eq!(approved_by(&t, "human:z", &third), "finalized");
+}
+
+#[test]
 fn whoever_contends_with_the_head_does_not_approve_that_it_goes() {
     let rename = json!({ "kind": "rename_file", "fromPath": "z", "path": "a" });
     for (renamed, promoted) in [(false, false), (true, false), (false, true)] {
@@ -2786,6 +2836,8 @@ fn finalizing_stops_wherever_it_is_told_to() {
     t.result(&risky, "ci:x", Some(&t.ci), json!({}));
     let cp = t.now();
     t.approve(&cp, "human:m", Some(&t.maintainer), "approve", "1");
+    // It takes a look at what they said to find out that theirs does not count.
+    t.approve(&cp, "human:r", Some(&t.reviewer), "approve", "1");
     let parent = t.head();
     let message = finalize_message("main", &cp, parent.as_deref());
     let signature = sign_message(&t.maintainer.private_key, &message).unwrap();

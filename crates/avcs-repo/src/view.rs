@@ -828,6 +828,12 @@ impl Heard {
 }
 
 impl Gathered<'_> {
+    /// How many bytes the contents take up that the operations name.
+    pub fn content_bytes(&self) -> u64 {
+        let sizes = self.contents.blobs.values();
+        sizes.map(|bytes| bytes.len() as u64).sum()
+    }
+
     /// Reduce the operations by what was `heard` about them.
     pub fn reduce(&self, heard: &Heard) -> Result<(Reduction, Vec<FileConflict>), RepoError> {
         self.reduce_with(heard, &heard.standing(&self.ops))
