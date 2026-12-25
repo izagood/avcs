@@ -487,6 +487,24 @@ fn shard_names(s: &ObjectStore, oid: &str) -> [PathBuf; 2] {
     [dir.with_file_name(upper), dir]
 }
 
+/// Give the directories of `oids` other names under which the objects are still found; `false` if
+/// that cannot be done here.
+fn rename_shards<'a>(s: &ObjectStore, oids: impl IntoIterator<Item = &'a String>) -> bool {
+    let folds = folds_case(s.root().parent().unwrap());
+    for oid in oids {
+        let [upper, dir] = shard_names(s, oid);
+        if folds || !upper.exists() {
+            fs::rename(&dir, &upper).unwrap();
+        }
+        // Elsewhere a link makes both names lead to the same directory.
+        #[cfg(unix)]
+        if !folds && !dir.exists() {
+            std::os::unix::fs::symlink(&upper, &dir).unwrap();
+        }
+    }
+    cfg!(unix) || folds
+}
+
 #[test]
 fn an_object_is_in_its_place_where_it_is_found() {
     for packed in [false, true] {
@@ -958,7 +976,14 @@ fn left_out(r: &Redactions, fate: Fate) -> Vec<String> {
 fn every_redaction_is_applied_or_listed_whatever_else_is_there() {
     const LISTS: [Fate; 4] = [Fate::Refused, Fate::Damaged, Fate::Foreign, Fate::Invalid];
     for form in FORMS {
-        for (packed, governed) in [(false, true), (true, true), (false, false), (true, false)] {
+        for (packed, governed, renamed) in [
+            (false, true, false),
+            (true, true, false),
+            (false, false, false),
+            (true, false, false),
+            (false, true, true),
+            (true, true, true),
+        ] {
             let g = Governed::new();
             let (s, admin) = (&g.store, keypair());
             if governed {
@@ -981,6 +1006,9 @@ fn every_redaction_is_applied_or_listed_whatever_else_is_there() {
                     *fate = Fate::Refused;
                 }
             }
+            if renamed && !rename_shards(s, objects.iter().map(|(oid, ..)| oid)) {
+                continue;
+            }
             if packed {
                 s.pack().unwrap();
                 assert!(
@@ -1002,7 +1030,11 @@ fn every_redaction_is_applied_or_listed_whatever_else_is_there() {
                 let root = PublicKey::from_pem(&g.root.public_key).unwrap();
                 let r = apply_redactions(&g._dir.store().with_roots([root])).unwrap();
                 for fate in LISTS {
-                    assert_eq!(left_out(&r, fate), of(fate), "{fate:?} {packed} {governed}");
+                    assert_eq!(
+                        left_out(&r, fate),
+                        of(fate),
+                        "{fate:?} {packed} {governed} {renamed}"
+                    );
                 }
                 assert_eq!(r.applied, applied);
                 let mut marks = Vec::new();
@@ -1013,6 +1045,39 @@ fn every_redaction_is_applied_or_listed_whatever_else_is_there() {
                 marks.sort();
                 assert_eq!(marks, to_apply, "each at its own blob, and no others");
             }
+        }
+    }
+}
+
+#[test]
+fn a_redaction_applies_whatever_its_directory_or_file_was_named_first() {
+    for (file_too, packed) in [(false, false), (false, true), (true, false), (true, true)] {
+        let g = Governed::new();
+        let admin = keypair();
+        g.member("human:a", &admin, ADMIN, Some(&g.root));
+        let named = |n: &u32| {
+            let oid = g.redaction(&n.to_string(), "human:a", Some(&admin));
+            let [upper, dir] = shard_names(&g.store, &oid);
+            (upper != dir).then_some(oid)
+        };
+        let oid = (0..).find_map(|n| named(&n)).unwrap();
+        if file_too && !folds_case(&g._dir.0) || !rename_shards(&g.store, [&oid]) {
+            continue;
+        }
+        if file_too {
+            let path = object_file(&g.store, &oid);
+            let name = format!("{}.json", oid.to_uppercase());
+            fs::rename(&path, path.with_file_name(name)).unwrap();
+        }
+        if packed {
+            g.store.pack().unwrap();
+        }
+        let (s, report) = reopened(&g);
+        assert!(report.ok(), "{report:?}");
+        for applied in [1, 0] {
+            let r = apply_redactions(&s).unwrap();
+            assert_eq!((r.applied, r.refused.len()), (applied, 0));
+            assert!(g.content().starts_with(b"[REDACTED: "));
         }
     }
 }
