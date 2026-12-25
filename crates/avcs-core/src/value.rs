@@ -186,6 +186,19 @@ impl<'de> DeserializeSeed<'de> for Weighed<'_> {
     }
 }
 
+/// Reads the item of a list that has this number.
+struct Item<'r>(Weighed<'r>, u64);
+
+impl<'de> DeserializeSeed<'de> for Item<'_> {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, from: D) -> Result<Value, D::Error> {
+        let Self(weighed, n) = self;
+        weighed.take(|room| room.item(n))?;
+        weighed.deserialize(from)
+    }
+}
+
 impl<'de> Visitor<'de> for Weighed<'_> {
     type Value = Value;
 
@@ -220,7 +233,7 @@ impl<'de> Visitor<'de> for Weighed<'_> {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<Value, A::Error> {
         let mut out = Vec::new();
-        while let Some(v) = list.next_element_seed(self)? {
+        while let Some(v) = list.next_element_seed(Item(self, out.len() as u64))? {
             out.push(v);
         }
         Ok(Value::Arr(out))

@@ -294,7 +294,8 @@ impl<'a> Reader<'a> {
                 // Never pre-allocate from `len`: it is unverified input.
                 let len = self.arg(info)?;
                 let mut out = Vec::new();
-                for _ in 0..len {
+                for n in 0..len {
+                    room.item(n)?;
                     out.push(self.value(depth + 1, room)?);
                 }
                 Ok(Value::Arr(out))

@@ -14,6 +14,8 @@ pub const MAX_WEIGHT: usize = 40 << 20;
 const VALUE: usize = 32;
 /// The text of a string lies elsewhere.
 const TEXT: usize = 16;
+/// A list that has anything in it has room for at least so many values.
+const ITEMS: usize = 4;
 /// A node of a map. It has room for eleven entries, and about half of that is used.
 const NODE: usize = 640;
 const ENTRIES: usize = 6;
@@ -41,6 +43,18 @@ impl Room {
         self.take(TEXT)
     }
 
+    /// What a list takes in addition for its item number `n`, which comes next and is itself a
+    /// [value](Self::value).
+    pub fn item(&mut self, n: u64) -> Result<(), CoreError> {
+        match n {
+            0 => self.take((ITEMS - 1) * VALUE)?,
+            // The first one made room for it.
+            n if n < ITEMS as u64 => self.0 += VALUE,
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// What a map takes in addition for its entry number `n`, without key and value.
     pub fn entry(&mut self, n: u64) -> Result<(), CoreError> {
         match n % ENTRIES as u64 {
@@ -48,6 +62,13 @@ impl Room {
             _ => Ok(()),
         }
     }
+}
+
+/// What a map weighs more with its entry number `n`, counted from 0, than without, not counting
+/// the value.
+pub fn of_entry(n: usize) -> usize {
+    let node = if n.is_multiple_of(ENTRIES) { NODE } else { 0 };
+    node + VALUE + TEXT
 }
 
 impl Value {
@@ -58,7 +79,13 @@ impl Value {
             + match self {
                 Value::Null | Value::Bool(_) | Value::Num(_) => 0,
                 Value::Str(_) => TEXT,
-                Value::Arr(items) => items.iter().map(Value::weight).sum(),
+                Value::Arr(items) => {
+                    let spare = match items.len() {
+                        0 => 0,
+                        n => ITEMS.saturating_sub(n),
+                    };
+                    spare * VALUE + items.iter().map(Value::weight).sum::<usize>()
+                }
                 Value::Obj(map) => {
                     let entries = map.values().map(|v| VALUE + TEXT + v.weight());
                     map.len().div_ceil(ENTRIES) * NODE + entries.sum::<usize>()
@@ -70,6 +97,7 @@ impl Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::value::Map;
     use crate::{decode_cbor, encode_cbor};
 
     #[test]
@@ -81,8 +109,9 @@ mod tests {
             let entries = (0..n).map(|i| (format!("{i:07}"), Value::Bool(true)));
             Value::Obj(entries.collect())
         };
+        let lists = |n: usize, len: usize| Value::Arr(vec![Value::Arr(vec![Value::Null; len]); n]);
         // In each case the number of items with which the limit is reached or nearly so.
-        let cases: [(&dyn Fn(usize) -> Value, usize); 4] = [
+        let cases: [(&dyn Fn(usize) -> Value, usize); 9] = [
             (
                 &|n| Value::Arr(vec![Value::Num(1.0); n]),
                 MAX_WEIGHT / 32 - 1,
@@ -90,6 +119,11 @@ mod tests {
             (&texts, (MAX_WEIGHT - 32) / 48),
             (&maps, (MAX_WEIGHT - 32) / 752),
             (&wide, (MAX_WEIGHT - 32) / 1120 * 6),
+            (&|n| lists(n, 0), (MAX_WEIGHT - 32) / 32),
+            (&|n| lists(n, 1), (MAX_WEIGHT - 32) / 160),
+            (&|n| lists(n, 3), (MAX_WEIGHT - 32) / 160),
+            (&|n| lists(n, 4), (MAX_WEIGHT - 32) / 160),
+            (&|n| lists(n, 5), (MAX_WEIGHT - 32) / 192),
         ];
         for (make, most) in cases {
             let good = make(most);
@@ -106,6 +140,29 @@ mod tests {
             assert_eq!(read, Err(CoreError::TooLarge));
             let json = serde_json::to_string(&over).unwrap();
             assert_eq!(Value::from_json(&json), Err(CoreError::TooLarge));
+        }
+    }
+
+    #[test]
+    fn a_list_weighs_no_less_than_what_it_has_room_for_at_first() {
+        let mut nested = Value::Null;
+        for levels in 1..100 {
+            nested = Value::Arr(vec![nested]);
+            assert_eq!(nested.weight(), VALUE + levels * ITEMS * VALUE);
+        }
+        let mut list = Vec::new();
+        for n in 0..10 {
+            let room = if n == 0 { 0 } else { ITEMS.max(n) };
+            assert_eq!(Value::Arr(list.clone()).weight(), (1 + room) * VALUE);
+            list.push(Value::Null);
+            assert!(list.capacity() >= ITEMS);
+        }
+        let mut map = Map::new();
+        for n in 0..20 {
+            let before = Value::Obj(map.clone()).weight();
+            map.insert(format!("{n}"), nested.clone());
+            let more = Value::Obj(map.clone()).weight() - before;
+            assert_eq!(more, of_entry(n) + nested.weight());
         }
     }
 
