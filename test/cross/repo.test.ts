@@ -136,6 +136,15 @@ async function build(seed: number, dir: string): Promise<{ repo: Repo; governed:
     ...(chance(0.4) ? { intentOids: some(intents, 0.6) } : {}), ...(chance(0.4) ? { sessionOids: some(["session_1", "session_2"], 0.6) } : {}),
     ...(chance(0.4) ? { excludeOps: some(ops, 0.2) } : {}), ...(chance(0.4) ? { line: "side" } : {}),
   };
+  // 같은 줄을 서로 다르게 고친 짝. 위의 무작위 작업만으로는 「겹친 편집」이 드물다
+  if (chance(0.2)) {
+    const by = PEOPLE[2]!;
+    for (const text of ["y1", "y2"]) await put({
+      type: "operation", sessionOid: "session_1", intentOid: intents[0]!, actor: by.actor, target: { entityKind: "file", entityId: "d.ts" },
+      body: { kind: "edit_file", path: "d.ts", baseBlobOid: baseBlob, blobOid: await repo.putBlob(base.replace("b", text)) },
+      causalDeps: [], declaredPurpose: text, lamport: ops.length + 1, createdAt: at(ops.length),
+    }, by);
+  }
   await repo.createView("picked", query);
   if (chance(0.3)) await repo.store.pack();
   return { repo, governed, views: ["main", "side", "picked"] };
