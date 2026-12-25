@@ -88,6 +88,22 @@ pub fn decode_cbor(buf: &[u8]) -> Result<Value, CoreError> {
     }
 }
 
+/// How many bytes the CBOR value at the start of `buf` takes up. Nothing else about it
+/// is checked.
+pub fn cbor_len(buf: &[u8]) -> Result<usize, CoreError> {
+    let mut r = Reader { buf };
+    // How many values are still to come. Each takes up a byte or more.
+    let mut left = 1_u64;
+    while left > 0 {
+        if left > r.buf.len() as u64 {
+            return Err(CoreError::Cbor("unexpected end".into()));
+        }
+        left += r.skip()?;
+        left -= 1;
+    }
+    Ok(buf.len() - r.buf.len())
+}
+
 struct Reader<'a> {
     buf: &'a [u8],
 }
@@ -120,6 +136,27 @@ impl Reader<'_> {
             return Err(CoreError::Cbor("integer too large".into()));
         }
         Ok(n)
+    }
+
+    /// Pass over one value, but not over those in it. Returns how many these are.
+    fn skip(&mut self) -> Result<u64, CoreError> {
+        let ib = self.uint(1)? as u8;
+        let (major, info) = (ib >> 5, ib & 0x1f);
+        let bytes = match (major, info) {
+            (UINT | NEGINT, _) => {
+                self.arg(info)?;
+                0
+            }
+            (TEXT, _) => self.arg(info)?,
+            (ARRAY, _) => return self.arg(info),
+            (MAP, _) => return Ok(2 * self.arg(info)?),
+            (7, 20..=23) => 0,
+            (7, 26) => 4,
+            (7, 27) => 8,
+            _ => return Err(CoreError::Cbor(format!("unsupported initial byte {ib}"))),
+        };
+        self.take(bytes)?;
+        Ok(0)
     }
 
     fn value(&mut self, depth: usize) -> Result<Value, CoreError> {
@@ -204,6 +241,20 @@ mod tests {
     }
 
     #[test]
+    fn the_length_of_a_value_is_told_without_what_follows() {
+        let json =
+            r#"{"a":[1,-1,300,-70000,5000000000,1.5,"x",[],{}],"b":{"c":null,"d":true},"é":""}"#;
+        let bytes = encode_cbor(&Value::from_json(json).unwrap()).unwrap();
+        for tail in [&[][..], &[0xff], &bytes] {
+            assert_eq!(cbor_len(&[&bytes, tail].concat()), Ok(bytes.len()));
+        }
+        assert_eq!(cbor_len(&[0xfa, 0, 0, 0, 0, 0]), Ok(5));
+        for end in 0..bytes.len() {
+            assert!(cbor_len(&bytes[..end]).is_err(), "{end}");
+        }
+    }
+
+    #[test]
     fn hostile_input_is_an_error_not_a_crash() {
         for bad in [
             &[][..],
@@ -216,6 +267,7 @@ mod tests {
             &[0x9f, 0xff],                                           // indefinite length
         ] {
             assert!(decode_cbor(bad).is_err(), "{bad:?}");
+            assert!(cbor_len(bad).map_or(true, |n| n < bad.len() || bad[1] == 1));
         }
         assert!(decode_cbor(&vec![0x81; 1_000_000]).is_err(), "deep nesting");
     }

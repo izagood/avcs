@@ -24,7 +24,7 @@ pub struct FsckReport {
     /// How many objects were read.
     pub objects_checked: usize,
     /// Objects that do not match their address, files among them that are not objects, and pack
-    /// indexes with lines that do not belong there. The latter two hide no other object.
+    /// indexes that do not fit their pack. The latter two hide no other object.
     pub corrupt: Vec<Corrupt>,
     /// Operations absent from the op-log: real drift, a log reader would skip them.
     pub ops_missing_from_log: Vec<String>,
@@ -85,7 +85,7 @@ impl ObjectStore {
         }));
         corrupt.extend(self.damaged_indexes()?.into_iter().map(|oid| Corrupt {
             oid,
-            reason: "the index has lines that do not fit its pack".into(),
+            reason: "the index does not fit its pack".into(),
         }));
         let ops: BTreeSet<String> = oids
             .iter()

@@ -380,27 +380,95 @@ fn an_index_line_that_does_not_fit_hides_nothing() {
 }
 
 #[test]
-fn an_object_with_another_kind_of_name_does_not_keep_a_pack_from_being_read() {
-    let t = Scratch::new();
-    let s = t.store();
-    let good = ["a", "b", "c"].map(|note| raw_object("note", note));
-    let odd = ["x y", "x\ny", "X", "x/y"].map(|kind| {
-        let (oid, raw) = raw_object(kind, "");
-        (oid.rsplit('/').next().unwrap().to_owned(), raw)
-    });
-    let mut all = Vec::new();
-    for (i, odd) in odd.iter().enumerate() {
-        all.extend([odd.clone(), good[i % 3].clone()]);
+fn an_index_that_was_cut_short_loses_nothing() {
+    let g = Governed::new();
+    let (s, admin) = (&g.store, keypair());
+    let mut oids = vec![
+        g.member("human:a", &admin, ADMIN, Some(&g.root)),
+        g.member("human:a", &admin, REVOKED, Some(&g.root)),
+        s.put(&op(1)).unwrap(),
+        s.put(&op(2)).unwrap(),
+    ];
+    // Older stores hold JSON.
+    let json = s.put(&obj(r#"{"type":"note","text":"{\"}["}"#)).unwrap();
+    let text = avcs_core::canonicalize(&s.get(&json).unwrap()).unwrap();
+    fs::write(object_file(s, &json), text + "\n").unwrap();
+    oids.push(json);
+    let want: Vec<Value> = oids.iter().map(|oid| s.get(oid).unwrap()).collect();
+    assert_eq!(s.pack().unwrap(), oids.len());
+    let index = s.root().join("packs/pack-0.idx");
+    let text = fs::read_to_string(&index).unwrap();
+    let open = || {
+        let trusted = PublicKey::from_pem(&g.root.public_key).unwrap();
+        ObjectStore::new(&g._dir.0).with_roots([trusted])
+    };
+    assert!(open().fsck(false).unwrap().ok());
+
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut damaged: Vec<String> = (0..lines.len()).map(|n| lines[..n].concat()).collect();
+    damaged.extend((0..lines.len()).map(|n| [&lines[..n], &lines[n + 1..]].concat().concat()));
+    damaged.push(text[..text.len() - 1].to_owned());
+    damaged.push(text[..text.len() - 40].to_owned());
+    for text in damaged {
+        fs::write(&index, &text).unwrap();
+        let s = open();
+        for (oid, want) in oids.iter().zip(&want) {
+            assert_eq!(s.get(oid).unwrap(), *want, "{text:?}");
+        }
+        assert_eq!(s.list_oids(None).unwrap().len(), oids.len() + 1);
+        assert!(apply_redactions(&s).unwrap().admins.is_empty());
+        let found = s.fsck(false).unwrap().corrupt;
+        assert!(
+            found.len() == 1 && found[0].oid == "pack-0.idx",
+            "{found:?}"
+        );
     }
-    write_pack(&s, 0, &all);
-    let mut oids = s.list_oids(None).unwrap();
-    let mut expected = good.clone().map(|(oid, _)| oid);
-    oids.sort();
-    expected.sort();
-    assert_eq!(oids, expected);
-    assert!(s.list(None).unwrap().all(|v| v.is_ok()));
-    let r = s.fsck(false).unwrap();
-    assert!(r.corrupt.len() == 1 && r.corrupt[0].oid == "pack-0.idx");
+}
+
+#[test]
+fn a_signature_is_confirmed_before_a_damaged_pack_is_trusted() {
+    let g = Governed::new();
+    let (s, admin) = (&g.store, keypair());
+    let body = r#"{"type":"operation","actor":{"id":"human:a"}}"#;
+    let oids = [
+        g.member("human:a", &admin, ADMIN, Some(&g.root)),
+        g.put(body, Some(&admin)),
+    ];
+    let unconfirmed = [
+        g.member("human:b", &admin, ADMIN, Some(&admin)),
+        g.put(&body.replace(":a", ":b"), Some(&admin)),
+    ];
+    let mut objects = vec![(raw_object("note", "a").0, vec![0xff; 9])];
+    let mut loose = Vec::new();
+    for oid in oids.iter().chain(&unconfirmed) {
+        let raw = fs::read(object_file(s, oid)).unwrap();
+        fs::remove_file(object_file(s, oid)).unwrap();
+        loose.push((object_file(s, oid), raw.clone()));
+        objects.push((oid.clone(), raw));
+    }
+    let changed = raw_object("note", "b").0;
+    objects.push((changed.clone(), raw_object("note", "c").1));
+    objects.push((raw_object("note", "d").0, Vec::new()));
+    write_pack(s, 0, &objects);
+
+    let damaged = |r: Result<Value, StoreError>| matches!(r, Err(StoreError::Corrupt { .. }));
+    // One that cannot be confirmed among the memberships leaves open who is a member.
+    assert!(s.get(&oids[0]).is_ok() && damaged(s.get(&changed)));
+    assert!(unconfirmed.iter().all(|oid| damaged(s.get(oid))));
+    assert!(damaged(s.get(&oids[1])));
+    fs::write(&loose[2].0, &loose[2].1).unwrap();
+    assert!(s.get(&oids[1]).is_ok() && damaged(s.get(&unconfirmed[1])));
+    let without_roots = ObjectStore::new(&g._dir.0);
+    assert!(oids.iter().all(|oid| damaged(without_roots.get(oid))));
+
+    // Good copies that come later are packed as usual.
+    for (path, raw) in &loose {
+        fs::write(path, raw).unwrap();
+    }
+    _ = s.remove_leftovers(Duration::ZERO).unwrap();
+    assert_eq!(s.pack().unwrap(), loose.len());
+    let all = || oids.iter().chain(&unconfirmed);
+    assert!(all().all(|oid| s.get(oid).is_ok() && !object_file(s, oid).exists()));
 }
 
 #[test]

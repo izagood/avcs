@@ -15,8 +15,8 @@ use crate::fsio::{Durability, Swaps, is_taken, is_temporary, mkdir, names, read_
 use crate::leftovers::{Supplanted, needs_roots, remove};
 use crate::lock::{COPIES, LockGuard, LockOptions};
 use crate::logs::op_log_line;
-use crate::membership::{Admins, backing, endorsement, is_signed};
-use crate::oid::{has_type, is_file_name, is_oid, is_type};
+use crate::membership::{Admins, Backing, backing, endorsement, is_signed};
+use crate::oid::{has_type, is_file_name, is_oid, is_type, type_of};
 use crate::pack::PackIndex;
 
 /// Objects per group commit; bounds what a crash between body and log can leave behind.
@@ -294,6 +294,18 @@ impl<'a> Judge<'a> {
             }
             _ => Ok(false),
         }
+    }
+
+    /// Whether `copy`, of an object that needs a signature, is signed by who may.
+    pub(crate) fn confirms(&self, oid: &str, copy: &Value) -> Result<bool, StoreError> {
+        Ok(match type_of(oid) {
+            Some("membership") => endorsement(&self.store.roots, oid, copy).is_some(),
+            Some(kind) => {
+                let backing = backing(self.admins()?, kind, oid, copy);
+                matches!(backing, Backing::Member { .. })
+            }
+            None => false,
+        })
     }
 
     /// Whether `new`, which is not a blob, should take the place of a copy that cannot be read.
@@ -769,7 +781,7 @@ impl ObjectStore {
             let judge = Judge::new(self);
             for oid in &part {
                 let path = self.path_for(oid)?;
-                let (Some(old), Some(raw)) = (read_opt(&path)?, self.read_packed(oid)?) else {
+                let (Some(old), Some(raw)) = (read_opt(&path)?, self.packed_copy(oid)?) else {
                     continue;
                 };
                 // What to do about a copy that cannot be read is decided when it is stored again.

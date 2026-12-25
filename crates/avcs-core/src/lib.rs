@@ -14,7 +14,7 @@ pub mod identity;
 pub mod value;
 
 pub use canonical::{assert_interop_safe, canonicalize, compute_oid, sha256_hex};
-pub use cbor::{decode_cbor, encode_cbor, looks_like_cbor};
+pub use cbor::{cbor_len, decode_cbor, encode_cbor, looks_like_cbor};
 pub use value::Value;
 
 /// How deeply arrays and objects may nest.
