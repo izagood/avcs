@@ -14,6 +14,7 @@
 
 mod batch;
 mod compare;
+mod condition;
 mod error;
 mod fsck;
 mod fsio;
@@ -29,7 +30,7 @@ mod refs;
 mod store;
 
 pub use batch::Batch;
-pub use compare::Comparison;
+pub use compare::{Comparison, Listed};
 pub use error::StoreError;
 pub use fsck::{Corrupt, FsckReport};
 pub use leftovers::Leftovers;

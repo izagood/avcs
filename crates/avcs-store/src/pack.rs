@@ -11,6 +11,7 @@ use avcs_core::{cbor_len, cbor_text, compute_oid, looks_like_cbor};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 
+use crate::condition::{Condition, condition, is_copy};
 use crate::error::AtPath;
 use crate::fsio::{mkdir, names, random, read_opt, read_text};
 use crate::leftovers::{Settled, aside_path, needs_roots, remove};
@@ -76,6 +77,8 @@ pub(crate) struct PackIndex {
     doubtful: BTreeMap<String, Vec<Loc>>,
     /// Those of `files` that do not fit their pack.
     damaged: Vec<String>,
+    /// Those of `files` that fit their pack but name something that is not an object.
+    foreign: Vec<String>,
 }
 
 impl PackIndex {
@@ -144,7 +147,7 @@ fn oid_in(raw: &[u8]) -> Option<(String, bool)> {
 }
 
 /// How many bytes the stored object at the start of `data` takes up.
-fn object_len(data: &[u8]) -> Option<usize> {
+pub(crate) fn object_len(data: &[u8]) -> Option<usize> {
     if looks_like_cbor(data) {
         return cbor_len(data).ok();
     }
@@ -158,7 +161,7 @@ fn object_len(data: &[u8]) -> Option<usize> {
 }
 
 /// The oid written in `raw`, a stored object, whether or not the rest can be decoded.
-fn oid_written_in(raw: &[u8]) -> Option<String> {
+pub(crate) fn oid_written_in(raw: &[u8]) -> Option<String> {
     #[derive(Deserialize)]
     struct Named {
         oid: String,
@@ -195,6 +198,11 @@ impl Record {
             name: name.and_then(|name| name.rsplit('/').next().map(str::to_owned)),
         }
     }
+
+    /// Its bytes in the pack `data`.
+    fn raw<'d>(&self, data: &'d [u8]) -> &'d [u8] {
+        &data[self.offset as usize..(self.offset + self.length) as usize]
+    }
 }
 
 /// The objects in a pack, up to the first bytes that are none, and where that is.
@@ -207,19 +215,39 @@ fn records(data: &[u8]) -> (Vec<Record>, usize) {
     (out, at)
 }
 
-/// How many of `records`, from the first on, the index `text` has the very entries of, and what
-/// follows these in it.
-fn agreeing<'t>(text: &'t str, records: &[Record]) -> (usize, &'t str) {
+/// What the index `text` calls each of `records`, the objects in `data`, from the first on as long
+/// as it has the entries of them, and what follows these in it.
+fn agreeing<'t>(text: &'t str, records: &[Record], data: &[u8]) -> (Vec<&'t str>, &'t str) {
     let mut rest = text;
-    for (n, r) in records.iter().enumerate() {
-        let entry = r.name.as_ref();
-        let entry = entry.map(|name| format!("{name} {} {}\n", r.offset, r.length));
-        match entry.and_then(|entry| rest.strip_prefix(&entry)) {
-            Some(others) => rest = others,
-            None => return (n, rest),
-        }
+    let mut names = Vec::new();
+    for r in records {
+        let Some(written) = &r.name else { break };
+        let place = format!(" {} {}\n", r.offset, r.length);
+        let after = rest.strip_prefix(written.as_str());
+        let name = match after.is_some_and(|after| after.starts_with(&place)) {
+            true => written.len(),
+            false => match rest.find(&place) {
+                Some(end) if is_alias(&rest[..end], written, r.raw(data)) => end,
+                _ => break,
+            },
+        };
+        names.push(&rest[..name]);
+        rest = &rest[name + place.len()..];
     }
-    (records.len(), rest)
+    (names, rest)
+}
+
+/// Whether the record `raw`, in which `written` is written, can have been in a file called `name`:
+/// a file system that takes both for the same keeps the name that was there first.
+fn is_alias(name: &str, written: &str, raw: &[u8]) -> bool {
+    let folded = |name: &str| name.to_lowercase().to_uppercase();
+    // There can be more to other letters than their case.
+    let same = folded(name) == folded(written) || !name.is_ascii() && !written.is_ascii();
+    same && name.contains('\n') <= written.contains('\n')
+        && match is_oid(written) {
+            true => !matches!(condition(written, raw), Condition::Damaged(_)),
+            false => matches!(condition(name, raw), Condition::Foreign(_)),
+        }
 }
 
 /// What an index that is not sound comes to.
@@ -230,6 +258,8 @@ struct Sorted {
     /// Those that may be or have been in it, with where to look if there is something to see. It
     /// counts only if it is confirmed; see [`ObjectStore::read_doubtful`].
     doubtful: Vec<(String, Option<(u64, u64)>)>,
+    /// Whether the index still fits the pack, so that only names in it are not sound.
+    fits: bool,
 }
 
 /// Read an index that is not sound along with its pack, `data`.
@@ -241,7 +271,8 @@ struct Sorted {
 fn sort_out(text: &str, data: &[u8]) -> Sorted {
     let (records, end) = records(data);
     let complete = end == data.len();
-    let (agreed, rest) = agreeing(text, &records);
+    let (names, rest) = agreeing(text, &records, data);
+    let agreed = names.len();
     let same = complete && agreed == records.len() && rest.is_empty();
     let whole = same || complete && records.iter().all(|r| r.intact);
     let lines: Vec<Line> = text.split('\n').filter_map(Line::parse).collect();
@@ -260,15 +291,28 @@ fn sort_out(text: &str, data: &[u8]) -> Sorted {
             }
         }
     }
-    let found: HashSet<&str> = sorted.found.iter().map(|(oid, ..)| oid.as_str()).collect();
-    let missing = |name: &&str| is_oid(name) && !found.contains(name);
     if same {
-        // The index names nothing else, whatever a name in it looks like.
-        let names = records.iter().filter_map(|r| r.name.as_deref());
-        let names = names.filter(missing).map(|name| (name.to_owned(), None));
-        sorted.doubtful.extend(names);
+        sorted.fits = true;
+        let found: HashSet<String> = sorted.found.iter().map(|(oid, ..)| oid.clone()).collect();
+        for (r, name) in records.iter().zip(names) {
+            // The index names nothing else, whatever a name in it looks like.
+            let mut names = r.name.as_deref().into_iter().chain([name]);
+            let name = names.find(|name| is_oid(name));
+            let Some(name) = name.filter(|name| !found.contains(*name)) else {
+                continue;
+            };
+            let raw = r.raw(data);
+            // What was stored like this is there. Reading it tells what it is.
+            if matches!(condition(name, raw), Condition::Damaged(_)) {
+                sorted.doubtful.push((name.to_owned(), None));
+            } else {
+                sorted.found.push((name.to_owned(), r.offset, r.length));
+            }
+        }
         return sorted;
     }
+    let found: HashSet<&str> = sorted.found.iter().map(|(oid, ..)| oid.as_str()).collect();
+    let missing = |name: &&str| is_oid(name) && !found.contains(name);
     let lines = lines.iter().filter(|line| missing(&line.name));
     sorted.doubtful.extend(lines.map(|line| {
         let unknown = !complete && line.offset >= end as u64;
@@ -281,8 +325,13 @@ fn sort_out(text: &str, data: &[u8]) -> Sorted {
 /// Where the objects of a pack are.
 type Locs = Vec<(String, Loc)>;
 
-/// Objects that may be in a pack, and where to look if that is known.
-type Doubtful = Vec<(String, Option<Loc>)>;
+/// What an index that is not sound leaves open.
+struct Unsound {
+    /// Objects that may be in the pack, and where to look if that is known.
+    doubtful: Vec<(String, Option<Loc>)>,
+    /// See [`Sorted::fits`].
+    fits: bool,
+}
 
 impl ObjectStore {
     /// Run `f` over an up-to-date index. The directory is re-listed each time because another
@@ -299,7 +348,7 @@ impl ObjectStore {
         }
         let mut index = PackIndex::default();
         for name in &files {
-            let (locs, doubtful) = self.read_index(name)?;
+            let (locs, unsound) = self.read_index(name)?;
             for (oid, loc) in locs {
                 let signed = needs_roots(&oid);
                 match index.locs.entry(oid) {
@@ -316,8 +365,11 @@ impl ObjectStore {
                     }
                 }
             }
-            if let Some(doubtful) = doubtful {
-                index.damaged.push(name.clone());
+            if let Some(Unsound { doubtful, fits }) = unsound {
+                match fits {
+                    true => index.foreign.push(name.clone()),
+                    false => index.damaged.push(name.clone()),
+                }
                 for (oid, loc) in doubtful {
                     index.doubtful.entry(oid).or_default().splice(0..0, loc);
                 }
@@ -342,12 +394,12 @@ impl ObjectStore {
         Ok(files)
     }
 
-    /// What the pack with this index file contains, and where. If the index does not fit the pack,
+    /// What the pack with this index file contains, and where. If the index is not sound,
     /// also what else may have been there; see [`PackIndex::doubtful`].
     ///
     /// Such an index is not an error, or one bad line would keep the whole store from being read.
     /// [`fsck`](Self::fsck) reports it.
-    fn read_index(&self, name: &str) -> Result<(Locs, Option<Doubtful>), StoreError> {
+    fn read_index(&self, name: &str) -> Result<(Locs, Option<Unsound>), StoreError> {
         let path = self.root.join("packs").join(name);
         let file = path.with_extension("pack");
         let text = read_text(&path)?;
@@ -368,17 +420,27 @@ impl ObjectStore {
             return Ok((locs.collect(), None));
         }
         let data = read_opt(&file)?.unwrap_or_default();
-        let Sorted { found, doubtful } = sort_out(&text, &data);
+        let Sorted {
+            found,
+            doubtful,
+            fits,
+        } = sort_out(&text, &data);
         let found = found.into_iter().map(|(oid, at, len)| (oid, loc(at, len)));
         let doubtful = doubtful
             .into_iter()
             .map(|(oid, place)| (oid, place.map(|(at, len)| loc(at, len))));
-        Ok((found.collect(), Some(doubtful.collect())))
+        let doubtful = doubtful.collect();
+        Ok((found.collect(), Some(Unsound { doubtful, fits })))
     }
 
     /// The index files that do not fit their pack.
     pub(crate) fn damaged_indexes(&self) -> Result<Vec<String>, StoreError> {
         self.with_packs(|index| index.damaged.clone())
+    }
+
+    /// The index files that fit their pack but name something that is not an object.
+    pub(crate) fn foreign_indexes(&self) -> Result<Vec<String>, StoreError> {
+        self.with_packs(|index| index.foreign.clone())
     }
 
     pub(crate) fn is_packed(&self, oid: &str) -> Result<bool, StoreError> {
@@ -409,8 +471,9 @@ impl ObjectStore {
         })
     }
 
-    /// Every copy of `oid` that a pack has, and whether there may have been another one that
-    /// cannot be read or is not confirmed.
+    /// Every copy of `oid` that a pack has, and whether there may have been another one that is
+    /// damaged or not confirmed. What was never a copy of it counts as neither; see
+    /// [`is_lost`](Self::is_lost).
     pub(crate) fn packed_copies(
         &self,
         judge: &Judge,
@@ -425,8 +488,9 @@ impl ObjectStore {
         let mut copies = self.confirmed_among(judge, oid, &doubtful.unwrap_or_default())?;
         for loc in locs {
             match loc.read(oid) {
-                Ok(raw) if oid_in(&raw).is_some_and(|(of, _)| of == oid) => copies.push(raw),
-                Ok(_) | Err(StoreError::Corrupt { .. }) => lost = true,
+                Ok(raw) if is_copy(oid, &raw) => copies.push(raw),
+                Ok(raw) => lost |= self.is_lost(oid, &raw),
+                Err(StoreError::Corrupt { .. }) => lost = true,
                 Err(e) => return Err(e),
             }
         }
@@ -2528,7 +2592,7 @@ mod tests {
                 let lines = store.read_obj_log_lines().unwrap().len();
 
                 let mut done = store.compare_copies().unwrap();
-                assert_eq!((done.replaced, done.undecided), (usize::from(better), 0));
+                assert_eq!((done.replaced, done.lost.count), (usize::from(better), 0));
                 for _ in 0..2 {
                     assert_eq!(sig().as_ref(), best.get("sig"), "{case}");
                     assert!(store.fsck(false).unwrap().ok(), "{case}");
@@ -2628,7 +2692,8 @@ mod tests {
             lay_out(&store, &copies, &[2, 1, 0], false);
             let without = ObjectStore::new(&dir.0);
             let done = without.compare_copies().unwrap();
-            assert_eq!((done.replaced, done.undecided), (0, 1));
+            assert_eq!((done.replaced, done.undecided.count), (0, 1));
+            assert!(done.lost.is_empty() && !without.fsck(false).unwrap().is_damaged());
             assert!(without.fsck(false).unwrap().outranked.is_empty());
             // The keys may come later, or others.
             for (roots, best) in [([roots[1]; 2], 1), (roots, 2)] {
@@ -2660,14 +2725,152 @@ mod tests {
             };
             spoil(0);
             let done = store.compare_copies().unwrap();
-            assert_eq!((done.replaced, done.undecided), (0, 1), "{kind}");
+            assert_eq!(
+                (done.replaced, done.lost.first),
+                (0, vec![oid.clone()]),
+                "{kind}"
+            );
             write_pack(&store, 2, &[&copies[2]]);
             write_pack(&store, 3, &[&copies[0]]);
             spoil(3);
             let store = open_with(&dir.0, &roots);
             let done = store.compare_copies().unwrap();
-            assert_eq!((done.replaced, done.undecided), (1, 0), "{kind}");
+            assert_eq!((done.replaced, done.lost.count), (1, 0), "{kind}");
             assert_eq!(store.get(&oid).unwrap().get("sig"), copies[2].get("sig"));
+        }
+    }
+
+    #[test]
+    fn what_may_have_lost_its_signature_is_told_by_name() {
+        for kind in KINDS {
+            let (copies, admin, roots) = ranked(kind);
+            let oid = ObjectStore::prepare(&copies[0]).unwrap().oid;
+            // Where the damage is, and what else there is: in later packs, or loose.
+            for (loose, visible) in [(false, 0), (true, 0), (false, 1), (true, 1), (true, 2)] {
+                let case = format!("{kind}-{loose}-{visible}");
+                let dir = Scratch::new("lost-sig");
+                let store = open_with(&dir.0, &roots);
+                admin.iter().for_each(|admin| _ = store.put(admin).unwrap());
+                lay_out(&store, &copies, &[2, visible], loose);
+                store.fsck(true).unwrap();
+                assert!(!store.fsck(false).unwrap().is_damaged(), "{case}");
+                assert!(Admins::load(&store).is_ok(), "{case}");
+                // The content stays readable, but is not what it was.
+                let file = store.root().join("packs/pack-0.pack");
+                let mut data = fs::read(&file).unwrap();
+                let at = data.windows(4).position(|w| w == b"type").unwrap() - 1;
+                data[at + 1] ^= 1;
+                fs::write(&file, data).unwrap();
+
+                // Of a membership the second best one is signed by a root, too.
+                let confirmed = visible == 2 || visible == 1 && kind == "membership";
+                let report = store.fsck(false).unwrap();
+                assert_eq!(report.is_damaged(), !confirmed, "{case}");
+                assert_eq!(report.lost.first.contains(&oid), !confirmed, "{case}");
+                let done = store.compare_copies().unwrap();
+                assert_eq!(done.lost, report.lost, "{case}");
+                assert_eq!(
+                    Admins::load(&store).is_err(),
+                    kind == "membership" && !confirmed
+                );
+                // Signatures mean nothing without root keys, and nobody is an admin.
+                let without = ObjectStore::new(&dir.0);
+                assert!(!without.fsck(false).unwrap().is_damaged(), "{case}");
+                assert_eq!(without.compare_copies().unwrap().undecided.count, 1);
+                assert!(Admins::load(&without).unwrap().is_empty());
+
+                // It comes from a peer again.
+                store.put(&copies[2]).unwrap();
+                assert!(store.compare_copies().unwrap().lost.is_empty(), "{case}");
+                assert!(store.fsck(false).unwrap().ok(), "{case}");
+                assert!(Admins::load(&store).is_ok(), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_damaged_loose_copy_stays_until_a_confirmed_one_comes() {
+        for kind in KINDS {
+            let (dir, (copies, admin, roots)) = (Scratch::new("stays"), ranked(kind));
+            let store = open_with(&dir.0, &roots);
+            admin.iter().for_each(|admin| _ = store.put(admin).unwrap());
+            lay_out(&store, &copies, &[0, 2], true);
+            let oid = ObjectStore::prepare(&copies[0]).unwrap().oid;
+            fs::write(store.path_for(&oid).unwrap(), [0xff; 9]).unwrap();
+            for _ in 0..2 {
+                let done = store.compare_copies().unwrap();
+                assert_eq!(
+                    (done.replaced, &done.lost.first[..]),
+                    (0, &[oid.clone()][..])
+                );
+                assert!(store.fsck(true).unwrap().is_damaged());
+            }
+            write_pack(&store, 1, &[&copies[2]]);
+            let done = store.compare_copies().unwrap();
+            assert_eq!((done.replaced, done.lost.count), (1, 0), "{kind}");
+            assert!(store.fsck(false).unwrap().ok(), "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_damaged_loose_copy_is_not_cleaned_up_unless_a_confirmed_one_is_packed() {
+        // The content is readable, but not what it was; or nothing is.
+        let spoiled = |copy: &Value| {
+            let mut raw = stored_bytes(copy);
+            let at = raw.windows(5).position(|w| w == b"\x64type").unwrap();
+            raw[at + 1] ^= 1;
+            raw
+        };
+        for (kind, readable) in KINDS.into_iter().flat_map(|k| [(k, false), (k, true)]) {
+            for packed in 0..3 {
+                for way in 0..3 {
+                    let case = format!("{kind}-{readable}-{packed}-{way}");
+                    let (dir, (copies, admin, roots)) = (Scratch::new("cleaned"), ranked(kind));
+                    let store = open_with(&dir.0, &roots);
+                    admin.iter().for_each(|admin| _ = store.put(admin).unwrap());
+                    lay_out(&store, &copies, &[packed, 2], true);
+                    store.fsck(true).unwrap();
+                    let oid = ObjectStore::prepare(&copies[0]).unwrap().oid;
+                    let path = store.path_for(&oid).unwrap();
+                    let damaged = match readable {
+                        true => spoiled(&copies[2]),
+                        false => vec![0xff; 9],
+                    };
+                    fs::write(&path, &damaged).unwrap();
+
+                    match way {
+                        0 => _ = store.remove_leftovers(Duration::ZERO).unwrap(),
+                        1 => _ = store.pack().unwrap(),
+                        _ => {
+                            _ = store.remove_leftovers(Duration::ZERO).unwrap();
+                            store.pack().unwrap();
+                            _ = store.remove_leftovers(Duration::ZERO).unwrap();
+                        }
+                    }
+                    // Of a membership the second best one is signed by a root, too.
+                    let confirmed = packed == 2 || packed == 1 && kind == "membership";
+                    if !confirmed {
+                        assert_eq!(fs::read(&path).unwrap(), damaged, "{case}");
+                    }
+                    let done = store.compare_copies().unwrap();
+                    assert_eq!(done.lost.is_empty(), confirmed, "{case}");
+                    let report = store.fsck(true).unwrap();
+                    assert_eq!(report.is_damaged(), !confirmed, "{case}");
+                    let admins = Admins::load(&store);
+                    assert_eq!(
+                        admins.is_err(),
+                        kind == "membership" && !confirmed,
+                        "{case}"
+                    );
+
+                    // It comes from a peer again.
+                    store.put(&copies[2]).unwrap();
+                    assert!(store.compare_copies().unwrap().lost.is_empty(), "{case}");
+                    assert!(store.fsck(true).unwrap().corrupt.is_empty(), "{case}");
+                    let sig = store.get(&oid).unwrap().get("sig").cloned();
+                    assert_eq!(sig.as_ref(), copies[2].get("sig"), "{case}");
+                }
+            }
         }
     }
 
@@ -2703,6 +2906,6 @@ mod tests {
         write_pack(&store, 1, &[&copies[0]]);
         assert!(store.get(&oids[1]).is_ok());
         // That one, and the object that is gone.
-        assert_eq!(store.compare_copies().unwrap().undecided, 2);
+        assert_eq!(store.compare_copies().unwrap().lost.count, 2);
     }
 }

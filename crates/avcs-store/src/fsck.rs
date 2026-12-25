@@ -1,11 +1,12 @@
 use std::collections::{BTreeSet, HashSet};
 
-use avcs_core::{Value, compute_oid};
 use serde::Serialize;
 
-use crate::oid::has_type;
+use crate::condition::{Condition, condition, is_evicted, object_in};
+use crate::fsio::read_opt;
+use crate::oid::{has_type, is_oid};
 use crate::store::decode_object;
-use crate::{ObjectStore, StoreError};
+use crate::{Listed, ObjectStore, StoreError};
 
 /// An object whose content does not match its address, or a file that does not belong here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -23,9 +24,15 @@ pub struct Corrupt {
 pub struct FsckReport {
     /// How many objects were read.
     pub objects_checked: usize,
-    /// Objects that do not match their address, files among them that are not objects, and pack
-    /// indexes that do not fit their pack. The latter two hide no other object.
+    /// Damage: objects that cannot be read or do not match their address, objects in the wrong
+    /// place, whether or not there is another copy in the right one, and pack indexes that do not
+    /// fit their pack.
     pub corrupt: Vec<Corrupt>,
+    /// What is not an object to this implementation, but not damaged either: it was stored the way
+    /// it is. That is records with a type that is not one or
+    /// that nest too deeply, other files among the objects, and pack indexes that name such
+    /// records. They hide no object, so they are for a person to know and no reason to stop.
+    pub foreign: Listed<Corrupt>,
     /// Operations absent from the op-log: real drift, a log reader would skip them.
     pub ops_missing_from_log: Vec<String>,
     /// Objects absent from the object log: drift too, a peer that follows the log would not get
@@ -37,6 +44,8 @@ pub struct FsckReport {
     /// [`compare_copies`](ObjectStore::compare_copies). Always empty without root keys, which this
     /// cannot be told without.
     pub outranked: Vec<String>,
+    /// Objects that may have lost their signature; see [`Comparison::lost`](crate::Comparison::lost).
+    pub lost: Listed<String>,
     /// Entries added, when the op-log was repaired.
     pub rebuilt: Option<usize>,
     /// Entries added, when the object log was completed.
@@ -44,9 +53,19 @@ pub struct FsckReport {
 }
 
 impl FsckReport {
-    /// No corrupt object, none with a better copy, and nothing missing from the logs.
+    /// Whether something is damaged and may be gone. **If so, a server must not take requests.** Get the objects in [`corrupt`](Self::corrupt) and
+    /// [`lost`](Self::lost) from a peer again.
+    pub fn is_damaged(&self) -> bool {
+        !self.corrupt.is_empty() || !self.lost.is_empty()
+    }
+
+    /// Nothing is [damaged](Self::is_damaged), no object has a better copy, and nothing is missing
+    /// from the logs. What is [`foreign`](Self::foreign) does not count.
+    ///
+    /// Without being damaged, a store that is not ok can be put right here: `rebuild` completes the
+    /// logs, and [`compare_copies`](ObjectStore::compare_copies) chooses the better copies.
     pub fn ok(&self) -> bool {
-        self.corrupt.is_empty()
+        !self.is_damaged()
             && self.ops_missing_from_log.is_empty()
             && self.objects_missing_from_log.is_empty()
             && self.outranked.is_empty()
@@ -63,16 +82,27 @@ impl ObjectStore {
     /// Rebuild after a crash, before syncing: what was being stored then may be in no log yet.
     pub fn fsck(&self, rebuild: bool) -> Result<FsckReport, StoreError> {
         let oids = self.list_oids(None)?;
-        let (mut corrupt, mut marks) = (Vec::new(), HashSet::new());
+        let (mut corrupt, mut foreign) = (Vec::new(), Listed::default());
+        let mut marks = HashSet::new();
         for oid in &oids {
             // A bad object is a finding; a failing disk is an error.
             let reason = match self.read_raw(oid) {
                 Ok(raw) => {
-                    let obj = decode_object(&raw, oid);
-                    if obj.as_ref().is_ok_and(is_evicted) {
+                    if decode_object(&raw, oid).as_ref().is_ok_and(is_evicted) {
                         marks.insert(oid.as_str());
                     }
-                    check(oid, obj)
+                    match condition(oid, &raw) {
+                        Condition::Good => None,
+                        Condition::Foreign(reason) if !self.is_lost(oid, &raw) => {
+                            foreign.push(Corrupt {
+                                oid: oid.clone(),
+                                reason: reason.into(),
+                            });
+                            None
+                        }
+                        Condition::Foreign(reason) => Some(reason.into()),
+                        Condition::Damaged(reason) => Some(reason),
+                    }
                 }
                 Err(StoreError::Corrupt { reason, .. }) => Some(reason),
                 Err(e) => return Err(e),
@@ -84,14 +114,40 @@ impl ObjectStore {
         }
         let strays = self.strays()?;
         let objects_checked = oids.len() + strays.len();
-        corrupt.extend(strays.into_iter().map(|oid| Corrupt {
-            oid,
-            reason: "not named or placed like an object".into(),
-        }));
+        for stray in strays {
+            let raw = read_opt(&self.objects_dir().join(format!("{stray}.json")))?;
+            let Some(raw) = raw else {
+                continue; // deleted meanwhile
+            };
+            let name = stray.rsplit('/').next().unwrap_or(&stray);
+            // Only something else than storing a record puts an object, or what is left of one,
+            // where it is not found. It may be a better copy than the one that is.
+            let oid = name.to_lowercase();
+            let reason = match object_in(&raw) {
+                Some(oid) => Some(format!("{oid} is here instead of in its place")),
+                None if !is_oid(&oid) => None,
+                // The record may have been stored under either name.
+                None => match (condition(name, &raw), condition(&oid, &raw)) {
+                    (Condition::Damaged(reason), Condition::Damaged(_)) => Some(reason),
+                    _ => None,
+                },
+            };
+            match reason {
+                Some(reason) => corrupt.push(Corrupt { oid: stray, reason }),
+                None => foreign.push(Corrupt {
+                    oid: stray,
+                    reason: "not named or placed like an object".into(),
+                }),
+            }
+        }
         corrupt.extend(self.damaged_indexes()?.into_iter().map(|oid| Corrupt {
             oid,
             reason: "the index does not fit its pack".into(),
         }));
+        for oid in self.foreign_indexes()? {
+            let reason = "the index names something that is not an object".into();
+            foreign.push(Corrupt { oid, reason });
+        }
         let ops: BTreeSet<String> = oids
             .iter()
             .filter(|o| has_type(o, "operation"))
@@ -121,39 +177,18 @@ impl ObjectStore {
         } else {
             None
         };
+        let (outranked, lost) = self.outranked_and_lost()?;
         Ok(FsckReport {
             objects_checked,
             corrupt,
+            foreign,
             log_entries_missing_object: logged.difference(&ops).cloned().collect(),
             ops_missing_from_log,
             objects_missing_from_log,
-            outranked: self.outranked()?,
+            outranked,
+            lost,
             rebuilt,
             completed,
         })
-    }
-}
-
-/// Whether `obj` marks a blob whose content was evicted.
-fn is_evicted(obj: &Value) -> bool {
-    obj.str_field("type") == Some("blob")
-        && obj.get("redacted").and_then(Value::as_bool) == Some(true)
-}
-
-/// Why what is stored at `oid` does not belong there, or `None` if it does.
-fn check(oid: &str, obj: Result<Value, StoreError>) -> Option<String> {
-    let obj = match obj {
-        Ok(v) => v,
-        Err(e) => return Some(e.to_string()),
-    };
-    let kind = obj.str_field("type").unwrap_or("undefined");
-    if is_evicted(&obj) {
-        return None; // the sanctioned overwrite
-    }
-    match obj.as_obj().map(|m| compute_oid(kind, m)) {
-        Some(Ok(actual)) if actual == oid => None,
-        Some(Ok(actual)) => Some(format!("content hashes to {actual}")),
-        Some(Err(e)) => Some(format!("unhashable content: {e}")),
-        None => Some("not an object".into()),
     }
 }

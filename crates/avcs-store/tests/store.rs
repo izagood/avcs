@@ -11,7 +11,7 @@ use avcs_core::{Value, base64, compute_oid, identity};
 use avcs_objects::AnyObject;
 use avcs_store::keystore::{KeyFile, Keystore};
 use avcs_store::lock::{LockOptions, acquire};
-use avcs_store::membership::Governance;
+use avcs_store::membership::{Admins, Governance};
 use avcs_store::redaction::{Redactions, apply_redactions, redacted_stub};
 use avcs_store::{Leftovers, ObjectStore, Put, StoreError, find_repo_root, resolve_store_dir};
 
@@ -273,7 +273,10 @@ fn files_that_are_not_objects_do_not_get_in_the_way() {
     fs::remove_file(s.root().join("objlog")).unwrap();
     for packed in [false, true] {
         let r = s.fsck(true).unwrap();
-        let mut found: Vec<String> = r.corrupt.into_iter().map(|c| c.oid).collect();
+        // What is named by an oid but holds no such record may be what is left of an object.
+        assert_eq!((r.corrupt.len(), r.foreign.count), (5, strays.len() - 5));
+        let found = r.corrupt.into_iter().chain(r.foreign.first);
+        let mut found: Vec<String> = found.map(|c| c.oid).collect();
         found.sort();
         let mut expected = strays.to_vec();
         expected.sort();
@@ -295,6 +298,285 @@ fn files_that_are_not_objects_do_not_get_in_the_way() {
             assert_eq!(s.pack().unwrap(), oids.len() - 1, "all but the blob");
         }
     }
+}
+
+/// Records that another implementation may store and this one does not, with what they are stored as.
+fn foreign_records() -> Vec<(String, Vec<u8>)> {
+    let encoded = |kind: &str, mut m: avcs_core::value::Map| {
+        let oid = compute_oid(kind, &m).unwrap();
+        m.insert("oid".into(), oid.as_str().into());
+        (oid, avcs_core::encode_cbor(&Value::Obj(m)).unwrap())
+    };
+    let map = |json: &str| obj(json).as_obj().unwrap().clone();
+    let mut records = vec![encoded("A", map(r#"{"type":"A"}"#))];
+    for kind in ["membership", "operation"] {
+        records.push(encoded(kind, map(&format!(r#"{{"type":["{kind}"]}}"#))));
+        // One field more than was hashed, which nests deeper than anything can that is decoded.
+        let (oid, mut raw) = encoded(kind, map(&format!(r#"{{"type":"{kind}"}}"#)));
+        assert_eq!(raw[0], 0xa2);
+        raw[0] += 1;
+        raw.extend([0x61, b'z']);
+        raw.extend([0x81; 300]);
+        raw.push(1);
+        records.push((oid, raw));
+    }
+    records
+}
+
+#[test]
+fn the_check_tells_what_is_foreign_from_what_is_damaged() {
+    let g = Governed::new();
+    let key = keypair();
+    g.member("human:a", &key, ADMIN, Some(&g.root));
+    let records = foreign_records();
+    let trusted = || [PublicKey::from_pem(&g.root.public_key).unwrap()];
+    for (oid, raw) in &records {
+        let file = object_file(&g.store, oid);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, raw).unwrap();
+    }
+    // Loose, in one pack, in several, and in one without the name that is not an oid.
+    for packs in [&records[..0], &records, &records, &records[1..]] {
+        if !packs.is_empty() {
+            let n = names_in(&g.store, "packs");
+            write_pack(&g.store, n as u32, packs);
+        }
+        for s in [
+            ObjectStore::new(&g._dir.0),
+            ObjectStore::new(&g._dir.0).with_roots(trusted()),
+        ] {
+            _ = s.fsck(true).unwrap();
+            assert!(Admins::load(&s).is_ok());
+            let done = s.compare_copies().unwrap();
+            assert!(done.lost.is_empty() && done.replaced == 0);
+            let r = s.fsck(false).unwrap();
+            assert!(r.ok() && !r.is_damaged(), "{r:?}");
+            assert!(r.foreign.count >= records.len(), "{r:?}");
+            assert_eq!(r.foreign.count, r.foreign.first.len());
+        }
+        let s = ObjectStore::new(&g._dir.0).with_roots(trusted());
+        let admins = Admins::load(&s).unwrap();
+        assert!(!admins.is_empty());
+        assert_eq!(admins.unverified.len(), 2);
+    }
+
+    // Next to them damage is still damage.
+    let t = Scratch::new();
+    let s = t.store();
+    let (oid, _) = raw_object("note", "a");
+    let mut changed = raw_object("note", "b").1;
+    changed.truncate(changed.len() - 1);
+    changed.push(2);
+    let mut m = avcs_core::decode_cbor(&changed)
+        .unwrap()
+        .as_obj()
+        .unwrap()
+        .clone();
+    m.insert("oid".into(), oid.as_str().into());
+    let changed = avcs_core::encode_cbor(&Value::Obj(m)).unwrap();
+    write_pack(&s, 0, &[records[0].clone(), (oid.clone(), changed)]);
+    assert!(matches!(s.get(&oid), Err(StoreError::Corrupt { .. })));
+    let r = s.fsck(false).unwrap();
+    assert!(r.corrupt.len() == 1 && r.corrupt[0].oid == oid && r.foreign.count == 1);
+
+    // An object in the wrong place counts for nothing there.
+    let oid = g.store.put(&op(7)).unwrap();
+    assert!(g.store.fsck(false).unwrap().ok());
+    let file = object_file(&g.store, &oid);
+    let elsewhere = g.store.root().join(format!("objects/{oid}.json"));
+    fs::copy(&file, &elsewhere).unwrap();
+    // Whether or not there is another copy in the right one.
+    for _ in 0..2 {
+        let r = g.store.fsck(false).unwrap();
+        assert!(r.is_damaged() && r.corrupt.len() == 1 && r.corrupt[0].oid == oid);
+        _ = fs::remove_file(&file);
+    }
+}
+
+#[test]
+fn an_index_may_name_a_record_as_its_file_was_named() {
+    let g = Governed::new();
+    let key = keypair();
+    g.member("human:a", &key, ADMIN, Some(&g.root));
+    let revoked = g.member("human:a", &key, REVOKED, Some(&g.root));
+    let raw = fs::read(object_file(&g.store, &revoked)).unwrap();
+    fs::remove_file(object_file(&g.store, &revoked)).unwrap();
+    let (other, _) = raw_object("operation", "a");
+    let mark = |named: &str| {
+        let mark = format!(r#"{{"type":"blob","redacted":true,"oid":"{named}"}}"#);
+        avcs_core::encode_cbor(&obj(&mark)).unwrap()
+    };
+    let upper = other.to_uppercase();
+    let last = raw_object("note", "b");
+    for (name, record) in [
+        (&other, mark(&upper)),
+        (&upper, mark(&other)),
+        (&upper, mark(&other.replacen('o', "O", 1))),
+        (&"\u{e9}_1".to_owned(), mark("e\u{301}_1")),
+        (&revoked.to_uppercase(), raw.clone()),
+    ] {
+        let objects = [
+            (name.clone(), record),
+            (revoked.clone(), raw.clone()),
+            last.clone(),
+        ];
+        write_pack(&g.store, 0, &objects);
+        let (s, r) = reopened(&g);
+        assert!(!r.is_damaged() && !r.foreign.is_empty(), "{r:?}");
+        assert!(Admins::load(&s).unwrap().is_empty());
+        assert!(s.get(&revoked).is_ok() && s.get(&last.0).is_ok());
+
+        if !name.is_ascii() {
+            fs::remove_dir_all(g.store.root().join("packs")).unwrap();
+            continue; // which names are the same is up to the file system
+        }
+        // Any other name does not fit.
+        for wrong in [&format!("{name}0"), &format!("a 0 1\n{name}")] {
+            let mut objects = objects.clone();
+            objects[0].0 = wrong.clone();
+            write_pack(&g.store, 0, &objects);
+            let trusted = PublicKey::from_pem(&g.root.public_key).unwrap();
+            let s = ObjectStore::new(&g._dir.0).with_roots([trusted]);
+            assert!(s.fsck(false).unwrap().is_damaged(), "{wrong:?}");
+        }
+        fs::remove_dir_all(g.store.root().join("packs")).unwrap();
+    }
+}
+
+/// Whether the file system of `dir` takes names for the same that differ in case.
+fn folds_case(dir: &Path) -> bool {
+    fs::write(dir.join("case"), "").unwrap();
+    dir.join("CASE").exists()
+}
+
+/// A store with a revoked admin and an operation, both in directories that have letters in their
+/// names, and the oids of the revocation and the operation.
+fn lettered() -> (Governed, [String; 2]) {
+    let lettered = |oid: &str| {
+        let shard = &oid.rsplit_once('_').unwrap().1[..2];
+        shard != shard.to_uppercase()
+    };
+    let g = Governed::new();
+    let op = (1..).map(op).find(|op| lettered(&oid_of(op))).unwrap();
+    let op = g.store.put(&op).unwrap();
+    let revoked = loop {
+        let key = keypair();
+        let body = membership("human:a", &key.public_key, REVOKED);
+        if lettered(&oid_of(&obj(&body))) {
+            g.member("human:a", &key, ADMIN, Some(&g.root));
+            break g.put(&body, Some(&g.root));
+        }
+    };
+    (g, [revoked, op])
+}
+
+/// Open the store of `g` as a server does.
+fn reopened(g: &Governed) -> (ObjectStore, avcs_store::FsckReport) {
+    let trusted = PublicKey::from_pem(&g.root.public_key).unwrap();
+    let s = ObjectStore::new(&g._dir.0).with_roots([trusted]);
+    _ = s.remove_leftovers(Duration::ZERO).unwrap();
+    assert!(s.compare_copies().unwrap().lost.is_empty());
+    let report = s.fsck(true).unwrap();
+    (s, report)
+}
+
+/// The directory of an object, and the same with another name.
+fn shard_names(s: &ObjectStore, oid: &str) -> [PathBuf; 2] {
+    let dir = object_file(s, oid).parent().unwrap().to_owned();
+    let upper = dir.file_name().unwrap().to_str().unwrap().to_uppercase();
+    [dir.with_file_name(upper), dir]
+}
+
+#[test]
+fn an_object_is_in_its_place_where_it_is_found() {
+    for packed in [false, true] {
+        let (g, oids) = lettered();
+        let folds = folds_case(&g._dir.0);
+        for oid in &oids {
+            let [upper, dir] = shard_names(&g.store, oid);
+            if folds || !upper.exists() {
+                fs::rename(&dir, &upper).unwrap();
+            }
+            // Elsewhere a link makes both names lead to the same directory.
+            #[cfg(unix)]
+            if !folds && !dir.exists() {
+                std::os::unix::fs::symlink(&upper, &dir).unwrap();
+            }
+        }
+        if cfg!(not(unix)) && !folds {
+            return;
+        }
+        for _ in 0..2 {
+            let (s, r) = reopened(&g);
+            assert!(r.ok() && r.foreign.is_empty(), "{r:?}");
+            assert!(Admins::load(&s).unwrap().is_empty());
+            let mut all = s.list_oids(None).unwrap();
+            assert!(oids.iter().all(|oid| all.contains(oid)));
+            all.sort();
+            all.dedup();
+            assert_eq!(all.len(), 4);
+            if packed {
+                s.pack().unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn an_object_where_it_is_not_found_is_damage() {
+    let (g, oids) = lettered();
+    if folds_case(&g._dir.0) {
+        return; // it is found
+    }
+    for both in [true, false] {
+        for oid in &oids {
+            let [upper, dir] = shard_names(&g.store, oid);
+            fs::create_dir_all(&upper).unwrap();
+            let name = format!("{oid}.json");
+            fs::copy(dir.join(&name), upper.join(&name)).unwrap();
+            if !both {
+                fs::remove_file(dir.join(&name)).unwrap();
+            }
+        }
+        let r = g.store.fsck(false).unwrap();
+        assert!(r.is_damaged() && r.corrupt.len() == 2, "{r:?}");
+    }
+}
+
+#[test]
+fn an_object_counts_whatever_its_file_was_named_first() {
+    let (g, [oid, op]) = lettered();
+    if !folds_case(&g._dir.0) {
+        return;
+    }
+    for name in [oid.to_uppercase(), oid.replacen('s', "\u{17f}", 1)] {
+        let path = object_file(&g.store, &oid);
+        fs::rename(&path, path.with_file_name(format!("{name}.json"))).unwrap();
+        let (s, r) = reopened(&g);
+        assert!(r.ok() && r.foreign.is_empty(), "{r:?}");
+        assert!(Admins::load(&s).unwrap().is_empty());
+        assert!(s.list_oids(None).unwrap().contains(&oid));
+    }
+    // Packing takes the file away and leaves the object.
+    g.store.pack().unwrap();
+    assert!(!object_file(&g.store, &oid).exists());
+    assert!(reopened(&g).1.ok());
+    let raw = avcs_core::encode_cbor(&g.store.get(&op).unwrap()).unwrap();
+    let alias = object_file(&g.store, &op).with_file_name(format!("{}.json", op.to_uppercase()));
+    // A record that was stored under either name is just foreign.
+    for named in [&op, &op.to_uppercase()] {
+        let mark = format!(r#"{{"type":"blob","redacted":true,"oid":"{named}"}}"#);
+        fs::write(&alias, avcs_core::encode_cbor(&obj(&mark)).unwrap()).unwrap();
+        let r = g.store.fsck(false).unwrap();
+        assert!(!r.is_damaged() && !r.foreign.is_empty(), "{r:?}");
+    }
+    // What is left of an object is damage under any name.
+    fs::write(alias, &raw[1..]).unwrap();
+    assert!(g.store.fsck(false).unwrap().is_damaged());
+}
+
+fn names_in(s: &ObjectStore, dir: &str) -> usize {
+    fs::read_dir(s.root().join(dir)).map_or(0, |files| files.count() / 2)
 }
 
 /// Paths into the objects directory.
@@ -457,7 +739,8 @@ fn a_signature_is_confirmed_before_a_damaged_pack_is_trusted() {
     assert!(unconfirmed.iter().all(|oid| damaged(s.get(oid))));
     assert!(damaged(s.get(&oids[1])));
     fs::write(&loose[2].0, &loose[2].1).unwrap();
-    assert!(s.get(&oids[1]).is_ok() && damaged(s.get(&unconfirmed[1])));
+    // The one in the pack may have been another copy.
+    assert!(s.get(&unconfirmed[0]).is_ok() && damaged(s.get(&oids[1])));
     let without_roots = ObjectStore::new(&g._dir.0);
     assert!(oids.iter().all(|oid| damaged(without_roots.get(oid))));
 
@@ -702,8 +985,9 @@ fn a_membership_changed_after_signing_makes_no_admin() {
     m.insert("role".into(), "admin".into());
     g.store.overwrite_at(&oid, &Value::Obj(m)).unwrap();
     g.redaction("leak", "human:a", Some(&member));
-    let r = g.apply();
-    assert_eq!((r.applied, r.admins.unverified), (0, vec![oid]));
+    // It may have been a revocation, so nobody can tell who is an admin.
+    let r = apply_redactions(&g.store);
+    assert!(matches!(r, Err(StoreError::Corrupt { oid: at, .. }) if at == oid));
 }
 
 #[test]
@@ -1653,7 +1937,7 @@ fn fsck_completes_the_object_log_at_its_end() {
     fs::create_dir_all(&stray).unwrap();
     fs::write(stray.join("note_1.json"), "{}").unwrap();
     let r = s.fsck(true).unwrap();
-    assert!(r.corrupt.len() == 1 && r.objects_missing_from_log.is_empty());
+    assert!(r.foreign.count == 1 && r.ok());
     fs::remove_dir_all(&stray).unwrap();
 
     // Without a log there is nothing to complete: it is written whole when it is first read.
