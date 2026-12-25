@@ -1693,6 +1693,24 @@ fn lines_of_the_head_do_not_change_because_a_key_is_revoked() {
 }
 
 #[test]
+fn a_decision_settles_lines_that_a_revoked_key_had_passed() {
+    let t = Team::new(json!({}));
+    let gone = t.r.member("ci:g", "proposer");
+    let [theirs, ours] = overlap(&t, &json!({}));
+    t.result(&theirs, "ci:g", Some(&gone), json!({}));
+    assert_eq!(t.refusal(&t.now()), None);
+    t.r.revoke("ci:g", "proposer", &gone);
+    assert_eq!(t.code(&t.now()), "weakened");
+    // Picking both leaves it open whose lines win.
+    t.r.put(
+        decision("human:r", &[&theirs, &ours], &[]),
+        Some(&t.reviewer),
+    );
+    assert!(weakened(&t).is_empty());
+    assert_eq!(t.refusal(&t.now()), None);
+}
+
+#[test]
 fn a_revoked_key_that_changed_no_file_is_no_matter() {
     let t = Team::new(json!({}));
     let gone = t.r.member("ci:g", "proposer");
@@ -1777,6 +1795,74 @@ fn whoever_contends_with_the_head_does_not_approve_that_it_goes() {
         let other = approved_by(&t, "human:m", &t.maintainer);
         assert_eq!(other, "finalized", "{renamed} {promoted}");
     }
+}
+
+/// Write `path` as `by`, signed with `key`.
+fn write_as(t: &Team, path: &str, content: &str, by: &str, key: Option<&Keypair>) -> String {
+    t.r.put(
+        json!({ "type": "operation", "sessionOid": "s", "intentOid": t.r.intent(),
+            "actor": { "kind": "human", "id": by },
+            "target": { "entityKind": "file", "entityId": path },
+            "body": { "kind": "put_file", "path": path, "blobOid": t.r.blob(content) },
+            "causalDeps": [], "declaredPurpose": "p", "lamport": 1, "createdAt": "t" }),
+        key,
+    )
+}
+
+#[test]
+fn whoever_contends_with_the_head_and_is_not_picked_does_not_approve_either() {
+    for promoted in [false, true] {
+        let t = Team::new(json!({ "requiredApprovals": 1 }));
+        let writer = t.r.member("human:w", "reviewer");
+        t.write("b");
+        let old = write_as(&t, "a", "old", "human:w", Some(&writer));
+        advance(&t);
+        let new = if promoted {
+            let new = write_as(&t, "a", "new", "human:out", None);
+            t.r.promote(&new, "human:r", &t.reviewer);
+            new
+        } else {
+            write_as(&t, "a", "new", "human:r", Some(&t.reviewer))
+        };
+        let fold = fold_view(&t.r.store, "main", &FoldOptions::default()).unwrap();
+        assert_eq!(fold.reduction.statuses[&old], NeedsDecision);
+        assert_eq!(fold.reduction.statuses[&new], NeedsDecision);
+        assert_eq!(approved_by(&t, "human:r", &t.reviewer), "approvals");
+        assert_eq!(approved_by(&t, "human:m", &t.maintainer), "finalized");
+    }
+}
+
+#[test]
+fn whoever_contends_about_another_file_may_approve() {
+    let t = Team::new(json!({ "requiredApprovals": 1 }));
+    let writer = t.r.member("human:w", "reviewer");
+    t.write("b");
+    let old = write_as(&t, "a", "old", "human:w", Some(&writer));
+    advance(&t);
+    write_as(&t, "a", "new", "human:m", Some(&t.maintainer));
+    write_as(&t, "c", "one", "human:w", Some(&writer));
+    let other = write_as(&t, "c", "two", "human:r", Some(&t.reviewer));
+    let fold = fold_view(&t.r.store, "main", &FoldOptions::default()).unwrap();
+    assert_ne!(fold.reduction.statuses[&old], Accepted);
+    assert_eq!(fold.reduction.statuses[&other], NeedsDecision);
+    assert_eq!(approved_by(&t, "human:m", &t.maintainer), "approvals");
+    assert_eq!(approved_by(&t, "human:r", &t.reviewer), "finalized");
+}
+
+#[test]
+fn a_decision_that_is_not_read_matters_for_what_the_head_loses() {
+    let t = Team::new(json!({}));
+    t.write("b");
+    let old = t.write("a");
+    assert_eq!(t.refusal(&t.now()), None);
+    write_as(&t, "a", "new", "human:r", Some(&t.reviewer));
+    let fold = fold_view(&t.r.store, "main", &FoldOptions::default()).unwrap();
+    assert_ne!(fold.reduction.statuses[&old], Accepted);
+    let cp = t.now();
+    let unread = decision("human:r", &[&old], &[]);
+    let unread = t.r.put_deep(unread, Some(&t.reviewer));
+    let verdict = t.try_as("human:m", &t.maintainer, &cp);
+    assert!(is_unread(&t, verdict, &unread));
 }
 
 #[test]
