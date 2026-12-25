@@ -1402,13 +1402,67 @@ mod tests {
         [missed, only_together, contradicted, part_missed]
     }
 
-    /// `ops` operations of one author, each about a file of its own, that one member passed. Another
-    /// one rejected some of them, so that each pass matters for the standing of the author.
+    /// What somebody chose counts also if the rest of what they said, about another file, would hide
+    /// that by the standing of the authors.
+    #[test]
+    fn whoever_chose_answers_for_it_whatever_else_they_said() {
+        let r = Repo::new();
+        let trust = Trust::load(&r.store).unwrap();
+        let written = [
+            ("x", "f", "ai:a", false),
+            ("y", "f", "ai:b", false),
+            // These lack a test, so they are not accepted either way.
+            ("a", "g", "ai:a", true),
+            ("b", "h", "ai:b", true),
+        ];
+        let ops = written.map(|(oid, path, by, risky)| {
+            let op = json!({ "type": "operation", "sessionOid": "s", "intentOid": "i",
+                "actor": { "kind": "ai_agent", "id": by },
+                "target": { "entityKind": "file", "entityId": path },
+                "body": { "kind": "put_file", "path": path, "blobOid": format!("blob_{oid}") },
+                "causalDeps": [], "declaredPurpose": "p", "lamport": 1, "createdAt": "t",
+                "effects": { "changesBehavior": risky } });
+            let mut op: Operation = serde_json::from_value(op).unwrap();
+            op.oid = Some(oid.into());
+            op
+        });
+        let blobs = written.map(|(oid, ..)| (format!("blob_{oid}"), oid.as_bytes().to_vec()));
+        let decision = |by: &str, chosen: &[&str], rejected: &[&str]| -> Decision {
+            let d = json!({ "conflictId": "c", "chosenOps": chosen, "rejectedOps": rejected,
+                "decidedBy": { "kind": "human", "id": by }, "reason": "r", "createdAt": "t" });
+            serde_json::from_value(d).unwrap()
+        };
+        let rejects_b = decision("human:p", &[], &["b"]);
+        let rejects_a = decision("human:q", &[], &["a"]);
+        let chooses = decision("human:p", &["y"], &[]);
+        let records = Records::new(Source::new(&r.store), &trust, "main");
+        let found = Gathered::of(records, ops.to_vec(), blobs.into());
+        let tree = |decisions: Vec<Decision>| {
+            let heard = Heard::of(Vec::new(), decisions);
+            found.reduce(&heard).unwrap().0.tree_hash
+        };
+        let whole = vec![
+            rejects_b.clone(),
+            rejects_b.clone(),
+            rejects_a.clone(),
+            chooses,
+        ];
+        let now = tree(whole.clone());
+        // Without all of it nothing changes, but without the choice.
+        assert_eq!(tree(vec![rejects_a.clone()]), now);
+        assert_ne!(tree(vec![rejects_b.clone(), rejects_b, rejects_a]), now);
+        let mut heard = Heard::of(Vec::new(), whole);
+        let [decided, _] = answerable(&found, &mut heard, &now).unwrap();
+        assert!(decided.contains("human:p"), "{decided:?}");
+    }
+
+    /// `ops` operations, each of its own author and about a file of its own, that one member passed.
+    /// Another one rejected them, so that each pass matters for the standing of an author.
     fn passed_once(ops: usize) -> (Vec<Operation>, Heard) {
         let oid = |n: usize| format!("operation_{n}");
         let written = (0..ops).map(|n| {
             let op = json!({ "type": "operation", "sessionOid": "s", "intentOid": "i",
-                "actor": { "kind": "ai_agent", "id": "ai:a" },
+                "actor": { "kind": "ai_agent", "id": format!("ai:{n}") },
                 "target": { "entityKind": "file", "entityId": n.to_string() },
                 "body": { "kind": "note" }, "causalDeps": [], "declaredPurpose": "p",
                 "lamport": n, "createdAt": "t" });
@@ -1458,7 +1512,9 @@ mod tests {
                 room: 2_000,
             };
             let who = index.evidence[0];
-            for own in selections(who, &heard, &index, false) {
+            let all = selections(who, &heard, &index, false);
+            let count = all.len();
+            for own in all {
                 let own = Some(&own.words);
                 let nothing = Words::default();
                 trials
@@ -1466,7 +1522,9 @@ mod tests {
                     .unwrap();
             }
             let size: usize = trials.known.keys().map(Effect::footprint).sum();
-            assert!(size > 0 && size + trials.room == 2_000, "{size}");
+            assert!(size > 0 && size <= 2_000, "{size}");
+            assert_eq!(trials.room, 2_000 - size);
+            assert!(trials.known.len() < count, "{count}");
         }
     }
 
@@ -1484,6 +1542,10 @@ mod tests {
             })
             .collect();
         for n in 0..12 {
+            // Some are packed and some are not.
+            if n == 6 {
+                r.store.pack().unwrap();
+            }
             let kind = ["unit_test", "e2e_test", "lint"][n % 3];
             for (by, key) in &gone {
                 r.put(
