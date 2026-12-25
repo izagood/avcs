@@ -2238,6 +2238,11 @@ fn a_failure_that_is_not_read_is_no_matter_if_it_would_not_count() {
 fn a_failure_that_is_not_read_counts_if_a_member_reported_it() {
     let many: Vec<String> = (0..2000).map(|i| format!("operation_{i:032}")).collect();
     for (first, bound) in [(true, false), (false, false), (true, true)] {
+        // One for no tree counts for any, like one that names none.
+        let (t, op) = tested();
+        unread_result(&t, &[&op], Some(&t.ci), json!({ "treeHash": "" }));
+        assert_eq!(t.code(&t.now()), "check");
+
         let (t, op) = tested();
         let mut ops: Vec<&str> = many.iter().map(String::as_str).collect();
         ops.insert(if first { 0 } else { ops.len() }, &op);
