@@ -2210,6 +2210,20 @@ fn whoever_checks_a_view_may_have_passed_what_changes_its_head() {
 }
 
 #[test]
+fn whoever_passed_what_others_rejected_may_approve() {
+    let (t, risky, second) = without_a();
+    let [one, other] = ["one", "other"].map(|c| t.r.write_blob("c", &t.r.blob(c), &[], &t.ai));
+    t.after("d", &[&one, &other], Some(&t.ai));
+    advance(&t);
+    t.r.put(decision("human:r", &[&risky], &[&one]), Some(&t.reviewer));
+    t.r.put(decision("human:m", &[], &[&other]), Some(&t.maintainer));
+    t.result(&one, "human:w", Some(&second), json!({}));
+    assert_eq!(paths(&t), ["a", "b", "d"]);
+    assert_eq!(approved_by(&t, "human:r", &t.reviewer), "approvals");
+    assert_eq!(approved_by(&t, "human:w", &second), "finalized");
+}
+
+#[test]
 fn a_view_that_shows_more_than_what_is_accepted_has_no_head() {
     let t = Team::new(json!({}));
     t.write("a");
