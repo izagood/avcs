@@ -2146,6 +2146,24 @@ fn whoever_overrules_a_decision_does_not_approve_that_but_who_was_overruled_may(
 }
 
 #[test]
+fn whoever_was_overruled_is_no_author_for_what_others_picked_since() {
+    let (t, risky, second) = without_a();
+    let one = t.r.write_blob("c", &t.r.blob("one"), &[], &t.ai);
+    let other = t.after("c", &[], Some(&t.ai));
+    t.after("d", &[&one, &other], Some(&t.ai));
+    t.r.put(decision("human:r", &[], &[&one]), Some(&t.reviewer));
+    advance(&t);
+    assert_eq!(content(&t, "c"), "c");
+    let mut both = decision("human:w", &[&one, &other, &risky], &[]);
+    both["createdAt"] = json!("u");
+    t.r.put(both, Some(&second));
+    assert_eq!(paths(&t), ["a", "b", "c", "d"]);
+    assert_eq!(content(&t, "c"), "c");
+    assert_eq!(approved_by(&t, "human:w", &second), "approvals");
+    assert_eq!(approved_by(&t, "human:r", &t.reviewer), "finalized");
+}
+
+#[test]
 fn a_decision_that_changes_whose_lines_win_counts_as_one_that_changes_the_files() {
     for author in ["ai:a", "human:out"] {
         let t = Team::new(json!({ "requiredApprovals": 1 }));
