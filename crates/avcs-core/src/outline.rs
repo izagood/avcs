@@ -1,6 +1,6 @@
 //! Checking the address of a stored object, however deeply it nests, without decoding it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::canonical::{write_number, write_string};
 use crate::cbor::{Reader, Token};
@@ -13,6 +13,23 @@ pub struct Outline {
     pub oid: String,
     /// The fields of the object that are texts.
     pub texts: BTreeMap<String, String>,
+    /// The texts in those of its fields that are maps, by the name of the field and the key in it:
+    /// only those that were [asked for](Wanted::inner).
+    pub inner: BTreeMap<(String, String), String>,
+    /// Which of the [oids asked for](Wanted::oids) are in its lists.
+    pub named: BTreeSet<String>,
+}
+
+/// What to look for in an object besides its texts. An object can have lists of any length, so what
+/// is in them is not returned, only which of these oids are.
+#[derive(Debug, Clone, Copy)]
+pub struct Wanted<'a> {
+    /// Fields that are maps, each with a key of a text in it.
+    pub inner: &'a [(&'a str, &'a str)],
+    /// Fields that are lists of oids.
+    pub lists: &'a [&'a str],
+    /// The oids to look for in these lists.
+    pub oids: &'a HashSet<String>,
 }
 
 impl Outline {
@@ -23,7 +40,25 @@ impl Outline {
     /// it has no limit on how deeply the object nests. It uses about as much memory as `raw`, and
     /// more for a map with many keys.
     pub fn of(kind: &str, raw: &[u8]) -> Option<Self> {
-        let mut writer = Writer::default();
+        let wanted = Wanted {
+            inner: &[],
+            lists: &[],
+            oids: &HashSet::new(),
+        };
+        Self::with(kind, raw, &wanted)
+    }
+
+    /// [`of`](Self::of), and what is `wanted` of the rest.
+    pub fn with(kind: &str, raw: &[u8], wanted: &Wanted) -> Option<Self> {
+        let mut writer = Writer {
+            out: String::new(),
+            open: Vec::new(),
+            texts: BTreeMap::new(),
+            wanted,
+            inner: BTreeMap::new(),
+            named: BTreeSet::new(),
+            whole: None,
+        };
         match looks_like_cbor(raw) {
             true => {
                 let mut reader = Reader::new(raw);
@@ -38,6 +73,8 @@ impl Outline {
         Some(Self {
             oid: format!("{kind}_{}", &digest[..32]),
             texts: writer.texts,
+            inner: writer.inner,
+            named: writer.named,
         })
     }
 }
@@ -99,19 +136,26 @@ struct Open {
 }
 
 /// Writes canonical JSON from the parts of a value, in the order they are stored in.
-#[derive(Default)]
-struct Writer {
+struct Writer<'w> {
     out: String,
     open: Vec<Open>,
     texts: BTreeMap<String, String>,
+    wanted: &'w Wanted<'w>,
+    inner: BTreeMap<(String, String), String>,
+    named: BTreeSet<String>,
     /// The content of the object, without what its address does not cover.
     whole: Option<String>,
 }
 
-impl Writer {
+impl Writer<'_> {
     fn token(&mut self, token: Token) -> Option<()> {
         if self.whole.is_some() {
             return None; // something follows the object
+        }
+        if let (Token::Text(text), [_, within]) = (&token, &self.open[..])
+            && within.value_next
+        {
+            self.look_at(text);
         }
         let depth = self.open.len();
         match (self.open.last_mut(), &token) {
@@ -162,6 +206,26 @@ impl Writer {
             }
         }
         self.value_done()
+    }
+
+    /// Keep `text`, a value in a field of the object, if it is wanted.
+    fn look_at(&mut self, text: &str) {
+        let [object, within] = &self.open[..] else {
+            return;
+        };
+        let Some((field, _)) = object.entries.last() else {
+            return;
+        };
+        if !within.is_map {
+            if self.wanted.lists.contains(&&**field) && self.wanted.oids.contains(text) {
+                self.named.insert(text.to_owned());
+            }
+        } else if let Some((key, _)) = within.entries.last()
+            && self.wanted.inner.contains(&(field, key))
+        {
+            let place = (field.clone(), key.clone());
+            self.inner.insert(place, text.to_owned());
+        }
     }
 
     /// A value is complete, and with it perhaps what it is in.
@@ -238,6 +302,8 @@ mod tests {
                 .iter()
                 .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
                 .collect(),
+            inner: BTreeMap::new(),
+            named: BTreeSet::new(),
         };
         let forms = [
             encode_cbor(value).unwrap(),
@@ -307,6 +373,52 @@ mod tests {
         ] {
             assert_eq!(Outline::of("note", bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn what_is_wanted_is_found_where_it_belongs() {
+        let mut list: Vec<String> = (0..1000).map(|i| format!("o{i}")).collect();
+        list.push("last".into());
+        let value = serde_json::json!({
+            "by": { "id": "me", "kind": "k", "more": { "id": "deeper" }, "n": 1 },
+            "other": { "id": "not wanted" },
+            "id": "a text of the object",
+            "ops": [["nested"], { "id": "in a map" }, "last"],
+            "list": list,
+            "also": ["elsewhere"],
+        });
+        let value = Value::from(value);
+        let oids = [
+            "o7",
+            "last",
+            "nested",
+            "in a map",
+            "elsewhere",
+            "by",
+            "gone",
+        ];
+        let oids = oids.map(str::to_owned).into_iter().collect();
+        let wanted = |lists: &[&str]| {
+            let wanted = Wanted {
+                inner: &[("by", "id"), ("by", "n"), ("list", "id"), ("id", "id")],
+                lists,
+                oids: &oids,
+            };
+            let forms = [
+                encode_cbor(&value).unwrap(),
+                serde_json::to_vec(&value).unwrap(),
+            ];
+            let [a, b] = forms.map(|raw| Outline::with("note", &raw, &wanted).unwrap());
+            assert_eq!(a, b);
+            assert_eq!(a.oid, compute_oid("note", value.as_obj().unwrap()).unwrap());
+            let inner: Vec<_> = a.inner.into_iter().collect();
+            assert_eq!(inner, [(("by".into(), "id".into()), "me".to_owned())]);
+            a.named.into_iter().collect::<Vec<_>>()
+        };
+        assert_eq!(wanted(&["list"]), ["last", "o7"]);
+        assert_eq!(wanted(&["ops", "by"]), ["last"]);
+        assert_eq!(wanted(&["list", "also"]), ["elsewhere", "last", "o7"]);
+        assert!(wanted(&[]).is_empty());
     }
 
     #[test]

@@ -1,9 +1,9 @@
 //! Whose word counts.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use avcs_core::Value;
+use avcs_core::{Outline, Value, Wanted};
 use avcs_objects::{Operation, Promotion, RoleName};
 use avcs_reducer::Limit;
 use avcs_store::ObjectStore;
@@ -65,19 +65,34 @@ impl Trust {
         members.is_none_or(|m| m.vouched(oid, obj, min))
     }
 
-    /// The fields that are texts of the object `oid` of `store`, which is not read, if it counts as
-    /// said by a member with the role `min` or a higher one; see [`Admins::vouched_texts`]. `None`
-    /// if everything counts, as nobody can be told apart then.
-    pub(crate) fn vouched_texts(
+    /// What the object `oid` of `store` says, which may be one that is not read, and the weight of
+    /// the key that signed it, if it counts as said by a member with the role `min` or a higher
+    /// one; see [`Admins::vouched_outline`]. `None` if everything counts, as nobody can be told apart
+    /// then.
+    pub(crate) fn vouched_outline(
         &self,
         store: &ObjectStore,
         oid: &str,
         min: &RoleName,
-    ) -> Result<Option<BTreeMap<String, String>>, RepoError> {
-        match &self.members {
-            Some(members) => Ok(members.vouched_texts(store, oid, min)?),
-            None => Ok(None),
-        }
+        wanted: &Wanted,
+    ) -> Result<Option<(Outline, i64)>, RepoError> {
+        let Some(members) = &self.members else {
+            return Ok(None);
+        };
+        let found = members.vouched_outline(store, oid, min, wanted)?;
+        Ok(found.map(|(outline, role)| (outline, role_weight(&role) as i64)))
+    }
+
+    /// Whether there are keys that were revoked.
+    pub(crate) fn has_revoked(&self) -> bool {
+        self.members.as_ref().is_some_and(Admins::has_revoked)
+    }
+
+    /// Whether `obj`, stored as `oid`, would [count](Self::counts) if no key had been revoked, but
+    /// does not.
+    pub(crate) fn counted(&self, oid: &str, obj: &Value, min: &RoleName) -> bool {
+        let members = self.members.as_ref();
+        members.is_some_and(|m| m.was_vouched(oid, obj, min) && !m.vouched(oid, obj, min))
     }
 
     /// The weight of `obj`, stored as `oid`: that of the role which goes with the key that signed
@@ -130,6 +145,8 @@ pub(crate) struct Records<'a> {
     pub operations: Meter,
     /// What would count if it had the form its type has.
     pub malformed: Listed<String>,
+    /// Those of them that [`read`](Self::read) found to be in a form that is not read here.
+    pub unread: Vec<String>,
     /// See [`accepted_by_others`](Self::accepted_by_others).
     accepted: Option<Accepted>,
     /// The operations among those read so far that count although no member vouches for them.
@@ -156,6 +173,7 @@ impl<'a> Records<'a> {
             held: Meter::new(Limit::ObjectBytes),
             operations: Meter::new(Limit::Operations),
             malformed: Listed::default(),
+            unread: Vec::new(),
             accepted: None,
             unsigned: HashSet::new(),
         }
@@ -189,7 +207,8 @@ impl<'a> Records<'a> {
             let obj = match if_present(read(self.store, &oid)) {
                 // Nobody can tell whose it is.
                 Err(RepoError::Malformed { .. }) => {
-                    self.malformed.push(oid);
+                    self.malformed.push(oid.clone());
+                    self.unread.push(oid);
                     continue;
                 }
                 obj => obj?,

@@ -11,6 +11,7 @@ use avcs_reducer::policy::compute_reliability;
 use avcs_reducer::{FileConflict, ReduceInput, Reduction, materialize_until};
 use avcs_store::{ObjectStore, StoreError};
 
+use crate::head;
 use crate::read::{
     Contents, Reading, Source, active_policy, checkpoint, closure, deps, get_view, if_present,
     is_oid_of, landed, read, read_typed,
@@ -42,6 +43,10 @@ pub struct Fold {
     /// not here wait for another operation. If one waits for an operation as well, its contents
     /// are not looked at until that has arrived.
     pub missing: Vec<Missing>,
+    /// Operations of the protected head that somebody passed whose key was revoked since, if the
+    /// files of the head are others without that. Somebody else has to pass them, or a reviewer
+    /// has to decide about them, before another checkpoint can become the head. Tell the user.
+    pub weakened: Listed<String>,
     /// Whether only members count. If not, there is neither a membership nor a root key, and
     /// everything was taken at its word. Whoever expects members has to check this: the root key
     /// may have been forgotten.
@@ -97,6 +102,8 @@ pub struct Missing {
 ///   stay.
 /// - Of contradictory decisions the one counts that was signed with the key of the higher role,
 ///   whatever other keys its author has.
+/// - What somebody passed counts no more once their key is revoked, also for the protected head.
+///   [`Fold::weakened`] lists the operations whose files are others for that.
 /// - Nothing is written, not even what the reference implementation fills in on the way.
 ///
 /// A store that another implementation writes to has to be prepared first; see
@@ -124,7 +131,16 @@ pub fn fold_view_until(
     let source = Source::until(store, stop);
     source.go_on()?;
     let trust = Trust::load(store)?;
-    fold(source, &trust, name, options, Scope::default())
+    let mut fold = fold(source, &trust, name, options, Scope::default())?;
+    let passes = head::revoked_passes(source, &trust)?;
+    if !passes.is_empty()
+        && let Some(oid) = store.get_ref(&format!("head:{name}"))?
+    {
+        let heads = checkpoint(source, &oid)?.head_ops;
+        let head = closure(source, heads, false, &HashSet::new())?;
+        fold.weakened = head::review(source, &trust, name, &head, passes, None)?.weakened;
+    }
+    Ok(fold)
 }
 
 /// What to take for given in a [`fold`].
@@ -147,6 +163,47 @@ pub(crate) fn fold(
     options: &FoldOptions,
     scope: Scope,
 ) -> Result<Fold, RepoError> {
+    let mut found = gather(store, trust, name, options, scope)?;
+    let heard = hear(&mut found)?;
+    let (reduction, file_conflicts) = found.reduce(&heard)?;
+    let mut fold = Fold {
+        reduction,
+        file_conflicts,
+        pending: found.pending,
+        missing: found.missing,
+        weakened: Listed::default(),
+        governed: trust.is_governed(),
+        malformed: found.records.malformed,
+        untrusted: heard.untrusted,
+        unverified_memberships: trust.unverified().to_vec(),
+    };
+    let held = found.quarantined.into_iter();
+    let held = held.map(|oid| (oid, OperationStatus::Quarantined));
+    fold.reduction.statuses.extend(held);
+    Ok(fold)
+}
+
+/// The operations of a view that are reduced, and what they name.
+pub(crate) struct Gathered<'a> {
+    pub records: Records<'a>,
+    pub ops: Vec<Operation>,
+    intents: HashMap<String, Intent>,
+    contents: Contents,
+    /// Which statuses reach the tree.
+    project: Vec<OperationStatus>,
+    quarantined: Vec<String>,
+    pending: Vec<String>,
+    missing: Vec<Missing>,
+}
+
+/// Pick what the view `name` holds.
+pub(crate) fn gather<'a>(
+    store: Source<'a>,
+    trust: &'a Trust,
+    name: &'a str,
+    options: &FoldOptions,
+    scope: Scope<'a>,
+) -> Result<Gathered<'a>, RepoError> {
     let query = get_view(&store, name)?.query;
     let mut records = Records::new(store, trust, name);
     records.head = scope.head;
@@ -175,14 +232,17 @@ pub(crate) fn fold(
         }
     }
 
-    let statuses = options.include_statuses.as_ref();
-    let project = statuses.unwrap_or(&query.include_statuses);
-    let mut fold = reduce_ops(records, &ops, &intents, &contents, project)?;
-    (fold.pending, fold.missing) = (pending, missing);
-    let held = quarantined.into_iter();
-    let held = held.map(|oid| (oid, OperationStatus::Quarantined));
-    fold.reduction.statuses.extend(held);
-    Ok(fold)
+    let statuses = options.include_statuses.clone();
+    Ok(Gathered {
+        records,
+        ops,
+        intents,
+        contents,
+        project: statuses.unwrap_or(query.include_statuses),
+        quarantined,
+        pending,
+        missing,
+    })
 }
 
 /// An operation of a view.
@@ -492,16 +552,22 @@ fn contents(
     Ok((contents, waiting, missing))
 }
 
-/// Reduce `ops` with everything the store has to say about them.
-fn reduce_ops(
-    mut records: Records,
-    ops: &[Operation],
-    intents: &HashMap<String, Intent>,
-    contents: &Contents,
-    project: &[OperationStatus],
-) -> Result<Fold, RepoError> {
-    let (store, trust) = (records.store, records.trust);
-    let policy: Policy = active_policy(&store)?;
+/// What counts of everything that was said about the operations of a view.
+pub(crate) struct Heard {
+    policy: Policy,
+    pub evidence: Vec<Evidence>,
+    pub decisions: Vec<Decision>,
+    /// See [`ReduceInput::authority`].
+    authority: Vec<i64>,
+    pub lifting: Lifting,
+    /// How much does not count for lack of a signature.
+    untrusted: usize,
+}
+
+/// Read what the store has to say about the operations in `found`.
+pub(crate) fn hear(found: &mut Gathered) -> Result<Heard, RepoError> {
+    let (records, ops) = (&mut found.records, &found.ops);
+    let policy: Policy = active_policy(&records.store)?;
     let signed = policy.require_signed_evidence == Some(true);
     let (evidence, no_evidence) =
         records.read::<Evidence>("evidence", &RoleName::Proposer, signed)?;
@@ -512,35 +578,39 @@ fn reduce_ops(
     let authority: Vec<i64> = decisions.iter().map(|d| d.weight).collect();
     let decisions: Vec<Decision> = decisions.into_iter().map(|d| d.what).collect();
     let evidence: Vec<Evidence> = evidence.into_iter().map(|e| e.what).collect();
-    let (evidence, lifting) = by_others(&records, ops, evidence)?;
-    let reliability = compute_reliability(ops, &evidence, &decisions);
-    let input = ReduceInput {
-        ops,
-        evidence: &evidence,
-        decisions: &decisions,
-        intents,
-        policy: &policy,
-        project,
-        blobs: &contents.blobs,
-        reliability: &reliability,
-        authority: &authority,
-        lifting: &lifting,
-    };
-    let (reduction, file_conflicts) = materialize_until(input, store.stop())?;
-    Ok(Fold {
-        reduction,
-        file_conflicts,
-        pending: Vec::new(),
-        missing: Vec::new(),
-        governed: trust.is_governed(),
-        malformed: records.malformed,
+    let (evidence, lifting) = by_others(records, ops, evidence)?;
+    Ok(Heard {
+        policy,
+        evidence,
+        decisions,
+        authority,
+        lifting,
         untrusted: no_evidence + no_decisions,
-        unverified_memberships: trust.unverified().to_vec(),
     })
 }
 
+impl Gathered<'_> {
+    /// Reduce the operations by what was `heard` about them.
+    pub fn reduce(&self, heard: &Heard) -> Result<(Reduction, Vec<FileConflict>), RepoError> {
+        let reliability = compute_reliability(&self.ops, &heard.evidence, &heard.decisions);
+        let input = ReduceInput {
+            ops: &self.ops,
+            evidence: &heard.evidence,
+            decisions: &heard.decisions,
+            intents: &self.intents,
+            policy: &heard.policy,
+            project: &self.project,
+            blobs: &self.contents.blobs,
+            reliability: &reliability,
+            authority: &heard.authority,
+            lifting: &heard.lifting,
+        };
+        Ok(materialize_until(input, self.records.store.stop())?)
+    }
+}
+
 /// See [`ReduceInput::lifting`].
-type Lifting = Vec<(usize, String)>;
+pub(crate) type Lifting = Vec<(usize, String)>;
 
 /// `evidence` without what its producers say about their own operations, under whatever name, and
 /// without what they say for those that they promoted and no member signed. That such an operation
@@ -548,7 +618,7 @@ type Lifting = Vec<(usize, String)>;
 ///
 /// Also returns what was taken out although it still satisfies a rule that demands evidence, see
 /// [`ReduceInput::lifting`]: that an operation passed which is part of the protected head.
-fn by_others(
+pub(crate) fn by_others(
     records: &Records,
     ops: &[Operation],
     mut evidence: Vec<Evidence>,

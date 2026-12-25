@@ -17,7 +17,7 @@ pub mod weight;
 
 pub use canonical::{assert_interop_safe, canonicalize, compute_oid, sha256_hex};
 pub use cbor::{cbor_each_field, cbor_len, cbor_text, decode_cbor, encode_cbor, looks_like_cbor};
-pub use outline::Outline;
+pub use outline::{Outline, Wanted};
 pub use value::Value;
 pub use weight::MAX_WEIGHT;
 

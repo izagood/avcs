@@ -31,6 +31,8 @@ pub struct Admins {
     pub unverified: Vec<String>,
     /// The keys of every member that a root vouches for, by actor, with the role of each.
     keys: HashMap<String, Vec<(PublicKey, RoleName)>>,
+    /// The same for keys that were revoked.
+    revoked: HashMap<String, Vec<(PublicKey, RoleName)>>,
     /// Everybody a root ever appointed, with a number that those who are the same person share.
     people: HashMap<String, usize>,
 }
@@ -85,16 +87,19 @@ impl Admins {
         }
 
         let people = people(&granted);
-        let mut keys: HashMap<String, Vec<(PublicKey, RoleName)>> = HashMap::new();
+        let (mut keys, mut gone) = (HashMap::new(), HashMap::new());
         for (actor, key, role) in granted {
-            if !revoked.contains(&key) {
-                keys.entry(actor).or_default().push((key, role));
-            }
+            let of: &mut HashMap<String, Vec<_>> = match revoked.contains(&key) {
+                true => &mut gone,
+                false => &mut keys,
+            };
+            of.entry(actor).or_default().push((key, role));
         }
         Ok(Self {
             governance,
             unverified,
             keys,
+            revoked: gone,
             people,
         })
     }
@@ -132,13 +137,6 @@ impl Admins {
         keys.any(|(key, role)| role_weight(role) >= role_weight(min) && key.verify(oid, sig))
     }
 
-    /// Whether `sig` is a signature of `oid` made with a key of `actor_id` that goes with the role
-    /// `min` or a higher one.
-    pub(crate) fn has_signed(&self, actor_id: &str, oid: &str, sig: &str, min: &RoleName) -> bool {
-        self.role_of(actor_id, oid, sig)
-            .is_some_and(|role| role_weight(&role) >= role_weight(min))
-    }
-
     /// Whether somebody that `obj`, stored as `oid`, names as its author signed it, with a key
     /// that goes with the role `min` or a higher one. Who that is depends on the type, e.g.
     /// `producedBy` for evidence. The content has to be that of `oid`.
@@ -160,6 +158,24 @@ impl Admins {
             .into_iter()
             .filter_map(|actor| self.role_of(actor, oid, sig))
             .max_by_key(role_weight)
+    }
+
+    /// Whether there are keys that a root revoked.
+    pub fn has_revoked(&self) -> bool {
+        !self.revoked.is_empty()
+    }
+
+    /// Whether `obj`, stored as `oid`, was [vouched](Self::vouched) for with a key that was revoked
+    /// since. When it was signed cannot be told: it may have been afterwards.
+    pub fn was_vouched(&self, oid: &str, obj: &Value, min: &RoleName) -> bool {
+        let kind = obj.str_field("type").unwrap_or_default();
+        let signature = signature(obj, kind).filter(|(signed, _)| signed == oid);
+        signature.is_some_and(|(_, sig)| {
+            let keys = signers(kind, obj).into_iter();
+            keys.filter_map(|actor| self.revoked.get(actor))
+                .flatten()
+                .any(|(key, role)| role_weight(role) >= role_weight(min) && key.verify(oid, sig))
+        })
     }
 
     /// Whether two members are the same person as far as their keys tell: they have the same name,
@@ -195,13 +211,23 @@ pub(crate) fn is_signed(kind: &str) -> bool {
     SIGNED.contains(&kind)
 }
 
+/// The field with the actor who signs an object of type `kind`, if it is not a text.
+pub(crate) fn author_field(kind: &str) -> Option<&'static str> {
+    match kind {
+        "operation" => Some("actor"),
+        "evidence" => Some("producedBy"),
+        "decision" => Some("decidedBy"),
+        _ => None,
+    }
+}
+
 /// Who may sign `v`, an object of type `kind`.
 fn signers<'v>(kind: &str, v: &'v Value) -> HashSet<&'v str> {
-    let actor = |field| v.get(field).and_then(|actor| actor.str_field("id"));
+    if let Some(field) = author_field(kind) {
+        let actor = v.get(field).and_then(|actor| actor.str_field("id"));
+        return actor.into_iter().collect();
+    }
     let one = match kind {
-        "operation" => actor("actor"),
-        "evidence" => actor("producedBy"),
-        "decision" => actor("decidedBy"),
         "release" => {
             let Some(Value::Arr(ids)) = v.get("signedBy") else {
                 return HashSet::new();
