@@ -25,5 +25,6 @@ thiserror = { workspace = true }
 rustix = { workspace = true }
 
 [dev-dependencies]
-# examples/xcheck only. No version, so publishing drops it.
+# examples/xcheck only. No version, so publishing drops them.
 avcs-reducer = { path = "../avcs-reducer" }
+avcs-repo = { path = "../avcs-repo" }
