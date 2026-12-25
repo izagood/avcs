@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use avcs_core::identity::{self, Keypair, PublicKey};
 use avcs_core::{Value, base64, compute_oid};
 use avcs_objects::OperationStatus::{self, Accepted, Quarantined, Rejected};
-use avcs_repo::{Fold, FoldOptions, RepoError, fold_view, get_view};
+use avcs_repo::{Fold, FoldOptions, Missing, RepoError, fold_view, get_view};
 use avcs_store::redaction::redacted_stub;
 use avcs_store::{ObjectStore, StoreError};
 use serde_json::{Value as Json, json};
@@ -682,12 +682,25 @@ fn a_record_that_is_not_read_holds_back_only_what_needs_it() {
         json!({ "type": "blob", "data": "", "encoding": "base64" }),
     );
     let names_it = r.write_blob("b", &blob, &[], &ai);
+    let part_of_it = r.in_parts(&[&r.blob("first"), &blob]);
+    let names_part = r.write_blob("c", &part_of_it, &[], &ai);
+    // It is there, so nothing waits for it as for one that has not arrived.
+    let gone = r.blob("gone");
+    let waits = r.write_blob("d", &gone, &[], &ai);
+    r.take(&gone);
     let fold = r.fold();
+    assert_eq!(fold.pending, [waits.as_str()]);
+    let missing = Missing {
+        operation: waits,
+        blob: gone,
+    };
+    assert_eq!(fold.missing, [missing]);
     assert_eq!(fold.reduction.statuses[&plain], Accepted);
     assert_eq!(fold.reduction.statuses[&names_it], Quarantined);
+    assert_eq!(fold.reduction.statuses[&names_part], Quarantined);
     let mut listed = fold.malformed.first;
     listed.sort();
-    let mut expected = vec![op.clone(), evidence, names_it];
+    let mut expected = vec![op.clone(), evidence, names_it, names_part];
     expected.sort();
     assert_eq!(listed, expected);
     // Where it counts, there is no tree without it.
@@ -764,19 +777,212 @@ fn a_membership_that_says_too_little_is_reported() {
     assert_eq!(r.fold().unverified_memberships, [m]);
 }
 
+/// What a fold says, in a form that can be compared.
+fn shown(fold: &Fold) -> String {
+    format!("{fold:?}")
+}
+
+impl Repo {
+    fn in_parts(&self, parts: &[&str]) -> String {
+        let blob = json!({ "type": "blob", "data": "", "encoding": "base64", "chunked": true,
+            "chunks": parts });
+        self.put(blob, None)
+    }
+
+    /// Two contents, and for each the blob of it to take away: a whole one, and a part.
+    fn incomplete(&self) -> [[String; 2]; 2] {
+        let (whole, part) = (self.blob("whole"), self.blob("part"));
+        let parts = self.in_parts(&[&self.blob("first"), &part, &self.blob("last")]);
+        [[whole.clone(), whole], [parts, part]]
+    }
+
+    /// The object `oid`, which is no longer stored after this.
+    fn take(&self, oid: &str) -> Value {
+        let obj = self.store.get(oid).unwrap();
+        self.store.delete_object(oid).unwrap();
+        obj
+    }
+}
+
 #[test]
-fn a_missing_content_is_an_error_that_names_the_operation() {
+fn what_names_a_content_that_has_not_arrived_waits_with_all_that_was_built_on_it() {
+    for case in 0..2 {
+        let r = Repo::new();
+        let ai = r.member("ai:a", "proposer");
+        let reviewer = r.member("human:r", "reviewer");
+        let [content, gone] = r.incomplete()[case].clone();
+        let other = r.blob("other");
+        let good = r.write_blob("good", &other, &[], &ai);
+        let signed = r.write_blob("signed", &content, &[&good], &ai);
+        let promoted = r.write_blob("promoted", &content, &[], &keypair());
+        r.promote(&promoted, "human:r", &reviewer);
+        let on_signed = r.write_blob("on signed", &other, &[&signed], &ai);
+        // Also if what is in between does not count.
+        let held = r.write_blob("held", &other, &[&promoted], &keypair());
+        let on_held = r.write_blob("on held", &other, &[&held], &ai);
+        // An operation that does not count needs no content.
+        let outside = r.write_blob("outside", &content, &[], &keypair());
+        let no_op = format!("operation_{}", "0".repeat(32));
+        let no_dep = r.write_blob("no dep", &other, &[&no_op], &ai);
+        let neither = r.write_blob("neither", &content, &[&no_op], &ai);
+
+        let blob = r.take(&gone);
+        let fold = r.fold();
+        assert_eq!(fold.reduction.tree.keys().collect::<Vec<_>>(), ["good"]);
+        let statuses: Vec<_> = fold.reduction.statuses.clone().into_iter().collect();
+        let mut expected = [(good.clone(), Accepted), (outside.clone(), Quarantined)];
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(statuses, expected);
+        let sorted = |mut oids: Vec<String>| {
+            oids.sort();
+            oids
+        };
+        let waiting = [
+            &signed, &promoted, &on_signed, &held, &on_held, &no_dep, &neither,
+        ];
+        assert_eq!(fold.pending, sorted(waiting.map(String::clone).to_vec()));
+        let missing = sorted(vec![signed.clone(), promoted.clone()]);
+        let missing = missing.into_iter().map(|operation| Missing {
+            operation,
+            blob: gone.clone(),
+        });
+        assert_eq!(fold.missing, missing.collect::<Vec<_>>());
+        assert!(fold.malformed.is_empty());
+
+        r.store.put(&blob).unwrap();
+        let fold = r.fold();
+        assert!(fold.missing.is_empty());
+        assert_eq!(fold.pending, sorted(vec![no_dep, neither]));
+        for op in [&good, &signed, &promoted, &on_signed, &on_held] {
+            assert_eq!(fold.reduction.statuses[op], Accepted);
+        }
+        for op in [&held, &outside] {
+            assert_eq!(fold.reduction.statuses[op], Quarantined);
+        }
+    }
+}
+
+#[test]
+fn the_base_of_an_edit_is_waited_for_as_well() {
     let r = Repo::new();
     let ai = r.member("ai:a", "proposer");
-    let op = r.write("a", "ai:a", Some(&ai), json!({}));
-    let blob = r.blob("a");
-    r.store.delete_object(&blob).unwrap();
-    let err = r.try_fold().unwrap_err();
-    assert!(err.to_string().contains(&blob));
-    let RepoError::Content { operation, source } = err else {
-        panic!("{err:?}")
+    let base = r.blob("base");
+    let op = r.put(
+        json!({ "type": "operation", "sessionOid": "s", "intentOid": "i",
+            "actor": { "kind": "ai_agent", "id": "ai:a" },
+            "target": { "entityKind": "file", "entityId": "a" },
+            "body": { "kind": "edit_file", "path": "a", "blobOid": r.blob("a"),
+                "baseBlobOid": base },
+            "causalDeps": [], "declaredPurpose": "p", "lamport": 1, "createdAt": "t" }),
+        Some(&ai),
+    );
+    r.take(&base);
+    let fold = r.fold();
+    assert_eq!(fold.pending, [op.as_str()]);
+    let missing = Missing {
+        operation: op,
+        blob: base,
     };
-    assert_eq!(operation, op);
-    let missing = matches!(*source, RepoError::Store(StoreError::NotFound(oid)) if oid == blob);
-    assert!(missing);
+    assert_eq!(fold.missing, [missing]);
+}
+
+#[test]
+fn a_protected_head_does_not_go_without_its_contents() {
+    for case in 0..2 {
+        for signer_is_member in [true, false] {
+            let r = Repo::new();
+            let ai = r.member("ai:a", "proposer");
+            let [content, gone] = r.incomplete()[case].clone();
+            let other = r.blob("other");
+            let before = r.write_blob("before", &content, &[], &ai);
+            let between = r.write_blob("between", &other, &[&before], &ai);
+            let head = r.write_blob("head", &other, &[&between], &ai);
+            r.protect(&[&head]);
+            let later = r.write_blob("later", &content, &[&head], &ai);
+            if !signer_is_member {
+                r.revoke("ai:a", "proposer", &ai);
+            }
+            let blob = r.take(&gone);
+            let err = r.try_fold().unwrap_err();
+            assert!(err.to_string().contains(&gone));
+            let RepoError::Content { operation, source } = err else {
+                panic!("{err:?}")
+            };
+            // Of the operations that name it, the one that is part of the head.
+            assert_eq!(operation, before);
+            let missing =
+                matches!(*source, RepoError::Store(StoreError::NotFound(oid)) if oid == gone);
+            assert!(missing);
+            r.store.put(&blob).unwrap();
+            let status = if signer_is_member {
+                Accepted
+            } else {
+                Quarantined
+            };
+            assert_eq!(r.status(&later), status);
+        }
+    }
+
+    // The head itself, and one that everybody's word counts in.
+    let r = Repo::new();
+    let op = r.write("a", "ai:a", None, json!({}));
+    r.take(&r.blob("a"));
+    let open = |r: &Repo| fold_view(&r.unrooted(), "main", &FoldOptions::default());
+    assert_eq!(open(&r).unwrap().pending, [op.as_str()]);
+    r.protect(&[&op]);
+    assert!(matches!(open(&r), Err(RepoError::Content { operation, .. }) if operation == op));
+}
+
+#[test]
+fn the_order_in_which_things_arrive_makes_no_difference() {
+    let r = Repo::new();
+    let ai = r.member("ai:a", "proposer");
+    let reviewer = r.member("human:r", "reviewer");
+    let [[whole, _], [parts, part]] = r.incomplete();
+    let a = r.write_blob("a", &whole, &[], &ai);
+    let b = r.write_blob("b", &parts, &[&a], &ai);
+    r.write_blob("a", &r.blob("later"), &[&b], &ai);
+    let c = r.write_blob("c", &parts, &[], &keypair());
+    r.promote(&c, "human:r", &reviewer);
+    r.write_blob("c", &whole, &[], &ai);
+    let complete = shown(&r.fold());
+
+    let late = [whole, part];
+    let all = r.store.list_oids(None).unwrap();
+    let (last, first): (Vec<_>, Vec<_>) = all.into_iter().partition(|oid| late.contains(oid));
+    let objects = |oids: &[String]| -> Vec<Value> {
+        oids.iter().map(|oid| r.store.get(oid).unwrap()).collect()
+    };
+    let (first, last) = (objects(&first), objects(&last));
+    let mut without = Vec::new();
+    for turn in (0..first.len()).step_by(5) {
+        for backwards in [false, true] {
+            let dir = Dir::new();
+            let store = ObjectStore::new(&dir.0);
+            store.init().unwrap();
+            let store = store.with_roots([PublicKey::from_pem(&r.root.public_key).unwrap()]);
+            let mut order: Vec<&Value> = first.iter().collect();
+            order.rotate_left(turn);
+            if backwards {
+                order.reverse();
+            }
+            let half = order.len() / 2;
+            for (i, obj) in order.into_iter().enumerate() {
+                store.put(obj).unwrap();
+                // Packed ones are found in another order.
+                if backwards && i == half {
+                    store.pack().unwrap();
+                }
+            }
+            let fold = || fold_view(&store, "main", &FoldOptions::default()).unwrap();
+            assert_eq!(fold().missing.len(), 4);
+            without.push(shown(&fold()));
+            for obj in &last {
+                store.put(obj).unwrap();
+            }
+            assert_eq!(shown(&fold()), complete);
+        }
+    }
+    without.dedup();
+    assert_eq!(without.len(), 1);
 }
