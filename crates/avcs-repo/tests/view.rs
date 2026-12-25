@@ -5,6 +5,7 @@ mod common;
 use avcs_core::identity::Keypair;
 use avcs_objects::OperationStatus::{self, Accepted, Quarantined, Rejected};
 use avcs_repo::{Fold, FoldOptions, RepoError, fold_view, get_view};
+use avcs_store::redaction::redacted_stub;
 use avcs_store::{ObjectStore, StoreError};
 use common::{Repo, keypair};
 use serde_json::{Value as Json, json};
@@ -241,6 +242,91 @@ fn what_counts_by_its_oid_has_to_have_the_content_of_it() {
     assert_eq!(r.status(&op), Quarantined);
     r.alter(&head, "headOps", json!([op]));
     changed(&r, &head);
+}
+
+#[test]
+fn only_operations_are_followed_from_a_protected_head() {
+    let r = Repo::new();
+    let ai = r.member("ai:a", "proposer");
+    let outside = r.write("outside", "human:out", None, json!({}));
+    let blob = r.blob("a");
+    let base = r.write("base", "ai:a", Some(&ai), json!({}));
+    let op = r.write_blob("a", &blob, &[&blob, &base], &ai);
+    r.protect(&[&op, &blob]);
+    let stub = redacted_stub("r", &format!("redaction_{}", "0".repeat(32)));
+    let mut stub: Json = serde_json::to_value(stub).unwrap();
+    stub["type"] = json!("blob");
+    // What is not an operation vouches for nothing.
+    stub["causalDeps"] = json!([outside]);
+    r.store.overwrite_at(&blob, &stub.into()).unwrap();
+    for revoked in [false, true] {
+        if revoked {
+            r.revoke("ai:a", "proposer", &ai);
+        }
+        let fold = r.fold();
+        assert_eq!(fold.reduction.statuses[&op], Accepted);
+        assert_eq!(fold.reduction.statuses[&base], Accepted);
+        assert_eq!(fold.reduction.statuses[&outside], Quarantined);
+    }
+    r.alter(&base, "lamport", json!(2));
+    assert!(matches!(r.try_fold(), Err(RepoError::Mismatch(oid)) if oid == base));
+}
+
+#[test]
+fn a_malformed_content_holds_back_only_what_names_it() {
+    let r = Repo::new();
+    let ai = r.member("ai:a", "proposer");
+    let in_parts = |parts: Json| {
+        json!({ "type": "blob", "data": "", "encoding": "base64", "chunked": true,
+            "chunks": parts })
+    };
+    let good = r.put(in_parts(json!([r.blob("x"), r.blob("y")])), None);
+    let good = r.write_blob("good", &good, &[], &ai);
+    let nested = r.put(in_parts(json!([r.blob("x")])), None);
+    let untyped = r.put(json!({ "type": "blob", "data": 1 }), None);
+    let mut held = Vec::new();
+    for (i, blob) in [
+        r.put(in_parts(json!([nested])), None),
+        r.put(in_parts(json!([untyped])), None),
+        r.put(in_parts(json!(["x"])), None),
+        r.put(in_parts(json!("x")), None),
+        untyped.clone(),
+        // Of another type, or of none.
+        good.clone(),
+        format!("operation_{}", "0".repeat(32)),
+        "x".to_owned(),
+    ]
+    .iter()
+    .enumerate()
+    {
+        // More than one operation may name it.
+        held.push(r.write_blob(&format!("{i}"), blob, &[], &ai));
+        held.push(r.write_blob(&format!("{i} again"), blob, &[], &ai));
+    }
+    let fold = r.fold();
+    assert_eq!(fold.reduction.tree.keys().collect::<Vec<_>>(), ["good"]);
+    assert_eq!(fold.reduction.statuses[&good], Accepted);
+    for op in &held {
+        assert_eq!(fold.reduction.statuses[op], Quarantined);
+    }
+    let mut listed = fold.malformed.first;
+    listed.sort();
+    held.sort();
+    assert_eq!(listed, held);
+}
+
+#[test]
+fn a_content_is_malformed_only_if_it_was_stored_like_that() {
+    let r = Repo::new();
+    let ai = r.member("ai:a", "proposer");
+    let blob = r.blob("a");
+    r.write_blob("a", &blob, &[], &ai);
+    r.fold();
+    r.alter(&blob, "data", json!(1));
+    let Err(RepoError::Content { source, .. }) = r.try_fold() else {
+        panic!("not an error of the content")
+    };
+    assert!(matches!(*source, RepoError::Mismatch(oid) if oid == blob));
 }
 
 #[test]

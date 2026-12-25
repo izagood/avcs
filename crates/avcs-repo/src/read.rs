@@ -90,6 +90,12 @@ pub fn landed_workspaces(store: &ObjectStore) -> Result<BTreeSet<String>, RepoEr
     serde_json::from_slice(&content).map_err(|e| RepoError::malformed(&oid, e))
 }
 
+/// Whether `oid` can be that of an object of type `kind`.
+fn is_oid_of(kind: &str, oid: &str) -> bool {
+    let hex = oid.strip_prefix(kind).and_then(|o| o.strip_prefix('_'));
+    hex.is_some_and(|h| h.len() == 32 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
 /// Fail unless `obj` is what `oid` stands for.
 pub(crate) fn check_oid(oid: &str, obj: &Value) -> Result<(), RepoError> {
     let kind = obj.str_field("type").unwrap_or_default();
@@ -100,7 +106,8 @@ pub(crate) fn check_oid(oid: &str, obj: &Value) -> Result<(), RepoError> {
 }
 
 /// The operations that `heads` were built on, and `heads` themselves, as far as they are stored.
-/// If `checked`, each has to be what its oid stands for.
+/// Only operations are built on something, so whatever else is named is left out. If `checked`,
+/// each has to be what its oid stands for.
 pub(crate) fn closure(
     store: &ObjectStore,
     heads: impl IntoIterator<Item = String>,
@@ -109,7 +116,7 @@ pub(crate) fn closure(
     let mut seen = HashSet::new();
     let mut todo: Vec<String> = heads.into_iter().collect();
     while let Some(oid) = todo.pop() {
-        if seen.contains(&oid) {
+        if !is_oid_of("operation", &oid) || seen.contains(&oid) {
             continue;
         }
         if let Some(op) = if_present(store.get(&oid))? {
@@ -242,6 +249,8 @@ impl Meter {
 /// Contents read so far, by the oid of the blob.
 pub(crate) struct Contents {
     pub blobs: HashMap<String, Vec<u8>>,
+    /// The blobs that are malformed, or have a part that is.
+    malformed: HashSet<String>,
     read: Meter,
 }
 
@@ -255,63 +264,85 @@ impl Default for Contents {
     fn default() -> Self {
         Self {
             blobs: HashMap::new(),
+            malformed: HashSet::new(),
             read: Meter::new(Limit::ReadBytes),
         }
     }
 }
 
 impl Contents {
-    /// Read the contents that `ops` name.
-    pub fn of(store: &ObjectStore, ops: &[Operation]) -> Result<Self, RepoError> {
-        let mut contents = Self::default();
-        for op in ops {
-            for oid in [&op.body.blob_oid, &op.body.base_blob_oid] {
-                let Some(oid) = oid.as_ref().filter(|oid| !oid.is_empty()) else {
-                    continue;
-                };
-                if !contents.blobs.contains_key(oid) {
-                    let content = contents.read(store, oid);
-                    let content = content.map_err(|e| match e.limit() {
-                        Some(_) => e,
-                        None => RepoError::Content {
-                            operation: op.oid.clone().unwrap_or_default(),
-                            source: e.into(),
-                        },
-                    })?;
-                    contents.blobs.insert(oid.clone(), content);
+    /// Read the contents that `op` names. `false` if one of them is malformed.
+    pub fn add(&mut self, store: &ObjectStore, op: &Operation) -> Result<bool, RepoError> {
+        for oid in [&op.body.blob_oid, &op.body.base_blob_oid] {
+            let Some(oid) = oid.as_ref().filter(|oid| !oid.is_empty()) else {
+                continue;
+            };
+            if self.malformed.contains(oid) {
+                return Ok(false);
+            }
+            if self.blobs.contains_key(oid) {
+                continue;
+            }
+            match self.read(store, oid) {
+                Ok(content) => {
+                    self.blobs.insert(oid.clone(), content);
+                }
+                Err(RepoError::Malformed { .. }) => {
+                    self.malformed.insert(oid.clone());
+                    return Ok(false);
+                }
+                Err(e) if e.limit().is_some() => return Err(e),
+                Err(e) => {
+                    return Err(RepoError::Content {
+                        operation: op.oid.clone().unwrap_or_default(),
+                        source: e.into(),
+                    });
                 }
             }
         }
-        Ok(contents)
+        Ok(true)
     }
 
     /// Read one content.
     fn read(&mut self, store: &ObjectStore, oid: &str) -> Result<Vec<u8>, RepoError> {
-        let whole = self.blob(store, oid, 0)?;
+        let whole = self.blob(store, oid, false)?;
         let Some(parts) = parts(&whole) else {
             return Ok(decode_lenient(&whole.data));
         };
         let mut out = Vec::new();
         for oid in parts {
-            let part = self.blob(store, oid, LEAST_PART)?;
-            // Nothing writes such a content, and each level would multiply the parts to read.
-            if part.chunked == Some(true) {
-                return Err(RepoError::malformed(oid, "a part that has parts itself"));
-            }
-            out.extend(decode_lenient(&part.data));
+            out.extend(decode_lenient(&self.blob(store, oid, true)?.data));
         }
         Ok(out)
     }
 
-    /// Read one blob, which counts for `least` bytes or more: for the size of its data, or of
-    /// everything else in it if that is larger.
-    fn blob(&mut self, store: &ObjectStore, oid: &str, least: u64) -> Result<Blob, RepoError> {
+    /// Read one blob, which counts for the size of its data, or of everything else in it if that
+    /// is larger. A part of a content counts for [`LEAST_PART`] or more.
+    ///
+    /// It is malformed only if it was stored like that, which is the same wherever it is read. If
+    /// it is not what its oid stands for either, this copy is damaged: [`RepoError::Mismatch`].
+    fn blob(&mut self, store: &ObjectStore, oid: &str, part: bool) -> Result<Blob, RepoError> {
+        // Such a blob will never arrive.
+        if !is_oid_of("blob", oid) {
+            return Err(RepoError::malformed(oid, "not the oid of a blob"));
+        }
         let obj = store.get(oid)?;
         let data = obj.str_field("data").unwrap_or_default().len() as u64;
         let rest = footprint(&obj) - data;
         let bytes = (data / 4 * 3).max(rest.saturating_sub(BLOB_FIELDS));
-        self.read.add(bytes.max(least))?;
-        as_typed(oid, &obj, "blob")
+        self.read
+            .add(bytes.max(if part { LEAST_PART } else { 0 }))?;
+        let blob = as_typed(oid, &obj, "blob").and_then(|blob: Blob| {
+            // Nothing writes such a content, and each level would multiply the parts to read.
+            if part && blob.chunked == Some(true) {
+                return Err(RepoError::malformed(oid, "a part that has parts itself"));
+            }
+            Ok(blob)
+        });
+        if blob.is_err() {
+            check_oid(oid, &obj)?;
+        }
+        blob
     }
 }
 

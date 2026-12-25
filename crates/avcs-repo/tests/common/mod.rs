@@ -115,6 +115,18 @@ impl Repo {
         )
     }
 
+    /// Write `path` with the content `blob`, built on `deps`.
+    pub fn write_blob(&self, path: &str, blob: &str, deps: &[&str], signer: &Keypair) -> String {
+        self.put(
+            json!({ "type": "operation", "sessionOid": "s", "intentOid": "i",
+                "actor": { "kind": "ai_agent", "id": "ai:a" },
+                "target": { "entityKind": "file", "entityId": path },
+                "body": { "kind": "put_file", "path": path, "blobOid": blob },
+                "causalDeps": deps, "declaredPurpose": "p", "lamport": 1, "createdAt": "t" }),
+            Some(signer),
+        )
+    }
+
     pub fn passes(&self, op: &str, by: &str, signer: Option<&Keypair>) -> String {
         self.put(
             json!({ "type": "evidence", "forOps": [op], "kind": "unit_test", "result": "pass",

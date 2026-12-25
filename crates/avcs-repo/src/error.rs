@@ -18,7 +18,8 @@ pub enum RepoError {
         /// What is wrong with it.
         reason: String,
     },
-    /// An object that counts because of its oid does not have the content that the oid stands for.
+    /// An object that counts because of its oid, or a content that is malformed, is not what the
+    /// oid stands for: this copy of it was changed.
     #[error("object {0} does not have the content it was stored with")]
     Mismatch(String),
     /// A content that an operation names cannot be read. If `source` is
