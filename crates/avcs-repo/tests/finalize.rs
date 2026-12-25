@@ -1723,6 +1723,79 @@ fn files_of_the_head_do_not_change_because_a_key_is_revoked() {
 }
 
 #[test]
+fn what_a_rule_demands_of_the_head_stays_whatever_the_result() {
+    for demanded in ["fail", "partial", "pass"] {
+        let t = Team::new(json!({}));
+        let policy = json!({ "type": "policy", "version": "v", "createdAt": "t",
+            "actorTrust": ["ai_agent", "ci_bot", "human"],
+            "rules": [{ "name": "n", "when": { "changesBehavior": true },
+                "effect": { "type": "require_evidence", "evidence": "lint",
+                    "result": demanded } }] });
+        let policy = t.r.put(policy, None);
+        t.r.store.set_ref("policy", &policy).unwrap();
+        let gone = t.r.member("ci:g", "proposer");
+        let op = t.r.risky("a", "ai:a", Some(&t.ai));
+        let report = |by: &str, key: &Keypair, kind: &str, result: &str| {
+            t.result(
+                &op,
+                by,
+                Some(key),
+                json!({ "kind": kind, "result": result }),
+            );
+        };
+        report("ci:g", &gone, "lint", demanded);
+        t.write("b");
+        assert_eq!(t.refusal(&t.now()), None);
+        assert_eq!(paths(&t), ["a", "b"], "{demanded}");
+        t.r.revoke("ci:g", "proposer", &gone);
+        assert_eq!(paths(&t), ["b"], "{demanded}");
+        assert_eq!(weakened(&t), std::slice::from_ref(&op), "{demanded}");
+        assert_eq!(t.code(&t.now()), "weakened", "{demanded}");
+        // Neither another result nor another kind stands in for it.
+        let other = if demanded == "pass" { "fail" } else { "pass" };
+        report("ci:x", &t.ci, "lint", other);
+        report("ci:x", &t.ci, "unit_test", demanded);
+        assert_eq!(weakened(&t), std::slice::from_ref(&op), "{demanded}");
+        report("ci:x", &t.ci, "lint", demanded);
+        assert!(weakened(&t).is_empty(), "{demanded}");
+        assert_eq!(t.refusal(&t.now()), None);
+        assert_eq!(paths(&t), ["a", "b"], "{demanded}");
+    }
+}
+
+#[test]
+fn a_rule_that_demands_two_results_is_not_met_by_one_of_them() {
+    for (gone_says, stays) in [("pass", "fail"), ("fail", "pass")] {
+        let t = Team::new(json!({}));
+        let rule = |result: &str| {
+            json!({ "name": result, "when": { "changesBehavior": true },
+                "effect": { "type": "require_evidence", "evidence": "lint", "result": result } })
+        };
+        let policy = json!({ "type": "policy", "version": "v", "createdAt": "t",
+            "actorTrust": ["ai_agent", "ci_bot", "human"],
+            "rules": [rule("pass"), rule("fail")] });
+        let policy = t.r.put(policy, None);
+        t.r.store.set_ref("policy", &policy).unwrap();
+        let gone = t.r.member("ci:g", "proposer");
+        let op = t.r.risky("a", "ai:a", Some(&t.ai));
+        // The author stands as high as possible anyway.
+        for n in 0..4 {
+            let more = json!({ "kind": "other", "createdAt": n.to_string() });
+            t.result(&op, "ci:x", Some(&t.ci), more);
+        }
+        let lint = |result: &str| json!({ "kind": "lint", "result": result });
+        t.result(&op, "ci:x", Some(&t.ci), lint(stays));
+        t.result(&op, "ci:g", Some(&gone), lint(gone_says));
+        t.write("b");
+        assert_eq!(t.refusal(&t.now()), None);
+        assert_eq!(paths(&t), ["a", "b"], "{gone_says}");
+        t.r.revoke("ci:g", "proposer", &gone);
+        assert_eq!(paths(&t), ["b"], "{gone_says}");
+        assert_eq!(weakened(&t), std::slice::from_ref(&op), "{gone_says}");
+    }
+}
+
+#[test]
 fn lines_of_the_head_do_not_change_because_a_key_is_revoked() {
     let t = Team::new(json!({}));
     let gone = t.r.member("ci:g", "proposer");
@@ -2613,6 +2686,25 @@ fn whoever_decided_before_may_approve_what_others_change() {
     assert_eq!(paths(&t), ["a", "b", "c", "d"]);
     assert_eq!(approved_by(&t, "human:w", &second), "approvals");
     assert_eq!(approved_by(&t, "human:r", &t.reviewer), "finalized");
+}
+
+#[test]
+fn whoever_rejects_things_in_several_files_answers_for_each_of_them() {
+    let t = Team::new(json!({ "requiredApprovals": 1 }));
+    let second = t.r.member("human:w", "reviewer");
+    let ai = t.r.member("ai:b", "proposer");
+    let first = write_of(&t, "a", "one", "ai_agent", "ai:a", &t.ai);
+    let more = write_of(&t, "a", "two", "ai_agent", "ai:a", &t.ai);
+    let other = write_of(&t, "a", "other", "ai_agent", "ai:b", &ai);
+    let elsewhere = t.r.risky("c", "ai:b", Some(&ai));
+    t.after("b", &[&first, &more, &other, &elsewhere], Some(&t.ai));
+    t.r.put(decision("human:r", &[], &[&first]), Some(&t.reviewer));
+    advance(&t);
+    assert_eq!(content(&t, "a"), "other");
+    t.r.put(decision("human:r", &[], &[&elsewhere]), Some(&t.reviewer));
+    assert_eq!(paths(&t), ["b"]);
+    assert_eq!(approved_by(&t, "human:r", &t.reviewer), "approvals");
+    assert_eq!(approved_by(&t, "human:w", &second), "finalized");
 }
 
 #[test]

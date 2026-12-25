@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use avcs_objects::{
     ActorKind, Decision, Evidence, EvidenceResult, Operation, Policy, PolicyEffect, RoleName,
 };
+use avcs_reducer::policy::RELIABILITY_CAP;
 use avcs_reducer::{cmp_utf16, contenders, keys_of};
 
 use crate::read::{Source, active_policy, if_present, read, typed};
@@ -62,30 +63,37 @@ impl<'a> Kinds<'a> {
         self.asked.contains(&(e.kind.as_str(), e.result.as_str()))
     }
 
-    /// The kind of `e`, which is a pass, or what stands for it.
+    /// Whether anything can depend on evidence with this result.
+    fn reads(&self, result: &str) -> bool {
+        result == EvidenceResult::Pass.as_str() || self.asked.iter().any(|(_, r)| *r == result)
+    }
+
+    /// The kind of `e`, or what stands for it. Results other than a pass count for nothing unless a
+    /// rule demands them.
     fn of<'s>(&'s self, e: &'s Evidence) -> &'s str {
         match e.kind.as_str() {
             _ if e.from_untrusted_runner == Some(true) => &self.other,
             kind if self.asks_for(e) => kind,
-            kind if kind.ends_with("test") => &self.any_test,
+            kind if e.result == EvidenceResult::Pass && kind.ends_with("test") => &self.any_test,
             _ => &self.other,
         }
     }
 }
 
-/// What the members reported to pass whose keys were revoked since.
+/// What the members reported whose keys were revoked since: what passed, and other results that a
+/// rule demands.
 #[derive(Default)]
 struct Revoked {
-    /// One for each member and [kind](Kinds::of).
-    passes: Vec<Evidence>,
+    /// One for each member, [kind](Kinds::of) and result.
+    results: Vec<Evidence>,
     /// How often each of them said it of each operation.
     times: Vec<HashMap<String, i64>>,
 }
 
-/// What members reported to pass about the operations `head` and signed with a key that was revoked
-/// since, as far as a reduction needs it. `records` counts how much memory that takes up. It is no
+/// What members reported about the operations `head` and signed with a key that was revoked since, as
+/// far as a reduction needs it. `records` counts how much memory that takes up. It is no
 /// more for somebody who reported the same again and again: nobody can take that back.
-fn revoked_passes(
+fn revoked_results(
     records: &mut Records,
     head: &HashSet<String>,
     kinds: &Kinds,
@@ -95,33 +103,38 @@ fn revoked_passes(
     if !trust.has_revoked() {
         return Ok(revoked);
     }
-    let mut known: HashMap<(String, bool, String), usize> = HashMap::new();
-    for oid in store.list_oids(Some("evidence"))? {
+    let mut known: HashMap<(String, bool, String, String), usize> = HashMap::new();
+    for oid in store.oids("evidence")? {
         let obj = match if_present(read(store, &oid)) {
             // It would not have counted before either.
             Err(RepoError::Malformed { .. }) => continue,
             obj => obj?,
         };
         if let Some(obj) = obj
-            && obj.str_field("result") == Some(EvidenceResult::Pass.as_str())
+            && obj.str_field("result").is_some_and(|r| kinds.reads(r))
             && trust.counted(&oid, &obj, &RoleName::Proposer)
-            && let Ok(mut pass) = typed::<Evidence>(&oid, &obj)
+            && let Ok(mut said) = typed::<Evidence>(&oid, &obj)
         {
-            pass.kind = kinds.of(&pass).into();
-            if cut(&mut pass, |op| head.contains(op)).is_none() {
+            let kind = kinds.of(&said);
+            if said.result != EvidenceResult::Pass && kind == kinds.other {
                 continue;
             }
-            let ops = std::mem::take(&mut pass.for_ops);
+            said.kind = kind.into();
+            if cut(&mut said, |op| head.contains(op)).is_none() {
+                continue;
+            }
+            let ops = std::mem::take(&mut said.for_ops);
             // An AI agent adds nothing to the standing of anybody.
-            let is_agent = pass.produced_by.kind == ActorKind::AiAgent;
-            let who = (pass.produced_by.id.clone(), is_agent, pass.kind.to_string());
+            let is_agent = said.produced_by.kind == ActorKind::AiAgent;
+            let (by, kind) = (said.produced_by.id.clone(), said.kind.to_string());
             let mut more = 0;
+            let who = (by, is_agent, kind, said.result.to_string());
             let i = *known.entry(who).or_insert_with(|| {
                 more += 2 * size_of::<Evidence>()
-                    + 4 * (pass.produced_by.id.len() + pass.kind.as_str().len());
-                revoked.passes.push(pass);
+                    + 4 * (said.produced_by.id.len() + said.kind.as_str().len());
+                revoked.results.push(said);
                 revoked.times.push(HashMap::new());
-                revoked.passes.len() - 1
+                revoked.results.len() - 1
             });
             for op in ops {
                 if let Some(times) = revoked.times[i].get_mut(&op) {
@@ -137,9 +150,9 @@ fn revoked_passes(
             }
         }
     }
-    for (pass, times) in revoked.passes.iter_mut().zip(&revoked.times) {
-        pass.for_ops = times.keys().cloned().collect();
-        pass.for_ops.sort();
+    for (said, times) in revoked.results.iter_mut().zip(&revoked.times) {
+        said.for_ops = times.keys().cloned().collect();
+        said.for_ops.sort();
     }
     Ok(revoked)
 }
@@ -158,9 +171,9 @@ pub(crate) fn review(
     let mut held = Records::new(store, trust, view);
     let policy = active_policy(&store)?;
     let kinds = Kinds::new(&policy);
-    let Revoked { passes, times } = revoked_passes(&mut held, head, &kinds)?;
+    let Revoked { results, times } = revoked_results(&mut held, head, &kinds)?;
     let mut review = Review::default();
-    if passes.is_empty() && tree.is_none() {
+    if results.is_empty() && tree.is_none() {
         return Ok(review);
     }
     let scope = Scope {
@@ -181,8 +194,8 @@ pub(crate) fn review(
         }
     }
 
-    let (passes, lifting) = by_others(&found.records, &found.ops, passes)?;
-    let extra = not_replaced(&found.ops, &mut heard, &kinds, (passes, times), lifting);
+    let (results, lifting) = by_others(&found.records, &found.ops, results)?;
+    let extra = not_replaced(&found.ops, &mut heard, &kinds, (results, times), lifting);
     let decided = |d: &Decision| named_in(d).any(|op| head.contains(op));
     let may_differ = !review.changed_by.is_empty()
         || heard.decisions.iter().any(decided)
@@ -198,17 +211,17 @@ pub(crate) fn review(
         review.changed_by.extend(decided);
         review.passed_by = passed;
     }
-    let Some((passes, lifting, more)) = extra else {
+    let Some((results, lifting, more)) = extra else {
         return Ok(review);
     };
-    let passed: HashSet<String> = {
-        let ops = passes.iter().flat_map(|e| &e.for_ops);
+    let reported: HashSet<String> = {
+        let ops = results.iter().flat_map(|e| &e.for_ops);
         ops.chain(lifting.iter().map(|(_, op)| op))
             .cloned()
             .collect()
     };
     let offset = heard.evidence.len();
-    heard.evidence.extend(passes);
+    heard.evidence.extend(results);
     heard.more = more;
     let lifting = lifting.into_iter().map(|(i, op)| (offset + i, op));
     heard.lifting.extend(lifting);
@@ -225,13 +238,13 @@ pub(crate) fn review(
             before.tree.get(path) != now.tree.get(path)
         };
         if before.statuses.get(oid) != now.statuses.get(oid)
-            || (passed.contains(oid) && keys_of(op)?.iter().any(is_other))
+            || (reported.contains(oid) && keys_of(op)?.iter().any(is_other))
         {
             weakened.push(oid.to_owned());
         }
     }
     if weakened.is_empty() {
-        weakened.extend(passed);
+        weakened.extend(reported);
     }
     weakened.sort();
     review.weakened = weakened.into_iter().collect();
@@ -269,8 +282,78 @@ struct Index<'a> {
     kinds: Vec<Option<usize>>,
     /// The same, but those that differ for a rule are different ones.
     exact: Vec<Option<usize>>,
+    /// Those of `kinds` that matter for a status.
+    demanded: HashSet<usize>,
     /// Who reported what about which operation, by `kinds`.
     reports: HashMap<(usize, usize), Vec<usize>>,
+    /// What the decisions about an operation come down to.
+    now: HashMap<usize, bool>,
+    /// By operation, who wrote it, and by author, their standing before it is capped.
+    authors: Vec<usize>,
+    standing: Vec<i64>,
+    /// What everybody says that adds to a standing or lowers it.
+    votes: Votes,
+}
+
+/// How often something was said that matters for the standing of the author of an operation.
+#[derive(Default)]
+struct Votes {
+    rejected: HashMap<usize, i64>,
+    /// That it passed, by [`Index::kinds`], and whatever the kind.
+    passed: HashMap<(usize, usize), i64>,
+    passed_any: HashMap<usize, i64>,
+}
+
+impl Votes {
+    /// What those say who are `by`.
+    fn of(heard: &Heard, index: &Index, by: impl Fn(usize) -> bool) -> Self {
+        let mut votes = Self::default();
+        let decisions = heard.decisions.iter().zip(&index.decisions);
+        for (d, _) in decisions.filter(|(_, who)| by(**who)) {
+            for op in index.places(&d.rejected_ops) {
+                *votes.rejected.entry(op).or_default() += 1;
+            }
+        }
+        for (i, e) in heard.evidence.iter().enumerate() {
+            let adds = e.result == EvidenceResult::Pass && e.produced_by.kind != ActorKind::AiAgent;
+            if !adds || !by(index.evidence[i]) {
+                continue;
+            }
+            for op in index.places(&e.for_ops) {
+                *votes.passed_any.entry(op).or_default() += 1;
+                if let Some(kind) = index.kinds[i] {
+                    *votes.passed.entry((op, kind)).or_default() += 1;
+                }
+            }
+        }
+        votes
+    }
+
+    /// Whether the authors stand as they do without what these say of `words`.
+    fn keep_standing(&self, index: &Index, words: &Words) -> bool {
+        let mut change: HashMap<usize, i64> = HashMap::new();
+        let mut add = |op: usize, by: Option<&i64>, sign: i64| {
+            if let Some(by) = by {
+                *change.entry(index.authors[op]).or_default() += sign * by;
+            }
+        };
+        for op in &words.rejected {
+            add(*op, self.rejected.get(op), 1);
+        }
+        for op in &words.reported_any {
+            add(*op, self.passed_any.get(op), -1);
+        }
+        for said in &words.reported {
+            if !words.reported_any.contains(&said.0) {
+                add(said.0, self.passed.get(said), -1);
+            }
+        }
+        let capped = |n: i64| n.clamp(-RELIABILITY_CAP, RELIABILITY_CAP);
+        change.into_iter().all(|(author, by)| {
+            let now = index.standing[author];
+            capped(now) == capped(now + by)
+        })
+    }
 }
 
 impl<'a> Index<'a> {
@@ -338,7 +421,10 @@ impl<'a> Index<'a> {
             let matters = counts && own != rules.other;
             exact.push(matters.then(|| number(&mut seen_exact, own)));
         }
+        let demanded = kinds.iter().zip(&exact);
+        let demanded = demanded.filter_map(|(kind, exact)| exact.and(*kind));
         let mut index = Self {
+            demanded: demanded.collect(),
             ops,
             verdicts: HashMap::new(),
             groups,
@@ -350,14 +436,41 @@ impl<'a> Index<'a> {
             kinds,
             exact,
             reports: HashMap::new(),
+            now: HashMap::new(),
+            authors: Vec::new(),
+            standing: Vec::new(),
+            votes: Votes::default(),
         };
         index.verdicts = index.decided(heard);
+        let last = index.verdicts.iter();
+        index.now = last
+            .filter_map(|(op, all)| Some((*op, all.iter().max()?.chosen)))
+            .collect();
         for (i, e) in heard.evidence.iter().enumerate() {
             for op in index.places(&e.for_ops).collect::<Vec<_>>() {
                 if let Some(kind) = index.kinds[i] {
                     let by = index.reports.entry((op, kind)).or_default();
                     by.push(index.evidence[i]);
                 }
+            }
+        }
+        index.votes = Votes::of(heard, &index, |_| true);
+        let mut known: HashMap<&str, usize> = HashMap::new();
+        for op in &found.ops {
+            let next = known.len();
+            let author = *known.entry(&op.actor.id).or_insert(next);
+            index.authors.push(author);
+        }
+        index.standing = vec![0; known.len()];
+        for (op, n) in &index.votes.passed_any {
+            index.standing[index.authors[*op]] += n;
+        }
+        for (op, n) in &index.votes.rejected {
+            index.standing[index.authors[*op]] -= n;
+        }
+        for (op, n) in &heard.more {
+            if let Some(op) = index.ops.get(op.as_str()) {
+                index.standing[index.authors[*op]] += n;
             }
         }
         Ok(index)
@@ -413,7 +526,7 @@ impl Words {
     /// What `who` says that has a say in what counts.
     fn of(who: usize, heard: &Heard, index: &Index) -> Self {
         let mut words = Self::default();
-        let verdict = |op: usize| index.verdict(op, |_| true);
+        let verdict = |op: usize| index.now.get(&op).copied();
         let decisions = heard.decisions.iter().zip(&index.decisions);
         for (d, _) in decisions.filter(|(_, by)| **by == who) {
             let chosen = index.places(&d.chosen_ops);
@@ -435,6 +548,11 @@ impl Words {
             }
         }
         words
+    }
+
+    fn is_empty(&self) -> bool {
+        let said = [&self.chosen, &self.rejected, &self.reported_any];
+        self.reported.is_empty() && said.iter().all(|ops| ops.is_empty())
     }
 
     fn add(&mut self, other: &Words) {
@@ -592,6 +710,16 @@ impl Effect {
         }
     }
 
+    /// About how many bytes it takes up in a table.
+    fn footprint(&self) -> usize {
+        let names = self.standing.iter().map(|(name, _)| name.len());
+        let sizes = self.verdicts.len() * size_of::<(usize, bool)>()
+            + self.reports.len() * size_of::<(usize, usize, bool)>()
+            + self.standing.len() * size_of::<(String, i64)>();
+        // The nodes of a set can be half empty.
+        2 * (size_of::<Self>() + 64 + sizes) + names.sum::<usize>()
+    }
+
     /// What is only in one of the two.
     fn difference(&self, other: &Self) -> Self {
         Self {
@@ -608,34 +736,50 @@ struct Trials<'a> {
     index: &'a Index<'a>,
     tree: &'a str,
     whole: Effect,
-    /// The answers so far, by what was different.
+    standing: HashMap<String, i64>,
+    /// The answers so far, by what was different, as long as there is `room` for them.
     known: HashMap<Effect, bool>,
+    room: usize,
 }
+
+/// How many bytes the answers of [`Trials`] take up at most, about.
+const KNOWN_BYTES: usize = 16 << 20;
 
 impl Trials<'_> {
     /// Whether it is without what `who` says of `own`, or all of it, and what others do of `words`.
+    /// If `stands`, everybody's standing stays what it is.
     fn differs(
         &mut self,
         heard: &mut Heard,
         who: usize,
         own: Option<&Words>,
         words: &Words,
+        stands: bool,
     ) -> Result<bool, RepoError> {
         self.found.records.store.go_on()?;
         let taken = Taken::take(heard, self.index, who, own, words);
-        let effect = Effect::of(self.found, heard, self.index);
+        let mut effect = Effect::of(self.found, heard, self.index);
+        if stands {
+            effect.standing.clone_from(&self.whole.standing);
+        }
         let effect = effect.difference(&self.whole);
         let differs = match self.known.get(&effect) {
             _ if effect == Effect::default() => Ok(false),
             Some(differs) => Ok(*differs),
             None => {
-                let now = self.found.reduce(heard);
+                let now = match stands {
+                    true => self.found.reduce_with(heard, &self.standing),
+                    false => self.found.reduce(heard),
+                };
                 now.map(|(now, _)| now.tree_hash != self.tree)
             }
         };
         taken.put_back(heard);
         let differs = differs?;
-        self.known.insert(effect, differs);
+        let size = effect.footprint();
+        if size <= self.room && self.known.insert(effect, differs).is_none() {
+            self.room -= size;
+        }
         Ok(differs)
     }
 }
@@ -644,12 +788,25 @@ impl Trials<'_> {
 /// Beyond that each word is looked at by itself.
 const SELECTIONS: usize = 27;
 
+/// How many selections of what one person said are looked at, and again without what others said
+/// alike. Whoever said so much that there are more answers for the tree.
+const TRIALS: usize = 200;
+
+/// Some of what somebody said, to be left out.
+struct Selection {
+    words: Words,
+    /// Whether everybody's standing is to stay what it is.
+    stands: bool,
+}
+
 /// Selections of what `who` says that may make a difference by themselves, where the rest of it
 /// speaks against that or for something else. If `alike`, others who say the same are left out as
 /// well.
 ///
-/// Different files do not depend on each other, so one selection is about all of them at once.
-fn selections(who: usize, heard: &Heard, index: &Index, alike: bool) -> Vec<Words> {
+/// Different files depend on each other only by the standing of authors. So one selection is about
+/// all of them at once, and those that change a standing are also looked at file by file. There may
+/// be some missing if there are more than [`TRIALS`].
+fn selections(who: usize, heard: &Heard, index: &Index, alike: bool) -> Vec<Selection> {
     let (mut decided, mut reported) = (BTreeSet::new(), BTreeSet::new());
     // What only matters for the standing of authors.
     let (mut rejections, mut passes) = (Words::default(), Words::default());
@@ -682,7 +839,7 @@ fn selections(who: usize, heard: &Heard, index: &Index, alike: bool) -> Vec<Word
         }
     };
     for op in decided {
-        let now = index.verdict(op, |_| true);
+        let now = index.now.get(&op).copied();
         let Some(says) = now else {
             continue;
         };
@@ -720,7 +877,19 @@ fn selections(who: usize, heard: &Heard, index: &Index, alike: bool) -> Vec<Word
         }
         choices(op, words);
     }
+    let own;
+    let votes = match alike {
+        true => &index.votes,
+        false => {
+            own = Votes::of(heard, index, |by| by == who);
+            &own
+        }
+    };
     for (op, kind) in reported {
+        // The others count for nothing but a standing, which `passes` are about.
+        if !index.demanded.contains(&kind) {
+            continue;
+        }
         let others = index.reports[&(op, kind)].iter().any(|by| *by != who);
         if !index.of[op].is_empty() && (alike || !others) {
             let one = Words {
@@ -732,12 +901,40 @@ fn selections(who: usize, heard: &Heard, index: &Index, alike: bool) -> Vec<Word
     }
 
     let mut selected: Vec<Words> = Vec::new();
+    // Those that change nobody's standing, and each of the others.
+    let (mut standing, mut single): (Vec<Words>, Vec<Words>) = (Vec::new(), Vec::new());
     // Others who said something else that adds to the same standing did not say the same.
     if !alike {
+        let mut files: BTreeMap<usize, [Words; 2]> = BTreeMap::new();
+        for op in &rejections.rejected {
+            let [rejected, _] = files.entry(index.parts[*op]).or_default();
+            rejected.rejected.insert(*op);
+        }
+        for op in &passes.reported_any {
+            let [_, passed] = files.entry(index.parts[*op]).or_default();
+            passed.reported_any.insert(*op);
+        }
+        if files.len() > 1 {
+            for [rejected, passed] in files.into_values() {
+                let mut both = Words::default();
+                if !rejected.is_empty() && !passed.is_empty() {
+                    both.add(&rejected);
+                    both.add(&passed);
+                }
+                let all = [rejected, passed, both].into_iter();
+                single.extend(all.filter(|words| !votes.keep_standing(index, words)));
+                if single.len() > TRIALS {
+                    break;
+                }
+            }
+        }
         let mut both = rejections.clone();
         both.add(&passes);
         selected.extend([rejections, passes, both]);
     }
+    let one_file = parts.len() == 1;
+    // The first of these are not about one file alone.
+    let mixed = selected.len();
     for choices in parts.into_values() {
         let count = choices
             .iter()
@@ -757,16 +954,35 @@ fn selections(who: usize, heard: &Heard, index: &Index, alike: bool) -> Vec<Word
                     of_part.push(words);
                 }
             }
-            None => of_part.extend(choices.into_iter().flatten()),
+            None => of_part.extend(choices.into_iter().flatten().take(TRIALS + 1)),
         }
         for (i, words) in of_part.into_iter().enumerate() {
             match selected.get_mut(i) {
-                Some(selected) => selected.add(&words),
-                None => selected.push(words),
+                Some(all) => all.add(&words),
+                None => selected.push(words.clone()),
+            }
+            if one_file && i >= mixed {
+                continue;
+            }
+            if votes.keep_standing(index, &words) {
+                match standing.get_mut(i) {
+                    Some(all) => all.add(&words),
+                    None => {
+                        standing.resize_with(i, Words::default);
+                        standing.push(words);
+                    }
+                }
+            } else if single.len() <= TRIALS {
+                single.push(words);
             }
         }
     }
-    selected
+    let selection = |stands| move |words| Selection { words, stands };
+    let all = selected.into_iter().map(selection(false));
+    let all = all.chain(standing.into_iter().map(selection(true)));
+    all.chain(single.into_iter().map(selection(false)))
+        .filter(|s| !s.words.is_empty())
+        .collect()
 }
 
 /// Whose word matters for `tree`, which `found` gives by what was `heard`: those who decided about
@@ -775,11 +991,22 @@ fn selections(who: usize, heard: &Heard, index: &Index, alike: bool) -> Vec<Word
 /// That is everybody without whom the tree would be another one. If others say the same as somebody
 /// about an operation, or something else that comes down to it, neither would be missed. So the tree
 /// is also looked at without both: each of them answers for it. The same goes for somebody who said
-/// different things: they are also looked at without only a part of it.
+/// different things: they are also looked at without only a part of it, unless that is too much, see
+/// [`TRIALS`].
 fn answerable(
     found: &Gathered,
     heard: &mut Heard,
     tree: &str,
+) -> Result<[BTreeSet<String>; 2], RepoError> {
+    answerable_within(found, heard, tree, KNOWN_BYTES)
+}
+
+/// [`answerable`], where the answers that are kept take up at most `room` bytes.
+fn answerable_within(
+    found: &Gathered,
+    heard: &mut Heard,
+    tree: &str,
+    room: usize,
 ) -> Result<[BTreeSet<String>; 2], RepoError> {
     let index = Index::new(found, heard)?;
     let mut trials = Trials {
@@ -787,7 +1014,9 @@ fn answerable(
         index: &index,
         tree,
         whole: Effect::of(found, heard, &index),
+        standing: heard.standing(&found.ops),
         known: HashMap::new(),
+        room,
     };
     let mut matter = [BTreeSet::new(), BTreeSet::new()];
     for (who, names) in index.people.iter().enumerate() {
@@ -824,15 +1053,19 @@ fn matters(
     // down to the same.
     for own in [None, Some(said)] {
         for others in [&nothing, said, &alike] {
-            if trials.differs(heard, who, own, others)? {
+            if trials.differs(heard, who, own, others, false)? {
                 return Ok(true);
             }
         }
     }
-    for alike in [false, true] {
-        for own in selections(who, heard, trials.index, alike) {
-            let others = if alike { &own } else { &nothing };
-            if trials.differs(heard, who, Some(&own), others)? {
+    let selections = [false, true].map(|alike| selections(who, heard, trials.index, alike));
+    if selections.iter().any(|all| all.len() > TRIALS) {
+        return Ok(true);
+    }
+    for (alike, selections) in [false, true].into_iter().zip(selections) {
+        for Selection { words, stands } in selections {
+            let others = if alike { &words } else { &nothing };
+            if trials.differs(heard, who, Some(&words), others, stands)? {
                 return Ok(true);
             }
         }
@@ -840,43 +1073,48 @@ fn matters(
     Ok(false)
 }
 
-/// What `revoked` and `lifting`, the passes as [`by_others`] returns them, still say about `ops`:
-/// about those that no decision names. Also how often operations passed besides. Nothing if for each
-/// there is another pass that counts for the same and their authors stand as they did, for then
-/// nothing depends on these.
+/// What `results` and `lifting`, as [`by_others`] returns them, still say about `ops`: about those
+/// that no decision names. Also how often operations passed besides. Nothing if for each there is
+/// another one that counts for the same and their authors stand as they did, for then nothing depends
+/// on these.
 #[allow(clippy::type_complexity)]
 fn not_replaced(
     ops: &[Operation],
     heard: &mut Heard,
     kinds: &Kinds,
-    (mut passes, times): (Vec<Evidence>, Vec<HashMap<String, i64>>),
+    (mut results, times): (Vec<Evidence>, Vec<HashMap<String, i64>>),
     mut lifting: Lifting,
 ) -> Option<(Vec<Evidence>, Lifting, HashMap<String, i64>)> {
     let decided: HashSet<&String> = heard.decisions.iter().flat_map(named_in).collect();
     lifting.retain(|(_, op)| !decided.contains(op));
     let mut more: HashMap<String, i64> = HashMap::new();
-    for (pass, times) in passes.iter_mut().zip(times) {
-        pass.for_ops.retain(|op| !decided.contains(op));
-        if pass.produced_by.kind != ActorKind::AiAgent {
-            for op in pass.for_ops.iter().filter(|op| times[*op] > 1) {
+    for (said, times) in results.iter_mut().zip(times) {
+        said.for_ops.retain(|op| !decided.contains(op));
+        if said.result == EvidenceResult::Pass && said.produced_by.kind != ActorKind::AiAgent {
+            for op in said.for_ops.iter().filter(|op| times[*op] > 1) {
                 *more.entry(op.clone()).or_default() += times[op] - 1;
             }
         }
     }
-    let evidence = heard.evidence.iter();
-    let again: HashSet<(&str, &String)> = evidence
-        .filter(|e| e.result == EvidenceResult::Pass)
-        .flat_map(|e| e.for_ops.iter().map(|op| (kinds.of(e), op)))
-        .collect();
-    let named = passes
+    let counted = |e: &Evidence| (kinds.of(e).to_owned(), e.result.to_string());
+    let again: HashSet<((String, String), &String)> = heard
+        .evidence
         .iter()
-        .flat_map(|e| e.for_ops.iter().map(|op| (e.kind.as_str(), op)));
-    let lifted = lifting.iter().map(|(i, op)| (passes[*i].kind.as_str(), op));
-    let mut counting = named.chain(lifted).filter(|(kind, _)| *kind != kinds.other);
-    if counting.all(|pass| again.contains(&pass)) {
+        .flat_map(|e| e.for_ops.iter().map(move |op| (counted(e), op)))
+        .collect();
+    // These have what stands for their kind already.
+    let kind = |e: &Evidence| (e.kind.to_string(), e.result.to_string());
+    let named = results
+        .iter()
+        .flat_map(|e| e.for_ops.iter().map(move |op| (kind(e), op)));
+    let lifted = lifting.iter().map(|(i, op)| (kind(&results[*i]), op));
+    let mut counting = named
+        .chain(lifted)
+        .filter(|((kind, _), _)| *kind != kinds.other);
+    if counting.all(|said| again.contains(&said)) {
         let standing = heard.standing(ops);
         let n = heard.evidence.len();
-        heard.evidence.extend(passes.iter().cloned());
+        heard.evidence.extend(results.iter().cloned());
         std::mem::swap(&mut heard.more, &mut more);
         let before = heard.standing(ops);
         std::mem::swap(&mut heard.more, &mut more);
@@ -885,7 +1123,7 @@ fn not_replaced(
             return None;
         }
     }
-    Some((passes, lifting, more))
+    Some((results, lifting, more))
 }
 
 /// The operations that a decision is about.
@@ -930,8 +1168,8 @@ mod tests {
             let policy = active_policy(&r.store).unwrap();
             let mut records = Records::new(Source::new(&r.store), &trust, "main");
             records.held.max = max;
-            let passes = revoked_passes(&mut records, &head, &Kinds::new(&policy));
-            passes.map(|p| (p.passes, p.times, records.held.sum()))
+            let said = revoked_results(&mut records, &head, &Kinds::new(&policy));
+            said.map(|p| (p.results, p.times, records.held.sum()))
         };
         assert!(read(0).unwrap().0.is_empty());
         r.revoke("ci:x", "proposer", &ci);
@@ -1039,7 +1277,19 @@ mod tests {
     /// Compared with the tree that there is without somebody's words, in many small histories.
     #[test]
     fn whoever_would_be_missed_answers_for_it() {
-        let mut state = 7_u32;
+        // Only a few selections of what somebody said are looked at, so it is not quite all.
+        let [missed, together, partly, part_missed] = compare(2, 2_000, 6, 7);
+        assert!(missed > 500 && together > 50, "{missed} {together}");
+        assert!(partly > 50 && part_missed < 5, "{partly} {part_missed}");
+        // Several files at once.
+        let [_, _, partly, part_missed] = compare(3, 400, 14, 1);
+        assert!(partly > 30 && part_missed < 2, "{partly} {part_missed}");
+    }
+
+    /// How often somebody would be missed, two would only together, somebody would for a part of
+    /// what they said, and was not told in that case.
+    fn compare(files: usize, rounds: usize, words: usize, seed: u32) -> [usize; 4] {
+        let mut state = seed;
         let mut below = |n: usize| {
             state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
             (state >> 16) as usize % n
@@ -1052,17 +1302,17 @@ mod tests {
         let blobs: HashMap<String, Vec<u8>> = texts.collect();
         let (mut missed, mut only_together) = (0, 0);
         let (mut contradicted, mut part_missed) = (0, 0);
-        for round in 0..2_000 {
+        for round in 0..rounds {
             let mut ops: Vec<Operation> = Vec::new();
-            for n in 0..2 + below(4) {
-                let path = below(2).to_string();
+            for n in 0..files + below(2 * files) {
+                let path = below(files).to_string();
                 let before = ops.iter().filter_map(|op| op.oid.clone());
                 let deps: Vec<String> = before.filter(|_| below(4) == 0).collect();
                 let body = match below(3) {
                     0 => json!({ "kind": "edit_file", "path": path, "baseBlobOid": blob(8),
                         "blobOid": blob(n) }),
                     1 => json!({ "kind": "rename_file", "fromPath": path,
-                        "path": below(3).to_string() }),
+                        "path": below(files + 1).to_string() }),
                     _ => json!({ "kind": "put_file", "path": path, "blobOid": blob(n) }),
                 };
                 let op = json!({ "type": "operation", "sessionOid": "s", "intentOid": "i",
@@ -1075,7 +1325,7 @@ mod tests {
                 ops.push(op);
             }
             let (mut evidence, mut decisions) = (Vec::new(), Vec::new());
-            for _ in 0..1 + below(6) {
+            for _ in 0..1 + below(words) {
                 let by = json!({ "kind": "human", "id": names[below(3)] });
                 let some = ops.iter().filter_map(|op| op.oid.clone());
                 let some: Vec<String> = some.filter(|_| below(2) == 0).collect();
@@ -1131,6 +1381,8 @@ mod tests {
             let alone = names.map(|name| differs(&[name]));
             let pairs = [[0, 1], [0, 2], [1, 2]].map(|p| (p, differs(&p.map(|i| names[i]))));
             let [decided, passed] = answerable(&found, &mut heard, &now.tree_hash).unwrap();
+            let nothing_known = answerable_within(&found, &mut heard, &now.tree_hash, 0).unwrap();
+            assert_eq!(nothing_known, [decided.clone(), passed.clone()], "{round}");
             let answers = names.map(|n| decided.contains(n) || passed.contains(n));
             for i in 0..3 {
                 assert!(answers[i] || !alone[i], "{round}: {}", names[i]);
@@ -1147,15 +1399,184 @@ mod tests {
             // What was heard is as it was.
             assert_eq!(tree(&heard), now);
         }
-        // Only a few selections of what somebody said are looked at, so it is not quite all.
-        assert!(
-            contradicted > 50 && part_missed < 5,
-            "{contradicted} {part_missed}"
-        );
-        assert!(
-            missed > 500 && only_together > 50,
-            "{missed} {only_together}"
-        );
+        [missed, only_together, contradicted, part_missed]
+    }
+
+    /// What somebody chose counts also if the rest of what they said, about another file, would hide
+    /// that by the standing of the authors.
+    #[test]
+    fn whoever_chose_answers_for_it_whatever_else_they_said() {
+        let r = Repo::new();
+        let trust = Trust::load(&r.store).unwrap();
+        let written = [
+            ("x", "f", "ai:a", false),
+            ("y", "f", "ai:b", false),
+            // These lack a test, so they are not accepted either way.
+            ("a", "g", "ai:a", true),
+            ("b", "h", "ai:b", true),
+        ];
+        let ops = written.map(|(oid, path, by, risky)| {
+            let op = json!({ "type": "operation", "sessionOid": "s", "intentOid": "i",
+                "actor": { "kind": "ai_agent", "id": by },
+                "target": { "entityKind": "file", "entityId": path },
+                "body": { "kind": "put_file", "path": path, "blobOid": format!("blob_{oid}") },
+                "causalDeps": [], "declaredPurpose": "p", "lamport": 1, "createdAt": "t",
+                "effects": { "changesBehavior": risky } });
+            let mut op: Operation = serde_json::from_value(op).unwrap();
+            op.oid = Some(oid.into());
+            op
+        });
+        let blobs = written.map(|(oid, ..)| (format!("blob_{oid}"), oid.as_bytes().to_vec()));
+        let decision = |by: &str, chosen: &[&str], rejected: &[&str]| -> Decision {
+            let d = json!({ "conflictId": "c", "chosenOps": chosen, "rejectedOps": rejected,
+                "decidedBy": { "kind": "human", "id": by }, "reason": "r", "createdAt": "t" });
+            serde_json::from_value(d).unwrap()
+        };
+        let rejects_b = decision("human:p", &[], &["b"]);
+        let rejects_a = decision("human:q", &[], &["a"]);
+        let chooses = decision("human:p", &["y"], &[]);
+        let records = Records::new(Source::new(&r.store), &trust, "main");
+        let found = Gathered::of(records, ops.to_vec(), blobs.into());
+        let tree = |decisions: Vec<Decision>| {
+            let heard = Heard::of(Vec::new(), decisions);
+            found.reduce(&heard).unwrap().0.tree_hash
+        };
+        let whole = vec![
+            rejects_b.clone(),
+            rejects_b.clone(),
+            rejects_a.clone(),
+            chooses,
+        ];
+        let now = tree(whole.clone());
+        // Without all of it nothing changes, but without the choice.
+        assert_eq!(tree(vec![rejects_a.clone()]), now);
+        assert_ne!(tree(vec![rejects_b.clone(), rejects_b, rejects_a]), now);
+        let mut heard = Heard::of(Vec::new(), whole);
+        let [decided, _] = answerable(&found, &mut heard, &now).unwrap();
+        assert!(decided.contains("human:p"), "{decided:?}");
+    }
+
+    /// `ops` operations, each of its own author and about a file of its own, that one member passed.
+    /// Another one rejected them, so that each pass matters for the standing of an author.
+    fn passed_once(ops: usize) -> (Vec<Operation>, Heard) {
+        let oid = |n: usize| format!("operation_{n}");
+        let written = (0..ops).map(|n| {
+            let op = json!({ "type": "operation", "sessionOid": "s", "intentOid": "i",
+                "actor": { "kind": "ai_agent", "id": format!("ai:{n}") },
+                "target": { "entityKind": "file", "entityId": n.to_string() },
+                "body": { "kind": "note" }, "causalDeps": [], "declaredPurpose": "p",
+                "lamport": n, "createdAt": "t" });
+            let mut op: Operation = serde_json::from_value(op).unwrap();
+            op.oid = Some(oid(n));
+            op
+        });
+        let evidence = (0..ops).map(|n| {
+            let e = json!({ "forOps": [oid(n)], "result": "pass", "kind": "lint",
+                "producedBy": { "kind": "human", "id": "human:p" }, "createdAt": "t" });
+            serde_json::from_value(e).unwrap()
+        });
+        let decisions = (0..ops).map(|n| {
+            let d = json!({ "conflictId": "c", "chosenOps": [], "rejectedOps": [oid(n)],
+                "decidedBy": { "kind": "human", "id": "human:q" }, "reason": "r",
+                "createdAt": "t" });
+            serde_json::from_value(d).unwrap()
+        });
+        (
+            written.collect(),
+            Heard::of(evidence.collect(), decisions.collect()),
+        )
+    }
+
+    #[test]
+    fn whoever_said_too_much_to_look_at_answers_for_it() {
+        let r = Repo::new();
+        let trust = Trust::load(&r.store).unwrap();
+        for (ops, expected) in [(TRIALS / 2, false), (TRIALS + 1, true)] {
+            let (ops, mut heard) = passed_once(ops);
+            let records = Records::new(Source::new(&r.store), &trust, "main");
+            let found = Gathered::of(records, ops, HashMap::new());
+            let tree = found.reduce(&heard).unwrap().0.tree_hash;
+            let [decided, passed] = answerable(&found, &mut heard, &tree).unwrap();
+            assert_eq!(passed.contains("human:p"), expected);
+            assert_eq!(decided.contains("human:q"), expected);
+
+            // What is known about the tree does not take up more than there is room for.
+            let index = Index::new(&found, &heard).unwrap();
+            let mut trials = Trials {
+                found: &found,
+                index: &index,
+                tree: &tree,
+                whole: Effect::of(&found, &heard, &index),
+                standing: heard.standing(&found.ops),
+                known: HashMap::new(),
+                room: 2_000,
+            };
+            let who = index.evidence[0];
+            let all = selections(who, &heard, &index, false);
+            let count = all.len();
+            for own in all {
+                let own = Some(&own.words);
+                let nothing = Words::default();
+                trials
+                    .differs(&mut heard, who, own, &nothing, false)
+                    .unwrap();
+            }
+            let size: usize = trials.known.keys().map(Effect::footprint).sum();
+            assert!(size > 0 && size <= 2_000, "{size}");
+            assert_eq!(trials.room, 2_000 - size);
+            assert!(trials.known.len() < count, "{count}");
+        }
+    }
+
+    #[test]
+    fn whose_it_is_does_not_depend_on_what_is_packed() {
+        let r = Repo::new();
+        let ai = r.member("ai:a", "proposer");
+        let op = r.risky("a", "ai:a", Some(&ai));
+        r.protect(&[&op]);
+        let gone: Vec<_> = (0..4)
+            .map(|n| {
+                let by = format!("ci:{n}");
+                let key = r.member(&by, "proposer");
+                (by, key)
+            })
+            .collect();
+        for n in 0..12 {
+            // Some are packed and some are not.
+            if n == 6 {
+                r.store.pack().unwrap();
+            }
+            let kind = ["unit_test", "e2e_test", "lint"][n % 3];
+            for (by, key) in &gone {
+                r.put(
+                    json!({ "type": "evidence", "forOps": [op, format!("{by}{n}")],
+                        "result": "pass", "kind": kind,
+                        "producedBy": { "kind": "ci_bot", "id": by }, "createdAt": "t" }),
+                    Some(key),
+                );
+            }
+        }
+        for (by, key) in &gone {
+            r.revoke(by, "proposer", key);
+        }
+        let told = || {
+            let trust = Trust::load(&r.store).unwrap();
+            let policy = active_policy(&r.store).unwrap();
+            let head = HashSet::from([op.clone()]);
+            let within = |max| {
+                let mut records = Records::new(Source::new(&r.store), &trust, "main");
+                records.held.max = max;
+                match revoked_results(&mut records, &head, &Kinds::new(&policy)) {
+                    Err(RepoError::TooMuch { shares, .. }) => Some(shares),
+                    said => said.map(|_| None).unwrap(),
+                }
+            };
+            (0..16).map(|n| within(n * 500)).collect::<Vec<_>>()
+        };
+        let before = told();
+        assert!(before.iter().flatten().count() > 5);
+        r.store.pack().unwrap();
+        assert_eq!(told(), before);
     }
 
     #[test]

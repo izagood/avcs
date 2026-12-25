@@ -231,7 +231,7 @@ pub fn owners_for(key: &str, rules: &[OwnerRule]) -> Vec<String> {
 }
 
 /// How far history may move an actor's standing in either direction.
-const RELIABILITY_CAP: i64 = 3;
+pub const RELIABILITY_CAP: i64 = 3;
 
 /// Each actor's standing: +1 per operation with passing evidence from somebody other than an
 /// AI agent, -1 per operation a decision rejected. Filter the evidence for trust first.
