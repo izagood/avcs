@@ -795,6 +795,10 @@ impl ObjectStore {
                 if !judge.supersedes(&better, &loose)? {
                     continue;
                 }
+                // Without a confirmed signature in its place, nothing would tell of the damage.
+                if self.is_lost(oid, &old) && !judge.confirms(oid, &better.value)? {
+                    continue;
+                }
                 // Without the lock, whoever has it now may have stored or packed another copy.
                 if !lock.is_held() || !self.withdraw(lock, oid, &old)? || !lock.is_held() {
                     return Ok(false);

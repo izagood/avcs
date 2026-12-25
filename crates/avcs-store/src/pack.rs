@@ -2786,6 +2786,68 @@ mod tests {
     }
 
     #[test]
+    fn a_damaged_loose_copy_is_not_cleaned_up_unless_a_confirmed_one_is_packed() {
+        // The content is readable, but not what it was; or nothing is.
+        let spoiled = |copy: &Value| {
+            let mut raw = stored_bytes(copy);
+            let at = raw.windows(5).position(|w| w == b"\x64type").unwrap();
+            raw[at + 1] ^= 1;
+            raw
+        };
+        for (kind, readable) in KINDS.into_iter().flat_map(|k| [(k, false), (k, true)]) {
+            for packed in 0..3 {
+                for way in 0..3 {
+                    let case = format!("{kind}-{readable}-{packed}-{way}");
+                    let (dir, (copies, admin, roots)) = (Scratch::new("cleaned"), ranked(kind));
+                    let store = open_with(&dir.0, &roots);
+                    admin.iter().for_each(|admin| _ = store.put(admin).unwrap());
+                    lay_out(&store, &copies, &[packed, 2], true);
+                    store.fsck(true).unwrap();
+                    let oid = ObjectStore::prepare(&copies[0]).unwrap().oid;
+                    let path = store.path_for(&oid).unwrap();
+                    let damaged = match readable {
+                        true => spoiled(&copies[2]),
+                        false => vec![0xff; 9],
+                    };
+                    fs::write(&path, &damaged).unwrap();
+
+                    match way {
+                        0 => _ = store.remove_leftovers(Duration::ZERO).unwrap(),
+                        1 => _ = store.pack().unwrap(),
+                        _ => {
+                            _ = store.remove_leftovers(Duration::ZERO).unwrap();
+                            store.pack().unwrap();
+                            _ = store.remove_leftovers(Duration::ZERO).unwrap();
+                        }
+                    }
+                    // Of a membership the second best one is signed by a root, too.
+                    let confirmed = packed == 2 || packed == 1 && kind == "membership";
+                    if !confirmed {
+                        assert_eq!(fs::read(&path).unwrap(), damaged, "{case}");
+                    }
+                    let done = store.compare_copies().unwrap();
+                    assert_eq!(done.lost.is_empty(), confirmed, "{case}");
+                    let report = store.fsck(true).unwrap();
+                    assert_eq!(report.is_damaged(), !confirmed, "{case}");
+                    let admins = Admins::load(&store);
+                    assert_eq!(
+                        admins.is_err(),
+                        kind == "membership" && !confirmed,
+                        "{case}"
+                    );
+
+                    // It comes from a peer again.
+                    store.put(&copies[2]).unwrap();
+                    assert!(store.compare_copies().unwrap().lost.is_empty(), "{case}");
+                    assert!(store.fsck(true).unwrap().corrupt.is_empty(), "{case}");
+                    let sig = store.get(&oid).unwrap().get("sig").cloned();
+                    assert_eq!(sig.as_ref(), copies[2].get("sig"), "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_pack_that_parted_from_its_index_is_asked_for_signatures() {
         let (copies, admin, roots) = ranked("operation");
         let admin = admin.unwrap();
