@@ -1775,8 +1775,7 @@ mod tests {
         assert!(told.decided.contains("human:p"), "{told:?}");
     }
 
-    /// What somebody said for an operation is looked at apart from what they said for all others, also
-    /// where they said more about a file than can be left out in every way.
+    /// What somebody said for an operation is looked at apart from what they said for all others.
     #[test]
     fn whoever_spoke_for_the_others_answers_for_it() {
         let r = Repo::new();
@@ -1844,12 +1843,75 @@ mod tests {
         let tree = |heard: &Heard| found.reduce(heard).unwrap().0.tree_hash;
         let mut whole = heard(vec![chooses("x"), chooses("w")]);
         let now = tree(&whole);
-        // Both choices give the same file, so neither matters by itself, but both do.
         assert_eq!(tree(&heard(vec![chooses("x")])), now);
         assert_eq!(tree(&heard(vec![chooses("w")])), now);
         assert_ne!(tree(&heard(vec![])), now);
         let told = told(&found, &mut whole, &["human:p"]);
         assert!(told.decided.contains("human:p"), "{told:?}");
+    }
+
+    /// Operations that others are built on also contend where they changed the same lines.
+    #[test]
+    fn whoever_spoke_for_what_others_are_built_on_answers_for_it() {
+        let r = Repo::new();
+        let trust = Trust::load(&r.store).unwrap();
+        let written: [(&str, &str, &[&str]); 4] = [
+            ("base", "1\n2\n3\n4\n5\n", &[]),
+            ("x", "x\n2\n3\n4\n5\n", &["base"]),
+            ("y", "y\n2\n3\n4\n5\n", &["base"]),
+            ("z", "", &["base", "x", "y"]),
+        ];
+        let ops = written.map(|(oid, _, deps)| {
+            let blob = format!("blob_{oid}");
+            let body = match oid {
+                "base" => json!({ "kind": "put_file", "path": "f", "blobOid": blob }),
+                "z" => json!({ "kind": "rename_file", "fromPath": "f", "path": "g" }),
+                _ => json!({ "kind": "edit_file", "path": "f", "blobOid": blob,
+                    "baseBlobOid": "blob_base" }),
+            };
+            let op = json!({ "type": "operation", "sessionOid": "s", "intentOid": "i",
+                "actor": { "kind": "ai_agent", "id": "ai:a" },
+                "target": { "entityKind": "file", "entityId": "f" }, "body": body,
+                "causalDeps": deps, "declaredPurpose": "p", "lamport": 1, "createdAt": "t" });
+            let mut op: Operation = serde_json::from_value(op).unwrap();
+            op.oid = Some(oid.into());
+            op
+        });
+        let blobs = written.map(|(oid, text, _)| (format!("blob_{oid}"), text.into()));
+        let records = Records::new(Source::new(&r.store), &trust, "main");
+        let found = Gathered::of(records, ops.to_vec(), blobs.into());
+        let heard = |passed: &[&str]| {
+            let passes = passed.iter().map(|op| {
+                let e = json!({ "forOps": [op], "result": "pass", "kind": "unit_test",
+                    "producedBy": { "kind": "human", "id": "human:p" }, "createdAt": "t" });
+                serde_json::from_value(e).unwrap()
+            });
+            Heard::of(passes.collect(), Vec::new())
+        };
+        let tree = |heard: &Heard| found.reduce(heard).unwrap().0.tree_hash;
+        let mut whole = heard(&["x", "y"]);
+        let now = tree(&whole);
+        assert_eq!(tree(&heard(&[])), now);
+        assert!(["x", "y"].iter().any(|op| tree(&heard(&[op])) != now));
+        let told = told(&found, &mut whole, &["human:p"]);
+        assert!(told.passed.contains("human:p"), "{told:?}");
+    }
+
+    /// To reduce is more work the more operations others are built on.
+    #[test]
+    fn what_operations_are_built_on_is_work() {
+        let r = Repo::new();
+        let trust = Trust::load(&r.store).unwrap();
+        let reducing = |deps: usize| {
+            let (mut ops, heard) = passed_once(20);
+            let names: Vec<String> = ops.iter().filter_map(|op| op.oid.clone()).collect();
+            ops[19].causal_deps = names[..deps].to_vec().into();
+            let records = Records::new(Source::new(&r.store), &trust, "main");
+            let found = Gathered::of(records, ops, HashMap::new());
+            let index = Index::new(&found, &heard, &[]).unwrap();
+            Trials::new(&found, &heard, &index, "", (0, WORK)).reducing
+        };
+        assert_eq!(reducing(15), reducing(0) + 15);
     }
 
     /// `ops` operations, each of its own author and about a file of its own, that one member passed.
