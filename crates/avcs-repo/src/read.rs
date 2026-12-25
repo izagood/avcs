@@ -357,13 +357,35 @@ pub(crate) struct Meter {
     sum: u64,
 }
 
+#[cfg(not(test))]
+fn max_of(limit: Limit) -> u64 {
+    limit.max()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The most bytes of records in the tests of this thread, if not the usual ones.
+    pub(crate) static OBJECT_BYTES: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn max_of(limit: Limit) -> u64 {
+    let max = OBJECT_BYTES.get().filter(|_| limit == Limit::ObjectBytes);
+    max.unwrap_or(limit.max())
+}
+
 impl Meter {
     pub fn new(limit: Limit) -> Self {
         Self {
             limit,
-            max: limit.max(),
+            max: max_of(limit),
             sum: 0,
         }
+    }
+
+    /// How much it was so far.
+    pub fn sum(&self) -> u64 {
+        self.sum
     }
 
     pub fn add(&mut self, more: u64) -> Result<(), RepoError> {

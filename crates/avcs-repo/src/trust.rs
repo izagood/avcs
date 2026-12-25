@@ -1,10 +1,10 @@
 //! Whose word counts.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use avcs_core::Value;
 use avcs_core::identity::PublicKey;
+use avcs_core::{Outline, Value, Wanted};
 use avcs_objects::{Operation, Promotion, RoleName};
 use avcs_reducer::{Limit, ReduceError};
 use avcs_store::ObjectStore;
@@ -67,19 +67,34 @@ impl Trust {
         members.is_none_or(|m| m.vouched(oid, obj, min))
     }
 
-    /// The fields that are texts of the object `oid` of `store`, which is not read, if it counts as
-    /// said by a member with the role `min` or a higher one; see [`Admins::vouched_texts`]. `None`
-    /// if everything counts, as nobody can be told apart then.
-    pub(crate) fn vouched_texts(
+    /// What the object `oid` of `store` says, which may be one that is not read, and the weight of
+    /// the key that signed it, if it counts as said by a member with the role `min` or a higher
+    /// one; see [`Admins::vouched_outline`]. `None` if everything counts, as nobody can be told apart
+    /// then.
+    pub(crate) fn vouched_outline(
         &self,
         store: &ObjectStore,
         oid: &str,
         min: &RoleName,
-    ) -> Result<Option<BTreeMap<String, String>>, RepoError> {
-        match &self.members {
-            Some(members) => Ok(members.vouched_texts(store, oid, min)?),
-            None => Ok(None),
-        }
+        wanted: &Wanted,
+    ) -> Result<Option<(Outline, i64)>, RepoError> {
+        let Some(members) = &self.members else {
+            return Ok(None);
+        };
+        let found = members.vouched_outline(store, oid, min, wanted)?;
+        Ok(found.map(|(outline, role)| (outline, role_weight(&role) as i64)))
+    }
+
+    /// Whether there are keys that were revoked.
+    pub(crate) fn has_revoked(&self) -> bool {
+        self.members.as_ref().is_some_and(Admins::has_revoked)
+    }
+
+    /// Whether `obj`, stored as `oid`, would [count](Self::counts) if no key had been revoked, but
+    /// does not.
+    pub(crate) fn counted(&self, oid: &str, obj: &Value, min: &RoleName) -> bool {
+        let members = self.members.as_ref();
+        members.is_some_and(|m| m.was_vouched(oid, obj, min) && !m.vouched(oid, obj, min))
     }
 
     /// Who vouches for `obj`, stored as `oid`, if only members count: whoever it names, with
@@ -163,6 +178,8 @@ pub(crate) struct Records<'a> {
     pub operations: Meter,
     /// What would count if it had the form its type has.
     pub malformed: Listed<String>,
+    /// Those of them that [`read`](Self::read) found to be in a form that is not read here.
+    pub unread: Vec<String>,
     /// Go on if something below the protected head of another view cannot be read, and list it in
     /// `unusable`. Then nobody can tell what that was built on.
     pub lenient: bool,
@@ -197,6 +214,7 @@ impl<'a> Records<'a> {
             intents: HashMap::new(),
             operations: Meter::new(Limit::Operations),
             malformed: Listed::default(),
+            unread: Vec::new(),
             lenient: false,
             unusable: Vec::new(),
             accepted: None,
@@ -216,6 +234,23 @@ impl<'a> Records<'a> {
             },
             e => e,
         })
+    }
+
+    /// Count `bytes` that are kept of `obj`, stored as `oid`, which was signed with a key that was
+    /// revoked.
+    pub fn hold_revoked(&mut self, bytes: u64, oid: &str, obj: &Value) -> Result<(), RepoError> {
+        let by = self.trust.revoked_voucher(oid, obj);
+        self.revoked.extend(by.map(|by| (by.actor, by.key)));
+        self.hold(bytes, by)
+    }
+
+    /// Count what `other` holds, too: all of it is kept at the same time.
+    pub fn hold_with(&mut self, other: Records<'a>) -> Result<(), RepoError> {
+        for (by, bytes) in other.signed {
+            *self.signed.entry(by).or_default() += bytes;
+        }
+        self.revoked.extend(other.revoked);
+        self.hold(other.held.sum(), None)
     }
 
     /// Who signed most of what is kept.
@@ -276,7 +311,8 @@ impl<'a> Records<'a> {
             let obj = match if_present(read(self.store, &oid)) {
                 // Nobody can tell whose it is.
                 Err(RepoError::Malformed { .. }) => {
-                    self.malformed.push(oid);
+                    self.malformed.push(oid.clone());
+                    self.unread.push(oid);
                     continue;
                 }
                 obj => obj?,

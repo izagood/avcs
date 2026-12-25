@@ -5,19 +5,20 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use avcs_core::Value;
+use avcs_core::{Outline, Value, Wanted};
 use avcs_objects::{
-    ActorKind, Approval, Checkpoint, Evidence, EvidenceKind, EvidenceResult, Operation,
-    OperationKind, OperationStatus, Override, Protection, RoleName,
+    Actor, ActorKind, Approval, Checkpoint, Decision, Evidence, EvidenceKind, EvidenceResult,
+    Operation, OperationKind, OperationStatus, Override, Protection, RoleName,
 };
-use avcs_reducer::{ReduceError, cmp_utf16};
+use avcs_reducer::{ReduceError, cmp_utf16, keys_of};
 use avcs_store::ObjectStore;
 use avcs_store::lock::LockOptions;
 use avcs_store::membership::role_weight;
 
+use crate::head::{self, named_in};
 use crate::read::{
-    Condition, Inspection, Source, active_policy, as_typed, checkpoint, closure, deps, if_present,
-    read, read_typed,
+    Condition, Inspection, Source, active_policy, as_typed, check_oid, checkpoint, closure, deps,
+    get_view, if_present, read, read_typed,
 };
 use crate::trust::{Records, Said};
 use crate::view::{Scope, cut, fold, intents, is_unclear};
@@ -83,6 +84,10 @@ pub enum Refusal {
     /// The checkpoint shows a workspace that has not joined its line.
     #[error("the checkpoint is of workspace {0}, which has to land first")]
     Workspace(String),
+    /// The view shows operations with other statuses than `accepted`. What becomes a head has to be
+    /// accepted, so this one takes a view that shows nothing else.
+    #[error("the view does not show just the operations that are accepted")]
+    Statuses(Vec<OperationStatus>),
     /// Operations that the checkpoint was built on have not arrived.
     #[error("{} operation(s) in the history have not arrived", .0.count)]
     Missing(Listed<String>),
@@ -112,7 +117,8 @@ pub enum Refusal {
     #[error("{} new operation(s) that no member signed are not accepted", .0.count)]
     Unaccepted(Listed<String>),
     /// The tree of the checkpoint is not the one its operations give. What was said about them may
-    /// have changed since; make a new checkpoint.
+    /// have changed since, or an operation that is part of the tree is not part of the history; make
+    /// a new checkpoint.
     #[error("the operations of the checkpoint give the tree {actual}")]
     Tree {
         /// The hash of the tree they give.
@@ -136,6 +142,11 @@ pub enum Refusal {
     /// (`allowForcePush`).
     #[error("{} operation(s) of the head would be lost", .0.count)]
     Rollback(Listed<String>),
+    /// Without what somebody passed whose key was revoked since, the operations of the head do not
+    /// give the same files any more. For these, somebody else has to report that they pass, or a
+    /// reviewer has to decide about them. Then make a new checkpoint.
+    #[error("{} operation(s) of the head passed only by the word of a key that was revoked", .0.count)]
+    Weakened(Listed<String>),
     /// A check that the view requires did not pass.
     #[error("required check {check} did not pass")]
     Check {
@@ -156,7 +167,8 @@ pub enum Refusal {
     #[error("changes requested in {} approval(s)", .0.count)]
     ChangesRequested(Listed<String>),
     /// Too few people approved the checkpoint, not counting who wrote what is new in it, or
-    /// promoted it if no member signed it.
+    /// promoted it if no member signed it, and who brought about that something of the head is gone
+    /// or changed; see [`finalize`].
     #[error("needs {needs} approval(s), has {}", approvals.count)]
     Approvals {
         /// How many it takes.
@@ -176,6 +188,7 @@ impl Refusal {
             Refusal::HeadMoved { .. } => "head_moved",
             Refusal::Role { .. } => "role",
             Refusal::Workspace(_) => "workspace",
+            Refusal::Statuses(_) => "statuses",
             Refusal::Missing(_) => "missing",
             Refusal::MissingIntents(_) => "missing_intents",
             Refusal::MissingContents(_) => "missing_contents",
@@ -186,6 +199,7 @@ impl Refusal {
             Refusal::Tree { .. } => "tree",
             Refusal::TreeAsHead { .. } => "tree_as_head",
             Refusal::Rollback(_) => "rollback",
+            Refusal::Weakened(_) => "weakened",
             Refusal::Check { .. } => "check",
             Refusal::Unbound { .. } => "unbound",
             Refusal::ChangesRequested(_) => "changes_requested",
@@ -216,11 +230,22 @@ const ATTEMPTS: usize = 5;
 ///   count for more. This holds for every view, too.
 /// - What is part of the head and would be part of a checkpoint of the view as it is now has to be
 ///   part of this one, unless the protection allows to force. A view without a protection does not.
+/// - If the head has other files now because a key was revoked that somebody passed its operations
+///   with, that has to be settled first; see [`Refusal::Weakened`].
+/// - The view has to show the operations that are accepted and no others; see
+///   [`Refusal::Statuses`].
 /// - Whoever asks has to be a member and have signed for it: with the role that the view's
 ///   protection names, or as a maintainer if it has none.
 /// - What the checkpoint says about evidence is ignored. The required checks have to have passed
 ///   by what is stored, unless an admin waived them, and the required approvals have to be there.
 ///   The word of somebody who wrote part of what is new does not count for it, under whatever name.
+///   So does that of somebody who brought about that the head changes otherwise:
+///   - If operations of the head are not part of the history, those who decided about them, and those
+///     who wrote or promoted others that are about the same files, or decided about these.
+///   - If the operations of the head do not give its tree any more, those who decided about them, and
+///     those who promoted any that no member signed and that only their own word lets pass. Those
+///     without whose evidence they would give yet another tree do not approve it either, but the
+///     checks that they report count.
 /// - Whoever promoted a new operation that no member signed is taken for one of its authors. If
 ///   nobody did, a view with a protection refuses it, also if it is part of another view's head.
 ///   If the protection asks for approvals or checks, such an operation has to be accepted, or
@@ -232,7 +257,9 @@ const ATTEMPTS: usize = 5;
 ///   may be a request for changes. An approval in a form that is not read here (see
 ///   [`ObjectStore::unread`]) is malformed, too, but only a reviewer's holds the checkpoint up.
 /// - An operation of the history that is stored in such a form is an error that tells why, and so is
-///   one of a kind that this version does not know.
+///   one of a kind that this version does not know, or a decision of a reviewer about an operation of
+///   the history or the head that is in such a form. Evidence in such a form counts if it is a
+///   member's and says that a required check failed.
 ///
 /// The head is written last and at once, under a lock that other processes and the reference
 /// implementation respect. Just before that the members, revocations and rules are read again, and
@@ -328,7 +355,18 @@ fn judge(store: Source, request: &Finalize, basis: &Basis) -> Result<Option<Refu
     if !trust.is_governed() {
         return Ok(None);
     }
+    let statuses = get_view(&store, request.view)?.query.include_statuses;
+    if statuses.is_empty() || statuses.iter().any(|s| *s != OperationStatus::Accepted) {
+        return Ok(Some(Refusal::Statuses(statuses)));
+    }
     let within: HashSet<String> = history.keys().cloned().collect();
+    let head = match &basis.head {
+        Some(head) => Some(checkpoint(store, head)?),
+        None => None,
+    };
+    let heads = head.iter().flat_map(|head| head.head_ops.iter().cloned());
+    let replaced = closure(store, heads, false, &HashSet::new())?;
+    decisions_are_read(store, trust, &within, &replaced)?;
     let folds = Folds {
         store,
         trust,
@@ -339,34 +377,40 @@ fn judge(store: Source, request: &Finalize, basis: &Basis) -> Result<Option<Refu
         Ok(found) => found,
         Err(refusal) => return Ok(Some(refusal)),
     };
-    let replaced = match &basis.head {
-        Some(head) => closure(
-            store,
-            checkpoint(store, head)?.head_ops,
-            false,
-            &HashSet::new(),
-        )?,
-        None => HashSet::new(),
-    };
-    if !force && !replaced.is_subset(&within) {
-        let lost = match whole {
-            true => folds.lost(&replaced, &fold)?,
-            false => folds.lost(&replaced, &folds.fold(true, None)?)?,
+    let (mut authors, mut passers) = (BTreeSet::<String>::new(), BTreeSet::new());
+    // What the whole view gives can leave out something of the head although the history names it.
+    if whole || !replaced.is_subset(&within) {
+        let other = match whole {
+            true => None,
+            false => Some(folds.fold(true, None)?),
         };
-        if !lost.is_empty() {
+        let now = other.as_ref().unwrap_or(&fold);
+        let lost = folds.lost(&replaced, now)?;
+        if !force && !lost.is_empty() {
             return Ok(Some(Refusal::Rollback(lost)));
         }
+        if protection.is_some() {
+            authors = folds.displaced_by(&replaced, head.as_ref(), now)?;
+        }
+    }
+    if let Some(head) = &head {
+        let tree = protection.is_some().then_some(head.tree_hash.as_str());
+        let review = head::review(store, trust, request.view, &replaced, tree, false)?;
+        if !review.weakened.is_empty() {
+            return Ok(Some(Refusal::Weakened(review.weakened)));
+        }
+        authors.extend(review.changed_by);
+        passers = review.passed_by;
     }
     let Some(protection) = protection else {
         return folds.as_head(&fold, whole);
     };
 
-    let mut authors: BTreeSet<&str> = BTreeSet::new();
     let (mut unpromoted, mut unaccepted) = (Vec::new(), Vec::new());
     for (oid, written) in history.iter().filter(|(oid, _)| !replaced.contains(*oid)) {
-        authors.insert(&written.by);
+        authors.insert(written.by.clone());
         if let Some(promoters) = &written.promoters {
-            authors.extend(promoters.iter().map(|p| &**p));
+            authors.extend(promoters.iter().map(|p| p.to_string()));
             if promoters.is_empty() {
                 unpromoted.push(oid.clone());
             }
@@ -402,11 +446,38 @@ fn judge(store: Source, request: &Finalize, basis: &Basis) -> Result<Option<Refu
         checkpoint: request.checkpoint,
         protection: &protection,
         authors,
+        passers,
     };
     if let Some(refusal) = case.checks(&history, &fold)? {
         return Ok(Some(refusal));
     }
     case.approvals()
+}
+
+/// Fail if a reviewer decided about an operation of the history or of the head in a form that is not
+/// read here: then the tree is not known.
+fn decisions_are_read(
+    store: Source,
+    trust: &Trust,
+    within: &HashSet<String>,
+    replaced: &HashSet<String>,
+) -> Result<(), RepoError> {
+    let mut either = None;
+    for oid in store.list_oids(Some("decision"))? {
+        let Err(e @ RepoError::Malformed { .. }) = if_present(read(store, &oid)) else {
+            continue;
+        };
+        let wanted = Wanted {
+            inner: &[],
+            lists: &["chosenOps", "rejectedOps"],
+            oids: either.get_or_insert_with(|| within.union(replaced).cloned().collect()),
+        };
+        let said = trust.vouched_outline(&store, &oid, &RoleName::Reviewer, &wanted)?;
+        if said.is_some_and(|(outline, _)| !outline.named.is_empty()) {
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 /// The rules of a view.
@@ -550,6 +621,7 @@ impl Folds<'_> {
             head,
             // See `history` and `lost`.
             gaps: true,
+            lenient: false,
         };
         let options = FoldOptions::default();
         fold(self.store, self.trust, self.view, &options, scope)
@@ -567,7 +639,11 @@ impl Folds<'_> {
         // it is how the view looks now.
         let whole = self.fold(true, None)?;
         if whole.reduction.tree_hash == proposed.tree_hash {
-            return Ok(Ok((whole, true)));
+            // But not if it leaves out something that the tree has.
+            let heads = whole.reduction.head_ops.iter().cloned();
+            if closure(self.store, heads, false, self.within)?.is_empty() {
+                return Ok(Ok((whole, true)));
+            }
         }
         let actual = own.reduction.tree_hash;
         Ok(Err(Refusal::Tree { actual }))
@@ -589,6 +665,88 @@ impl Folds<'_> {
         }
         lost.sort();
         Ok(lost.into_iter().collect())
+    }
+
+    /// The operations among `replaced`, those of `head`, that `now`, the whole view, does without. Not
+    /// those that the files of the head were already without.
+    fn left_out(
+        &self,
+        replaced: &HashSet<String>,
+        head: Option<&Checkpoint>,
+        now: &Fold,
+    ) -> Result<HashSet<String>, RepoError> {
+        let without = |fold: &Fold, oid: &String| {
+            use OperationStatus::{Accepted, Superseded};
+            let status = fold.reduction.statuses.get(oid);
+            !matches!(status, Some(Accepted | Superseded))
+        };
+        let out = replaced.iter().filter(|oid| without(now, oid));
+        let mut out: HashSet<String> = out.cloned().collect();
+        if let Some(head) = head.filter(|_| !out.is_empty()) {
+            let itself = Folds {
+                within: replaced,
+                ..*self
+            };
+            let before = itself.fold(false, Some(replaced))?;
+            if before.reduction.tree_hash == head.tree_hash {
+                out.retain(|oid| !without(&before, oid));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Who may have brought about that operations among `replaced`, those of `head`, are not in the
+    /// history or [left out](Self::left_out): whoever wrote or promoted others in `now`, the whole view, that are about the same
+    /// files, and whoever decided about either.
+    fn displaced_by(
+        &self,
+        replaced: &HashSet<String>,
+        head: Option<&Checkpoint>,
+        now: &Fold,
+    ) -> Result<BTreeSet<String>, RepoError> {
+        let mut records = Records::new(self.store, self.trust, self.view);
+        let mut read_op = |oid: &String| match if_present(read(self.store, oid))? {
+            Some(obj) => {
+                let op = records.operation(oid, &obj)?;
+                let promoters = records.promoters(oid).unwrap_or_default().to_vec();
+                Ok::<_, RepoError>(op.map(|op| (op, promoters)))
+            }
+            None => Ok(None),
+        };
+        let left_out = self.left_out(replaced, head, now)?;
+        let mut gone: HashSet<&String> = replaced.difference(self.within).collect();
+        gone.extend(&left_out);
+        if gone.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let mut files = HashSet::new();
+        for oid in &gone {
+            if let Some((op, _)) = read_op(oid)? {
+                files.extend(keys_of(&op)?);
+            }
+        }
+        let mut people = BTreeSet::new();
+        for (oid, status) in &now.reduction.statuses {
+            if *status == OperationStatus::Quarantined || replaced.contains(oid) {
+                continue;
+            }
+            if let Some((op, promoters)) = read_op(oid)?
+                && keys_of(&op)?.iter().any(|key| files.contains(key))
+            {
+                gone.insert(oid);
+                people.insert(op.actor.id);
+                people.extend(promoters.iter().map(|p| p.to_string()));
+            }
+        }
+        let mut records = Records::new(self.store, self.trust, self.view);
+        let signed = active_policy(&self.store)?.require_signed_decisions == Some(true);
+        let (decisions, _) = records.read::<Decision>("decision", &RoleName::Reviewer, signed)?;
+        for decision in decisions {
+            if named_in(&decision.what).any(|op| gone.contains(op)) {
+                people.insert(decision.what.decided_by.id);
+            }
+        }
+        Ok(people)
     }
 
     /// Whether the tree of `fold`, made of the `whole` view or not, stays once the checkpoint is
@@ -617,8 +775,12 @@ struct Case<'a> {
     view: &'a str,
     checkpoint: &'a str,
     protection: &'a Protection,
-    /// Who wrote what is new in it, or promoted it if no member signed it.
-    authors: BTreeSet<&'a str>,
+    /// Who wrote what is new in it, or promoted it if no member signed it, or changed what is not.
+    authors: BTreeSet<String>,
+    /// Who changed what is not new by no more than reporting that something passes. They do not
+    /// approve that, but their checks count: what checks a view is often one member, who passes
+    /// everything.
+    passers: BTreeSet<String>,
 }
 
 impl Case<'_> {
@@ -651,12 +813,13 @@ impl Case<'_> {
         };
         let (mut evidence, _) =
             records.read_parts("evidence", &RoleName::Proposer, signed, needed)?;
-        evidence.sort_by(|a, b| in_order(a, b, |e| &e.created_at));
-
         let statuses = &fold.reduction.statuses;
         let accepted = |op: &String| {
             history.contains_key(op) && statuses.get(op) == Some(&OperationStatus::Accepted)
         };
+        let oids: HashSet<String> = history.keys().filter(|op| accepted(op)).cloned().collect();
+        evidence.extend(self.failures_in(&records.unread, &oids, tree)?);
+        evidence.sort_by(|a, b| in_order(a, b, |e| &e.created_at));
         let mut results: HashMap<&EvidenceKind, (bool, &Said<Evidence>)> = HashMap::new();
         for said in &evidence {
             let e = &said.what;
@@ -694,6 +857,36 @@ impl Case<'_> {
         Ok(None)
     }
 
+    /// What members reported to have failed about any of `ops` in the evidence `unread`, which is in a
+    /// form that is not read here, unless it was obtained for another tree than `tree`.
+    fn failures_in(
+        &self,
+        unread: &[String],
+        ops: &HashSet<String>,
+        tree: &String,
+    ) -> Result<Vec<Said<Evidence>>, RepoError> {
+        let wanted = Wanted {
+            inner: &[("producedBy", "kind")],
+            lists: &["forOps"],
+            oids: ops,
+        };
+        let mut failures = Vec::new();
+        for oid in unread {
+            let proposer = &RoleName::Proposer;
+            let said = self
+                .trust
+                .vouched_outline(&self.store, oid, proposer, &wanted)?;
+            if let Some((outline, weight)) = said
+                && let Some(what) = failure(outline)
+                && what.tree_hash.as_ref().is_none_or(|h| h == tree)
+            {
+                let oid = oid.clone();
+                failures.push(Said { oid, what, weight });
+            }
+        }
+        Ok(failures)
+    }
+
     /// The checks that an admin waived for now.
     fn waived(&self, records: &mut Records) -> Result<Vec<EvidenceKind>, RepoError> {
         let (waivers, _) = records.read::<Override>("override", &RoleName::Admin, false)?;
@@ -703,6 +896,30 @@ impl Case<'_> {
             w.view == self.view && is_timestamp(&w.expires_at) && w.expires_at > now
         });
         Ok(waivers.flat_map(|w| w.waive_checks).collect())
+    }
+
+    /// The approval `oid` if it is one of this checkpoint and any copy of it is signed by the
+    /// reviewer it names.
+    fn signed_approval(&self, oid: &str) -> Result<Option<Said<Approval>>, RepoError> {
+        let nothing = Wanted {
+            inner: &[],
+            lists: &[],
+            oids: &HashSet::new(),
+        };
+        let reviewer = &RoleName::Reviewer;
+        let said = self
+            .trust
+            .vouched_outline(&self.store, oid, reviewer, &nothing)?;
+        let Some((outline, weight)) = said else {
+            return Ok(None);
+        };
+        let of = outline.texts.get("checkpointOid");
+        if of.is_none_or(|of| of != self.checkpoint) {
+            return Ok(None);
+        }
+        let what = approval(oid, outline.texts)?;
+        let oid = oid.to_owned();
+        Ok(Some(Said { oid, what, weight }))
     }
 
     /// Whether enough people approved the checkpoint and nobody asks for changes. The last word of
@@ -718,26 +935,29 @@ impl Case<'_> {
             let obj = match if_present(read(self.store, &oid)) {
                 // Anybody can store one, so it is left out. But one of this checkpoint that counts
                 // may be a request for changes, so it must not get lost.
-                Err(e @ RepoError::Malformed { .. }) => {
-                    let reviewer = &RoleName::Reviewer;
-                    let texts = self.trust.vouched_texts(&self.store, &oid, reviewer)?;
-                    let of = texts.as_ref().and_then(|t| t.get("checkpointOid"));
-                    if of.is_some_and(|of| of == self.checkpoint) {
-                        return Err(e);
-                    }
-                    continue;
-                }
+                Err(e @ RepoError::Malformed { .. }) => match self.signed_approval(&oid)? {
+                    Some(_) => return Err(e),
+                    None => continue,
+                },
                 obj => obj?,
             };
             let Some(obj) = obj else {
                 continue;
             };
-            if obj.str_field("checkpointOid") == Some(self.checkpoint)
-                && self.trust.counts(&oid, &obj, &RoleName::Reviewer)
-            {
+            if self.trust.counts(&oid, &obj, &RoleName::Reviewer) {
+                if obj.str_field("checkpointOid") != Some(self.checkpoint) {
+                    continue;
+                }
                 let weight = self.trust.weight(&oid, &obj);
                 let what = as_typed(&oid, &obj, "approval")?;
                 said.push(Said { oid, what, weight });
+            } else {
+                // Another copy may have the signature.
+                let about = obj.str_field("checkpointOid") == Some(self.checkpoint);
+                if !about && check_oid(&oid, &obj).is_ok() {
+                    continue;
+                }
+                said.extend(self.signed_approval(&oid)?);
             }
         }
         said.sort_by(|a, b| in_order(a, b, |a| &a.created_at));
@@ -757,7 +977,8 @@ impl Case<'_> {
         let mut owner = false;
         for approval in last.values().filter(|a| a.what.verdict == "approve") {
             let by = &approval.what.by;
-            if self.is_author(by) {
+            let mut passers = self.passers.iter();
+            if self.is_author(by) || passers.any(|p| self.trust.same_person(p, by)) {
                 continue;
             }
             owner |= approval.weight >= role_weight(&RoleName::Maintainer) as i64;
@@ -774,6 +995,59 @@ impl Case<'_> {
         }
         Ok((by_owner && !owner).then_some(Refusal::OwnerApproval))
     }
+}
+
+/// What `texts`, the fields of an approval, say.
+fn approval(oid: &str, mut texts: BTreeMap<String, String>) -> Result<Approval, RepoError> {
+    let mut text = |field: &str| {
+        let text = texts.remove(field);
+        text.ok_or_else(|| RepoError::malformed(oid, format!("no text {field}")))
+    };
+    Ok(Approval {
+        checkpoint_oid: text("checkpointOid")?,
+        by: text("by")?,
+        verdict: text("verdict")?,
+        created_at: text("createdAt")?,
+        reason: None,
+        oid: None,
+        sig: None,
+        extra: Default::default(),
+    })
+}
+
+/// The failure that `outline`, one of evidence, reports, if it does and is complete. Of the
+/// operations it is about only those that were asked for are in it.
+fn failure(mut outline: Outline) -> Option<Evidence> {
+    let mut text = |field: &str| outline.texts.remove(field);
+    let mut producer = |key: &str| {
+        let place = ("producedBy".to_owned(), key.to_owned());
+        outline.inner.remove(&place)
+    };
+    let result = EvidenceResult::from(text("result")?.as_str());
+    if result != EvidenceResult::Fail || outline.named.is_empty() {
+        return None;
+    }
+    Some(Evidence {
+        for_ops: outline.named.into_iter().collect(),
+        kind: text("kind")?.as_str().into(),
+        result,
+        produced_by: Actor {
+            kind: producer("kind")?.as_str().into(),
+            id: producer("id")?,
+            model: None,
+            name: None,
+            email: None,
+            extra: Default::default(),
+        },
+        created_at: text("createdAt")?,
+        tree_hash: text("treeHash").filter(|h| !h.is_empty()),
+        command: None,
+        detail: None,
+        from_untrusted_runner: None,
+        oid: None,
+        sig: None,
+        extra: Default::default(),
+    })
 }
 
 /// The order in which things were said, the same on every replica.

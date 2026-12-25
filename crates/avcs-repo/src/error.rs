@@ -18,7 +18,8 @@ pub struct Share {
     /// The key it is signed with, as a membership holds it. Revoking it takes this away, or most of
     /// it.
     pub public_key: String,
-    /// Whether the key was revoked already. What is left of it is a trace of each operation.
+    /// Whether the key was revoked already. What is left of it is a trace of each operation, and
+    /// what it passed of a protected head.
     pub revoked: bool,
     /// About how many bytes of memory it takes up.
     pub bytes: u64,

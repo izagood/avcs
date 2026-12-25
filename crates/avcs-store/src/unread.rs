@@ -2,32 +2,42 @@
 //! signed.
 
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
-use avcs_core::{Outline, Value};
+use avcs_core::{Outline, Value, Wanted};
 use avcs_objects::RoleName;
 
 use crate::condition::signature_in;
 use crate::fsio::read_opt;
-use crate::membership::Admins;
+use crate::membership::{Admins, author_field, role_weight};
 use crate::oid::{has_type, is_oid, oid_like, type_of};
 use crate::pack::oid_written_in;
 use crate::{ObjectStore, StoreError};
 
 impl Admins {
-    /// The fields that are texts of `oid`, an object that is [not read](ObjectStore::unread), if
-    /// who it names in `by` signed it with a key that goes with the role `min` or a higher one.
-    /// Its content is checked without decoding it. If there are several copies, any of them may
-    /// have the signature.
+    /// What `oid` says as far as it is `wanted`, if who it names as its author signed it with a key
+    /// that goes with the role `min` or a higher one; also which role that is. Its content is
+    /// checked without decoding it, so this can be asked about an object that is
+    /// [not read](ObjectStore::unread). If there are several copies, any of them may have the
+    /// signature.
     ///
     /// If somebody with such a key signed the object, but this is not what it said, that is an
     /// error ([`StoreError::Corrupt`]): nobody can tell what it was.
-    pub fn vouched_texts(
+    pub fn vouched_outline(
         &self,
         store: &ObjectStore,
         oid: &str,
         min: &RoleName,
-    ) -> Result<Option<BTreeMap<String, String>>, StoreError> {
+        wanted: &Wanted,
+    ) -> Result<Option<(Outline, RoleName)>, StoreError> {
+        let kind = type_of(oid).unwrap_or_default();
+        let author = author_field(kind);
+        let mut inner = wanted.inner.to_vec();
+        inner.extend(author.map(|field| (field, "id")));
+        let wanted = &Wanted {
+            inner: &inner,
+            ..*wanted
+        };
         let mut copies = vec![store.read_raw(oid)?];
         copies.extend(store.packed_bytes(oid)?);
         let mut changed = false;
@@ -37,14 +47,18 @@ impl Admins {
             let Some(sig) = sig else {
                 continue;
             };
-            let outline = type_of(oid).and_then(|kind| Outline::of(kind, &raw));
+            let outline = Outline::with(kind, &raw, wanted);
             let Some(outline) = outline.filter(|outline| outline.oid == oid) else {
                 changed = true;
                 continue;
             };
-            let by = outline.texts.get("by");
-            if by.is_some_and(|by| self.has_signed(by, oid, &sig, min)) {
-                return Ok(Some(outline.texts));
+            let by = match author {
+                Some(field) => outline.inner.get(&(field.to_owned(), "id".to_owned())),
+                None => outline.texts.get("by"),
+            };
+            let role = by.and_then(|by| self.role_of(by, oid, &sig));
+            if let Some(role) = role.filter(|role| role_weight(role) >= role_weight(min)) {
+                return Ok(Some((outline, role)));
             }
         }
         match changed {

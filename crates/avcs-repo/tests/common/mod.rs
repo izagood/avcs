@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use avcs_core::identity::{self, Keypair, PublicKey};
-use avcs_core::{Value, base64, compute_oid};
+use avcs_core::{Outline, Value, base64, compute_oid};
 use avcs_repo::{FoldOptions, fold_view};
 use avcs_store::ObjectStore;
 use serde_json::{Value as Json, json};
@@ -83,12 +83,34 @@ impl Repo {
             let sig = json!({ "keyId": "k", "alg": "ed25519", "sig": sig });
             m.insert("sig".into(), sig.into());
         }
-        let hex = &oid[kind.len() + 1..][..2];
+        let raw = avcs_core::encode_cbor(&Value::Obj(m)).unwrap();
+        self.put_raw(&oid, &raw);
+        oid
+    }
+
+    /// Store `obj` with something in it that nests deeper than what is read; returns its oid.
+    pub fn put_deep(&self, mut obj: Json, signer: Option<&Keypair>) -> String {
+        obj["more"] = json!("deep");
+        let levels = 2 * avcs_core::MAX_DEPTH;
+        let nested = "[".repeat(levels) + &"]".repeat(levels);
+        let raw = |obj: &Json| obj.to_string().replace("\"deep\"", &nested);
+        let kind = obj["type"].as_str().unwrap().to_owned();
+        let oid = Outline::of(&kind, raw(&obj).as_bytes()).unwrap().oid;
+        obj["oid"] = json!(oid);
+        if let Some(key) = signer {
+            let sig = identity::sign_message(&key.private_key, &oid).unwrap();
+            obj["sig"] = json!({ "keyId": "k", "alg": "ed25519", "sig": sig });
+        }
+        self.put_raw(&oid, raw(&obj).as_bytes());
+        oid
+    }
+
+    /// Store `raw` as `oid`, whatever is there.
+    pub fn put_raw(&self, oid: &str, raw: &[u8]) {
+        let hex = &oid[oid.rfind('_').unwrap() + 1..][..2];
         let dir = self.store.root().join("objects").join(hex);
         std::fs::create_dir_all(&dir).unwrap();
-        let raw = avcs_core::encode_cbor(&Value::Obj(m)).unwrap();
         std::fs::write(dir.join(format!("{oid}.json")), raw).unwrap();
-        oid
     }
 
     pub fn membership(&self, actor: &str, role: &str, key: &Keypair) -> Json {
