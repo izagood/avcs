@@ -106,7 +106,7 @@ fn encode_fields(out: &mut String, map: &Map, skip: &[&str]) -> Result<(), CoreE
 
 /// JSON string escaping as `JSON.stringify` does it: the short escapes (including `\b` and
 /// `\f`), lowercase `\u00xx` for the other control characters, everything else verbatim.
-fn write_string(out: &mut String, s: &str) {
+pub(crate) fn write_string(out: &mut String, s: &str) {
     out.push('"');
     for c in s.chars() {
         match c {
@@ -131,7 +131,7 @@ fn write_string(out: &mut String, s: &str) {
 /// New objects hold only integers, but the gate is younger than the format: an object stored
 /// before it may carry a float, and checking such an object's address means printing that
 /// float exactly as JavaScript did.
-fn write_number(out: &mut String, n: f64) -> Result<(), CoreError> {
+pub(crate) fn write_number(out: &mut String, n: f64) -> Result<(), CoreError> {
     if !n.is_finite() {
         return Err(CoreError::NonFinite(n.to_string()));
     }

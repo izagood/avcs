@@ -208,7 +208,7 @@ pub(crate) fn object_in(raw: &[u8]) -> Option<String> {
 }
 
 /// The signature in `raw`, whether or not the rest can be decoded.
-fn signature_in(raw: &[u8]) -> Option<String> {
+pub(crate) fn signature_in(raw: &[u8]) -> Option<String> {
     #[derive(Deserialize)]
     struct Signed {
         sig: Sig,

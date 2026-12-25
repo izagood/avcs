@@ -11,10 +11,12 @@ pub mod canonical;
 pub mod cbor;
 pub mod clock;
 pub mod identity;
+mod outline;
 pub mod value;
 
 pub use canonical::{assert_interop_safe, canonicalize, compute_oid, sha256_hex};
 pub use cbor::{cbor_fields, cbor_len, cbor_text, decode_cbor, encode_cbor, looks_like_cbor};
+pub use outline::Outline;
 pub use value::Value;
 
 /// How deeply arrays and objects may nest.

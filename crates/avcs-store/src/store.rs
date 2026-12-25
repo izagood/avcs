@@ -261,7 +261,7 @@ impl<'a> Judge<'a> {
     }
 
     /// `None` if a membership cannot be read: it could be a revocation.
-    fn admins(&self) -> Result<Option<&Admins>, StoreError> {
+    pub(crate) fn admins(&self) -> Result<Option<&Admins>, StoreError> {
         if self.admins.get().is_none() {
             let admins = match Admins::load(self.store) {
                 Ok(admins) => Some(admins),
