@@ -129,9 +129,10 @@ pub enum Refusal {
         /// The operations that would get another status.
         changed: Listed<String>,
     },
-    /// Operations of the head that still count are not part of the checkpoint, or it cannot be
-    /// told because they have not all arrived. Make a new checkpoint of the view as it is now. To
-    /// go back to an old one, the protection has to allow it (`allowForcePush`).
+    /// Operations of the head that a checkpoint of the view as it is now would keep are not part
+    /// of this one, or it cannot be told because they have not all arrived. Make a new checkpoint
+    /// of the view as it is now. To go back to an old one, the protection has to allow it
+    /// (`allowForcePush`).
     #[error("{} operation(s) of the head would be lost", .0.count)]
     Rollback(Listed<String>),
     /// A check that the view requires did not pass.
@@ -212,8 +213,8 @@ const ATTEMPTS: usize = 5;
 ///   to be the one its oid stands for, unless it was redacted.
 /// - The tree must still be the same once the checkpoint is the head, which can make an operation
 ///   count for more. This holds for every view, too.
-/// - What is part of the head and counts in the view as it is now has to be part of the checkpoint,
-///   unless the protection allows to force. A view without a protection does not.
+/// - What is part of the head and would be part of a checkpoint of the view as it is now has to be
+///   part of this one, unless the protection allows to force. A view without a protection does not.
 /// - Whoever asks has to be a member and have signed for it: with the role that the view's
 ///   protection names, or as a maintainer if it has none.
 /// - What the checkpoint says about evidence is ignored. The required checks have to have passed
@@ -561,15 +562,13 @@ impl Folds<'_> {
     }
 
     /// The operations among `replaced`, those of the head, that are not in the history although
-    /// they count in `now`, the whole view, or cannot be judged yet.
+    /// they would be in that of a checkpoint of `now`, the whole view, or cannot be judged yet.
     fn lost(&self, replaced: &HashSet<String>, now: &Fold) -> Result<Listed<String>, RepoError> {
+        let heads = now.reduction.head_ops.iter().cloned();
+        let kept = closure(self.store, heads, false, &HashSet::new())?;
         let mut lost = Vec::new();
         for oid in replaced.difference(self.within) {
-            let counts = matches!(
-                now.reduction.statuses.get(oid),
-                Some(OperationStatus::Accepted | OperationStatus::Superseded)
-            );
-            if counts
+            if kept.contains(oid)
                 || now.pending.binary_search(oid).is_ok()
                 || if_present(self.store.has(oid))? != Some(true)
             {

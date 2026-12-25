@@ -154,13 +154,13 @@ test("같은 요청에 같은 답을 한다", async () => {
         for (const d of [copy, before]) await rm(d, { recursive: true, force: true });
         break;
       }
-      // 지금 head 에 든 작업 가운데 아직 세는 것이 빠지면 Rust 는 거절한다.
+      // 지금 head 에 든 작업 가운데 지금 뷰로 만든 체크포인트에도 들 것이 빠지면 Rust 는 거절한다.
       if (got.code === "rollback") {
         const now = await Repo.open(copy);
         const history = await historyOf(now, checkpoint);
-        const { statuses } = await now.materialize("main");
-        const lost = [...(await historyOf(now, head!))].filter((oid) => !history.has(oid)).map((oid) => statuses.get(oid));
-        assert.ok(lost.some((s) => s === "accepted" || s === "superseded"), `${what} · 빠지는 작업 ${JSON.stringify(lost)}`);
+        const kept = await historyOf(now, await now.createCheckpoint("main", "now"));
+        const lost = [...(await historyOf(now, head!))].filter((oid) => !history.has(oid));
+        assert.ok(lost.some((oid) => kept.has(oid)), `${what} · 빠지는 작업 ${JSON.stringify(lost)}`);
         seen.rollback = (seen.rollback ?? 0) + 1;
         for (const d of [copy, before]) await rm(d, { recursive: true, force: true });
         break;

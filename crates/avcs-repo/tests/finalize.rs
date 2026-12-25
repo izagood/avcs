@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use avcs_core::identity::{Keypair, sign_message};
-use avcs_objects::OperationStatus::{Accepted, NeedsDecision, Quarantined, Rejected};
+use avcs_objects::OperationStatus::{Accepted, NeedsDecision, Quarantined, Rejected, Superseded};
 use avcs_repo::{
     Finalize, FoldOptions, Named, Refusal, RepoError, Verdict, finalize, finalize_message,
     fold_view,
@@ -1297,6 +1297,55 @@ fn what_no_longer_counts_may_leave_the_head() {
         decision(&t, &[], &[&op]);
         advance(&t);
         assert_eq!(paths(&t), ["b"]);
+    }
+}
+
+#[test]
+fn what_was_replaced_leaves_the_head_with_what_replaced_it() {
+    for protected in [true, false] {
+        for decided in [false, true] {
+            let t = Team::new(json!({ "requiredApprovals": 1 }));
+            if !protected {
+                t.unprotect();
+            }
+            t.write("b");
+            let below = t.write("a");
+            let above = t.r.write_blob("a", &t.r.blob("above"), &[&below], &t.ai);
+            advance(&t);
+            let other = t.r.write_blob("a", &t.r.blob("other"), &[], &t.ai);
+            if decided {
+                decide(&t, &other);
+            }
+            let fold = fold_view(&t.r.store, "main", &FoldOptions::default()).unwrap();
+            let status = |op: &String| fold.reduction.statuses[op].clone();
+            assert_eq!(status(&below), Superseded);
+            let expected = if decided { Rejected } else { NeedsDecision };
+            assert_eq!(status(&above), expected);
+            advance(&t);
+            let left: &[&str] = if decided { &["a", "b"] } else { &["b"] };
+            assert_eq!(paths(&t), left);
+        }
+    }
+}
+
+#[test]
+fn what_is_built_on_the_head_does_not_let_it_go_back() {
+    for protected in [true, false] {
+        let t = Team::new(json!({ "requiredApprovals": 1 }));
+        if !protected {
+            t.unprotect();
+        }
+        t.write("b");
+        let first = advance(&t);
+        let below = t.write("a");
+        advance(&t);
+        // Not part of the head yet.
+        t.r.write_blob("a", &t.r.blob("above"), &[&below], &t.ai);
+        let fold = fold_view(&t.r.store, "main", &FoldOptions::default()).unwrap();
+        assert_eq!(fold.reduction.statuses[&below], Superseded);
+        let lost = [below].into_iter().collect();
+        assert_eq!(t.refusal(&first), Some(Refusal::Rollback(lost)));
+        advance(&t);
     }
 }
 
