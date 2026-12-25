@@ -1994,12 +1994,15 @@ mod tests {
         let statuses = &tree.reduction.statuses;
         let ops: Vec<&str> = statuses.keys().map(String::as_str).collect();
         let checkpoint = r.checkpoint(&ops, &tree.reduction.tree_hash);
+        let parent = r.store.get_ref("head:main").unwrap();
         for (by, key) in by {
-            let approval = json!({ "type": "approval", "checkpointOid": checkpoint, "by": by,
+            let mut approval = json!({ "type": "approval", "checkpointOid": checkpoint, "by": by,
                 "verdict": "approve", "createdAt": "1" });
+            if let Some(head) = &parent {
+                approval["replaces"] = json!(head);
+            }
             r.put(approval, Some(key));
         }
-        let parent = r.store.get_ref("head:main").unwrap();
         let message = finalize_message("main", &checkpoint, parent.as_deref());
         let signature = avcs_core::identity::sign_message(&key.private_key, &message).unwrap();
         let request = Finalize {
