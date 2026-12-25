@@ -5,7 +5,7 @@ use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::StoreError;
 use crate::error::AtPath;
@@ -203,7 +203,7 @@ fn put_new_by(
     }
 }
 
-/// What came of [`swap`].
+/// What came of [`Swaps::swap`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Swapped {
     Done,
@@ -213,19 +213,67 @@ pub(crate) enum Swapped {
     Unsupported,
 }
 
+/// How the files of this thread change places, for tests.
 #[cfg(test)]
-thread_local! {
-    /// Makes this thread behave as where files cannot change places.
-    pub(crate) static NO_SWAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Exchange {
+    /// As the system does it.
+    Real,
+    /// Not at all.
+    Refused,
+    /// The system says so, but it was a rename.
+    Pretended,
 }
 
-/// Let two files of one directory change places in a single step. Unlike a rename, this keeps
-/// what it displaces, so that it can be looked at.
-pub(crate) fn swap(a: &Path, b: &Path) -> Swapped {
-    #[cfg(test)]
-    if NO_SWAP.get() {
-        return Swapped::Unsupported;
+#[cfg(test)]
+thread_local! {
+    pub(crate) static EXCHANGE: std::cell::Cell<Exchange> =
+        const { std::cell::Cell::new(Exchange::Real) };
+    /// The next time this thread reads this file, it seems to be missing.
+    pub(crate) static MISSED: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Lets files of one store change places, once it is known that they really do there.
+#[derive(Debug, Default)]
+pub(crate) struct Swaps {
+    /// It was seen to work. Anything else is not remembered: a trial can also fail for a reason
+    /// that passes.
+    work: AtomicBool,
+}
+
+impl Swaps {
+    /// Let two files of one directory change places in a single step. Unlike a rename, this keeps
+    /// what it displaces, so that it can be looked at.
+    pub(crate) fn swap(&self, a: &Path, b: &Path) -> Swapped {
+        if !self.work.load(Ordering::Relaxed) {
+            if !try_swap(b).unwrap_or(false) {
+                return Swapped::Unsupported;
+            }
+            self.work.store(true, Ordering::Relaxed);
+        }
+        swap(a, b)
     }
+}
+
+/// Whether files really change places in the directory of `path`: some filesystems say that they
+/// did when one has replaced the other. Tried with two files that nobody else uses. If this
+/// process is killed on the way, they are temporary files like any other.
+pub(crate) fn try_swap(path: &Path) -> Result<bool, StoreError> {
+    // They are gone right after, so they need not reach the disk.
+    let trial = |data| Durability { fsync: false }.stage(path, data);
+    let (a, b) = (trial(b"a")?, trial(b"b")?);
+    let holds = |file: &Staged, data| fs::read(&file.tmp).is_ok_and(|there| there == data);
+    Ok(swap(&a.tmp, &b.tmp) == Swapped::Done && holds(&a, b"b") && holds(&b, b"a"))
+}
+
+fn swap(a: &Path, b: &Path) -> Swapped {
+    #[cfg(test)]
+    let exchange = |a: &Path, b: &Path| match EXCHANGE.get() {
+        Exchange::Real => exchange(a, b),
+        Exchange::Refused => Err(ErrorKind::Unsupported.into()),
+        Exchange::Pretended => fs::symlink_metadata(b).and_then(|_| fs::rename(a, b)),
+    };
     match exchange(a, b) {
         Ok(()) => Swapped::Done,
         Err(e) if e.kind() == ErrorKind::NotFound => Swapped::Missing,
@@ -258,6 +306,10 @@ pub(crate) fn mkdir(dir: &Path) -> Result<(), StoreError> {
 
 /// Read a file, or `None` if it does not exist.
 pub(crate) fn read_opt(path: &Path) -> Result<Option<Vec<u8>>, StoreError> {
+    #[cfg(test)]
+    if MISSED.with_borrow_mut(|missed| missed.take_if(|m| m == path).is_some()) {
+        return Ok(None);
+    }
     match fs::read(path) {
         Ok(b) => Ok(Some(b)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
@@ -307,6 +359,10 @@ pub(crate) fn decode_segment(file: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ci() -> bool {
+        std::env::var_os("CI").is_some()
+    }
 
     #[test]
     fn a_temporary_file_that_was_left_behind_is_not_written_to() {
@@ -392,16 +448,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("avcs-rs-swap-{}", std::process::id()));
         mkdir(&dir).unwrap();
         let (a, b) = (dir.join("a"), dir.join("b"));
+        let swaps = Swaps::default();
         fs::write(&a, "a").unwrap();
         for (from, to) in [(&a, &b), (&b, &a)] {
-            assert_ne!(swap(from, to), Swapped::Done);
+            assert_ne!(swaps.swap(from, to), Swapped::Done);
             assert_eq!(fs::read(&a).unwrap(), b"a");
             assert!(!is_taken(&b));
         }
         fs::write(&b, "b").unwrap();
-        let swapped = swap(&a, &b);
-        // The systems this is tested on can do it.
-        if cfg!(any(target_os = "linux", target_vendor = "apple")) {
+        let swapped = swaps.swap(&a, &b);
+        // CI and Macs can do it. Elsewhere it depends on what is mounted.
+        if cfg!(target_vendor = "apple") || (cfg!(target_os = "linux") && ci()) {
             assert_eq!(swapped, Swapped::Done);
         }
         let expected: [&[u8]; 2] = match swapped {
@@ -409,6 +466,79 @@ mod tests {
             _ => [b"a", b"b"],
         };
         assert_eq!([&a, &b].map(|p| fs::read(p).unwrap()), expected);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn files_change_places_only_where_that_was_seen_to_work() {
+        let dir = std::env::temp_dir().join(format!("avcs-rs-trial-{}", std::process::id()));
+        mkdir(&dir).unwrap();
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        let swaps = Swaps::default();
+        let there = || [&a, &b].map(|p| fs::read(p).unwrap());
+        fs::write(&a, "a").unwrap();
+        fs::write(&b, "b").unwrap();
+        for how in [Exchange::Pretended, Exchange::Refused] {
+            EXCHANGE.set(how);
+            for _ in 0..2 {
+                assert_eq!(swaps.swap(&a, &b), Swapped::Unsupported, "{how:?}");
+                assert_eq!(there(), [b"a", b"b"]);
+            }
+        }
+        EXCHANGE.set(Exchange::Real);
+        // Nor where it cannot be tried.
+        let nowhere = dir.join("none/b");
+        assert_eq!(swaps.swap(&a, &nowhere), Swapped::Unsupported);
+        assert_eq!(names(&dir, false).unwrap(), ["a", "b"], "no trial is left");
+        // A trial that failed is not the last one.
+        if try_swap(&b).unwrap() {
+            assert_eq!(swaps.swap(&a, &b), Swapped::Done);
+            assert_eq!(there(), [b"b", b"a"]);
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn trials_at_the_same_time_or_cut_short_do_no_harm() {
+        let dir = std::env::temp_dir().join(format!("avcs-rs-trials-{}", std::process::id()));
+        mkdir(&dir).unwrap();
+        let path = dir.join("f");
+        fs::write(&path, "stored").unwrap();
+        let works = try_swap(&path).unwrap();
+        // The file of one that was killed is there, and does not get in the way.
+        let killed = Durability { fsync: false }.stage(&path, b"a").unwrap();
+        let left = killed.tmp.clone();
+        std::mem::forget(killed);
+        assert!(is_temporary(left.file_name().unwrap().to_str().unwrap()));
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..20 {
+                        assert_eq!(try_swap(&path).unwrap(), works);
+                    }
+                });
+            }
+        });
+        // Where somebody clears the files away meanwhile, it may fail, but never be wrong.
+        EXCHANGE.set(Exchange::Pretended);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    for name in names(&dir, false).unwrap() {
+                        if is_temporary(&name) {
+                            let _ = fs::remove_file(dir.join(name));
+                        }
+                    }
+                }
+            });
+            for _ in 0..200 {
+                assert!(!try_swap(&path).unwrap_or(false));
+            }
+            done.store(true, Ordering::Relaxed);
+        });
+        EXCHANGE.set(Exchange::Real);
+        assert_eq!(fs::read(&path).unwrap(), b"stored");
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -14,6 +14,8 @@ use crate::{ObjectStore, StoreError};
 /// A point in packing, for tests to step in.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Step {
+    /// No loose copy shadows a better one in a pack; they are read next.
+    Reading,
     /// The loose copies were read.
     Read,
     /// The pack is complete.
@@ -136,21 +138,31 @@ impl ObjectStore {
         if !self.uncover(&lock, &oids)? {
             return Ok(0);
         }
+        at(Step::Reading);
         let (mut data, mut index) = (Vec::new(), String::new());
+        let mut left_out = Vec::new();
         let mut packed = Vec::with_capacity(oids.len());
         for oid in &oids {
             let raw = self.read_raw(oid)?;
-            // What is packed last wins. Who cannot compare the copies must not choose.
-            if self.roots.is_empty()
-                && needs_roots(oid)
-                && self.read_packed(oid)?.is_some_and(|there| there != raw)
+            // What is packed last wins, so only a better copy may follow another. A writer that
+            // was suspended may have put a worse one in place just now. Without root keys nobody
+            // can tell.
+            if needs_roots(oid)
+                && let Some(there) = self.read_packed(oid)?
+                && there != raw
+                && (self.roots.is_empty() || !self.is_better(oid, &raw, &there)?)
             {
+                left_out.push(oid.clone());
                 continue;
             }
             index.push_str(&format!("{oid} {} {}\n", data.len(), raw.len()));
             let start = data.len();
             data.extend(raw);
             packed.push((oid, start..data.len()));
+        }
+        if !self.roots.is_empty() && !left_out.is_empty() {
+            // If the lock is lost, the next pack does it, or `remove_leftovers`.
+            self.uncover(&lock, &left_out)?;
         }
         at(Step::Read);
         if packed.is_empty() {
@@ -237,9 +249,10 @@ mod tests {
     use avcs_core::{Value, compute_oid};
 
     use super::*;
+    use crate::fsio::{EXCHANGE, Exchange, MISSED};
     use crate::leftovers::step;
     use crate::lock::LockOptions;
-    use crate::store::{Moment, Prepared};
+    use crate::store::{Moment, Prepared, decode_object};
 
     struct Scratch(PathBuf);
 
@@ -287,7 +300,7 @@ mod tests {
             self.pack_at(|step| match step {
                 Step::Read => read.take().unwrap()(),
                 Step::Written => written.take().unwrap()(),
-                Step::Moving | Step::Moved => {}
+                Step::Reading | Step::Moving | Step::Moved => {}
             })
         }
     }
@@ -1024,6 +1037,11 @@ mod tests {
         store
     }
 
+    /// Whether files can change places where the object is, which depends on what is mounted.
+    fn changes_places(store: &ObjectStore, oid: &str) -> bool {
+        crate::fsio::try_swap(&store.path_for(oid).unwrap()).unwrap()
+    }
+
     /// Bring about `way` with the second best copy.
     fn go(way: Way, store: &ObjectStore, [worst, good, _]: &[Value; 3]) -> Result<(), StoreError> {
         let path = store.path_for(&ObjectStore::prepare(worst)?.oid)?;
@@ -1175,6 +1193,10 @@ mod tests {
             }
         })
         .unwrap();
+        if !changes_places(&a, &oid) {
+            // Nothing tells that there was another copy.
+            assert_eq!(removed(&a, Duration::ZERO), 0);
+        }
         assert_eq!(a.get(&oid).unwrap().get("sig"), best.get("sig"));
         assert!(a.asides().unwrap().is_empty());
     }
@@ -1202,9 +1224,16 @@ mod tests {
 
     #[test]
     fn copies_are_replaced_where_files_cannot_change_places() {
-        crate::fsio::NO_SWAP.set(true);
+        for how in [Exchange::Refused, Exchange::Pretended] {
+            EXCHANGE.set(how);
+            replace_copies(how);
+        }
+        EXCHANGE.set(Exchange::Real);
+    }
+
+    fn replace_copies(how: Exchange) {
         for (way, redactions) in WAYS.into_iter().flat_map(|w| [(w, false), (w, true)]) {
-            let dir = Scratch::new(&format!("no-swap-{way:?}-{redactions}"));
+            let dir = Scratch::new(&format!("{how:?}-{way:?}-{redactions}"));
             let (copies, admin, roots) = ranked(redactions);
             let store = open_with(&dir.0, &roots);
             admin.iter().for_each(|admin| _ = store.put(admin).unwrap());
@@ -1230,7 +1259,7 @@ mod tests {
         }
         // A better one that came with the lock lost stays, too.
         for redactions in [false, true] {
-            let dir = Scratch::new(&format!("no-swap-comes-{redactions}"));
+            let dir = Scratch::new(&format!("{how:?}-comes-{redactions}"));
             let ([worst, good, best], admin, roots) = ranked(redactions);
             let (a, b) = (open_with(&dir.0, &roots), open_with(&dir.0, &roots));
             admin.iter().for_each(|admin| _ = a.put(admin).unwrap());
@@ -1249,7 +1278,71 @@ mod tests {
             .unwrap();
             assert_eq!(a.get(&oid).unwrap().get("sig"), best.get("sig"));
         }
-        crate::fsio::NO_SWAP.set(false);
+    }
+
+    #[test]
+    fn a_pack_leaves_out_a_copy_that_is_no_better_than_the_packed_one() {
+        // It comes before or after the loose copies are read, and is the worst one or none that
+        // can be read.
+        for (redactions, late, damaged) in [false, true]
+            .into_iter()
+            .flat_map(|r| [(r, false), (r, true)])
+            .flat_map(|(r, l)| [(r, l, false), (r, l, true)])
+        {
+            let case = format!("{redactions}-{late}-{damaged}");
+            let dir = Scratch::new(&format!("no-better-{case}"));
+            let ([worst, good, best], admin, roots) = ranked(redactions);
+            let store = open_with(&dir.0, &roots);
+            admin.iter().for_each(|admin| _ = store.put(admin).unwrap());
+            let oid = store.put(&best).unwrap();
+            store.pack().unwrap();
+            let packed = store.read_packed(&oid).unwrap();
+            assert_eq!(packed, Some(stored_bytes(&best)));
+            for other in 0..2 {
+                // Another one is taken away first.
+                leave(&store, &good);
+                store.put(&operation(other)).unwrap();
+                let count = store.pack_at(|step| {
+                    let now = if late { Step::Read } else { Step::Reading };
+                    if step == now {
+                        assert!(!store.path_for(&oid).unwrap().exists(), "{case}");
+                        leave(&store, &worst);
+                        if damaged {
+                            fs::write(store.path_for(&oid).unwrap(), [0xff]).unwrap();
+                        }
+                    }
+                });
+                // Read late, it was the packed one that went in again.
+                assert!(count.unwrap() >= 1);
+                assert_eq!(store.read_packed(&oid).unwrap(), packed, "{case}");
+                if damaged {
+                    // Nothing but storing it again replaces a copy that cannot be read.
+                    store.put(&best).unwrap();
+                    store.pack().unwrap();
+                } else if !late {
+                    assert_eq!(store.read_raw(&oid).unwrap(), stored_bytes(&best), "{case}");
+                }
+                // By cleaning up, or by the next pack.
+                match other {
+                    0 => assert_eq!(removed(&store, Duration::ZERO), 0),
+                    _ => _ = store.pack().unwrap(),
+                }
+                assert_eq!(store.read_raw(&oid).unwrap(), stored_bytes(&best), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_loose_copy_that_seems_to_be_missing_is_looked_for_again_before_the_packs() {
+        let dir = Scratch::new("missed");
+        let ([worst, _, best], _, roots) = ranked(false);
+        let store = open_with(&dir.0, &roots);
+        let oid = store.put(&worst).unwrap();
+        store.pack().unwrap();
+        store.put(&best).unwrap();
+        MISSED.set(Some(store.path_for(&oid).unwrap()));
+        assert_eq!(store.get(&oid).unwrap().get("sig"), best.get("sig"));
+        assert_eq!(MISSED.take(), None);
     }
 
     #[test]
@@ -1258,12 +1351,15 @@ mod tests {
         let (copies, _, roots) = ranked(false);
         let store = open_with(&dir.0, &roots);
         let oid = store.put(&copies[0]).unwrap();
+        // Some mounts without that show a file that is being replaced only in part.
+        let whole = changes_places(&store, &oid);
         let done = std::sync::atomic::AtomicBool::new(false);
         thread::scope(|scope| {
             scope.spawn(|| {
                 while !done.load(std::sync::atomic::Ordering::Relaxed) {
                     assert!(store.has(&oid).unwrap());
-                    store.get(&oid).unwrap();
+                    let raw = store.read_raw(&oid).unwrap();
+                    assert!(!whole || decode_object(&raw, &oid).is_ok());
                 }
             });
             for _ in 0..50 {

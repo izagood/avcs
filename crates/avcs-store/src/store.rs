@@ -11,7 +11,7 @@ use avcs_core::{
 };
 
 use crate::StoreError;
-use crate::fsio::{Durability, is_taken, is_temporary, mkdir, names, read_opt};
+use crate::fsio::{Durability, Swaps, is_taken, is_temporary, mkdir, names, read_opt};
 use crate::leftovers::{Supplanted, remove};
 use crate::lock::{COPIES, LockGuard, LockOptions};
 use crate::logs::op_log_line;
@@ -31,6 +31,7 @@ pub struct ObjectStore {
     pub(crate) packs: Mutex<Option<PackIndex>>,
     pub(crate) roots: Vec<PublicKey>,
     pub(crate) copies: LockOptions,
+    pub(crate) swaps: Swaps,
 }
 
 /// The outcome of storing one object.
@@ -276,6 +277,7 @@ impl ObjectStore {
             root: resolve_store_dir(repo_dir.as_ref()),
             disk: Durability::from_env(),
             packs: Mutex::new(None),
+            swaps: Swaps::default(),
             roots: Vec::new(),
             copies: COPIES,
         }
@@ -729,14 +731,15 @@ impl ObjectStore {
     /// The stored bytes of an object.
     pub(crate) fn read_raw(&self, oid: &str) -> Result<Vec<u8>, StoreError> {
         let path = self.path_for(oid)?;
-        if let Some(raw) = read_opt(&path)? {
-            return Ok(raw);
+        // On macOS a file can seem to be missing for a moment while it changes places with
+        // another. So look twice before turning to the packs, whose copy may be a worse one.
+        for _ in 0..2 {
+            if let Some(raw) = read_opt(&path)? {
+                return Ok(raw);
+            }
         }
-        if let Some(raw) = self.read_packed(oid)? {
-            return Ok(raw);
-        }
-        // On macOS a file can seem to be missing for a moment while it changes places with another.
-        read_opt(&path)?.ok_or_else(|| StoreError::NotFound(oid.to_owned()))
+        self.read_packed(oid)?
+            .ok_or_else(|| StoreError::NotFound(oid.to_owned()))
     }
 
     /// Whether an object is stored.

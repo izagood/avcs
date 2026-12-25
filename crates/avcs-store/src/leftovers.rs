@@ -7,9 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use crate::error::AtPath;
-use crate::fsio::{
-    Staged, Swapped, is_taken, is_temporary, names, put_new, random, read_opt, swap,
-};
+use crate::fsio::{Staged, Swapped, is_taken, is_temporary, names, put_new, random, read_opt};
 use crate::lock::LockGuard;
 use crate::store::{Judge, Prepared, decode_object};
 use crate::{ObjectStore, StoreError};
@@ -318,7 +316,7 @@ impl ObjectStore {
                     Err(e) if e.kind() == ErrorKind::NotFound => {}
                     put => _ = put.at(&path)?,
                 }
-            } else if swap(own, &path) == Swapped::Unsupported {
+            } else if self.swaps.swap(own, &path) == Swapped::Unsupported {
                 if !lock.is_held() {
                     return Ok(Fate::LockLost);
                 }
@@ -343,7 +341,7 @@ impl ObjectStore {
         let own = aside_path(&path, random());
         file.publish_as(&own)?;
         step::reached();
-        match swap(&own, &path) {
+        match self.swaps.swap(&own, &path) {
             Swapped::Done => {}
             Swapped::Missing => {
                 remove(&own)?;
@@ -401,7 +399,7 @@ impl ObjectStore {
 
     /// Whether the stored bytes `new` should take the place of `old`, by the rules for an object
     /// that is stored again.
-    fn is_better(&self, oid: &str, new: &[u8], old: &[u8]) -> Result<bool, StoreError> {
+    pub(crate) fn is_better(&self, oid: &str, new: &[u8], old: &[u8]) -> Result<bool, StoreError> {
         let Ok(value) = decode_object(new, oid) else {
             return Ok(false);
         };
