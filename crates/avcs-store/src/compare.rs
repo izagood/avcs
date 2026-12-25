@@ -29,7 +29,8 @@ impl<T> Listed<T> {
         self.count == 0
     }
 
-    pub(crate) fn push(&mut self, item: T) {
+    /// Count `item`, and keep it if there is room.
+    pub fn push(&mut self, item: T) {
         self.count += 1;
         if self.first.len() < Self::MAX {
             self.first.push(item);
@@ -43,6 +44,14 @@ impl<T> Default for Listed<T> {
             count: 0,
             first: Vec::new(),
         }
+    }
+}
+
+impl<T> FromIterator<T> for Listed<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(items: I) -> Self {
+        let mut listed = Self::default();
+        items.into_iter().for_each(|item| listed.push(item));
+        listed
     }
 }
 

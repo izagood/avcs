@@ -24,6 +24,6 @@ pub use regions::{FileConflict, materialize};
 ///
 /// It differs from Rust's order only between characters above U+FFFF and U+E000..U+FFFF. File
 /// names may contain both, and the tree hash depends on their order.
-fn cmp_utf16(a: &str, b: &str) -> std::cmp::Ordering {
+pub fn cmp_utf16(a: &str, b: &str) -> std::cmp::Ordering {
     a.encode_utf16().cmp(b.encode_utf16())
 }

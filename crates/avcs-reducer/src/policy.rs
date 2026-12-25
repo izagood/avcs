@@ -117,6 +117,26 @@ pub fn evaluate_op(
     intent_satisfied: bool,
     reliability: i64,
 ) -> Evaluation {
+    evaluate(
+        policy,
+        op,
+        [evidence, &[]],
+        in_conflict,
+        intent_satisfied,
+        reliability,
+    )
+}
+
+/// [`evaluate_op`] given two kinds of evidence: what counts for everything, and what does nothing
+/// but satisfy a rule that demands evidence.
+pub(crate) fn evaluate(
+    policy: &Policy,
+    op: &Operation,
+    [evidence, lifting]: [&[&Evidence]; 2],
+    in_conflict: bool,
+    intent_satisfied: bool,
+    reliability: i64,
+) -> Evaluation {
     let rank = policy.actor_trust.iter().position(|k| *k == op.actor.kind);
     let mut ev = Evaluation {
         score: rank.map_or(0.0, |i| (i + 1) as f64 * 100.0),
@@ -129,10 +149,9 @@ pub fn evaluate_op(
 
     // An author cannot vouch for their own change, whatever kind of actor they are, and an
     // outsider's runner counts only once somebody trusted has re-run it.
-    let trusted: Vec<&&Evidence> = evidence
-        .iter()
-        .filter(|e| e.from_untrusted_runner != Some(true) && e.produced_by.id != op.actor.id)
-        .collect();
+    let is_trusted =
+        |e: &&&Evidence| e.from_untrusted_runner != Some(true) && e.produced_by.id != op.actor.id;
+    let trusted: Vec<&&Evidence> = evidence.iter().filter(is_trusted).collect();
     let ignored = evidence.len() - trusted.len();
     if ignored > 0 {
         ev.notes
@@ -164,8 +183,9 @@ pub fn evaluate_op(
                     .push(format!("rule {name}: requires human decision"));
             }
             PolicyEffect::RequireEvidence { evidence, result } => {
-                if !trusted
-                    .iter()
+                let lifting = lifting.iter().filter(is_trusted);
+                if !lifting
+                    .chain(trusted.iter().copied())
                     .any(|e| e.kind == *evidence && e.result == *result)
                 {
                     let why = format!("rule {name}: missing trusted {evidence}={result}");

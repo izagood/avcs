@@ -10,11 +10,11 @@ use std::time::Duration;
 
 use avcs_core::identity::PublicKey;
 use avcs_core::{Value, assert_interop_safe, canonicalize, decode_cbor, encode_cbor, identity};
-use avcs_objects::AnyObject;
+use avcs_objects::{AnyObject, Decision};
 use avcs_reducer::merge3::{OnConflict, diff_hunks, merge3};
 use avcs_reducer::policy::{MATERIALIZER_VERSION, compute_reliability, default_policy, owners_for};
 use avcs_reducer::{ReduceInput, Reduction, materialize, reduce};
-use avcs_repo::{FoldOptions, fold_view};
+use avcs_repo::{Finalize, FoldOptions, Verdict, finalize, fold_view};
 use avcs_store::keystore::{KeyFile, Keystore};
 use avcs_store::lock::LockOptions;
 use avcs_store::membership::Admins;
@@ -97,6 +97,9 @@ fn reduction(req: &Json) -> Res<Json> {
         typed::<Vec<_>>(&req["decisions"])?,
     );
     let reliability = compute_reliability(&ops, &evidence, &decisions);
+    let deciders: HashMap<String, i64> = typed(&req["authority"])?;
+    let weight = |d: &Decision| deciders.get(&d.decided_by.id).copied().unwrap_or(0);
+    let authority: Vec<i64> = decisions.iter().map(weight).collect();
     let input = ReduceInput {
         ops: &ops,
         evidence: &evidence,
@@ -106,7 +109,8 @@ fn reduction(req: &Json) -> Res<Json> {
         project: &typed::<Vec<_>>(&req["project"])?,
         blobs: &blobs,
         reliability: &reliability,
-        authority: &typed(&req["authority"])?,
+        authority: &authority,
+        lifting: &[],
     };
     let (full, files) = materialize(input)?;
     Ok(json!({
@@ -221,6 +225,24 @@ fn run(req: &Json) -> Res<Json> {
                 "result": show(fold.reduction), "fileConflicts": fold.file_conflicts,
                 "pending": fold.pending, "untrusted": fold.untrusted,
             })
+        }
+        "finalize" => {
+            let verdict = finalize(
+                &rooted(req)?,
+                &Finalize {
+                    view: text("view")?,
+                    checkpoint: text("checkpoint")?,
+                    parent: req["parent"].as_str(),
+                    by: text("by")?,
+                    signature: req["signature"].as_str(),
+                },
+            )?;
+            match verdict {
+                Verdict::Finalized => json!({ "finalized": true }),
+                Verdict::Refused(why) => {
+                    json!({ "finalized": false, "code": why.code(), "reason": why.to_string() })
+                }
+            }
         }
         "fsck" => {
             let r = store()?.fsck(req["rebuild"] == true)?;

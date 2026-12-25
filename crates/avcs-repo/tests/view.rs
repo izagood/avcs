@@ -1,163 +1,17 @@
 //! Whose word counts when a view is reduced.
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+mod common;
 
-use avcs_core::identity::{self, Keypair, PublicKey};
-use avcs_core::{Value, base64, compute_oid};
+use avcs_core::identity::{Keypair, PublicKey};
+use avcs_core::{Value, base64};
 use avcs_objects::OperationStatus::{self, Accepted, Quarantined, Rejected};
 use avcs_repo::{Fold, FoldOptions, Missing, RepoError, fold_view, get_view};
 use avcs_store::redaction::redacted_stub;
 use avcs_store::{ObjectStore, StoreError};
+use common::{Dir, Repo, keypair};
 use serde_json::{Value as Json, json};
 
-struct Dir(PathBuf);
-
-impl Dir {
-    fn new() -> Self {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("avcs-repo-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-}
-
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// A repository with a root key.
-struct Repo {
-    store: ObjectStore,
-    root: Keypair,
-    dir: Dir,
-}
-
-fn keypair() -> Keypair {
-    identity::generate_keypair().unwrap()
-}
-
 impl Repo {
-    fn new() -> Self {
-        let (dir, root) = (Dir::new(), keypair());
-        let store = ObjectStore::new(&dir.0);
-        store.init().unwrap();
-        let store = store.with_roots([PublicKey::from_pem(&root.public_key).unwrap()]);
-        Self { store, root, dir }
-    }
-
-    /// The same repository, opened without a root key.
-    fn unrooted(&self) -> ObjectStore {
-        ObjectStore::new(&self.dir.0)
-    }
-
-    fn put(&self, obj: Json, signer: Option<&Keypair>) -> String {
-        let mut obj: Value = obj.into();
-        if let (Some(key), Value::Obj(m)) = (signer, &mut obj) {
-            let kind = m["type"].as_str().unwrap().to_owned();
-            let oid = compute_oid(&kind, m).unwrap();
-            let sig = identity::sign_message(&key.private_key, &oid).unwrap();
-            let sig = json!({ "keyId": "k", "alg": "ed25519", "sig": sig });
-            m.insert("sig".into(), sig.into());
-        }
-        self.store.put(&obj).unwrap()
-    }
-
-    fn membership(&self, actor: &str, role: &str, key: &Keypair) -> Json {
-        json!({ "type": "membership", "actorId": actor, "publicKey": key.public_key,
-            "role": role, "issuedBy": "root", "createdAt": "t" })
-    }
-
-    fn member(&self, actor: &str, role: &str) -> Keypair {
-        let key = keypair();
-        self.put(self.membership(actor, role, &key), Some(&self.root));
-        key
-    }
-
-    fn revoke(&self, actor: &str, role: &str, key: &Keypair) {
-        let mut m = self.membership(actor, role, key);
-        m["revokedAt"] = json!("t");
-        self.put(m, Some(&self.root));
-    }
-
-    fn blob(&self, content: &str) -> String {
-        let data = base64::encode(content.as_bytes());
-        self.put(
-            json!({ "type": "blob", "data": data, "encoding": "base64" }),
-            None,
-        )
-    }
-
-    /// Write `path`, changing behavior, which takes a passing test.
-    fn risky(&self, path: &str, actor: &str, signer: Option<&Keypair>) -> String {
-        self.write(path, actor, signer, json!({ "changesBehavior": true }))
-    }
-
-    fn write(&self, path: &str, actor: &str, signer: Option<&Keypair>, effects: Json) -> String {
-        let blob = self.blob(path);
-        self.put(
-            json!({ "type": "operation", "sessionOid": "s", "intentOid": "i",
-                "actor": { "kind": "ai_agent", "id": actor },
-                "target": { "entityKind": "file", "entityId": path },
-                "body": { "kind": "put_file", "path": path, "blobOid": blob },
-                "causalDeps": [], "declaredPurpose": "p", "lamport": 1, "createdAt": "t",
-                "effects": effects }),
-            signer,
-        )
-    }
-
-    fn passes(&self, op: &str, by: &str, signer: Option<&Keypair>) -> String {
-        self.put(
-            json!({ "type": "evidence", "forOps": [op], "kind": "unit_test", "result": "pass",
-                "producedBy": { "kind": "ci_bot", "id": by }, "createdAt": by }),
-            signer,
-        )
-    }
-
-    /// Write `path` with the content `blob`, built on `deps`.
-    fn write_blob(&self, path: &str, blob: &str, deps: &[&str], signer: &Keypair) -> String {
-        self.put(
-            json!({ "type": "operation", "sessionOid": "s", "intentOid": "i",
-                "actor": { "kind": "ai_agent", "id": "ai:a" },
-                "target": { "entityKind": "file", "entityId": path },
-                "body": { "kind": "put_file", "path": path, "blobOid": blob },
-                "causalDeps": deps, "declaredPurpose": "p", "lamport": 1, "createdAt": "t" }),
-            Some(signer),
-        )
-    }
-
-    /// Make `ops` the protected head of `main`.
-    fn protect(&self, ops: &[&str]) -> String {
-        let head = self.put(
-            json!({ "type": "checkpoint", "viewOid": "v", "headOps": ops, "treeHash": "h",
-                "policyOid": "p", "materializerVersion": "m", "evidence": {}, "status": "verified",
-                "summary": "", "createdAt": "t" }),
-            None,
-        );
-        self.store.set_ref("head:main", &head).unwrap();
-        head
-    }
-
-    fn promote(&self, op: &str, by: &str, signer: &Keypair) {
-        self.put(
-            json!({ "type": "promotion", "ops": [op], "by": by, "createdAt": "t" }),
-            Some(signer),
-        );
-    }
-
-    /// Set a field of the stored object `oid`, which keeps its oid.
-    fn alter(&self, oid: &str, field: &str, value: Json) {
-        let mut obj = self.store.get(oid).unwrap();
-        if let Value::Obj(m) = &mut obj {
-            m.insert(field.into(), value.into());
-        }
-        self.store.overwrite_at(oid, &obj).unwrap();
-    }
-
     fn try_fold(&self) -> Result<Fold, RepoError> {
         fold_view(&self.store, "main", &FoldOptions::default())
     }
@@ -228,6 +82,191 @@ fn passing_ones_own_change_earns_nothing() {
     assert!(!earned(score(&r, &b1)));
     r.passes(&b2, "ci:other", Some(&r.member("ci:other", "proposer")));
     assert!(earned(score(&r, &b2)));
+}
+
+/// Make a policy with these rules the one in force.
+fn rules(r: &Repo, rules: Json) {
+    let policy = json!({ "type": "policy", "version": "1", "actorTrust": [], "createdAt": "t",
+        "rules": rules });
+    let policy = r.put(policy, None);
+    r.store.set_ref("policy", &policy).unwrap();
+}
+
+#[test]
+fn passing_what_one_promoted_earns_nothing() {
+    let r = Repo::new();
+    let ci = r.member("ci:x", "proposer");
+    let (one, two) = (
+        r.member("human:r", "reviewer"),
+        r.member("human:s", "reviewer"),
+    );
+    r.put(r.membership("human:t", "reviewer", &one), Some(&r.root));
+    let op = r.risky("a", "human:out", None);
+    r.promote(&op, "human:r", &one);
+    r.promote(&op, "human:s", &two);
+    for (by, key) in [("human:r", &one), ("human:t", &one), ("human:s", &two)] {
+        r.passes(&op, by, Some(key));
+        assert_eq!(r.status(&op), Rejected, "{by}");
+        assert!(r.fold().reduction.tree.is_empty());
+    }
+    r.passes(&op, "ci:x", Some(&ci));
+    assert_eq!(r.status(&op), Accepted);
+    // For an operation that a member signed it does not matter who promoted it.
+    let signed = r.risky("b", "ci:x", Some(&ci));
+    r.promote(&signed, "human:r", &one);
+    r.passes(&signed, "human:r", Some(&one));
+    assert_eq!(r.status(&signed), Accepted);
+    // Once the member is gone, it does.
+    r.revoke("ci:x", "proposer", &ci);
+    assert_eq!(r.status(&signed), Rejected);
+}
+
+#[test]
+fn passing_what_one_promoted_counts_in_the_head_of_the_view() {
+    let r = Repo::new();
+    let reviewer = r.member("human:r", "reviewer");
+    // Another name for the reviewer.
+    r.put(
+        r.membership("human:t", "reviewer", &reviewer),
+        Some(&r.root),
+    );
+    let op = r.risky("a", "human:t", None);
+    let other = r.risky("b", "human:out", None);
+    for op in [&op, &other] {
+        r.promote(op, "human:r", &reviewer);
+        r.passes(op, "human:r", Some(&reviewer));
+    }
+    let head = r.checkpoint(&[&op, &other], "h");
+    // Not in the head of another view, nor in what a line was forked from.
+    r.store.set_ref("head:other", &head).unwrap();
+    assert_eq!(r.status(&other), Rejected);
+    let line = json!({ "type": "line", "name": "side", "baseLine": "main", "forkCheckpointOid": head,
+        "createdAt": "t" });
+    let view = json!({ "type": "view", "name": "side", "baseViewOid": null, "createdAt": "t",
+        "query": { "includeStatuses": ["accepted"], "line": "side" } });
+    r.store.set_ref("line:side", &r.put(line, None)).unwrap();
+    r.store.set_ref("view:side", &r.put(view, None)).unwrap();
+    r.store.set_ref("head:main", &head).unwrap();
+    let side = fold_view(&r.store, "side", &FoldOptions::default()).unwrap();
+    assert_eq!(side.reduction.statuses[&other], Rejected);
+    // In that of this view, except for the author.
+    assert_eq!(r.status(&other), Accepted);
+    assert_eq!(r.status(&op), Rejected);
+
+    // Only a pass does.
+    let partial = json!([{ "name": "partial", "when": {}, "effect":
+        { "type": "require_evidence", "evidence": "unit_test", "result": "partial" } }]);
+    rules(&r, partial);
+    r.put(
+        json!({ "type": "evidence", "forOps": [other], "kind": "unit_test", "result": "partial",
+            "producedBy": { "kind": "human", "id": "human:r" }, "createdAt": "t" }),
+        Some(&reviewer),
+    );
+    assert_eq!(r.status(&other), Rejected);
+}
+
+#[test]
+fn passing_what_one_promoted_does_not_help_its_author() {
+    let r = Repo::new();
+    let reviewer = r.member("human:r", "reviewer");
+    let ci = r.member("ci:x", "proposer");
+    let write = |path: &str| {
+        let op = r.write(path, "human:out", None, json!({}));
+        r.promote(&op, "human:r", &reviewer);
+        op
+    };
+    let old = write("a");
+    r.protect(&[&old]);
+    let new = [
+        contend(&r, "human:out", None),
+        contend(&r, "ci:x", Some(&ci)),
+    ];
+    r.promote(&new[0], "human:r", &reviewer);
+    let scores = || -> Vec<f64> {
+        let conflicts = r.fold().reduction.conflicts;
+        conflicts[0].options.iter().map(|o| o.score).collect()
+    };
+    let before = scores();
+    r.passes(&old, "human:r", Some(&reviewer));
+    assert_eq!(scores(), before);
+    // Somebody else's word does.
+    r.passes(&old, "ci:x", Some(&ci));
+    assert!(r.fold().reduction.conflicts.is_empty());
+    assert_eq!(r.status(&new[0]), Accepted);
+}
+
+/// Write the file `f` with a content of one's own.
+fn contend(r: &Repo, by: &str, key: Option<&Keypair>) -> String {
+    let (blob, intent) = (r.blob(by), r.intent());
+    r.put(
+        json!({ "type": "operation", "sessionOid": "s", "intentOid": intent,
+            "actor": { "kind": "ai_agent", "id": by },
+            "target": { "entityKind": "file", "entityId": "f" },
+            "body": { "kind": "put_file", "path": "f", "blobOid": blob },
+            "causalDeps": [], "declaredPurpose": "p", "lamport": 1, "createdAt": "t" }),
+        key,
+    )
+}
+
+#[test]
+fn a_failure_counts_also_if_whoever_promoted_it_says_so() {
+    let r = Repo::new();
+    let reviewer = r.member("human:r", "reviewer");
+    let known = |result: &str| {
+        json!([{ "name": "known", "when": {}, "effect":
+            { "type": "require_evidence", "evidence": "unit_test", "result": result } }])
+    };
+    let op = r.write("a", "human:out", None, json!({}));
+    r.promote(&op, "human:r", &reviewer);
+    for (result, status) in [("fail", Accepted), ("partial", Rejected)] {
+        rules(&r, known(result));
+        r.put(
+            json!({ "type": "evidence", "forOps": [op], "kind": "unit_test", "result": result,
+                "producedBy": { "kind": "human", "id": "human:r" }, "createdAt": "t" }),
+            Some(&reviewer),
+        );
+        assert_eq!(r.status(&op), status, "{result}");
+    }
+}
+
+#[test]
+fn passing_what_one_promoted_decides_no_conflict() {
+    let r = Repo::new();
+    rules(&r, json!([]));
+    let (ai, ci) = (r.member("ai:a", "proposer"), r.member("ci:x", "proposer"));
+    let reviewer = r.member("human:r", "reviewer");
+    let winner = |tree: Fold| tree.reduction.tree["f"].clone();
+    let write = |blob: &str, by: &str, key: Option<&Keypair>| {
+        let (blob, intent) = (r.blob(blob), r.intent());
+        r.put(
+            json!({ "type": "operation", "sessionOid": "s", "intentOid": intent,
+                "actor": { "kind": "ai_agent", "id": by },
+                "target": { "entityKind": "file", "entityId": "f" },
+                "body": { "kind": "put_file", "path": "f", "blobOid": blob },
+                "causalDeps": [], "declaredPurpose": "p", "lamport": 1, "createdAt": "t" }),
+            key,
+        )
+    };
+    let outside = write("outside", "human:out", None);
+    let member = write("member", "ai:a", Some(&ai));
+    r.promote(&outside, "human:r", &reviewer);
+    let before = r.fold();
+    r.passes(&outside, "human:r", Some(&reviewer));
+    let after = r.fold();
+    assert_eq!(after.reduction.statuses, before.reduction.statuses);
+    assert_eq!(after.reduction.tree, before.reduction.tree);
+    // The word of somebody else does decide it, for either.
+    r.passes(&outside, "ci:x", Some(&ci));
+    assert_eq!(r.status(&outside), Accepted);
+    let first = winner(r.fold());
+    r.store
+        .list_oids(Some("evidence"))
+        .unwrap()
+        .iter()
+        .for_each(|e| r.store.delete_object(e).unwrap());
+    r.passes(&member, "human:r", Some(&reviewer));
+    assert_eq!(r.status(&member), Accepted);
+    assert_ne!(winner(r.fold()), first);
 }
 
 #[test]
@@ -648,26 +687,6 @@ fn a_malformed_record_is_reported_and_leaves_the_rest_as_it_is() {
     assert_eq!(listed, bad);
 }
 
-/// Store `obj` with more in it than is read; returns its oid.
-fn put_heavy(r: &Repo, obj: Json) -> String {
-    let Value::Obj(mut m) = Value::from(obj) else {
-        panic!()
-    };
-    // Each of these maps weighs 752 bytes.
-    let one = Value::from(json!({ "": 0 }));
-    let heavy = vec![one; avcs_core::MAX_WEIGHT / 752];
-    m.insert("more".into(), Value::Arr(heavy));
-    let kind = m["type"].as_str().unwrap().to_owned();
-    let oid = compute_oid(&kind, &m).unwrap();
-    m.insert("oid".into(), oid.as_str().into());
-    let hex = &oid[kind.len() + 1..][..2];
-    let dir = r.store.root().join("objects").join(hex);
-    std::fs::create_dir_all(&dir).unwrap();
-    let raw = avcs_core::encode_cbor(&Value::Obj(m)).unwrap();
-    std::fs::write(dir.join(format!("{oid}.json")), raw).unwrap();
-    oid
-}
-
 #[test]
 fn a_record_that_is_not_read_holds_back_only_what_needs_it() {
     let r = Repo::new();
@@ -675,11 +694,11 @@ fn a_record_that_is_not_read_holds_back_only_what_needs_it() {
     let reviewer = r.member("human:r", "reviewer");
     let plain = r.write("a", "ai:a", Some(&ai), json!({}));
     let actor = json!({ "kind": "human", "id": "human:out" });
-    let op = put_heavy(&r, json!({ "type": "operation", "actor": actor }));
-    let evidence = put_heavy(&r, json!({ "type": "evidence", "producedBy": actor }));
-    let blob = put_heavy(
-        &r,
+    let op = r.put_heavy(json!({ "type": "operation", "actor": actor }), None);
+    let evidence = r.put_heavy(json!({ "type": "evidence", "producedBy": actor }), None);
+    let blob = r.put_heavy(
         json!({ "type": "blob", "data": "", "encoding": "base64" }),
+        None,
     );
     let names_it = r.write_blob("b", &blob, &[], &ai);
     let part_of_it = r.in_parts(&[&r.blob("first"), &blob]);
@@ -713,7 +732,7 @@ fn a_record_that_is_not_read_holds_back_only_what_needs_it() {
 
     let r = Repo::new();
     r.member("ai:a", "proposer");
-    let op = put_heavy(&r, json!({ "type": "operation", "actor": actor }));
+    let op = r.put_heavy(json!({ "type": "operation", "actor": actor }), None);
     r.protect(&[&op]);
     let e = r.try_fold().unwrap_err();
     assert!(
@@ -783,12 +802,6 @@ fn shown(fold: &Fold) -> String {
 }
 
 impl Repo {
-    fn in_parts(&self, parts: &[&str]) -> String {
-        let blob = json!({ "type": "blob", "data": "", "encoding": "base64", "chunked": true,
-            "chunks": parts });
-        self.put(blob, None)
-    }
-
     /// Two contents, and for each the blob of it to take away: a whole one, and a part.
     fn incomplete(&self) -> [[String; 2]; 2] {
         let (whole, part) = (self.blob("whole"), self.blob("part"));
@@ -985,4 +998,45 @@ fn the_order_in_which_things_arrive_makes_no_difference() {
     }
     without.dedup();
     assert_eq!(without.len(), 1);
+}
+
+#[test]
+fn members_who_share_a_key_are_one_person() {
+    let r = Repo::new();
+    let (ai, extra) = (r.member("ai:a", "proposer"), keypair());
+    // `ci:x` has the key of `ai:a`, and `ci:y` shares another one with `ci:x`.
+    for (actor, key) in [("ci:x", &ai), ("ci:x", &extra), ("ci:y", &extra)] {
+        r.put(r.membership(actor, "proposer", key), Some(&r.root));
+    }
+    let op = r.risky("a", "ai:a", Some(&ai));
+    r.passes(&op, "ci:x", Some(&extra));
+    r.passes(&op, "ci:y", Some(&extra));
+    assert_eq!(r.status(&op), Rejected);
+    r.passes(&op, "ci:z", Some(&r.member("ci:z", "proposer")));
+    assert_eq!(r.status(&op), Accepted);
+}
+
+#[test]
+fn a_decision_weighs_as_much_as_the_key_that_signed_it() {
+    let r = Repo::new();
+    let ai = r.member("ai:a", "proposer");
+    let op = r.write("a", "ai:a", Some(&ai), json!({}));
+    let maintainer = r.member("human:m", "maintainer");
+    // The key of a reviewer, who is an admin with another one.
+    let (low, high) = (
+        r.member("human:r", "reviewer"),
+        r.member("human:r", "admin"),
+    );
+    let decide = |by: &str, key, verdict: &str, at: &str| {
+        let mut d = json!({ "type": "decision", "conflictId": "c", "chosenOps": [],
+            "rejectedOps": [], "reason": "r", "decidedBy": { "kind": "human", "id": by },
+            "createdAt": at });
+        d[verdict] = json!([op]);
+        r.put(d, Some(key));
+    };
+    decide("human:m", &maintainer, "chosenOps", "1");
+    decide("human:r", &low, "rejectedOps", "2");
+    assert_eq!(r.status(&op), Accepted);
+    decide("human:r", &high, "rejectedOps", "3");
+    assert_eq!(r.status(&op), Rejected);
 }
