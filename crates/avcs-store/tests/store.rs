@@ -848,6 +848,52 @@ fn a_damaged_redaction_is_applied_once_it_came_again() {
 }
 
 #[test]
+fn redactions_in_a_damaged_pack_are_told_from_those_that_can_be_applied() {
+    for cut in [false, true] {
+        for bad in 0..3 {
+            let g = Governed::new();
+            let (s, admin) = (&g.store, keypair());
+            g.member("human:a", &admin, ADMIN, Some(&g.root));
+            let mut packed = Vec::new();
+            for n in 0..3 {
+                let blob = obj(&format!(r#"{{"type":"blob","data":"","n":{n}}}"#));
+                let blob = s.put(&blob).unwrap();
+                let red = format!(
+                    r#"{{"type":"redaction","blobOid":"{blob}","reason":"r","by":"human:a"}}"#
+                );
+                let oid = g.put(&red, Some(&admin));
+                let file = object_file(s, &oid);
+                packed.push((oid, fs::read(&file).unwrap()));
+                fs::remove_file(file).unwrap();
+            }
+            packed.sort();
+            let damaged = packed[bad].0.clone();
+            if cut {
+                // The last one in the file, whatever its place in the order.
+                packed.swap(bad, 2);
+            } else {
+                packed[bad].1 = vec![0xff, 0xff];
+            }
+            write_pack(s, 0, &packed);
+            if cut {
+                let pack = s.root().join("packs/pack-0.pack");
+                let raw = fs::read(&pack).unwrap();
+                fs::write(pack, &raw[..raw.len() - 1]).unwrap();
+            } else {
+                // An index with a line too many is not taken at its word.
+                s.append_aux("packs/pack-0.idx", "\n").unwrap();
+            }
+            for applied in [2, 0] {
+                let r = g.apply();
+                assert_eq!(r.applied, applied, "{cut} {bad}");
+                assert_eq!(left_out(&r, Fate::Damaged), std::slice::from_ref(&damaged));
+                assert!(r.refused.is_empty() && r.foreign.is_empty() && r.invalid.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
 fn of_several_redactions_of_a_blob_the_same_one_is_applied_every_time() {
     let g = Governed::new();
     let admin = keypair();
