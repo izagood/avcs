@@ -18,7 +18,7 @@ pub use reducer::{
     AutoDecision, Conflict, ConflictKind, ConflictOption, OptionScore, ReduceError, ReduceInput,
     Reduction, RegionSpan, conflict_id_for, keys_of, reduce,
 };
-pub use regions::{FileConflict, materialize};
+pub use regions::{FileConflict, materialize, materialize_until};
 
 /// Order two strings by UTF-16 code units, as the reference implementation does.
 ///

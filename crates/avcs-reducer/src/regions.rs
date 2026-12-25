@@ -14,7 +14,7 @@ use crate::cmp_utf16;
 use crate::graph::oid;
 use crate::limits::{Limit, Meter, TextShape};
 use crate::merge3::{
-    ConflictRegion, OnConflict, RegionOption, dedup_in_order, diff_hunks, merge3, merge3_metered,
+    ConflictRegion, OnConflict, RegionOption, dedup_in_order, diff_hunks, merge3_metered,
     whole_file_region,
 };
 use crate::reducer::{
@@ -262,6 +262,7 @@ pub(crate) fn project<'a>(
     let filled = |s: &Option<String>| s.clone().filter(|s| !s.is_empty());
 
     for i in g.topological(projected) {
+        run.meter.go_on()?;
         let (op, body) = (g.ops[i], &g.ops[i].body);
         let at = |path: &str| aliases.resolve(g, path, i).to_owned();
         let (path, blob) = (filled(&body.path), filled(&body.blob_oid));
@@ -438,7 +439,7 @@ struct Variant<'a> {
     sides: Vec<usize>,
 }
 
-fn contended_files<'a>(run: &Run<'a>) -> Vec<Contended<'a>> {
+fn contended_files<'a>(run: &Run<'a>) -> Result<Vec<Contended<'a>>, ReduceError> {
     let accepted = run.with_status(&[OperationStatus::Accepted]);
     let aliases = Aliases::new(&run.g, &accepted);
     // By resolved path: two edits can reach one file under its old and its new name.
@@ -458,6 +459,7 @@ fn contended_files<'a>(run: &Run<'a>) -> Vec<Contended<'a>> {
     }
     let mut out = Vec::new();
     for (file, ops) in files {
+        run.meter.go_on()?;
         let ops = run.g.heads(&ops);
         if ops.len() < 2 {
             continue;
@@ -486,7 +488,7 @@ fn contended_files<'a>(run: &Run<'a>) -> Vec<Contended<'a>> {
             });
         }
     }
-    out
+    Ok(out)
 }
 
 /// Account for what comparing the contents of `files` takes, before any of it.
@@ -573,7 +575,9 @@ fn file_conflict(
         let lines = base.split('\n').count();
         vec![whole_file_region(&base, lines, &distinct)]
     } else {
-        let mut merged = merge3(&base, &texts, OnConflict::Base, |_| None);
+        // What it takes was counted before.
+        let go_on = |_, _| run.meter.go_on();
+        let mut merged = merge3_metered(&base, &texts, OnConflict::Base, |_| Ok(None), go_on)?;
         // Merged by line, the sides are variants. The conflict is between their edits.
         // Compared whole, they index the distinct texts and stay as they are.
         if !merged.atomic {
@@ -603,7 +607,7 @@ pub(crate) fn file_conflicts(
     run: &Run,
     mut found: impl FnMut(FileConflict, Vec<usize>),
 ) -> Result<(), ReduceError> {
-    let files = contended_files(run);
+    let files = contended_files(run)?;
     check_contended(run, &files)?;
     for f in files {
         if let Some((conflict, ops)) = file_conflict(run, f)? {
@@ -618,14 +622,25 @@ pub(crate) fn file_conflicts(
 /// Lines that policy can award are recorded as decisions. The rest are conflicts: the tree
 /// holds a deterministic choice for them, and a person has to confirm or change it.
 pub fn materialize(input: ReduceInput) -> Result<(Reduction, Vec<FileConflict>), ReduceError> {
-    materialize_within(input, &Limit::max)
+    materialize_until(input, &|| false)
+}
+
+/// [`materialize`], which gives up with [`ReduceError::Stopped`] soon after `stop` returns true.
+///
+/// It is asked again and again, so it has to be quick, and must not change its mind.
+pub fn materialize_until(
+    input: ReduceInput,
+    stop: &dyn Fn() -> bool,
+) -> Result<(Reduction, Vec<FileConflict>), ReduceError> {
+    materialize_within(input, &Limit::max, stop)
 }
 
 pub(crate) fn materialize_within(
     input: ReduceInput,
     max: &dyn Fn(Limit) -> u64,
+    stop: &dyn Fn() -> bool,
 ) -> Result<(Reduction, Vec<FileConflict>), ReduceError> {
-    let mut run = Run::new(input, Meter::new(max))?;
+    let mut run = Run::new(input, Meter::new(max, stop))?;
     let mut open = Vec::new();
     let mut found = Vec::new();
     file_conflicts(&run, |fc, ops| found.push((fc, ops)))?;
@@ -634,6 +649,7 @@ pub(crate) fn materialize_within(
         let mut seen = HashSet::new();
         let mut undecided = Vec::new();
         for region in std::mem::take(&mut fc.regions) {
+            run.meter.go_on()?;
             let verdict = if fc.atomic {
                 None
             } else {

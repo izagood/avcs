@@ -79,6 +79,8 @@ impl Limit {
 /// The limits of one reduction, and what it has used of those that show only on the way.
 pub(crate) struct Meter<'a> {
     max: &'a dyn Fn(Limit) -> u64,
+    /// Whether to give up; see [`materialize_until`](crate::materialize_until).
+    stop: &'a dyn Fn() -> bool,
     compared: Cell<u64>,
     read: Cell<u64>,
     quoted: Cell<u64>,
@@ -147,9 +149,10 @@ impl Shape {
 pub(crate) struct Shapes<'a>(HashMap<&'a str, Shape>);
 
 impl<'a> Shapes<'a> {
-    pub fn new(input: &ReduceInput<'a>) -> Self {
+    pub fn new(input: &ReduceInput<'a>, meter: &Meter) -> Result<Self, ReduceError> {
         let mut shapes = HashMap::new();
         for op in input.ops {
+            meter.go_on()?;
             for oid in [&op.body.blob_oid, &op.body.base_blob_oid]
                 .into_iter()
                 .flatten()
@@ -161,7 +164,7 @@ impl<'a> Shapes<'a> {
                 }
             }
         }
-        Self(shapes)
+        Ok(Self(shapes))
     }
 
     /// The shape of a content; a missing one reads as empty.
@@ -172,13 +175,23 @@ impl<'a> Shapes<'a> {
 }
 
 impl<'a> Meter<'a> {
-    pub fn new(max: &'a dyn Fn(Limit) -> u64) -> Self {
+    pub fn new(max: &'a dyn Fn(Limit) -> u64, stop: &'a dyn Fn() -> bool) -> Self {
         Self {
             max,
+            stop,
             compared: Cell::new(0),
             read: Cell::new(0),
             quoted: Cell::new(0),
             settled: Cell::new(0),
+        }
+    }
+
+    /// Fail if whoever asked wants no answer any more. Called before each piece of work that takes
+    /// a while, and once in a while where there are many small ones.
+    pub fn go_on(&self) -> Result<(), ReduceError> {
+        match (self.stop)() {
+            true => Err(ReduceError::Stopped),
+            false => Ok(()),
         }
     }
 
@@ -191,6 +204,7 @@ impl<'a> Meter<'a> {
     }
 
     fn add(&self, sum: &Cell<u64>, more: u64, limit: Limit) -> Result<(), ReduceError> {
+        self.go_on()?;
         sum.set(sum.get().saturating_add(more));
         self.check(limit, sum.get())
     }
@@ -242,6 +256,7 @@ impl<'a> Meter<'a> {
         // The worst file, so that the error does not depend on the order of the map.
         let (mut most, mut largest) = (0, 0);
         for edits in files.values() {
+            self.go_on()?;
             let heads = g.heads(edits);
             most = most.max(heads.len() as u64);
             largest = largest.max(lines_times_edits(shapes, g, &heads));
@@ -317,9 +332,9 @@ mod tests {
             lifting: &[],
         };
         let only = |l| if l == limit { max } else { u64::MAX };
-        let r = materialize_within(input, &only).map(|r| r.0);
+        let r = materialize_within(input, &only, &|| false).map(|r| r.0);
         // Asking only for the tree gives the same answer.
-        match (&r, reduce_within(input, &only)) {
+        match (&r, reduce_within(input, &only, &|| false)) {
             (Ok(full), Ok(tree)) => {
                 assert_eq!(full.tree, tree.tree);
                 assert_eq!(full.synth_blobs, tree.synth_blobs);
@@ -470,8 +485,11 @@ mod tests {
                 authority: &[],
                 lifting: &[],
             };
-            let full = materialize_within(input, &limits).map(|r| r.0.tree);
-            assert_eq!(full, reduce_within(input, &limits).map(|r| r.tree));
+            let full = materialize_within(input, &limits, &|| false).map(|r| r.0.tree);
+            assert_eq!(
+                full,
+                reduce_within(input, &limits, &|| false).map(|r| r.tree)
+            );
             full
         };
         assert_eq!(both(&ops).unwrap().len(), count);
@@ -600,5 +618,67 @@ mod tests {
         let blobs = contents(&[]);
         let e = run(&edits(&["a", "b"]), &blobs, Limit::Operations, 1).unwrap_err();
         assert_eq!(e.to_string(), "too many operations: 2, at most 1");
+    }
+
+    /// How often a reduction asks whether to go on. Wherever it is told to stop, it does.
+    fn asked(ops: &[Operation], blobs: &HashMap<String, Vec<u8>>) -> usize {
+        let input = ReduceInput {
+            ops,
+            evidence: &[],
+            decisions: &[],
+            intents: &HashMap::new(),
+            policy: &default_policy("t"),
+            project: &[OperationStatus::Accepted],
+            blobs,
+            reliability: &HashMap::new(),
+            authority: &[],
+            lifting: &[],
+        };
+        let asked = Cell::new(0);
+        let run = |times: usize| {
+            asked.set(0);
+            let stop = || asked.replace(asked.get() + 1) >= times;
+            crate::materialize_until(input, &stop).map(|r| r.0)
+        };
+        let whole = run(usize::MAX).unwrap();
+        let all = asked.get();
+        assert_eq!(whole.tree, crate::reduce(input).unwrap().tree);
+        for times in 0..all {
+            assert_eq!(run(times), Err(ReduceError::Stopped));
+            assert_eq!(asked.get(), times + 1);
+        }
+        assert_eq!(run(all), Ok(whole));
+        all
+    }
+
+    #[test]
+    fn a_reduction_stops_wherever_it_is_told_to() {
+        let blobs = contents(&[
+            ("base", "1\n2"),
+            ("a", "X\n2"),
+            ("b", "Y\n2"),
+            ("c", "1\nZ"),
+        ]);
+        let of_kind = |kind: OperationKind| {
+            let mut ops = edits(&["a"; 20]);
+            for (i, op) in ops.iter_mut().enumerate() {
+                op.body.kind = kind.clone();
+                op.body.path = Some(format!("f{i}"));
+                op.body.from_path = Some("f".into());
+            }
+            ops
+        };
+        // How often it asks tells whether it does so in every step, for each operation, file,
+        // comparison and contended place, and now and then in a long list of dependencies.
+        let count = |ops: &[Operation]| asked(ops, &blobs);
+        assert_eq!(count(&of_kind(OperationKind::PutFile)), 100);
+        assert_eq!(count(&of_kind(OperationKind::EditFile)), 180);
+        assert_eq!(count(&edits(&["a", "c"])), 21);
+        assert_eq!(count(&edits(&["a", "b"])), 27);
+        let mut long = edits(&["a", "b"]);
+        long[1].causal_deps = vec!["o0".into()];
+        assert_eq!(count(&long), 12);
+        long[1].causal_deps = vec!["o0".into(); 10 * 256];
+        assert_eq!(count(&long), 22);
     }
 }

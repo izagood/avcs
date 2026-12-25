@@ -1,8 +1,10 @@
 //! Reading what a repository's refs point at, and contents.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::Deref;
 
 use avcs_core::base64::decode_lenient;
+use avcs_core::weight::MIN_ITEMS;
 use avcs_core::{Value, compute_oid};
 use avcs_objects::{
     AnyObject, Blob, Checkpoint, Operation, OperationStatus, Policy, View, ViewQuery,
@@ -14,6 +16,50 @@ use avcs_store::{ObjectStore, StoreError};
 use serde::de::DeserializeOwned;
 
 use crate::RepoError;
+
+/// Where to read from, and whether to go on.
+#[derive(Clone, Copy)]
+pub(crate) struct Source<'a> {
+    store: &'a ObjectStore,
+    stop: &'a dyn Fn() -> bool,
+}
+
+impl<'a> Source<'a> {
+    pub fn new(store: &'a ObjectStore) -> Self {
+        Self::until(store, &|| false)
+    }
+
+    /// Fails with [`ReduceError::Stopped`] once `stop` returns true.
+    pub fn until(store: &'a ObjectStore, stop: &'a dyn Fn() -> bool) -> Self {
+        Self { store, stop }
+    }
+
+    pub fn stop(self) -> &'a dyn Fn() -> bool {
+        self.stop
+    }
+
+    /// Called before everything that is read, as well as in work that reads nothing.
+    pub fn go_on(self) -> Result<(), RepoError> {
+        match (self.stop)() {
+            true => Err(ReduceError::Stopped.into()),
+            false => Ok(()),
+        }
+    }
+
+    /// Whether the object `oid` is stored. What is no oid is not.
+    pub fn has(self, oid: &str) -> Result<bool, RepoError> {
+        self.go_on()?;
+        Ok(if_present(self.store.has(oid))?.unwrap_or(false))
+    }
+}
+
+impl Deref for Source<'_> {
+    type Target = ObjectStore;
+
+    fn deref(&self) -> &ObjectStore {
+        self.store
+    }
+}
 
 /// `obj`, stored as `oid`, as the type it says it has.
 ///
@@ -39,7 +85,7 @@ const UNCOVERED: [&str; 2] = ["oid", "sig"];
 
 /// Read the object `oid`, which has to be of type `kind`.
 pub(crate) fn read_typed<T: DeserializeOwned>(
-    store: &ObjectStore,
+    store: Source,
     oid: &str,
     kind: &str,
 ) -> Result<T, RepoError> {
@@ -48,7 +94,8 @@ pub(crate) fn read_typed<T: DeserializeOwned>(
 
 /// Read the object `oid`. One that is stored in a form that is not read here is
 /// [malformed](RepoError::Malformed): it is the same wherever it is stored.
-pub(crate) fn read(store: &ObjectStore, oid: &str) -> Result<Value, RepoError> {
+pub(crate) fn read(store: Source, oid: &str) -> Result<Value, RepoError> {
+    store.go_on()?;
     match store.get(oid) {
         Err(e @ StoreError::Corrupt { .. }) => Err(match store.unread(oid)? {
             Some(reason) => RepoError::malformed(oid, reason),
@@ -82,7 +129,7 @@ pub(crate) fn if_present<T>(got: Result<T, impl Into<RepoError>>) -> Result<Opti
 /// The view `name`. Every repository has `main`, also before it is stored; nothing is written.
 pub fn get_view(store: &ObjectStore, name: &str) -> Result<View, RepoError> {
     if let Some(oid) = store.get_ref(&format!("view:{name}"))? {
-        return read_typed(store, &oid, "view");
+        return read_typed(Source::new(store), &oid, "view");
     }
     if name != "main" {
         return Err(RepoError::NoSuchView(name.to_owned()));
@@ -108,13 +155,18 @@ pub fn get_view(store: &ObjectStore, name: &str) -> Result<View, RepoError> {
 /// The policy in force: the one the repository has set, or the default.
 pub fn active_policy(store: &ObjectStore) -> Result<Policy, RepoError> {
     match store.get_ref("policy")? {
-        Some(oid) => read_typed(store, &oid, "policy"),
+        Some(oid) => read_typed(Source::new(store), &oid, "policy"),
         None => Ok(default_policy("")),
     }
 }
 
 /// The workspaces whose operations have joined their line.
 pub fn landed_workspaces(store: &ObjectStore) -> Result<BTreeSet<String>, RepoError> {
+    landed(Source::new(store))
+}
+
+/// [`landed_workspaces`], as far as `store` goes on.
+pub(crate) fn landed(store: Source) -> Result<BTreeSet<String>, RepoError> {
     let Some(oid) = store.get_ref("workspaces.landed")? else {
         return Ok(BTreeSet::new());
     };
@@ -123,7 +175,7 @@ pub fn landed_workspaces(store: &ObjectStore) -> Result<BTreeSet<String>, RepoEr
 }
 
 /// Whether `oid` can be that of an object of type `kind`.
-fn is_oid_of(kind: &str, oid: &str) -> bool {
+pub(crate) fn is_oid_of(kind: &str, oid: &str) -> bool {
     let hex = oid.strip_prefix(kind).and_then(|o| o.strip_prefix('_'));
     hex.is_some_and(|h| h.len() == 32 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
@@ -142,7 +194,7 @@ pub(crate) fn check_oid(oid: &str, obj: &Value) -> Result<(), RepoError> {
 /// each has to be what its oid stands for. The operations in `known`, a result of this function,
 /// are left out.
 pub(crate) fn closure(
-    store: &ObjectStore,
+    store: Source,
     heads: impl IntoIterator<Item = String>,
     checked: bool,
     known: &HashSet<String>,
@@ -167,7 +219,7 @@ pub(crate) fn closure(
 /// Every operation that is part of the protected head of `view`, and every other one that is part
 /// of the head of another view. If `head` is given, it is taken for the former.
 pub(crate) fn protected(
-    store: &ObjectStore,
+    store: Source,
     view: &str,
     head: Option<&HashSet<String>>,
 ) -> Result<[HashSet<String>; 2], RepoError> {
@@ -191,7 +243,7 @@ pub(crate) fn protected(
 }
 
 /// The checkpoint `oid`, which has to be what its oid stands for.
-pub(crate) fn checkpoint(store: &ObjectStore, oid: &str) -> Result<Checkpoint, RepoError> {
+pub(crate) fn checkpoint(store: Source, oid: &str) -> Result<Checkpoint, RepoError> {
     let obj = read(store, oid)?;
     check_oid(oid, &obj)?;
     as_typed(oid, &obj, "checkpoint")
@@ -216,7 +268,11 @@ pub(crate) fn footprint(v: &Value) -> u64 {
         + match v {
             Value::Null | Value::Bool(_) | Value::Num(_) => 0,
             Value::Str(s) => s.len() as u64,
-            Value::Arr(items) => items.iter().map(footprint).sum(),
+            Value::Arr(items) if items.is_empty() => 0,
+            Value::Arr(items) => {
+                let spare = MIN_ITEMS.saturating_sub(items.len()) as u64;
+                spare * VALUE + items.iter().map(footprint).sum::<u64>()
+            }
             Value::Obj(map) if map.is_empty() => 0,
             Value::Obj(map) => {
                 let entries = map.iter().map(|(k, v)| k.len() as u64 + footprint(v));
@@ -290,7 +346,7 @@ impl Default for Contents {
 
 impl Contents {
     /// Read the contents that `op` names, up to the first that is malformed or has not arrived.
-    pub fn add(&mut self, store: &ObjectStore, op: &Operation) -> Result<Reading, RepoError> {
+    pub fn add(&mut self, store: Source, op: &Operation) -> Result<Reading, RepoError> {
         for oid in [&op.body.blob_oid, &op.body.base_blob_oid] {
             let Some(oid) = oid.as_ref().filter(|oid| !oid.is_empty()) else {
                 continue;
@@ -316,7 +372,7 @@ impl Contents {
                     self.missing.insert(oid.clone(), blob.clone());
                     return Ok(Reading::Missing(blob));
                 }
-                Err(e) if e.limit().is_some() => return Err(e),
+                Err(e @ RepoError::Reduce(_)) => return Err(e),
                 Err(e) => {
                     return Err(RepoError::Content {
                         operation: op.oid.clone().unwrap_or_default(),
@@ -329,7 +385,7 @@ impl Contents {
     }
 
     /// Read one content.
-    fn read(&mut self, store: &ObjectStore, oid: &str) -> Result<Vec<u8>, RepoError> {
+    fn read(&mut self, store: Source, oid: &str) -> Result<Vec<u8>, RepoError> {
         let whole = self.blob(store, oid, false)?;
         let Some(parts) = parts(&whole) else {
             return Ok(decode_lenient(&whole.data));
@@ -346,7 +402,7 @@ impl Contents {
     ///
     /// It is malformed only if it was stored like that, which is the same wherever it is read. If
     /// it is not what its oid stands for either, this copy is damaged: [`RepoError::Mismatch`].
-    fn blob(&mut self, store: &ObjectStore, oid: &str, part: bool) -> Result<Blob, RepoError> {
+    fn blob(&mut self, store: Source, oid: &str, part: bool) -> Result<Blob, RepoError> {
         // Such a blob will never arrive.
         if !is_oid_of("blob", oid) {
             return Err(RepoError::malformed(oid, "not the oid of a blob"));
@@ -394,7 +450,7 @@ pub(crate) struct Inspection {
 
 impl Inspection {
     /// Look at the content `oid` with all its parts.
-    pub fn content(&mut self, store: &ObjectStore, oid: &str) -> Result<Condition, RepoError> {
+    pub fn content(&mut self, store: Source, oid: &str) -> Result<Condition, RepoError> {
         if let Some(&seen) = self.contents.get(oid) {
             return Ok(seen);
         }
@@ -420,7 +476,7 @@ impl Inspection {
 }
 
 /// Look at one blob. Also returns its parts, if it has any.
-fn inspect(store: &ObjectStore, oid: &str) -> Result<(Condition, Option<Vec<String>>), RepoError> {
+fn inspect(store: Source, oid: &str) -> Result<(Condition, Option<Vec<String>>), RepoError> {
     if !is_oid_of("blob", oid) {
         return Ok((Condition::Malformed, None));
     }
@@ -449,7 +505,7 @@ fn inspect(store: &ObjectStore, oid: &str) -> Result<(Condition, Option<Vec<Stri
 /// Whether `obj` is what a stored redaction of the blob `oid` puts in its place. That it says so
 /// itself is not enough. Who signed the redaction was checked when it was applied; their key may
 /// have been revoked since.
-fn is_redacted(store: &ObjectStore, oid: &str, obj: &Value) -> Result<bool, RepoError> {
+fn is_redacted(store: Source, oid: &str, obj: &Value) -> Result<bool, RepoError> {
     let by = obj.str_field("redactionOid").unwrap_or_default();
     if !is_oid_of("redaction", by) {
         return Ok(false);
@@ -513,9 +569,11 @@ mod tests {
         // As large as parts are.
         let part = put(&store, &"YWJj".repeat(20_000));
         let twice = whole(&store, &[&part, &part]);
-        let content = within(120_000).read(&store, &twice).unwrap();
+        let content = within(120_000).read(Source::new(&store), &twice).unwrap();
         assert_eq!(content, b"abc".repeat(40_000));
-        let err = within(119_999).read(&store, &twice).unwrap_err();
+        let err = within(119_999)
+            .read(Source::new(&store), &twice)
+            .unwrap_err();
         assert_eq!(err.limit(), Some(Limit::ReadBytes));
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -526,11 +584,16 @@ mod tests {
         let part = put(&store, "YWJj");
         let twice = whole(&store, &[&part, &part]);
         let max = 2 * LEAST_PART;
-        assert_eq!(within(max).read(&store, &twice).unwrap(), b"abcabc");
-        let err = within(max - 1).read(&store, &twice).unwrap_err();
+        assert_eq!(
+            within(max).read(Source::new(&store), &twice).unwrap(),
+            b"abcabc"
+        );
+        let err = within(max - 1)
+            .read(Source::new(&store), &twice)
+            .unwrap_err();
         assert_eq!(err.limit(), Some(Limit::ReadBytes));
         // A content that is not in parts counts as it is.
-        assert_eq!(within(3).read(&store, &part).unwrap(), b"abc");
+        assert_eq!(within(3).read(Source::new(&store), &part).unwrap(), b"abc");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -538,7 +601,7 @@ mod tests {
     fn parts_have_no_parts() {
         let (dir, store) = store("parts");
         let part = whole(&store, &[&put(&store, "YWJj")]);
-        let err = Contents::default().read(&store, &whole(&store, &[&part]));
+        let err = Contents::default().read(Source::new(&store), &whole(&store, &[&part]));
         assert!(matches!(err, Err(RepoError::Malformed { oid, .. }) if oid == part));
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -549,9 +612,12 @@ mod tests {
         let blob = json!({ "type": "blob", "data": "YWJj", "encoding": "base64",
             "more": vec![0; 1000] });
         let blob = store.put(&blob.into()).unwrap();
-        let err = within(20_000).read(&store, &blob).unwrap_err();
+        let err = within(20_000).read(Source::new(&store), &blob).unwrap_err();
         assert_eq!(err.limit(), Some(Limit::ReadBytes));
-        assert_eq!(within(40_000).read(&store, &blob).unwrap(), b"abc");
+        assert_eq!(
+            within(40_000).read(Source::new(&store), &blob).unwrap(),
+            b"abc"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -562,5 +628,19 @@ mod tests {
         meter.add(5).unwrap();
         let err = meter.add(1).unwrap_err();
         assert_eq!(err.limit(), Some(Limit::ObjectBytes));
+    }
+
+    #[test]
+    fn a_list_takes_as_much_as_the_core_says() {
+        for len in 0..10 {
+            let mut v = Value::Arr(vec![Value::Null; len]);
+            for _ in 0..5 {
+                assert_eq!(footprint(&v), v.weight() as u64);
+                v = Value::Arr(vec![v]);
+            }
+        }
+        // Where it counts: many short lists in a record that is kept.
+        let lists = json!({ "type": "evidence", "more": vec![[0]; 1000] });
+        assert!(footprint(&lists.into()) > 1000 * 5 * size_of::<Value>() as u64);
     }
 }

@@ -15,7 +15,7 @@ const VALUE: usize = 32;
 /// The text of a string lies elsewhere.
 const TEXT: usize = 16;
 /// A list that has anything in it has room for at least so many values.
-const ITEMS: usize = 4;
+pub const MIN_ITEMS: usize = 4;
 /// A node of a map. It has room for eleven entries, and about half of that is used.
 const NODE: usize = 640;
 const ENTRIES: usize = 6;
@@ -47,9 +47,9 @@ impl Room {
     /// [value](Self::value).
     pub fn item(&mut self, n: u64) -> Result<(), CoreError> {
         match n {
-            0 => self.take((ITEMS - 1) * VALUE)?,
+            0 => self.take((MIN_ITEMS - 1) * VALUE)?,
             // The first one made room for it.
-            n if n < ITEMS as u64 => self.0 += VALUE,
+            n if n < MIN_ITEMS as u64 => self.0 += VALUE,
             _ => {}
         }
         Ok(())
@@ -82,7 +82,7 @@ impl Value {
                 Value::Arr(items) => {
                     let spare = match items.len() {
                         0 => 0,
-                        n => ITEMS.saturating_sub(n),
+                        n => MIN_ITEMS.saturating_sub(n),
                     };
                     spare * VALUE + items.iter().map(Value::weight).sum::<usize>()
                 }
@@ -148,14 +148,14 @@ mod tests {
         let mut nested = Value::Null;
         for levels in 1..100 {
             nested = Value::Arr(vec![nested]);
-            assert_eq!(nested.weight(), VALUE + levels * ITEMS * VALUE);
+            assert_eq!(nested.weight(), VALUE + levels * MIN_ITEMS * VALUE);
         }
         let mut list = Vec::new();
         for n in 0..10 {
-            let room = if n == 0 { 0 } else { ITEMS.max(n) };
+            let room = if n == 0 { 0 } else { MIN_ITEMS.max(n) };
             assert_eq!(Value::Arr(list.clone()).weight(), (1 + room) * VALUE);
             list.push(Value::Null);
-            assert!(list.capacity() >= ITEMS);
+            assert!(list.capacity() >= MIN_ITEMS);
         }
         let mut map = Map::new();
         for n in 0..20 {

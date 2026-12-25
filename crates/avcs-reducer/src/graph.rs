@@ -5,6 +5,8 @@ use std::collections::{BTreeSet, HashMap};
 use avcs_objects::Operation;
 
 use crate::cmp_utf16;
+use crate::limits::Meter;
+use crate::reducer::ReduceError;
 
 /// The oid, or `""` for an operation that was never stored.
 pub(crate) fn oid(op: &Operation) -> &str {
@@ -16,6 +18,8 @@ pub(crate) fn has(bits: &[u64], op: usize) -> bool {
     bits[op / 64] >> (op % 64) & 1 == 1
 }
 
+/// After how many dependencies of one operation to ask again whether to go on.
+const OFTEN: usize = 256;
 /// Words in a [`Row`].
 const WORDS: usize = 4;
 /// One bit for each of some operations followed through the graph together.
@@ -39,7 +43,7 @@ pub(crate) struct Graph<'a> {
 }
 
 impl<'a> Graph<'a> {
-    pub fn new(ops: &'a [Operation]) -> Self {
+    pub fn new(ops: &'a [Operation], meter: &Meter) -> Result<Self, ReduceError> {
         let mut ops: Vec<&Operation> = ops.iter().collect();
         ops.sort_by(|a, b| {
             a.lamport
@@ -65,13 +69,13 @@ impl<'a> Graph<'a> {
             ops,
             deps,
         };
-        g.close();
-        g
+        g.close(meter)?;
+        Ok(g)
     }
 
     /// Fill in the ancestors, depth first. The stack is explicit because lamport numbers are
     /// a peer's claim: a long chain numbered backwards must not exhaust the real one.
-    fn close(&mut self) {
+    fn close(&mut self, meter: &Meter) -> Result<(), ReduceError> {
         let mut visited = vec![false; self.ops.len()];
         for start in 0..self.ops.len() {
             if visited[start] {
@@ -81,6 +85,9 @@ impl<'a> Graph<'a> {
             let mut stack = vec![(start, 0)];
             while let Some((op, next)) = stack.last_mut() {
                 let op = *op;
+                if *next % OFTEN == 0 {
+                    meter.go_on()?;
+                }
                 let Some(&dep) = self.deps[op].get(*next) else {
                     self.rank[op] = self.ranked.len();
                     self.ranked.push(op);
@@ -99,6 +106,7 @@ impl<'a> Graph<'a> {
                 self.ancestors[op * self.stride + dep / 64] |= 1 << (dep % 64);
             }
         }
+        Ok(())
     }
 
     /// The ancestors of `op`, one bit per operation.
@@ -144,7 +152,13 @@ impl<'a> Graph<'a> {
 
     /// For each of `from`, whether some member of `to` was built on it without having been built
     /// on a member of `between` that was itself built on it.
-    pub fn reached_directly(&self, from: &[usize], between: &[usize], to: &[usize]) -> Vec<bool> {
+    pub fn reached_directly(
+        &self,
+        from: &[usize],
+        between: &[usize],
+        to: &[usize],
+        meter: &Meter,
+    ) -> Result<Vec<bool>, ReduceError> {
         // Looked up in the ancestors, or followed along the dependencies: whichever is less work.
         let steps = [
             (from.len(), between.len() + to.len()),
@@ -153,18 +167,25 @@ impl<'a> Graph<'a> {
         let lookups = steps.iter().map(|(a, b)| a.saturating_mul(*b));
         let passes = from.len().div_ceil(64 * WORDS);
         if lookups.fold(0, usize::saturating_add) <= passes.saturating_mul(self.edges) {
-            return self.reached_among(from, between, to);
+            return self.reached_among(from, between, to, meter);
         }
         let mut out = Vec::with_capacity(from.len());
         for part in from.chunks(64 * WORDS) {
+            meter.go_on()?;
             let reached = self.reached_from(part, between, to);
             out.extend((0..part.len()).map(|n| has(&reached, n)));
         }
-        out
+        Ok(out)
     }
 
     /// [`reached_directly`](Self::reached_directly) by looking at pairs only.
-    fn reached_among(&self, from: &[usize], between: &[usize], to: &[usize]) -> Vec<bool> {
+    fn reached_among(
+        &self,
+        from: &[usize],
+        between: &[usize],
+        to: &[usize],
+        meter: &Meter,
+    ) -> Result<Vec<bool>, ReduceError> {
         // One bit for each of `from` that `op` was built on.
         let below = |op: usize| {
             let mut bits = vec![0; from.len().div_ceil(64)];
@@ -173,9 +194,14 @@ impl<'a> Graph<'a> {
             }
             bits
         };
-        let between: Vec<_> = between.iter().map(|&z| (z, below(z))).collect();
+        let indirect = |&z: &usize| meter.go_on().map(|()| (z, below(z)));
+        let between = between
+            .iter()
+            .map(indirect)
+            .collect::<Result<Vec<_>, _>>()?;
         let mut reached = vec![0; from.len().div_ceil(64)];
         for &b in to {
+            meter.go_on()?;
             let mut direct: Vec<u64> = below(b);
             for (_, indirect) in between.iter().filter(|(z, _)| self.descends(b, *z)) {
                 for (d, i) in direct.iter_mut().zip(indirect) {
@@ -186,7 +212,7 @@ impl<'a> Graph<'a> {
                 *r |= d;
             }
         }
-        (0..from.len()).map(|n| has(&reached, n)).collect()
+        Ok((0..from.len()).map(|n| has(&reached, n)).collect())
     }
 
     /// [`reached_directly`](Self::reached_directly) for as many of `from` as a [`Row`] has bits,
@@ -280,6 +306,8 @@ impl<'a> Graph<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use avcs_core::Value;
 
     use super::*;
@@ -304,6 +332,8 @@ mod tests {
             seed ^= seed << 17;
             seed as usize % below
         };
+        let meter = Meter::new(&|_| u64::MAX, &|| false);
+        let stop = Meter::new(&|_| u64::MAX, &|| true);
         for round in 0..150 {
             // Some with more than one row of `from`.
             let n = if round % 10 == 0 { 700 } else { 60 };
@@ -317,7 +347,7 @@ mod tests {
                     note(i, if round % 2 == 0 { i } else { n - i }, &deps)
                 })
                 .collect();
-            let g = Graph::new(&ops);
+            let g = Graph::new(&ops, &meter).unwrap();
             let mut sets = [vec![], vec![], vec![]];
             for i in 0..n {
                 match random(8) {
@@ -340,9 +370,20 @@ mod tests {
                         .any(|&b| g.descends(b, a) && !after.iter().any(|&z| g.descends(b, z)))
                 })
                 .collect();
-            assert_eq!(g.reached_directly(from, between, to), expected);
-            // Either way.
-            assert_eq!(g.reached_among(from, between, to), expected);
+            let directly = g.reached_directly(from, between, to, &meter);
+            assert_eq!(directly.unwrap(), expected);
+            // Either way. It asks whether to go on before each that it looks at.
+            let asked = Cell::new(0);
+            let count = || asked.replace(asked.get() + 1) == usize::MAX;
+            let counting = Meter::new(&|_| u64::MAX, &count);
+            let among = g.reached_among(from, between, to, &counting);
+            assert_eq!(among.unwrap(), expected);
+            assert_eq!(asked.get(), between.len() + to.len());
+            if !from.is_empty() && !to.is_empty() {
+                let stopped = Err(ReduceError::Stopped);
+                assert_eq!(g.reached_directly(from, between, to, &stop), stopped);
+                assert_eq!(g.reached_among(from, between, to, &stop), stopped);
+            }
             let rows = from
                 .chunks(64 * WORDS)
                 .map(|part| (part.len(), g.reached_from(part, between, to)));
