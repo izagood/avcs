@@ -702,7 +702,7 @@ mod tests {
 
     #[test]
     fn many_parts_of_a_signature_are_no_better_than_a_heavy_one() {
-        let n = MAX_WEIGHT / 200;
+        let n = MAX_WEIGHT / 150;
         let mut sig: Map = (0..n).map(|i| (format!("{i:07}"), Value::Null)).collect();
         sig.insert("sig".into(), "s".into());
         let light = stored(r#"{"type":"operation"}"#).0;
