@@ -1000,7 +1000,7 @@ mod tests {
         for when in [Step::Read, Step::Written, Step::Moving, Step::Moved] {
             let root = generate_keypair().unwrap();
             let dir = Scratch::new(&format!("parts-{when:?}"));
-            let store = open(&dir.0, &root);
+            let store = open_quiet(&dir.0, &root);
             let oids: Vec<_> = (0..4).map(|n| store.put(&operation(n)).unwrap()).collect();
             let mut lost = false;
             let done = store.pack_some(1, |step| {
