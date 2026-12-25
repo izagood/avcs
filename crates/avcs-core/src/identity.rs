@@ -132,6 +132,11 @@ impl PublicKey {
         verifying_key(pem).map(Self)
     }
 
+    /// The PEM that key files and memberships hold.
+    pub fn to_pem(&self) -> String {
+        to_pem("PUBLIC KEY", &SPKI_PREFIX, self.0.as_bytes())
+    }
+
     /// Whether `sig_b64` is this key's signature of `message`.
     pub fn verify(&self, message: &str, sig_b64: &str) -> bool {
         // `verify`, not `verify_strict`: OpenSSL, behind the reference implementation, does not

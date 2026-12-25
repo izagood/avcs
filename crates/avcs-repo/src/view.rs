@@ -1,14 +1,15 @@
 //! Picking the operations of a view and reducing them.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use avcs_core::Value;
 use avcs_objects::{
-    Checkpoint, Decision, Evidence, EvidenceResult, Intent, Line, Operation, OperationStatus,
-    Policy, RoleName, ViewQuery,
+    Actor, Checkpoint, Decision, Evidence, EvidenceResult, Intent, Line, Operation, OperationKind,
+    OperationStatus, Policy, RoleName, ViewQuery,
 };
 use avcs_reducer::policy::compute_reliability;
-use avcs_reducer::{FileConflict, ReduceInput, Reduction, materialize_until};
+use avcs_reducer::{FileConflict, ReduceError, ReduceInput, Reduction, materialize_until};
 use avcs_store::{ObjectStore, StoreError};
 
 use crate::head;
@@ -16,7 +17,7 @@ use crate::read::{
     Contents, Reading, Source, active_policy, checkpoint, closure, deps, get_view, if_present,
     is_oid_of, landed, read, read_typed,
 };
-use crate::trust::Records;
+use crate::trust::{Records, Said};
 use crate::{Absent, Listed, RepoError, Trust};
 
 /// How to look at a view.
@@ -37,16 +38,24 @@ pub struct Fold {
     /// Files with edits that overlap.
     pub file_conflicts: Vec<FileConflict>,
     /// Operations left out for now because something has not arrived: an operation they were
-    /// built on, or a content that they name or that one they were built on does.
+    /// built on, or a content that they name or that one they were built on does. Also those that
+    /// this version does not know, with what was built on them.
     pub pending: Vec<String>,
     /// The operations among `pending` that name a content that has not arrived. Those that are
-    /// not here wait for another operation. If one waits for an operation as well, its contents
+    /// neither here nor in `unknown` wait for another operation. If one waits for an operation as well, its contents
     /// are not looked at until that has arrived.
     pub missing: Vec<Missing>,
     /// Operations of the protected head that somebody passed whose key was revoked since, if the
     /// files of the head are others without that. Somebody else has to pass them, or a reviewer
     /// has to decide about them, before another checkpoint can become the head. Tell the user.
     pub weakened: Listed<String>,
+    /// The operations among `pending` that have a kind this version does not know. A newer one may
+    /// give another tree, so tell the user.
+    pub unknown: Vec<Unknown>,
+    /// What the protected heads of other views were built on and is not here, or cannot be read.
+    /// Whether any of it belongs to this view cannot be told, so files may be missing. Tell the
+    /// user.
+    pub absent_elsewhere: Listed<Absent>,
     /// Whether only members count. If not, there is neither a membership nor a root key, and
     /// everything was taken at its word. Whoever expects members has to check this: the root key
     /// may have been forgotten.
@@ -73,6 +82,15 @@ pub struct Missing {
     pub blob: String,
 }
 
+/// An operation of a kind that this version does not know.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unknown {
+    /// The operation.
+    pub operation: String,
+    /// Its kind.
+    pub kind: String,
+}
+
 /// Reduce the view `name`.
 ///
 /// - Evidence, decisions and promotions count if a member signed them that has the role for it:
@@ -90,9 +108,16 @@ pub struct Missing {
 /// - An operation that names a content that has not arrived is left out for now, together with
 ///   what was built on it; see [`Fold::missing`]. If it is part of a protected head this is
 ///   [`RepoError::Content`], so that a file that was settled does not disappear.
+/// - An operation of a kind that this version does not know is left out in the same way; see
+///   [`Fold::unknown`]. If it was promoted or is part of a protected head this is
+///   [`ReduceError::UnknownKind`].
+/// - Of evidence only what the reduction needs is kept, and counts as memory: what it says about
+///   operations that are reduced here. If the records take too much all the same, the error names
+///   the keys that most of it is signed with: [`RepoError::TooMuch`].
 /// - For the same reason everything that the protected head of this view was built on has to be
 ///   here, and so has what any operation of this view was built on that is part of the protected
-///   head of another one. If not, this is [`RepoError::Incomplete`].
+///   head of another one. If not, this is [`RepoError::Incomplete`]. Whatever else the heads of
+///   other views were built on and is not here is listed in [`Fold::absent_elsewhere`].
 /// - Evidence that somebody produced for their own operation says nothing, neither about it nor
 ///   about their standing. Members who share a key are the same person. For an operation that no
 ///   member signed, the same goes for whoever promoted it, except that a failure counts. Once it
@@ -172,6 +197,8 @@ pub(crate) fn fold(
         pending: found.pending,
         missing: found.missing,
         weakened: Listed::default(),
+        unknown: found.unknown,
+        absent_elsewhere: found.absent_elsewhere,
         governed: trust.is_governed(),
         malformed: found.records.malformed,
         untrusted: heard.untrusted,
@@ -194,6 +221,8 @@ pub(crate) struct Gathered<'a> {
     quarantined: Vec<String>,
     pending: Vec<String>,
     missing: Vec<Missing>,
+    unknown: Vec<Unknown>,
+    absent_elsewhere: Listed<Absent>,
 }
 
 /// Pick what the view `name` holds.
@@ -211,9 +240,10 @@ pub(crate) fn gather<'a>(
     let mut found = select(&mut records, &query, workspace, scope.within)?;
     let mut pending = Vec::new();
     let waiting = not_arrived(store, &found)?;
-    if !scope.gaps {
-        check_settled(store, name, &found, &waiting)?;
-    }
+    let absent_elsewhere = match scope.gaps {
+        true => Listed::default(),
+        false => check_settled(store, name, &found, &waiting)?,
+    };
     hold_back(&mut found, &waiting, &mut pending);
     let intents = intents(&mut records, found.iter().filter_map(|f| f.op.as_ref()))?;
     for f in &mut found {
@@ -221,7 +251,7 @@ pub(crate) fn gather<'a>(
     }
     let intents = intents.into_iter();
     let intents = intents.filter_map(|(oid, i)| Some((oid, i?))).collect();
-    let (contents, waiting, missing) = contents(&mut records, &mut found)?;
+    let (contents, waiting, missing, unknown) = contents(&mut records, &mut found)?;
     hold_back(&mut found, &waiting, &mut pending);
     pending.sort();
     let (mut ops, mut quarantined) = (Vec::new(), Vec::new());
@@ -242,6 +272,8 @@ pub(crate) fn gather<'a>(
         quarantined,
         pending,
         missing,
+        unknown,
+        absent_elsewhere,
     })
 }
 
@@ -315,7 +347,7 @@ fn select(
             let deps: Vec<String> = deps(&op).map(str::to_owned).collect();
             let op = records.operation(&oid, &op)?;
             let held = deps.iter().map(|d| (size_of::<String>() + d.len()) as u64);
-            records.held.add(held.sum::<u64>() + 128)?;
+            records.hold(held.sum::<u64>() + 128, None)?;
             found.push(Found { oid, deps, op });
         }
     }
@@ -362,23 +394,39 @@ fn not_arrived(store: Source, found: &[Found]) -> Result<Vec<usize>, RepoError> 
 /// Fail if something that was settled would be left out because not all of it has arrived: something
 /// that the protected head of the view `name` was built on, or that an operation of `found` was
 /// which is part of another protected head. `waiting` is what [`not_arrived`] says about `found`.
+/// Returns what else is absent below the other protected heads, or cannot be read.
 fn check_settled(
     store: Source,
     name: &str,
     found: &[Found],
     waiting: &[usize],
-) -> Result<(), RepoError> {
+) -> Result<Listed<Absent>, RepoError> {
     // What is in the view does not have to be read again.
     let known: HashMap<&str, &Found> = found.iter().map(|f| (f.oid.as_str(), f)).collect();
     let own = format!("head:{name}");
     let mut absent = Vec::new();
     if let Some(head) = store.get_ref(&own)? {
-        absent = absent_below(store, [head], &known)?.0;
+        let op_oids = checkpoint(store, &head)?.head_ops;
+        absent = absent_below(store, vec![(head, op_oids)], &known, false)?.0;
     }
-    if absent.is_empty() && !waiting.is_empty() {
-        let heads = store.list_refs()?.into_iter();
-        let others = heads.filter(|(of, _)| of.starts_with("head:") && *of != own);
-        let (_, settled) = absent_below(store, others.map(|(_, oid)| oid), &known)?;
+    let mut elsewhere = Vec::new();
+    if absent.is_empty() {
+        // If nothing waits nothing here depends on them, so they are only looked at to tell.
+        let lenient = waiting.is_empty();
+        let mut others = Vec::new();
+        for (of, oid) in store.list_refs()? {
+            if of.starts_with("head:") && of != own {
+                match checkpoint(store, &oid) {
+                    Ok(head) => others.push((oid, head.head_ops)),
+                    Err(e) if lenient && is_unusable(&e) => {
+                        elsewhere.push(Absent { named_by: of, oid });
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        let (below, settled) = absent_below(store, others, &known, lenient)?;
+        elsewhere.extend(below);
         // Whether anything else that is absent belongs to this view cannot be told.
         for f in waiting.iter().map(|&i| &found[i]) {
             if !settled.contains(&f.oid) {
@@ -395,23 +443,38 @@ fn check_settled(
         }
     }
     if absent.is_empty() {
-        return Ok(());
+        elsewhere.sort();
+        return Ok(elsewhere.into_iter().collect());
     }
     absent.sort();
     Err(RepoError::Incomplete(absent.into_iter().collect()))
 }
 
-/// What the checkpoints `heads` were built on, however indirectly, and is not stored. Only
-/// operations are followed, and those in `known` are not read. Also everything they were built on.
+/// Whether `e` says that an object is not here, or that nothing can be done with this copy of it.
+fn is_unusable(e: &RepoError) -> bool {
+    use StoreError::{Corrupt, InvalidOid, NotFound};
+    match e {
+        RepoError::Malformed { .. } | RepoError::Mismatch(_) => true,
+        RepoError::Store(e) => matches!(e, NotFound(_) | InvalidOid(_) | Corrupt { .. }),
+        _ => false,
+    }
+}
+
+/// What `heads`, checkpoints with their operations, were built on, however indirectly, and is not
+/// stored. Only operations are followed, and those in `known` are not read. If `lenient`, one that
+/// cannot be read is taken for absent. Also returns everything they were built on.
 fn absent_below(
     store: Source,
-    heads: impl IntoIterator<Item = String>,
+    heads: Vec<(String, Vec<String>)>,
     known: &HashMap<&str, &Found>,
+    lenient: bool,
 ) -> Result<(Vec<Absent>, HashSet<String>), RepoError> {
     let mut absent = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    let mut todo: Vec<String> = Vec::new();
-    let mut look = |named_by: &str, named: &[String], todo: &mut Vec<String>| {
+    // Each with what names it.
+    let mut todo: Vec<(Rc<str>, String)> = Vec::new();
+    let mut look = |named_by: &str, named: &[String], todo: &mut Vec<(Rc<str>, String)>| {
+        let by: Rc<str> = named_by.into();
         for oid in named {
             if seen.contains(oid) {
                 continue;
@@ -423,25 +486,34 @@ fn absent_below(
                     oid: oid.clone(),
                 });
             } else if is_oid_of("operation", oid) {
-                todo.push(oid.clone());
+                todo.push((by.clone(), oid.clone()));
             }
         }
         Ok::<_, RepoError>(())
     };
-    for head in heads {
-        look(&head, &checkpoint(store, &head)?.head_ops, &mut todo)?;
+    for (head, ops) in heads {
+        look(&head, &ops, &mut todo)?;
     }
-    while let Some(oid) = todo.pop() {
+    let mut unread = Vec::new();
+    while let Some((by, oid)) = todo.pop() {
         store.go_on()?;
         match known.get(oid.as_str()) {
             Some(f) => look(&oid, &f.deps, &mut todo)?,
             None => {
-                let op = read(store, &oid)?;
+                let op = match read(store, &oid) {
+                    Err(e) if lenient && is_unusable(&e) => {
+                        let named_by = by.to_string();
+                        unread.push(Absent { named_by, oid });
+                        continue;
+                    }
+                    op => op?,
+                };
                 let deps: Vec<String> = deps(&op).map(str::to_owned).collect();
                 look(&oid, &deps, &mut todo)?;
             }
         }
     }
+    absent.append(&mut unread);
     Ok((absent, seen))
 }
 
@@ -503,7 +575,7 @@ pub(crate) fn intents<'a>(
         if let Some(intent) = intent
             && intent.str_field("type") == Some("intent")
         {
-            let intent = records.keep(oid, &intent)?;
+            let intent = records.keep(oid, &intent, None)?;
             intents.insert(oid.clone(), intent);
         }
     }
@@ -520,17 +592,31 @@ pub(crate) fn is_unclear(op: &Operation, intents: &Intents) -> bool {
 
 /// The contents that `found` name. An operation that names a malformed one is held back. One that
 /// names one that has not arrived is returned, by its place in `found` and with what is missing,
-/// unless it is part of a protected head: then this is an error.
+/// unless it is part of a protected head: then this is an error. The same goes for one of a kind that
+/// is not known, whose contents are not looked at, except that it may not be promoted either.
+#[allow(clippy::type_complexity)]
 fn contents(
     records: &mut Records,
     found: &mut [Found],
-) -> Result<(Contents, Vec<usize>, Vec<Missing>), RepoError> {
+) -> Result<(Contents, Vec<usize>, Vec<Missing>, Vec<Unknown>), RepoError> {
     let mut contents = Contents::default();
-    let (mut waiting, mut missing) = (Vec::new(), Vec::new());
+    let (mut waiting, mut missing, mut unknown) = (Vec::new(), Vec::new(), Vec::new());
     for (i, f) in found.iter_mut().enumerate() {
         let Some(op) = &f.op else {
             continue;
         };
+        if let OperationKind::Other(kind) = &op.body.kind {
+            let (oid, kind) = (f.oid.clone(), kind.clone());
+            if records.is_accepted(&oid)? {
+                return Err(ReduceError::UnknownKind { oid, kind }.into());
+            }
+            waiting.push(i);
+            unknown.push(Unknown {
+                operation: oid,
+                kind,
+            });
+            continue;
+        }
         match contents.add(records.store, op)? {
             Reading::Read => {}
             Reading::Malformed => {
@@ -549,7 +635,8 @@ fn contents(
         }
     }
     missing.sort_by(|a, b| a.operation.cmp(&b.operation));
-    Ok((contents, waiting, missing))
+    unknown.sort_by(|a, b| a.operation.cmp(&b.operation));
+    Ok((contents, waiting, missing, unknown))
 }
 
 /// What counts of everything that was said about the operations of a view.
@@ -569,8 +656,7 @@ pub(crate) fn hear(found: &mut Gathered) -> Result<Heard, RepoError> {
     let (records, ops) = (&mut found.records, &found.ops);
     let policy: Policy = active_policy(&records.store)?;
     let signed = policy.require_signed_evidence == Some(true);
-    let (evidence, no_evidence) =
-        records.read::<Evidence>("evidence", &RoleName::Proposer, signed)?;
+    let (evidence, no_evidence) = evidence_for(records, ops, signed)?;
     let signed = policy.require_signed_decisions == Some(true);
     let (decisions, no_decisions) =
         records.read::<Decision>("decision", &RoleName::Reviewer, signed)?;
@@ -607,6 +693,49 @@ impl Gathered<'_> {
         };
         Ok(materialize_until(input, self.records.store.stop())?)
     }
+}
+
+/// The evidence that counts for `ops`, and how much does not for lack of a signature. If `signed`,
+/// none counts without a member's.
+fn evidence_for(
+    records: &mut Records,
+    ops: &[Operation],
+    signed: bool,
+) -> Result<(Vec<Said<Evidence>>, usize), RepoError> {
+    let reduced: HashSet<&str> = ops.iter().filter_map(|op| op.oid.as_deref()).collect();
+    let cut = |_: &Value, e: &mut Evidence| cut(e, |op| reduced.contains(op));
+    records.read_parts("evidence", &RoleName::Proposer, signed, cut)
+}
+
+/// Leave of `e` only what a reduction needs, for the operations that are `reduced`. Returns about how
+/// many bytes that takes up, or `None` if it is about none of them.
+pub(crate) fn cut(e: &mut Evidence, reduced: impl Fn(&str) -> bool) -> Option<u64> {
+    e.for_ops.retain(|op| reduced(op));
+    if e.for_ops.is_empty() {
+        return None;
+    }
+    e.for_ops.shrink_to_fit();
+    let nobody = Actor {
+        kind: e.produced_by.kind.clone(),
+        id: String::new(),
+        model: None,
+        name: None,
+        email: None,
+        extra: Default::default(),
+    };
+    let id = std::mem::take(&mut e.produced_by.id);
+    e.produced_by = Actor { id, ..nobody };
+    (e.command, e.detail, e.tree_hash) = (None, None, None);
+    (e.oid, e.sig, e.created_at) = (None, None, String::new());
+    e.extra.clear();
+    let text = |s: &str| (size_of::<String>() + s.len()) as u64;
+    let ops: u64 = e.for_ops.iter().map(|op| text(op)).sum();
+    let names = [
+        e.kind.as_str(),
+        e.produced_by.kind.as_str(),
+        &e.produced_by.id,
+    ];
+    Some(size_of::<Evidence>() as u64 + ops + names.map(text).iter().sum::<u64>())
 }
 
 /// See [`ReduceInput::lifting`].
@@ -685,6 +814,71 @@ mod tests {
         assert_eq!(run(1, 1 << 20), Err(Some(Limit::Operations)));
         assert_eq!(run(2, 1 << 10), Err(Some(Limit::ObjectBytes)));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn evidence_takes_up_what_is_needed_of_it() {
+        use crate::finalize::common::Repo;
+
+        let r = Repo::new();
+        let (ai, ci) = (r.member("ai:a", "proposer"), r.member("ci:x", "proposer"));
+        let op = r.risky("a", "ai:a", Some(&ai));
+        let result = |ops: &[String], key, fields: serde_json::Value| {
+            let mut e = json!({ "type": "evidence", "forOps": ops, "kind": "unit_test",
+                "result": "pass", "producedBy": { "kind": "ci_bot", "id": "ci:x" },
+                "createdAt": "t" });
+            let more = fields.as_object().unwrap().clone();
+            e.as_object_mut().unwrap().extend(more);
+            r.put(e, Some(key));
+        };
+        let read = |max| {
+            let trust = Trust::load(&r.store).unwrap();
+            let mut records = Records::new(Source::new(&r.store), &trust, "main");
+            let ops = [r.store.get(&op).unwrap()];
+            let ops = ops.map(|o| records.operation(&op, &o).unwrap().unwrap());
+            records.held.max = max;
+            evidence_for(&mut records, &ops, false)
+        };
+        let long = "x".repeat(20_000);
+        for n in 0..40 {
+            let by = json!({ "kind": "ci_bot", "id": "ci:x", "name": long, "more": [n] });
+            let mut all = vec![op.clone()];
+            all.extend((0..200).map(|i| format!("operation_{i}")));
+            result(
+                &all,
+                &ci,
+                json!({ "detail": long, "command": long, "treeHash": long, "more": [long],
+                    "createdAt": long, "producedBy": by }),
+            );
+            // About something else altogether.
+            result(
+                &all[1..],
+                &ci,
+                json!({ "kind": long, "detail": n.to_string() }),
+            );
+        }
+        let (kept, dropped) = read(100_000).unwrap();
+        assert_eq!((kept.len(), dropped), (40, 0));
+        assert!(kept.iter().all(|e| e.what.for_ops == [op.clone()]));
+
+        // What is needed counts, and it shows whose it is.
+        let key = r.member("ci:x", "proposer");
+        result(&vec![op.clone(); 2_000], &key, json!({}));
+        let err = read(100_000).err().unwrap();
+        assert_eq!(err.limit(), Some(Limit::ObjectBytes));
+        let RepoError::TooMuch { shares, .. } = &err else {
+            panic!("{err}")
+        };
+        assert_eq!(shares[0].actor, "ci:x");
+        assert_eq!(shares[0].public_key, key.public_key);
+        assert!(shares[0].bytes > 100_000 && shares.len() <= 3);
+        read(1_000_000).unwrap();
+        r.revoke("ci:x", "proposer", &key);
+        let trust = Trust::load(&r.store).unwrap();
+        let mut records = Records::new(Source::new(&r.store), &trust, "main");
+        records.held.max = 100_000;
+        let (kept, dropped) = evidence_for(&mut records, &[], false).unwrap();
+        assert_eq!((kept.len(), dropped), (0, 1));
     }
 
     #[test]

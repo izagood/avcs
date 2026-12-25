@@ -5,12 +5,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use avcs_core::{Outline, Wanted};
+use avcs_core::{Outline, Value, Wanted};
 use avcs_objects::{
     Actor, ActorKind, Approval, Checkpoint, Decision, Evidence, EvidenceKind, EvidenceResult,
-    Operation, OperationStatus, Override, Protection, RoleName,
+    Operation, OperationKind, OperationStatus, Override, Protection, RoleName,
 };
-use avcs_reducer::{cmp_utf16, keys_of};
+use avcs_reducer::{ReduceError, cmp_utf16, keys_of};
 use avcs_store::ObjectStore;
 use avcs_store::lock::LockOptions;
 use avcs_store::membership::role_weight;
@@ -21,7 +21,7 @@ use crate::read::{
     if_present, read, read_typed,
 };
 use crate::trust::{Records, Said};
-use crate::view::{Scope, fold, intents, is_unclear};
+use crate::view::{Scope, cut, fold, intents, is_unclear};
 use crate::{Fold, FoldOptions, Listed, RepoError, Trust};
 
 /// A request to make a checkpoint the protected head of a view.
@@ -248,8 +248,9 @@ const ATTEMPTS: usize = 5;
 ///   may be a request for changes. An approval in a form that is not read here (see
 ///   [`ObjectStore::unread`]) is malformed, too, but only a reviewer's holds the checkpoint up.
 /// - An operation of the history that is stored in such a form is an error that tells why, and so is
-///   a decision of a reviewer about an operation of the history or the head. Evidence in such a form
-///   counts if it is a member's and says that a required check failed.
+///   one of a kind that this version does not know, or a decision of a reviewer about an operation of
+///   the history or the head that is in such a form. Evidence in such a form counts if it is a
+///   member's and says that a required check failed.
 ///
 /// The head is written last and at once, under a lock that other processes and the reference
 /// implementation respect. Just before that the members, revocations and rules are read again, and
@@ -570,6 +571,13 @@ fn history(
     if !no_content.is_empty() {
         return Ok(Err(Refusal::MissingContents(no_content)));
     }
+    // It would be left out of the tree, and nobody could look at the view with this version.
+    for op in &ops {
+        if let OperationKind::Other(kind) = &op.body.kind {
+            let (oid, kind) = (op.oid.clone().unwrap_or_default(), kind.clone());
+            return Err(ReduceError::UnknownKind { oid, kind }.into());
+        }
+    }
     let history = ops.into_iter().filter_map(|op| {
         let oid = op.oid?;
         let promoters = records.promoters(&oid).map(<[_]>::to_vec);
@@ -738,24 +746,31 @@ impl Case<'_> {
         }
         let mut records = Records::new(self.store, self.trust, self.view);
         let signed = active_policy(&self.store)?.require_signed_evidence == Some(true);
+        let tree = &fold.reduction.tree_hash;
+        let needed = |_: &Value, e: &mut Evidence| {
+            let (stamp, at) = (e.tree_hash.take(), std::mem::take(&mut e.created_at));
+            let stamp = stamp.filter(|h| !h.is_empty());
+            if stamp.as_ref().is_some_and(|h| h != tree) {
+                return None;
+            }
+            let bytes = cut(e, |op| history.contains_key(op))? + at.len() as u64;
+            (e.tree_hash, e.created_at) = (stamp, at);
+            Some(bytes)
+        };
         let (mut evidence, _) =
-            records.read::<Evidence>("evidence", &RoleName::Proposer, signed)?;
+            records.read_parts("evidence", &RoleName::Proposer, signed, needed)?;
         let statuses = &fold.reduction.statuses;
         let accepted = |op: &String| {
             history.contains_key(op) && statuses.get(op) == Some(&OperationStatus::Accepted)
         };
         let oids: HashSet<String> = history.keys().filter(|op| accepted(op)).cloned().collect();
-        evidence.extend(self.failures_in(&records.unread, &oids)?);
+        evidence.extend(self.failures_in(&records.unread, &oids, tree)?);
         evidence.sort_by(|a, b| in_order(a, b, |e| &e.created_at));
         let mut results: HashMap<&EvidenceKind, (bool, &Said<Evidence>)> = HashMap::new();
         for said in &evidence {
             let e = &said.what;
-            let stamp = e.tree_hash.as_deref().filter(|h| !h.is_empty());
-            let bound = stamp.is_some();
-            if e.produced_by.kind == ActorKind::AiAgent
-                || !e.for_ops.iter().any(accepted)
-                || stamp.is_some_and(|h| h != fold.reduction.tree_hash)
-            {
+            let bound = e.tree_hash.is_some();
+            if e.produced_by.kind == ActorKind::AiAgent || !e.for_ops.iter().any(accepted) {
                 continue;
             }
             // A failure counts whoever reports it.
@@ -789,11 +804,12 @@ impl Case<'_> {
     }
 
     /// What members reported to have failed about any of `ops` in the evidence `unread`, which is in a
-    /// form that is not read here.
+    /// form that is not read here, unless it was obtained for another tree than `tree`.
     fn failures_in(
         &self,
         unread: &[String],
         ops: &HashSet<String>,
+        tree: &String,
     ) -> Result<Vec<Said<Evidence>>, RepoError> {
         let wanted = Wanted {
             inner: &[("producedBy", "kind")],
@@ -808,6 +824,7 @@ impl Case<'_> {
                 .vouched_outline(&self.store, oid, proposer, &wanted)?;
             if let Some((outline, weight)) = said
                 && let Some(what) = failure(outline)
+                && what.tree_hash.as_ref().is_none_or(|h| h == tree)
             {
                 let oid = oid.clone();
                 failures.push(Said { oid, what, weight });
@@ -968,7 +985,7 @@ fn failure(mut outline: Outline) -> Option<Evidence> {
             extra: Default::default(),
         },
         created_at: text("createdAt")?,
-        tree_hash: text("treeHash"),
+        tree_hash: text("treeHash").filter(|h| !h.is_empty()),
         command: None,
         detail: None,
         from_untrusted_runner: None,

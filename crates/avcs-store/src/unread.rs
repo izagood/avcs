@@ -10,7 +10,7 @@ use avcs_objects::RoleName;
 use crate::condition::signature_in;
 use crate::fsio::read_opt;
 use crate::membership::{Admins, author_field, role_weight};
-use crate::oid::{has_type, is_oid, type_of};
+use crate::oid::{has_type, is_oid, oid_like, type_of};
 use crate::pack::oid_written_in;
 use crate::{ObjectStore, StoreError};
 
@@ -91,8 +91,8 @@ pub(crate) enum Checked {
 pub(crate) struct Unread<'a> {
     store: &'a ObjectStore,
     admins: &'a Admins,
-    /// The objects that may have more than one copy.
-    several: OnceCell<BTreeSet<String>>,
+    /// The redactions that a pack may have a copy of.
+    packed: OnceCell<BTreeSet<String>>,
 }
 
 impl<'a> Unread<'a> {
@@ -100,7 +100,7 @@ impl<'a> Unread<'a> {
         Self {
             store,
             admins,
-            several: OnceCell::new(),
+            packed: OnceCell::new(),
         }
     }
 
@@ -128,21 +128,28 @@ impl<'a> Unread<'a> {
     }
 
     /// Check the redaction `oid`, of which `raw` is the copy that is read. If there are others, any
-    /// of them may be the one that an admin signed.
+    /// of them may be the one that an admin signed, or that the admin it names did.
     pub fn stored(&self, oid: &str, raw: &[u8]) -> Result<Checked, StoreError> {
         let mut found = self.check(oid, raw);
-        if matches!(found, Checked::Signed { .. }) {
+        let is_best = |found: &Checked| matches!(found, Checked::Signed { by_named: true, .. });
+        if is_best(&found) {
             return Ok(found);
         }
-        if self.several.get().is_none() {
-            _ = self.several.set(self.store.with_several_copies()?);
+        if self.packed.get().is_none() {
+            let mut oids = self.store.packed_oids()?;
+            oids.retain(|oid| has_type(oid, "redaction"));
+            _ = self.packed.set(oids.into_iter().collect());
         }
-        if self.several.get().is_some_and(|oids| oids.contains(oid)) {
-            for raw in self.store.packed_bytes(oid)? {
-                match self.check(oid, &raw) {
-                    Checked::Unsigned => {}
-                    Checked::Changed => found = Checked::Changed,
-                    signed => return Ok(signed),
+        if self.packed.get().is_some_and(|oids| oids.contains(oid)) {
+            for copy in self.store.packed_bytes(oid)? {
+                if copy == raw {
+                    continue;
+                }
+                match (self.check(oid, &copy), &found) {
+                    (best, _) if is_best(&best) => return Ok(best),
+                    (signed @ Checked::Signed { .. }, _) => found = signed,
+                    (Checked::Changed, Checked::Unsigned) => found = Checked::Changed,
+                    _ => {}
                 }
             }
         }
@@ -152,7 +159,8 @@ impl<'a> Unread<'a> {
     /// Check what is stored as `stray`, one of [`strays`](ObjectStore::strays): the oid of the
     /// redaction it is or was, if it is one that an admin signed.
     pub fn stray(&self, stray: &str, raw: &[u8]) -> Option<(String, Checked)> {
-        let name = stray.rsplit('/').next().unwrap_or(stray).to_lowercase();
+        let name = stray.rsplit('/').next().unwrap_or(stray);
+        let name = oid_like(name);
         let oids = [oid_written_in(raw), Some(name)];
         let oids = oids.into_iter().flatten();
         oids.filter(|oid| is_oid(oid) && has_type(oid, "redaction"))

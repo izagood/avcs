@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use avcs_core::identity::{Keypair, sign_message};
 use avcs_objects::OperationStatus::{Accepted, NeedsDecision, Quarantined, Rejected, Superseded};
+use avcs_reducer::ReduceError;
 use avcs_repo::{
     Finalize, FoldOptions, Named, Refusal, RepoError, Verdict, finalize, finalize_message,
     fold_view,
@@ -773,6 +774,51 @@ fn an_operation_that_is_not_read_does_not_become_part_of_the_head() {
             assert_eq!(t.head().as_deref(), Some(&*head));
         }
     }
+}
+
+#[test]
+fn an_operation_of_an_unknown_kind_does_not_become_part_of_the_head() {
+    for protected in [true, false] {
+        let t = Team::new(json!({}));
+        if !protected {
+            t.unprotect();
+        }
+        let good = t.write("a");
+        let odd = t.r.put(
+            json!({ "type": "operation", "sessionOid": "s", "intentOid": t.r.intent(),
+                "actor": { "kind": "ai_agent", "id": "ai:a" },
+                "target": { "entityKind": "file", "entityId": "b" },
+                "body": { "kind": "teleport_file", "path": "b" },
+                "causalDeps": [good], "declaredPurpose": "p", "lamport": 1, "createdAt": "t" }),
+            Some(&t.ai),
+        );
+        let tree = t.r.tree_hash();
+        let checkpoint = t.r.checkpoint(&[&odd], &tree);
+        let err = t.try_as("human:m", &t.maintainer, &checkpoint).unwrap_err();
+        let of =
+            matches!(err, RepoError::Reduce(ReduceError::UnknownKind { oid, .. }) if oid == odd);
+        assert!(of && t.head().is_none());
+        // It does not keep the rest from it.
+        let checkpoint = t.r.checkpoint(&[&good], &tree);
+        assert_eq!(t.refusal(&checkpoint), None);
+    }
+
+    // Without members the tree is not looked at.
+    let r = Repo::new();
+    let odd = json!({ "type": "operation", "sessionOid": "s", "intentOid": r.intent(),
+        "actor": { "kind": "ai_agent", "id": "ai:a" },
+        "target": { "entityKind": "file", "entityId": "b" }, "body": { "kind": "teleport_file" },
+        "causalDeps": [], "declaredPurpose": "p", "lamport": 1, "createdAt": "t" });
+    let odd = r.put(odd, None);
+    let request = Finalize {
+        view: "main",
+        checkpoint: &r.checkpoint(&[&odd], "h"),
+        parent: None,
+        by: "anybody",
+        signature: None,
+    };
+    let err = finalize(&r.unrooted(), &request).unwrap_err();
+    assert!(matches!(err, RepoError::Reduce(ReduceError::UnknownKind { oid, .. }) if oid == odd));
 }
 
 #[test]
