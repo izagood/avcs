@@ -183,6 +183,8 @@ AVCS_CROSS_SEED=<seed> npm run cross   # 차분 시험이 어긋났을 때 그 s
     | `*_missing_from_log` | 로그에 빠진 것이 있었다 | `rebuild` 가 채운다 |
 
     `FsckReport::is_damaged` 가 참이거나 `Comparison::lost` 가 비어 있지 않으면 멈춘다. `ok` 는 `foreign` 을 세지 않는다. `lost`·`undecided`·`foreign` 은 개수(`count`)와 앞의 1,000 개(`first`)만 준다.
+  - 요청을 받는 쪽은 `fsck` 가 통과한 뒤 `apply_redactions` → `remove_leftovers` 를 다시 → 요청 받기 순서로 마저 한다.
+    어느 단계든 오류가 나거나 `FsckReport::is_damaged` 가 참이면 요청을 받지 않는다.
   - 이 순서를 통과하기 전에는 저장(`put`)도 `pack` 도 하지 않는다.
   - root 키가 바뀌었거나, 다른 서명을 확인하는 데 쓰이는 멤버십이 새로 왔을 때도 다시 부른다.
   - 도중에 강제 종료되면 `remove_leftovers` 부터 다시 부른다. 남은 것만 이어서 한다. 바꿀 것이 없으면 아무것도 쓰지 않고 잠그지도 않는다.
