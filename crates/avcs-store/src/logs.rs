@@ -1,8 +1,8 @@
 //! The append-only logs and the entity index: rebuildable caches over the objects.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::OpenOptions;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
 use avcs_core::{Value, sha256_hex};
@@ -271,9 +271,59 @@ impl ObjectStore {
         Ok(added)
     }
 
-    /// Every object ever written, in arrival order; positions are stable sync cursors. A store
-    /// that predates this log is backfilled on first use.
+    /// Every object ever written, in arrival order, each once. A store that predates this log is
+    /// backfilled on first use.
     pub fn read_obj_log(&self) -> Result<Vec<String>, StoreError> {
+        Ok(dedup(lines(&self.obj_log_text()?).map(str::to_owned)))
+    }
+
+    /// The lines of the object log. An object comes again when another copy of it is seen from
+    /// then on: one that is better vouched for, or that can be read. It may also come again when
+    /// nothing changed.
+    ///
+    /// Positions in this list are stable, so they serve as sync cursors. A line that is still
+    /// being written is not in it.
+    pub fn read_obj_log_lines(&self) -> Result<Vec<String>, StoreError> {
+        let text = self.obj_log_text()?;
+        let complete = text.rfind('\n').map_or("", |end| &text[..end]);
+        Ok(lines(complete).map(str::to_owned).collect())
+    }
+
+    /// Append stored objects to the object log once more, now that another copy of them is seen.
+    /// Nobody can tell later that such a line is missing, so it must not run into one that was
+    /// cut short.
+    pub(crate) fn log_again<'o>(
+        &self,
+        oids: impl IntoIterator<Item = &'o str>,
+    ) -> Result<(), StoreError> {
+        let mut text = String::new();
+        for oid in oids {
+            text.push_str(oid);
+            text.push('\n');
+        }
+        let path = self.root.join("objlog");
+        if text.is_empty() {
+            return Ok(());
+        }
+        let mut file = match File::open(&path) {
+            Ok(file) => file,
+            // Written whole when it is first read.
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e).at(path),
+        };
+        if file.metadata().at(&path)?.len() > 0 {
+            let mut last = [0];
+            file.seek(SeekFrom::End(-1)).at(&path)?;
+            file.read_exact(&mut last).at(&path)?;
+            if last != *b"\n" {
+                text.insert(0, '\n');
+            }
+        }
+        self.disk.append(&path, &text)
+    }
+
+    /// The text of the object log, which is written first if there is none.
+    fn obj_log_text(&self) -> Result<String, StoreError> {
         let path = self.root.join("objlog");
         if !path.exists() {
             let all: String = self
@@ -285,7 +335,7 @@ impl ObjectStore {
                 self.disk.write_atomic(&path, all.as_bytes())?;
             }
         }
-        Ok(dedup(lines(&read_text(&path)?).map(str::to_owned)))
+        read_text(&path)
     }
 
     /// What the object log mentions, or `None` if there is no log yet.

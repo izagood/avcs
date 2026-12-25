@@ -13,7 +13,7 @@ use avcs_store::keystore::{KeyFile, Keystore};
 use avcs_store::lock::{LockOptions, acquire};
 use avcs_store::membership::Governance;
 use avcs_store::redaction::{Redactions, apply_redactions, redacted_stub};
-use avcs_store::{Leftovers, ObjectStore, StoreError, find_repo_root, resolve_store_dir};
+use avcs_store::{Leftovers, ObjectStore, Put, StoreError, find_repo_root, resolve_store_dir};
 
 /// A scratch directory removed at the end of the test.
 struct Scratch(PathBuf);
@@ -911,6 +911,102 @@ fn whoever_stores_a_better_copy_is_told_that_it_replaced_another() {
 }
 
 #[test]
+fn an_object_is_logged_again_when_a_better_copy_takes_its_place() {
+    for (kind, write) in (0..9).flat_map(|k| WRITERS.map(|w| (k, w))) {
+        for pack in [false, true] {
+            let g = Governed::new();
+            let (key, other) = (keypair(), keypair());
+            g.member("human:a", &key, ADMIN, Some(&g.root));
+            g.member("human:b", &other, ADMIN, Some(&g.root));
+            let (kept, others) = match kind {
+                7 => redaction_copies(&g, &key),
+                8 => {
+                    let body = membership("human:c", "k", REVIEWER);
+                    let others = [None, Some(&other)].map(|k| signed(&body, k));
+                    (signed(&body, Some(&g.root)), others.to_vec())
+                }
+                _ => signed_copies(SIGNED[kind], &key, &other),
+            };
+            let oid = oid_of(&kept);
+            let log = || g.store.read_obj_log_lines().unwrap();
+            let start = log().len();
+            write(&g.store, &others[..1]);
+            write(&g.store, &others[..1]);
+            assert_eq!(log()[start..], *std::slice::from_ref(&oid), "{oid} {pack}");
+            if pack {
+                g.store.pack().unwrap();
+            }
+            write(&g.store, std::slice::from_ref(&kept));
+            assert_eq!(log()[start..], [oid.clone(), oid.clone()], "{oid} {pack}");
+            // Neither the same copy nor another one that does not count changes anything.
+            write(&g.store, &others);
+            write(&g.store, std::slice::from_ref(&kept));
+            g.store.pack().unwrap();
+            write(&g.store, &others);
+            write(&g.store, std::slice::from_ref(&kept));
+            _ = g.store.remove_leftovers(Duration::ZERO).unwrap();
+            assert_eq!(log().len(), start + 2, "{oid} {pack}");
+            assert_eq!(g.store.get(&oid).unwrap().get("sig"), kept.get("sig"));
+
+            // Who only wants to know what there is sees it once, and nothing is amiss.
+            let once = g.store.read_obj_log().unwrap();
+            assert_eq!(once.iter().filter(|o| **o == oid).count(), 1);
+            for rebuild in [false, true] {
+                let r = g.store.fsck(rebuild).unwrap();
+                assert!(r.ok() && r.completed.is_none() && r.rebuilt.is_none());
+            }
+            assert_eq!(log().len(), start + 2);
+        }
+    }
+}
+
+#[test]
+fn every_way_to_store_tells_that_another_copy_was_replaced() {
+    for body in SIGNED {
+        let g = Governed::new();
+        let key = keypair();
+        g.member("human:a", &key, REVIEWER, Some(&g.root));
+        let (kept, others) = signed_copies(body, &key, &keypair());
+        let told = |p: &Put| (p.oid == oid_of(&kept), p.existed, p.replaced);
+        let one = |copy| told(&g.store.put_one(copy).unwrap());
+        assert_eq!(one(&others[0]), (true, false, false));
+        assert_eq!(one(&others[1]), (true, true, true));
+        let mut b = g.store.batch();
+        b.put(&kept).unwrap();
+        let puts = b.commit().unwrap();
+        assert_eq!(
+            puts.iter().map(told).collect::<Vec<_>>(),
+            [(true, true, true)]
+        );
+        assert_eq!(one(&kept), (true, true, false));
+    }
+}
+
+#[test]
+fn a_repaired_object_is_logged_again_on_a_line_of_its_own() {
+    let t = Scratch::new();
+    let s = t.store();
+    let blob = obj(r#"{"type":"blob","data":"eA==","encoding":"base64"}"#);
+    let oid = s.put(&blob).unwrap();
+    let log = s.root().join("objlog");
+    fs::write(object_file(&s, &oid), [0xff]).unwrap();
+    // Somebody was killed in the middle of a line, which does not count until it ends.
+    fs::write(&log, format!("{oid}\noperation_0")).unwrap();
+    assert_eq!(s.read_obj_log_lines().unwrap(), [oid.as_str()]);
+    assert!(s.put_one(&blob).unwrap().replaced);
+    assert_eq!(
+        s.read_obj_log_lines().unwrap(),
+        [oid.as_str(), "operation_0", oid.as_str()]
+    );
+    // A log that is not there yet is written whole when it is first read.
+    fs::remove_file(&log).unwrap();
+    fs::write(object_file(&s, &oid), [0xff]).unwrap();
+    let other = s.put_one(&blob).unwrap();
+    assert!(other.replaced && !log.exists());
+    assert_eq!(s.read_obj_log_lines().unwrap(), [oid]);
+}
+
+#[test]
 fn a_key_with_several_roles_counts_with_the_highest() {
     // Which membership is read first depends on its oid.
     for n in 0..8 {
@@ -1448,7 +1544,7 @@ fn whoever_stores_a_blob_that_stays_unreadable_is_told() {
     let unreadable: Vec<bool> = puts.iter().map(|p| p.unreadable).collect();
     assert_eq!(unreadable, [false, true, true]);
     assert!(s.has(&puts[0].oid).unwrap());
-    assert!(told(staged_before.commit()));
+    assert!(told(staged_before.commit().map(drop)));
     assert!(s.has(&oid_of(&op(2))).unwrap());
     assert_eq!(s.read_entity_index("k").unwrap(), ["o"]);
     assert_eq!(fs::read(object_file(&s, &oid)).unwrap(), [0xff]);

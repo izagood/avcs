@@ -18,6 +18,8 @@ import { ObjectStore } from "../../src/store/objectStore.ts";
 import { applyRedactions } from "../../src/store/applyRedactions.ts";
 import { listMachineKeys, loadMachineKey, saveMachineKey } from "../../src/api/keystore.ts";
 import { Repo } from "../../src/api/repo.ts";
+import { pullFromHub } from "../../src/hub/hubClient.ts";
+import { startHub } from "../../src/hub/hubServer.ts";
 import type { Actor, AnyObject } from "../../src/objects/types.ts";
 import { mulberry32, rust } from "./_xcheck.ts";
 
@@ -210,6 +212,45 @@ test("한 저장소를 번갈아 쓰고, 어느 쪽이 묶은 팩도 서로 읽�
   await new ObjectStore(a).pack();
   await rust("pack", { dir: b });
   assert.deepEqual(await files(b), await files(a));
+});
+
+test("Rust 가 objlog 에 다시 적은 oid 가 있어도 TS 의 저장소·허브·클라이언트가 그대로 동작한다", async () => {
+  const [dir, clone] = [await newDir(), await newDir()];
+  await rust("init", { dir });
+  const plain = SAMPLES[4]!;
+  const signed = { ...plain, sig: { keyId: "ai:a", alg: "ed25519", sig: "AA==" } };
+  const oid = await rust<string>("put", { dir, object: plain });
+  await rust("putMany", { dir, objects: [signed, SAMPLES[0]] });
+  const raw = async (): Promise<string[]> => (await readFile(join(dir, ".avcs", "objlog"), "utf8")).split("\n").filter(Boolean);
+  const once = [oid, computeOid("blob", SAMPLES[0]! as unknown as Json)];
+  assert.deepEqual((await raw()).filter((o) => o === oid).length, 2, "사본이 바뀌면 한 번 더 적힌다");
+
+  const s = new ObjectStore(dir);
+  assert.deepEqual(await s.readObjLog(), once);
+  assert.deepEqual(await rust("dump", { dir }), await dump(dir, []));
+  assert.ok((await s.fsck()).ok);
+  assert.equal((await rust<{ ok: boolean }>("fsck", { dir })).ok, true);
+
+  await Repo.init(clone);
+  const hub = await startHub({ repoDir: dir, port: 0 });
+  try {
+    const sync = async (since: number): Promise<{ oids: string[]; cursor: number }> =>
+      (await fetch(`${hub.url}/sync?since=${since}`)).json() as Promise<{ oids: string[]; cursor: number }>;
+    const { oids, cursor } = await sync(0);
+    assert.equal(new Set(oids).size, oids.length);
+    assert.equal(cursor, oids.length);
+    await pullFromHub(clone, hub.url);
+    const have = new ObjectStore(clone);
+    for (const o of once) assert.ok(await have.has(o));
+    // 따라잡은 뒤에 온 것도 빠지지 않는다.
+    await rust("putMany", { dir, objects: [plain, SAMPLES[2]] });
+    const added = computeOid("intent", SAMPLES[2]! as unknown as Json);
+    assert.deepEqual((await sync(cursor)).oids, [added]);
+    await pullFromHub(clone, hub.url);
+    assert.ok(await have.has(added));
+  } finally {
+    await hub.close();
+  }
 });
 
 test("옛 형식 — JSON 오브젝트, 맨 oid 로그 줄, 관문 이전의 부동소수", async () => {

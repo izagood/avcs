@@ -284,9 +284,13 @@ impl ObjectStore {
     /// between looking and acting is not lost. Elsewhere the lock is looked at right before.
     fn put_back(&self, lock: &LockGuard, oid: &str, own: &Path) -> Result<Fate, StoreError> {
         let path = self.path_for(oid)?;
+        let mut placed = false;
         // Each round removes what is at `own` or changes what is in place for something better.
         loop {
             let Some(raw) = read_opt(own)? else {
+                if placed {
+                    self.log_again([oid])?;
+                }
                 // It may be a link to nowhere that was in place.
                 remove(own)?;
                 return Ok(Fate::Gone);
@@ -303,30 +307,44 @@ impl ObjectStore {
                 (None, None) => true,
             };
             if !back {
+                // Whoever put the loose one in place, or this one back, may not have got to this.
+                // Only if a pack took in just what it moved here, nothing changed.
+                if loose.is_some() || there.is_some_and(|t| *t != raw) {
+                    self.log_again([oid])?;
+                }
                 remove(own)?;
                 return Ok(Fate::Gone);
             }
             let alone = loose.is_none() && !is_taken(&path);
             step::reached();
+            // Where nothing is left at `own` to tell of the change, it is logged before and after.
             if alone {
+                self.log_again([oid])?;
                 match put_new(own, &path) {
                     // Somebody else has it now.
                     Err(e) if e.kind() == ErrorKind::NotFound => {}
-                    put => _ = put.at(&path)?,
+                    put => placed |= put.at(&path)?,
                 }
             } else if self.swaps.swap(own, &path) == Swapped::Unsupported {
                 if !lock.is_held() {
                     return Ok(Fate::LockLost);
                 }
+                self.log_again([oid])?;
+                step::reached();
                 fs::rename(own, &path).at(&path)?;
+                placed = true;
             }
             // Before anything is removed.
             self.sync_shard(&path)?;
+            step::reached();
         }
     }
 
     /// Put `file`, a copy of `oid`, in the place of `old`, the bytes of one that it is better
-    /// than.
+    /// than, and log the object again.
+    ///
+    /// The displaced copy goes last. If this process is killed before, `remove_leftovers` finds it
+    /// next to another one and logs the object.
     pub(crate) fn supplant(
         &self,
         lock: &LockGuard,
@@ -346,7 +364,12 @@ impl ObjectStore {
                 return Ok(Supplanted::No);
             }
             Swapped::Unsupported if lock.is_held() => {
+                // Nothing is left to tell of the change, so it is logged before, too.
+                self.log_again([oid])?;
+                step::reached();
                 fs::rename(&own, &path).at(&path)?;
+                self.sync_shard(&path)?;
+                self.log_again([oid])?;
                 return Ok(Supplanted::Done);
             }
             Swapped::Unsupported => {
@@ -356,6 +379,7 @@ impl ObjectStore {
         }
         self.sync_shard(&path)?;
         step::reached();
+        self.log_again([oid])?;
         if read_opt(&own)?.as_deref() == old && self.still_holds(lock) {
             remove(&own)?;
             return Ok(Supplanted::Done);
@@ -365,7 +389,38 @@ impl ObjectStore {
         Ok(Supplanted::Doubtful)
     }
 
-    /// Take the loose copy of `oid` away, for the one in a pack to be seen. It was `old`; if it is
+    /// Put `file`, a copy of `oid` that is better than the packed one, where there is no loose one,
+    /// and log the object again.
+    ///
+    /// Until then the packed copy lies next to it, as a displaced one does in
+    /// [`supplant`](Self::supplant).
+    pub(crate) fn cover(&self, oid: &str, file: Staged) -> Result<Supplanted, StoreError> {
+        let path = self.path_for(oid)?;
+        let own = aside_path(&path, random());
+        match self.read_packed(oid) {
+            Ok(Some(packed)) => {
+                self.disk.stage(&path, &packed)?.publish_as(&own)?;
+                self.sync_shard(&path)?;
+            }
+            // Deleted since it was found, or it cannot be read at all.
+            Ok(None) | Err(StoreError::Corrupt { .. }) => {}
+            Err(e) => return Err(e),
+        }
+        let new = file.publish_new()?;
+        if new {
+            self.sync_shard(&path)?;
+            step::reached();
+            self.log_again([oid])?;
+        }
+        remove(&own)?;
+        Ok(match new {
+            true => Supplanted::Done,
+            false => Supplanted::No,
+        })
+    }
+
+    /// Take the loose copy of `oid` away, for the one in a pack to be seen, and log the object
+    /// again. It was `old`; if it is
     /// not any more, or the lock was lost, the better one stays, and this returns `false`: it has
     /// to be compared with the packed one again.
     pub(crate) fn withdraw(
@@ -380,6 +435,7 @@ impl ObjectStore {
             return Ok(true);
         };
         step::reached();
+        self.log_again([oid])?;
         if read_opt(&own)?.is_some_and(|copy| copy != old || !self.still_holds(lock)) {
             // Back at once if that is possible. Which copy stays is decided next.
             let _ = fs::hard_link(&own, &path);

@@ -567,7 +567,7 @@ mod tests {
         let mut batch = a.batch();
         batch.put(&redaction()).unwrap();
         batch.put(&plain).unwrap();
-        for stored in [a.put_many(&objects).map(drop), batch.commit()] {
+        for stored in [a.put_many(&objects).map(drop), batch.commit().map(drop)] {
             assert!(matches!(stored, Err(StoreError::LockTimeout(_))));
             assert!(!a.has(&red).unwrap());
         }
@@ -1639,6 +1639,178 @@ mod tests {
                 assert!(a.asides().unwrap().is_empty(), "{case}");
             }
         }
+    }
+
+    /// Somebody who follows the object log, and gets an object whenever it is mentioned.
+    struct Follower {
+        store: ObjectStore,
+        oid: String,
+        cursor: usize,
+        copy: Option<Value>,
+    }
+
+    impl Follower {
+        fn catch_up(&mut self) {
+            let log = self.store.read_obj_log_lines().unwrap();
+            if log[self.cursor..].contains(&self.oid) {
+                self.copy = self.store.get(&self.oid).ok();
+            }
+            self.cursor = log.len();
+        }
+    }
+
+    /// How another copy comes to be the one that is seen.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Comes {
+        /// It is stored, and the other one is loose.
+        Stored,
+        /// The same, but the other one is packed.
+        StoredOverPacked,
+        /// It was moved aside, and there is no other.
+        Back,
+        /// The same, but there is a loose one.
+        BackOver,
+        /// The same, but there is a packed one.
+        BackOverPacked,
+        /// It is packed, and the other one is taken from above it, by cleaning up.
+        Uncovered,
+        /// The same, by packing.
+        UncoveredByPack,
+    }
+
+    #[test]
+    fn whoever_follows_the_log_ends_up_with_the_copy_that_is_seen() {
+        let ways = [
+            Comes::Stored,
+            Comes::StoredOverPacked,
+            Comes::Back,
+            Comes::BackOver,
+            Comes::BackOverPacked,
+            Comes::Uncovered,
+            Comes::UncoveredByPack,
+        ];
+        for how in [Exchange::Real, Exchange::Refused] {
+            for (nth, way) in ways.into_iter().enumerate() {
+                for kind in KINDS {
+                    let name = format!("follow-{nth}-{kind}");
+                    let killed = |point| follow(&name, how, way, kind, point);
+                    assert!(!killed(0));
+                    // At one point after the other, until there are no more.
+                    let points = (1..).take_while(|point| killed(*point)).count();
+                    assert!(points > 0, "{way:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_copy_that_was_out_of_sight_for_a_moment_is_logged_again() {
+        for kind in KINDS {
+            let dir = Scratch::new(&format!("moment-{kind}"));
+            let ([_, good, best], admin, roots) = ranked(kind);
+            let [a, b, store] = [(); 3].map(|()| open_with(&dir.0, &roots));
+            a.put_many(admin.as_slice()).unwrap();
+            a.pack().unwrap();
+            let oid = a.put(&good).unwrap();
+            let mut follower = Follower {
+                store,
+                oid: oid.clone(),
+                cursor: 0,
+                copy: None,
+            };
+            a.pack_at(|step| match step {
+                Step::Moving => {
+                    lose_lock(&a);
+                    b.put(&best).unwrap();
+                }
+                Step::Moved => follower.catch_up(),
+                _ => {}
+            })
+            .unwrap();
+            follower.catch_up();
+            let seen = a.get(&oid).unwrap();
+            assert_eq!(seen.get("sig"), best.get("sig"), "{kind}");
+            assert_eq!(follower.copy, Some(seen), "{kind}");
+        }
+    }
+
+    /// Let another copy be seen, and kill whoever does it at the `point`th place to step in.
+    /// Returns `false` if that was not reached.
+    fn follow(name: &str, how: Exchange, way: Comes, kind: &str, point: u32) -> bool {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let case = format!("{how:?} {way:?} {kind} {point}");
+        let dir = Scratch::new(name);
+        let ([worst, good, _], admin, roots) = ranked(kind);
+        let (a, b) = (open_with(&dir.0, &roots), open_with(&dir.0, &roots));
+        a.put_many(admin.as_slice()).unwrap();
+        a.put(&operation(1)).unwrap();
+        let oid = ObjectStore::prepare(&worst).unwrap().oid;
+        let path = a.path_for(&oid).unwrap();
+        match way {
+            Comes::Stored | Comes::Back | Comes::BackOver => {}
+            Comes::StoredOverPacked | Comes::BackOverPacked => {
+                a.put(&worst).unwrap();
+                a.pack().unwrap();
+            }
+            Comes::Uncovered | Comes::UncoveredByPack => {
+                a.put(&good).unwrap();
+                a.pack().unwrap();
+            }
+        }
+        if !matches!(
+            way,
+            Comes::StoredOverPacked | Comes::Back | Comes::BackOverPacked
+        ) {
+            leave(&a, &worst);
+        }
+        if matches!(way, Comes::Back | Comes::BackOver | Comes::BackOverPacked) {
+            mkdir(path.parent().unwrap()).unwrap();
+            fs::write(aside_path(&path, 7), stored_bytes(&good)).unwrap();
+        }
+        a.log_again([oid.as_str()]).unwrap();
+        let mut follower = Follower {
+            store: b,
+            oid: oid.clone(),
+            cursor: 0,
+            copy: None,
+        };
+        follower.catch_up();
+        let follower = Rc::new(RefCell::new(follower));
+
+        EXCHANGE.set(how);
+        let (mut reached, watching) = (0, follower.clone());
+        // Where files cannot change places, being killed while somebody follows is too much.
+        let watched = how == Exchange::Real || point == 0;
+        step::on(move || {
+            if watched {
+                watching.borrow_mut().catch_up();
+            }
+            reached += 1;
+            assert!(reached != point, "killed");
+        });
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match way {
+            Comes::Stored | Comes::StoredOverPacked => a.put(&good).map(drop),
+            Comes::UncoveredByPack => a.pack().map(drop),
+            _ => a.remove_leftovers(Duration::MAX).map(drop),
+        }));
+        step::off();
+        let killed = done.is_err();
+        if let Ok(done) = done {
+            done.unwrap();
+        }
+        // Whoever starts next cleans up first.
+        removed(&a, Duration::ZERO);
+        let mut follower = follower.borrow_mut();
+        follower.catch_up();
+        let seen = a.get(&oid).unwrap();
+        assert_eq!(follower.copy.as_ref(), Some(&seen), "{case}");
+        if !(killed && matches!(way, Comes::Stored | Comes::StoredOverPacked)) {
+            assert_eq!(seen.get("sig"), good.get("sig"), "{case}");
+        }
+        EXCHANGE.set(Exchange::Real);
+        killed
     }
 
     #[test]

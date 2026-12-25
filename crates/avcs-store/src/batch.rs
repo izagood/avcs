@@ -4,7 +4,7 @@ use avcs_core::Value;
 
 use crate::logs::{OpLogReader, dedup, op_meta};
 use crate::store::{Judge, Prepared, Standing, evictions};
-use crate::{ObjectStore, OpLogEntry, StoreError};
+use crate::{ObjectStore, OpLogEntry, Put, StoreError};
 
 /// Writes staged in memory and flushed together by [`commit`](Batch::commit).
 ///
@@ -111,13 +111,17 @@ impl Batch<'_> {
     }
 
     /// Write everything that was staged. If a stored copy cannot be read, and became so or was
-    /// named by a redaction or an undo only after it was staged, the rest is written all the same before [`StoreError::Unreadable`] is returned.
-    pub fn commit(self) -> Result<(), StoreError> {
+    /// named by a redaction or an undo only after it was staged, the rest is written all the same
+    /// before [`StoreError::Unreadable`] is returned.
+    ///
+    /// Returns what came of the objects, in the order they were staged. One that had nothing to
+    /// add when it was staged is not among them.
+    pub fn commit(self) -> Result<Vec<Put>, StoreError> {
         let puts = self.store.put_prepared(&self.objects, |_| ())?;
         self.store.append_entity_index_many(&self.index)?;
-        match puts.into_iter().find(|p| p.unreadable) {
-            Some(p) => Err(StoreError::Unreadable(p.oid)),
-            None => Ok(()),
+        match puts.iter().find(|p| p.unreadable) {
+            Some(p) => Err(StoreError::Unreadable(p.oid.clone())),
+            None => Ok(puts),
         }
     }
 }
