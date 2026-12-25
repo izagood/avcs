@@ -1367,6 +1367,23 @@ mod tests {
     }
 
     #[test]
+    fn all_that_were_built_on_the_same_wait_together() {
+        let r = Repo::new();
+        let ai = r.member("ai:a", "proposer");
+        let waits = built_on(&r, "waits", &some_oids(1), &ai);
+        let here = built_on(&r, "here", &[], &ai);
+        let on = |names: [&str; 3], deps: &[String]| names.map(|n| built_on(&r, n, deps, &ai));
+        let on_both = on(["a", "b", "c"], &[here.clone(), waits.clone()]);
+        let above = on(["d", "e", "f"], &on_both[1..2]);
+        on(["g", "h", "i"], std::slice::from_ref(&here));
+        let mut pending: Vec<String> = [waits].into_iter().chain(on_both).chain(above).collect();
+        pending.sort();
+        let fold = folded(&r);
+        assert_eq!(fold.pending, pending);
+        assert_eq!(fold.reduction.tree.len(), 4);
+    }
+
+    #[test]
     fn what_many_that_are_settled_lack_is_listed_once_for_each() {
         let r = Repo::new();
         let ai = r.member("ai:a", "proposer");
