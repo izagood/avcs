@@ -812,8 +812,8 @@ mod tests {
         let mut store = ObjectStore::new(dir).with_roots([root]);
         store.copies = LockOptions {
             max_wait: Duration::from_secs(20),
-            stale: Duration::from_millis(500),
-            heartbeat: Some(Duration::from_millis(50)),
+            stale: Duration::from_secs(2),
+            heartbeat: Some(Duration::from_millis(100)),
         };
         store.init().unwrap();
         store
