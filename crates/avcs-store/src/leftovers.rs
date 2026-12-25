@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime};
 use crate::error::AtPath;
 use crate::fsio::{Staged, Swapped, is_taken, is_temporary, names, put_new, random, read_opt};
 use crate::lock::LockGuard;
+use crate::membership::is_signed;
 use crate::store::{Judge, Prepared, decode_object};
 use crate::{ObjectStore, StoreError};
 
@@ -92,7 +93,8 @@ pub(crate) enum Supplanted {
 
 /// Whether copies of this object can differ in who vouches for them, which the root keys tell.
 pub(crate) fn needs_roots(oid: &str) -> bool {
-    oid.starts_with("membership_") || oid.starts_with("redaction_")
+    oid.split_once('_')
+        .is_some_and(|(kind, _)| matches!(kind, "membership" | "redaction") || is_signed(kind))
 }
 
 impl ObjectStore {
@@ -191,13 +193,9 @@ impl ObjectStore {
 
     /// The objects with a loose copy that may shadow a better one in a pack.
     fn covering(&self) -> Result<Vec<String>, StoreError> {
-        let mut out = Vec::new();
-        for oid in self.loose_oids()? {
-            if needs_roots(&oid) && self.is_packed(&oid)? {
-                out.push(oid);
-            }
-        }
-        Ok(out)
+        let mut loose = self.loose_oids()?;
+        loose.retain(|oid| needs_roots(oid));
+        self.packed_among(loose)
     }
 
     /// Decide about every copy that was moved aside, and about the loose ones that may shadow a
@@ -208,7 +206,7 @@ impl ObjectStore {
         lock: &LockGuard,
         settled: &mut Settled,
     ) -> Result<bool, StoreError> {
-        // The memberships first: they tell which copy of a redaction is the better one.
+        // The memberships first: they tell which copy of the others is the better one.
         let (members, others): (Vec<_>, Vec<_>) = self
             .asides()?
             .into_iter()
@@ -400,6 +398,13 @@ impl ObjectStore {
     /// Whether the stored bytes `new` should take the place of `old`, by the rules for an object
     /// that is stored again.
     pub(crate) fn is_better(&self, oid: &str, new: &[u8], old: &[u8]) -> Result<bool, StoreError> {
+        Judge::new(self).prefers(oid, new, old)
+    }
+}
+
+impl Judge<'_> {
+    /// [`ObjectStore::is_better`], for several objects.
+    pub(crate) fn prefers(&self, oid: &str, new: &[u8], old: &[u8]) -> Result<bool, StoreError> {
         let Ok(value) = decode_object(new, oid) else {
             return Ok(false);
         };
@@ -408,8 +413,8 @@ impl ObjectStore {
             value,
         };
         match decode_object(old, oid) {
-            Ok(old) => Judge::new(self).supersedes(&new, &old),
-            Err(_) => Judge::new(self).replaces_damaged(&new),
+            Ok(old) => self.supersedes(&new, &old),
+            Err(_) => self.replaces_damaged(&new),
         }
     }
 }

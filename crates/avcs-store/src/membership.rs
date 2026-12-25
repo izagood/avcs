@@ -1,9 +1,11 @@
-//! Who is an admin: memberships signed by a root key this device was told to trust.
+//! Who is a member, and who an admin: memberships signed by a root key this device was told to
+//! trust.
 
 use std::collections::{HashMap, HashSet};
 
 use avcs_core::identity::PublicKey;
 use avcs_core::{Value, compute_oid};
+use avcs_objects::RoleName;
 
 use crate::{ObjectStore, StoreError};
 
@@ -27,7 +29,8 @@ pub struct Admins {
     /// Memberships and revocations without effect: no root key signed them, or the key they
     /// name cannot be used. A revocation among them may still have to be signed by a root.
     pub unverified: Vec<String>,
-    keys: HashMap<String, Vec<PublicKey>>,
+    /// The keys of every member that a root vouches for, by actor, with the role of each.
+    keys: HashMap<String, Vec<(PublicKey, RoleName)>>,
 }
 
 impl Admins {
@@ -45,7 +48,7 @@ impl Admins {
     pub fn load(store: &ObjectStore) -> Result<Self, StoreError> {
         let mut governance = Governance::Ungoverned;
         let mut unverified = Vec::new();
-        let mut granted: Vec<(String, PublicKey)> = Vec::new();
+        let mut granted: Vec<(String, PublicKey, RoleName)> = Vec::new();
         let mut revoked: HashSet<PublicKey> = HashSet::new();
         for oid in store.list_oids(Some("membership"))? {
             governance = match store.roots[..] {
@@ -64,20 +67,19 @@ impl Admins {
                     Some(key) => _ = revoked.insert(key),
                     None => unverified.push(oid),
                 }
-            } else if m.str_field("role") == Some("admin")
-                && let Some(actor) = m.str_field("actorId")
+            } else if let (Some(role), Some(actor)) = (m.str_field("role"), m.str_field("actorId"))
             {
                 match PublicKey::from_pem(pem) {
-                    Ok(key) => granted.push((actor.to_owned(), key)),
+                    Ok(key) => granted.push((actor.to_owned(), key, role.into())),
                     Err(_) => unverified.push(oid),
                 }
             }
         }
 
-        let mut keys: HashMap<String, Vec<PublicKey>> = HashMap::new();
-        for (actor, key) in granted {
+        let mut keys: HashMap<String, Vec<(PublicKey, RoleName)>> = HashMap::new();
+        for (actor, key, role) in granted {
             if !revoked.contains(&key) {
-                keys.entry(actor).or_default().push(key);
+                keys.entry(actor).or_default().push((key, role));
             }
         }
         Ok(Self {
@@ -89,15 +91,68 @@ impl Admins {
 
     /// Whether nobody is an admin.
     pub fn is_empty(&self) -> bool {
-        self.keys.is_empty()
+        !self
+            .keys
+            .values()
+            .flatten()
+            .any(|(_, r)| *r == RoleName::Admin)
     }
 
     /// Whether `obj`, an object of type `kind`, is signed with a key of the admin `actor_id`.
     pub fn signed(&self, actor_id: &str, kind: &str, obj: &Value) -> bool {
-        self.keys
-            .get(actor_id)
-            .is_some_and(|keys| keys.iter().any(|k| signed_by(k, kind, obj)))
+        signature(obj, kind)
+            .is_some_and(|(oid, sig)| self.role_of(actor_id, &oid, sig) == Some(RoleName::Admin))
     }
+
+    /// The highest role of `actor_id` that goes with a key which made `sig`, a signature of
+    /// `oid`.
+    fn role_of(&self, actor_id: &str, oid: &str, sig: &str) -> Option<RoleName> {
+        let keys = self.keys.get(actor_id)?.iter();
+        keys.filter(|(key, _)| key.verify(oid, sig))
+            .map(|(_, role)| role.clone())
+            .max_by_key(weight)
+    }
+}
+
+/// The types of object, besides `redaction`, that somebody they name has to sign.
+const SIGNED: [&str; 7] = [
+    "operation",
+    "evidence",
+    "decision",
+    "approval",
+    "release",
+    "override",
+    "promotion",
+];
+
+/// Whether an object of this type counts because a member it names signed it. A redaction does,
+/// too, but `false` is returned for it, as it is stored under stricter rules.
+pub(crate) fn is_signed(kind: &str) -> bool {
+    SIGNED.contains(&kind)
+}
+
+/// Who may sign `v`, an object of type `kind`.
+fn signers<'v>(kind: &str, v: &'v Value) -> HashSet<&'v str> {
+    let actor = |field| v.get(field).and_then(|actor| actor.str_field("id"));
+    let one = match kind {
+        "operation" => actor("actor"),
+        "evidence" => actor("producedBy"),
+        "decision" => actor("decidedBy"),
+        "release" => {
+            let Some(Value::Arr(ids)) = v.get("signedBy") else {
+                return HashSet::new();
+            };
+            // A set: a name that is repeated is not checked again.
+            return ids.iter().filter_map(Value::as_str).collect();
+        }
+        _ => v.str_field("by"),
+    };
+    one.into_iter().collect()
+}
+
+/// Roles by what they allow. One that this version does not know allows nothing.
+fn weight(role: &RoleName) -> usize {
+    RoleName::KNOWN.iter().position(|r| r == role).unwrap_or(0)
 }
 
 /// How well a copy of an object is vouched for.
@@ -105,24 +160,38 @@ impl Admins {
 pub(crate) enum Backing {
     /// It has no signature, or is not the object it is stored as.
     None,
-    /// It has a signature that no admin is known to have made.
+    /// It has a signature, but is not known to be signed by who it names.
     Unknown,
-    /// The admin it names in `by` signed it.
-    Admin,
+    /// A member it names signed it.
+    Member {
+        /// The weight of the role that goes with the key.
+        role: usize,
+        /// Whether the signature gives the member as its key id. That is not signed itself, and
+        /// the reference implementation looks the key up by it.
+        named: bool,
+    },
 }
 
-/// How well `v`, a copy of the object `oid` of type `kind`, is vouched for.
+/// How well `v`, a copy of the object `oid` of type `kind`, is vouched for. Only an admin can
+/// vouch for a redaction.
 pub(crate) fn backing(admins: Option<&Admins>, kind: &str, oid: &str, v: &Value) -> Backing {
-    match signature(v, kind) {
-        Some((signed, _)) if signed == oid => {
-            let by = v.str_field("by");
-            match admins.zip(by).is_some_and(|(a, by)| a.signed(by, kind, v)) {
-                true => Backing::Admin,
-                false => Backing::Unknown,
-            }
-        }
-        _ => Backing::None,
-    }
+    let Some((_, sig)) = signature(v, kind).filter(|(signed, _)| signed == oid) else {
+        return Backing::None;
+    };
+    let Some(admins) = admins else {
+        return Backing::Unknown;
+    };
+    let key_id = v.get("sig").and_then(|s| s.str_field("keyId"));
+    signers(kind, v)
+        .into_iter()
+        .filter_map(|actor| Some((actor, admins.role_of(actor, oid, sig)?)))
+        .filter(|(_, role)| kind != "redaction" || *role == RoleName::Admin)
+        .map(|(actor, role)| Backing::Member {
+            role: weight(&role),
+            named: key_id == Some(actor),
+        })
+        .max()
+        .unwrap_or(Backing::Unknown)
 }
 
 /// Which of `roots` signed `m`, the membership stored as `oid`: the position of the first.
@@ -132,11 +201,6 @@ pub(crate) fn endorsement(roots: &[PublicKey], oid: &str, m: &Value) -> Option<u
         return None;
     }
     roots.iter().position(|root| root.verify(&signed, sig))
-}
-
-/// Whether `obj` carries a signature by `key`.
-fn signed_by(key: &PublicKey, kind: &str, obj: &Value) -> bool {
-    signature(obj, kind).is_some_and(|(oid, sig)| key.verify(&oid, sig))
 }
 
 /// The oid that the signature of `obj` must cover, and the signature. The oid is computed from
