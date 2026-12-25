@@ -23,7 +23,8 @@ pub enum RepoError {
     #[error("object {0} does not have the content it was stored with")]
     Mismatch(String),
     /// A content that an operation names cannot be read. If `source` is
-    /// [`StoreError::NotFound`], it may still arrive.
+    /// [`StoreError::NotFound`], the operation is part of a protected head and the content may
+    /// still arrive.
     #[error("content of operation {operation}: {source}")]
     Content {
         /// The operation.
