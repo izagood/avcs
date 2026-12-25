@@ -36,12 +36,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "avcs-repo"
+version = "0.1.0"
+dependencies = [
+ "avcs-core",
+ "avcs-objects",
+ "avcs-reducer",
+ "avcs-store",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "avcs-store"
 version = "0.1.0"
 dependencies = [
  "avcs-core",
  "avcs-objects",
  "avcs-reducer",
+ "avcs-repo",
  "base64",
  "rustix",
  "serde",

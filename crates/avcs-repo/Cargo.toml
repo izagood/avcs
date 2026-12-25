@@ -1,0 +1,23 @@
+[package]
+name = "avcs-repo"
+description = "AVCS repository rules: which operations a view holds, and whose word counts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[dependencies]
+avcs-core = { workspace = true }
+avcs-objects = { workspace = true }
+avcs-reducer = { workspace = true }
+avcs-store = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

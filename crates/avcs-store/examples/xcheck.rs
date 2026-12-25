@@ -14,6 +14,7 @@ use avcs_objects::AnyObject;
 use avcs_reducer::merge3::{OnConflict, diff_hunks, merge3};
 use avcs_reducer::policy::{MATERIALIZER_VERSION, compute_reliability, default_policy, owners_for};
 use avcs_reducer::{ReduceInput, Reduction, materialize, reduce};
+use avcs_repo::{FoldOptions, fold_view};
 use avcs_store::keystore::{KeyFile, Keystore};
 use avcs_store::lock::LockOptions;
 use avcs_store::redaction::apply_redactions;
@@ -63,6 +64,26 @@ fn typed<T: serde::de::DeserializeOwned>(v: &Json) -> Res<T> {
     Ok(serde_json::from_value(v.clone())?)
 }
 
+fn show(r: Reduction) -> Json {
+    let synth: HashMap<_, _> = r.synth_blobs.iter().map(|(k, v)| (k, hex(v))).collect();
+    json!({
+        "tree": r.tree, "treeHash": r.tree_hash, "statuses": r.statuses,
+        "conflicts": r.conflicts, "autoDecisions": r.auto_decisions, "headOps": r.head_ops,
+        "blockedReasons": r.blocked_reasons, "synthBlobs": synth,
+    })
+}
+
+/// The store of the request, with the root keys it lists.
+fn rooted(req: &Json) -> Res<ObjectStore> {
+    let roots = typed::<Vec<String>>(&req["roots"])?;
+    let roots = roots
+        .iter()
+        .map(|pem| PublicKey::from_pem(pem))
+        .collect::<Result<Vec<_>, _>>()?;
+    let dir = req["dir"].as_str().ok_or("missing string `dir`")?;
+    Ok(ObjectStore::new(dir).with_roots(roots))
+}
+
 /// Reduce the request's input with and without the pass over overlapping edits.
 fn reduction(req: &Json) -> Res<Json> {
     let mut blobs: HashMap<String, Vec<u8>> = HashMap::new();
@@ -85,14 +106,6 @@ fn reduction(req: &Json) -> Res<Json> {
         blobs: &blobs,
         reliability: &reliability,
         authority: &typed(&req["authority"])?,
-    };
-    let show = |r: Reduction| {
-        let synth: HashMap<_, _> = r.synth_blobs.iter().map(|(k, v)| (k, hex(v))).collect();
-        json!({
-            "tree": r.tree, "treeHash": r.tree_hash, "statuses": r.statuses,
-            "conflicts": r.conflicts, "autoDecisions": r.auto_decisions, "headOps": r.head_ops,
-            "blockedReasons": r.blocked_reasons, "synthBlobs": synth,
-        })
     };
     let (full, files) = materialize(input)?;
     Ok(json!({
@@ -176,13 +189,20 @@ fn run(req: &Json) -> Res<Json> {
             Json::Null
         }
         "pack" => json!(store()?.pack()?),
-        "redact" => {
-            let roots = typed::<Vec<String>>(&req["roots"])?;
-            let roots = roots
-                .iter()
-                .map(|pem| PublicKey::from_pem(pem))
-                .collect::<Result<Vec<_>, _>>()?;
-            json!(apply_redactions(&store()?.with_roots(roots))?.applied)
+        "redact" => json!(apply_redactions(&rooted(req)?)?.applied),
+        "view" => {
+            let options = FoldOptions {
+                workspace: req["workspace"].as_str().map(str::to_owned),
+                include_statuses: match &req["includeStatuses"] {
+                    Json::Null => None,
+                    statuses => Some(typed(statuses)?),
+                },
+            };
+            let fold = fold_view(&rooted(req)?, text("view")?, &options)?;
+            json!({
+                "result": show(fold.reduction), "fileConflicts": fold.file_conflicts,
+                "pending": fold.pending, "untrusted": fold.untrusted,
+            })
         }
         "fsck" => {
             let r = store()?.fsck(req["rebuild"] == true)?;

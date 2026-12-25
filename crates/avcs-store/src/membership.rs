@@ -113,6 +113,33 @@ impl Admins {
             .is_some_and(|(oid, sig)| self.role_of(actor_id, &oid, sig) == Some(RoleName::Admin))
     }
 
+    /// Whether somebody that `obj`, stored as `oid`, names as its author signed it, with a key
+    /// that goes with the role `min` or a higher one. Who that is depends on the type, e.g.
+    /// `producedBy` for evidence. The content has to be that of `oid`.
+    ///
+    /// Of several copies of an object only the one given counts. See
+    /// [`ObjectStore::compare_copies`] for having the best one read.
+    pub fn vouched(&self, oid: &str, obj: &Value, min: &RoleName) -> bool {
+        let kind = obj.str_field("type").unwrap_or_default();
+        let Some((_, sig)) = signature(obj, kind).filter(|(signed, _)| signed == oid) else {
+            return false;
+        };
+        signers(kind, obj)
+            .into_iter()
+            .filter_map(|actor| self.role_of(actor, oid, sig))
+            .any(|role| weight(&role) >= weight(min))
+    }
+
+    /// How much each member's word weighs: 0 for a reader up to 4 for an admin. Of an actor with
+    /// several keys the highest role counts.
+    pub fn weights(&self) -> HashMap<String, i64> {
+        let highest = |keys: &[(PublicKey, RoleName)]| keys.iter().map(|(_, r)| weight(r)).max();
+        self.keys
+            .iter()
+            .map(|(actor, keys)| (actor.clone(), highest(keys).unwrap_or(0) as i64))
+            .collect()
+    }
+
     /// The highest role of `actor_id` that goes with a key which made `sig`, a signature of
     /// `oid`.
     fn role_of(&self, actor_id: &str, oid: &str, sig: &str) -> Option<RoleName> {

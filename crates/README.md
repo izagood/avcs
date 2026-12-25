@@ -1,8 +1,8 @@
 # Rust 구현
 
 AVCS의 Rust 구현이다. TypeScript 구현(`src/`)과 **형식으로만** 맞물린다 — 같은 `.avcs` 디렉터리를
-서로 읽고 쓰고, 같은 이력을 같은 트리로 접는다. `Repo` 계층(뷰·서명 관문·격리)과 허브, CLI, MCP 는 아직
-TypeScript 에만 있고, npm 패키지에도 Rust 코드는 들어가지 않는다.
+서로 읽고 쓰고, 같은 이력을 같은 트리로 접는다. `Repo` 계층은 뷰를 골라 접는 것까지 있다. finalize·integrate 와
+허브, CLI, MCP 는 아직 TypeScript 에만 있고, npm 패키지에도 Rust 코드는 들어가지 않는다.
 
 | crate | 맡은 것 | 대응하는 TS |
 |---|---|---|
@@ -10,6 +10,7 @@ TypeScript 에만 있고, npm 패키지에도 Rust 코드는 들어가지 않는
 | `avcs-objects` | 오브젝트 타입 | `src/objects` |
 | `avcs-reducer` | 상태 접기·줄 단위 3-way 머지·정책 | `src/reducer`, `src/merge`, `src/policy` |
 | `avcs-store` | 디스크 저장소·로그·팩·ref·잠금·redaction·키 파일 | `src/store`, `src/api/keystore.ts` |
+| `avcs-repo` | 뷰의 작업 고르기·서명 관문·격리 | `src/api/repo.ts` 의 일부 |
 
 ```sh
 cargo test --workspace   # 단위 시험 + spec/canonical-vectors.json
@@ -44,6 +45,20 @@ AVCS_CROSS_SEED=<seed> npm run cross   # 차분 시험이 어긋났을 때 그 s
   않는다. 일부만 접거나 다르게 합치면 복제본끼리 트리가 갈린다.
   상한은 작업이 가리키는 내용만 세고, `reduce` 와 `materialize` 가 같은 답을 낸다.
 - 모르는 종류의 작업이 있으면 접지 않고 오류를 낸다. 빼고 접으면 새 버전의 복제본과 트리가 조용히 갈린다.
+
+뷰를 접을 때(`avcs-repo` 의 `fold_view`) 누구의 말을 인정하는지:
+
+- root 키를 준 저장소에서는 root 가 보증한 멤버가 직접 서명한 것만 인정한다. 작업과 증거는 proposer, 결정과 승격은
+  reviewer 이상이어야 한다. 인정하지 않은 증거와 결정의 수는 `Fold::untrusted` 에 실린다.
+- 멤버십이 있는데 root 키를 주지 않았으면 접지 않고 오류(`RepoError::NoRoot`)를 낸다. 빈 트리는 모두 지운 것처럼 보인다.
+- 멤버십도 root 키도 없으면 가릴 사람이 없으므로 모두 인정한다. 정책이 서명을 요구하면 확인할 키가 없어 인정하지 않는다.
+- 인정하지 않는 작업은 격리한다(`quarantined`). reviewer 가 승격했거나 보호된 head 에 든 작업은 그대로 둔다. 그래서 키를
+  폐기해도 이미 head 에 든 파일은 남고, 아직 들지 않은 작업은 reviewer 가 승격해야 다시 나온다.
+- 자기 작업에 스스로 낸 증거는 증거 규칙에도 신뢰도에도 넣지 않는다.
+- 효력이 없는 멤버십과 폐기는 `Fold::unverified_memberships` 에 실린다. 부르는 쪽이 사람에게 알린다.
+- 접는 데 읽는 내용의 합이 `Limit::ReadBytes` 를 넘으면 그 상한의 오류를 낸다. 어느 상한인지는 `RepoError::limit` 이 알려 준다.
+- 접는 동안 저장소에 아무것도 쓰지 않는다. `view:main` 이 없으면 기본 뷰로 접고 저장하지 않는다.
+- 작업 목록은 `oplog` 가 아니라 저장된 오브젝트에서 구한다. `oplog` 는 볼 필요가 없는 작업을 거르는 데만 쓴다.
 
 일부러 TS 와 다르게 한 것:
 
