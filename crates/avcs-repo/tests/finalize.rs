@@ -2044,6 +2044,28 @@ fn what_the_head_was_without_already_makes_nobody_an_author() {
     assert_eq!(t.code(&cp), "finalized");
 }
 
+#[test]
+fn whoever_decided_about_what_was_replaced_in_the_head_may_approve() {
+    let t = Team::new(json!({ "requiredApprovals": 1 }));
+    let second = t.r.member("human:w", "reviewer");
+    let first = t.write("d");
+    t.r.write_blob("d", &t.r.blob("later"), &[&first], &t.ai);
+    t.r.put(decision("human:w", &[&first], &[]), Some(&second));
+    write_as(&t, "a", "old", "human:w", Some(&second));
+    advance(&t);
+    write_as(&t, "a", "new", "human:r", Some(&t.reviewer));
+    let fold = fold_view(&t.r.store, "main", &FoldOptions::default()).unwrap();
+    assert_eq!(fold.reduction.statuses[&first], Superseded);
+    assert_eq!(
+        same_history_approved_by(&t, "human:r", &t.reviewer),
+        "approvals"
+    );
+    assert_eq!(
+        same_history_approved_by(&t, "human:w", &second),
+        "finalized"
+    );
+}
+
 /// A head that is without the file `a`, for `risky` takes a passing test or a decision.
 fn without_a() -> (Team, String, Keypair) {
     let t = Team::new(json!({ "requiredApprovals": 1 }));
