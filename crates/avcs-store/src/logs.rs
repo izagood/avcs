@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use avcs_core::{Value, sha256_hex};
 
 use crate::error::AtPath;
-use crate::fsck::is_oid;
 use crate::fsio::{mkdir, read_opt, read_text};
+use crate::oid::{has_type, is_oid};
 use crate::{ObjectStore, StoreError};
 
 /// What an op-log record says about its operation, so that a view can be filtered without
@@ -122,6 +122,14 @@ pub(crate) fn dedup(lines: impl Iterator<Item = String>) -> Vec<String> {
     lines.filter(|l| seen.insert(l.clone())).collect()
 }
 
+/// Refuse what is not an oid before it gets into a line of its own.
+pub(crate) fn check_oids<'o>(oids: impl IntoIterator<Item = &'o str>) -> Result<(), StoreError> {
+    match oids.into_iter().find(|oid| !is_oid(oid)) {
+        Some(bad) => Err(StoreError::InvalidOid(bad.to_owned())),
+        None => Ok(()),
+    }
+}
+
 fn lines(text: &str) -> impl Iterator<Item = &str> {
     text.split('\n').filter(|l| !l.is_empty())
 }
@@ -139,9 +147,14 @@ impl ObjectStore {
 
     /// Append records for operations whose log lines carry no metadata; returns how many.
     pub fn append_op_log_records(&self, ops: &[Value]) -> Result<usize, StoreError> {
-        let records: Vec<String> = ops
+        let named: Vec<(&str, &Value)> = ops
             .iter()
-            .filter_map(|op| Some(op_log_line(op.str_field("oid")?, op)))
+            .filter_map(|op| Some((op.str_field("oid")?, op)))
+            .collect();
+        check_oids(named.iter().map(|(oid, _)| *oid))?;
+        let records: Vec<String> = named
+            .into_iter()
+            .map(|(oid, op)| op_log_line(oid, op))
             .filter(|l| l.contains('\t'))
             .collect();
         if !records.is_empty() {
@@ -208,7 +221,7 @@ impl ObjectStore {
             let entry = parse_line(&String::from_utf8_lossy(text));
             if !stored.contains(&entry.oid) {
                 // The operation may have been garbage-collected, or be newer than the list.
-                if !(entry.oid.starts_with("operation_") && is_oid(&entry.oid)) {
+                if !(has_type(&entry.oid, "operation") && is_oid(&entry.oid)) {
                     damaged.push(range);
                 }
                 continue;
@@ -379,6 +392,7 @@ impl ObjectStore {
 
     /// Record many index entries with one durable append per key, keeping per-key order.
     pub fn append_entity_index_many(&self, entries: &[(String, String)]) -> Result<(), StoreError> {
+        check_oids(entries.iter().map(|(_, oid)| oid.as_str()))?;
         let mut by_path: HashMap<PathBuf, String> = HashMap::new();
         for (key, oid) in entries {
             let text = by_path.entry(self.index_path(key)).or_default();

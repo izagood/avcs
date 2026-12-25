@@ -10,6 +10,7 @@ use crate::error::AtPath;
 use crate::fsio::{Staged, Swapped, is_taken, is_temporary, names, put_new, random, read_opt};
 use crate::lock::LockGuard;
 use crate::membership::is_signed;
+use crate::oid::{has_type, is_oid, type_of};
 use crate::store::{Judge, Prepared, decode_object};
 use crate::{ObjectStore, StoreError};
 
@@ -35,7 +36,7 @@ const ASIDE: &str = ".tmp.old-";
 fn aside_oid(file: &str) -> Option<&str> {
     let (object, number) = file.rsplit_once(ASIDE)?;
     number.parse::<u64>().ok()?;
-    object.strip_suffix(".json")
+    object.strip_suffix(".json").filter(|oid| is_oid(oid))
 }
 
 /// Delete a file; one that is gone already is fine. Tells whether it was there.
@@ -93,8 +94,7 @@ pub(crate) enum Supplanted {
 
 /// Whether copies of this object can differ in who vouches for them, which the root keys tell.
 pub(crate) fn needs_roots(oid: &str) -> bool {
-    oid.split_once('_')
-        .is_some_and(|(kind, _)| matches!(kind, "membership" | "redaction") || is_signed(kind))
+    type_of(oid).is_some_and(|kind| matches!(kind, "membership" | "redaction") || is_signed(kind))
 }
 
 impl ObjectStore {
@@ -210,7 +210,7 @@ impl ObjectStore {
         let (members, others): (Vec<_>, Vec<_>) = self
             .asides()?
             .into_iter()
-            .partition(|(oid, _)| oid.starts_with("membership_"));
+            .partition(|(oid, _)| has_type(oid, "membership"));
         for (asides, last) in [(members, false), (others, true)] {
             for (oid, aside) in asides {
                 match self.settle_aside_under(lock, &oid, &aside)? {
@@ -295,7 +295,7 @@ impl ObjectStore {
                 remove(own)?;
                 return Ok(Fate::Gone);
             };
-            let (loose, packed) = (read_opt(&path)?, self.read_packed(oid)?);
+            let (loose, packed) = (read_opt(&path)?, self.packed_copy(oid)?);
             let there = loose.as_ref().or(packed.as_ref());
             // Without a root key, neither copy can be told to be the better one.
             if self.roots.is_empty() && needs_roots(oid) && there.is_some_and(|t| *t != raw) {
@@ -397,14 +397,10 @@ impl ObjectStore {
     pub(crate) fn cover(&self, oid: &str, file: Staged) -> Result<Supplanted, StoreError> {
         let path = self.path_for(oid)?;
         let own = aside_path(&path, random());
-        match self.read_packed(oid) {
-            Ok(Some(packed)) => {
-                self.disk.stage(&path, &packed)?.publish_as(&own)?;
-                self.sync_shard(&path)?;
-            }
-            // Deleted since it was found, or it cannot be read at all.
-            Ok(None) | Err(StoreError::Corrupt { .. }) => {}
-            Err(e) => return Err(e),
+        // Otherwise it was deleted since it was found, or cannot be read at all.
+        if let Some(packed) = self.packed_copy(oid)? {
+            self.disk.stage(&path, &packed)?.publish_as(&own)?;
+            self.sync_shard(&path)?;
         }
         let new = file.publish_new()?;
         if new {

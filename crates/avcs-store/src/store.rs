@@ -15,7 +15,8 @@ use crate::fsio::{Durability, Swaps, is_taken, is_temporary, mkdir, names, read_
 use crate::leftovers::{Supplanted, needs_roots, remove};
 use crate::lock::{COPIES, LockGuard, LockOptions};
 use crate::logs::op_log_line;
-use crate::membership::{Admins, backing, endorsement, is_signed};
+use crate::membership::{Admins, Backing, backing, endorsement, is_signed};
+use crate::oid::{has_type, is_file_name, is_oid, is_type, type_of};
 use crate::pack::PackIndex;
 
 /// Objects per group commit; bounds what a crash between body and log can leave behind.
@@ -295,6 +296,18 @@ impl<'a> Judge<'a> {
         }
     }
 
+    /// Whether `copy`, of an object that needs a signature, is signed by who may.
+    pub(crate) fn confirms(&self, oid: &str, copy: &Value) -> Result<bool, StoreError> {
+        Ok(match type_of(oid) {
+            Some("membership") => endorsement(&self.store.roots, oid, copy).is_some(),
+            Some(kind) => {
+                let backing = backing(self.admins()?, kind, oid, copy);
+                matches!(backing, Backing::Member { .. })
+            }
+            None => false,
+        })
+    }
+
     /// Whether `new`, which is not a blob, should take the place of a copy that cannot be read.
     /// A damaged membership may have been one a root signed, so only another of those does.
     pub(crate) fn replaces_damaged(&self, new: &Prepared) -> Result<bool, StoreError> {
@@ -351,17 +364,14 @@ impl ObjectStore {
     }
 
     pub(crate) fn path_for(&self, oid: &str) -> Result<PathBuf, StoreError> {
-        let one_segment = !oid.is_empty()
-            && !oid.starts_with('.')
-            && !oid.contains(|c: char| matches!(c, '/' | '\\' | ':') || c.is_control());
+        if !is_file_name(oid) {
+            return Err(StoreError::InvalidOid(oid.to_owned()));
+        }
         // The shard is the first two characters after the type prefix.
         let hex = oid.split_once('_').map_or(oid, |(_, h)| h);
         let shard = hex
             .get(..2)
             .unwrap_or(if hex.is_empty() { "00" } else { hex });
-        if !one_segment || shard.starts_with('.') {
-            return Err(StoreError::InvalidOid(oid.to_owned()));
-        }
         Ok(self.objects_dir().join(shard).join(format!("{oid}.json")))
     }
 
@@ -375,6 +385,11 @@ impl ObjectStore {
         let kind = obj
             .str_field("type")
             .ok_or_else(|| invalid("an object needs a string `type`"))?;
+        if !is_type(kind) {
+            return Err(StoreError::Invalid(format!(
+                "an object type is 1 to 64 lowercase letters, digits, `_` and `-`, not {kind:?}"
+            )));
+        }
         let mut payload = map.clone();
         payload.remove("oid"); // recomputed: a forged oid lands at its own address
         let payload = Value::Obj(payload);
@@ -761,12 +776,12 @@ impl ObjectStore {
         // The memberships first: they tell which copy of the others is the better one.
         let (members, others): (Vec<_>, Vec<_>) = oids
             .into_iter()
-            .partition(|oid| oid.starts_with("membership_"));
+            .partition(|oid| has_type(oid, "membership"));
         for part in [members, others] {
             let judge = Judge::new(self);
             for oid in &part {
                 let path = self.path_for(oid)?;
-                let (Some(old), Some(raw)) = (read_opt(&path)?, self.read_packed(oid)?) else {
+                let (Some(old), Some(raw)) = (read_opt(&path)?, self.packed_copy(oid)?) else {
                     continue;
                 };
                 // What to do about a copy that cannot be read is decided when it is stored again.
@@ -847,16 +862,43 @@ impl ObjectStore {
         Ok(path.exists() || self.is_packed(oid)? || path.exists())
     }
 
-    /// Oids of the loose objects, by file name, without reading them. Hidden files are not ours:
-    /// systems add some of their own, and no oid starts with a dot.
+    /// Oids of the loose objects, by file name, without reading them. A file that is not named
+    /// like an object, or is not where that object belongs, is not one; see
+    /// [`strays`](Self::strays).
     pub(crate) fn loose_oids(&self) -> Result<Vec<String>, StoreError> {
         let mut out = Vec::new();
         for shard in names(&self.objects_dir(), true)? {
-            for file in names(&self.objects_dir().join(shard), false)? {
-                let oid = file.strip_suffix(".json").filter(|o| !o.starts_with('.'));
-                out.extend(oid.map(str::to_owned));
+            let dir = self.objects_dir().join(shard);
+            for file in names(&dir, false)? {
+                let oid = file.strip_suffix(".json");
+                out.extend(oid.filter(|o| self.belongs(o, &dir)).map(str::to_owned));
             }
         }
+        Ok(out)
+    }
+
+    /// Whether `dir` is where the object `oid` is stored.
+    fn belongs(&self, oid: &str, dir: &Path) -> bool {
+        is_oid(oid) && self.path_for(oid).is_ok_and(|p| p.parent() == Some(dir))
+    }
+
+    /// Files that look like objects but are not among the [`loose_oids`](Self::loose_oids): where
+    /// they are under the objects directory, without the extension. Hidden files are not ours:
+    /// systems add some of their own.
+    pub(crate) fn strays(&self) -> Result<Vec<String>, StoreError> {
+        let mut out = Vec::new();
+        let mut dirs = vec![(self.objects_dir(), String::new())];
+        while let Some((dir, prefix)) = dirs.pop() {
+            for sub in names(&dir, true)? {
+                dirs.push((dir.join(&sub), format!("{prefix}{sub}/")));
+            }
+            for file in names(&dir, false)? {
+                let name = file.strip_suffix(".json").filter(|n| !n.starts_with('.'));
+                let name = name.filter(|n| !self.belongs(n, &dir));
+                out.extend(name.map(|n| format!("{prefix}{n}")));
+            }
+        }
+        out.sort();
         Ok(out)
     }
 
@@ -870,7 +912,7 @@ impl ObjectStore {
                 .filter(|o| !loose.contains(o)),
         );
         if let Some(t) = object_type {
-            out.retain(|o| o.strip_prefix(t).is_some_and(|r| r.starts_with('_')));
+            out.retain(|o| has_type(o, t));
         }
         Ok(out)
     }
