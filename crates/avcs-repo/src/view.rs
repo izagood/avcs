@@ -100,7 +100,10 @@ pub(crate) fn fold(
             None => quarantined.push(found.oid),
         }
     }
-    let intents = intents(&mut records, &mut ops, &mut quarantined)?;
+    let intents = intents(&mut records, &ops)?;
+    hold_back(&intents, &mut ops, &mut quarantined);
+    let intents = intents.into_iter();
+    let intents = intents.filter_map(|(oid, i)| Some((oid, i?))).collect();
     let contents = contents(&mut records, &mut ops, &mut quarantined)?;
 
     let statuses = options.include_statuses.as_ref();
@@ -246,18 +249,13 @@ fn causally_complete(
     Ok((complete, pending))
 }
 
-/// The intents of `ops`, as far as they are stored.
-///
-/// An intent can forbid to break the public API. If it is malformed nobody can tell, so operations
-/// that do break it are moved to `quarantined`. It says nothing about the others.
-pub(crate) fn intents(
-    records: &mut Records,
-    ops: &mut Vec<Operation>,
-    quarantined: &mut Vec<String>,
-) -> Result<HashMap<String, Intent>, RepoError> {
-    // `None` in place of a malformed one.
-    let mut intents: HashMap<String, Option<Intent>> = HashMap::new();
-    for op in &*ops {
+/// The intents of `ops`, as far as they are stored, with `None` in place of a malformed one.
+pub(crate) type Intents = HashMap<String, Option<Intent>>;
+
+/// Read the intents of `ops`.
+pub(crate) fn intents(records: &mut Records, ops: &[Operation]) -> Result<Intents, RepoError> {
+    let mut intents = Intents::new();
+    for op in ops {
         let oid = &op.intent_oid;
         if intents.contains_key(oid) {
             continue;
@@ -269,6 +267,16 @@ pub(crate) fn intents(
             intents.insert(oid.clone(), intent);
         }
     }
+    Ok(intents)
+}
+
+/// An intent can forbid to break the public API. If it is malformed nobody can tell, so operations
+/// that do break it are moved from `ops` to `quarantined`. It says nothing about the others.
+pub(crate) fn hold_back(
+    intents: &Intents,
+    ops: &mut Vec<Operation>,
+    quarantined: &mut Vec<String>,
+) {
     ops.retain_mut(|op| {
         let breaks = op.effects.as_ref().and_then(|e| e.breaks_public_api);
         let held = breaks == Some(true) && matches!(intents.get(&op.intent_oid), Some(None));
@@ -277,8 +285,6 @@ pub(crate) fn intents(
         }
         !held
     });
-    let known = intents.into_iter();
-    Ok(known.filter_map(|(oid, i)| Some((oid, i?))).collect())
 }
 
 /// The contents that `ops` name. Operations that name a malformed one are moved to `quarantined`.

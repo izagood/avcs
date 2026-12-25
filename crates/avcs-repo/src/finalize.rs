@@ -13,9 +13,12 @@ use avcs_store::ObjectStore;
 use avcs_store::lock::LockOptions;
 use avcs_store::membership::role_weight;
 
-use crate::read::{active_policy, as_typed, checkpoint, closure, deps, if_present, read_typed};
+use crate::read::{
+    Condition, Inspection, active_policy, as_typed, checkpoint, closure, deps, if_present,
+    read_typed,
+};
 use crate::trust::{Records, Said};
-use crate::view::{fold, intents};
+use crate::view::{fold, hold_back, intents};
 use crate::{Fold, FoldOptions, Listed, RepoError, Trust};
 
 /// A request to make a checkpoint the protected head of a view.
@@ -48,6 +51,15 @@ pub enum Verdict {
     Refused(Refusal),
 }
 
+/// Something that an operation names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Named {
+    /// The operation.
+    pub operation: String,
+    /// The oid of what it names.
+    pub oid: String,
+}
+
 /// Why a checkpoint does not become the head. Oids are listed as far as [`Listed`] keeps them.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Refusal {
@@ -72,8 +84,20 @@ pub enum Refusal {
     /// Operations that the checkpoint was built on have not arrived.
     #[error("{} operation(s) in the history have not arrived", .0.count)]
     Missing(Listed<String>),
-    /// Operations that the checkpoint was built on are held back: nobody vouches for them, or they
-    /// do not have the form of one. A reviewer can promote the former.
+    /// The intents of operations that the checkpoint was built on have not arrived. An intent can
+    /// hold an operation back.
+    #[error("the intent of {} operation(s) in the history has not arrived", .0.count)]
+    MissingIntents(Listed<Named>),
+    /// Contents that operations in the history name have not arrived, or not with all their parts.
+    #[error("{} content(s) in the history have not arrived", .0.count)]
+    MissingContents(Listed<Named>),
+    /// Contents that operations in the history name are not what they were stored as, and no
+    /// redaction took their place. This copy of them, or of a part of them, was changed.
+    #[error("{} content(s) in the history are damaged", .0.count)]
+    DamagedContents(Listed<Named>),
+    /// Operations that the checkpoint was built on are held back: nobody vouches for them, they
+    /// do not have the form of one, or a content they name is malformed. A reviewer can promote
+    /// the first. Whatever else is named as an operation is listed here, too.
     #[error("{} operation(s) in the history are held back", .0.count)]
     Quarantined(Listed<String>),
     /// The tree of the checkpoint is not the one its operations give. What was said about them may
@@ -123,6 +147,9 @@ impl Refusal {
             Refusal::Role { .. } => "role",
             Refusal::Workspace(_) => "workspace",
             Refusal::Missing(_) => "missing",
+            Refusal::MissingIntents(_) => "missing_intents",
+            Refusal::MissingContents(_) => "missing_contents",
+            Refusal::DamagedContents(_) => "damaged_contents",
             Refusal::Quarantined(_) => "quarantined",
             Refusal::Tree { .. } => "tree",
             Refusal::Check { .. } => "check",
@@ -149,6 +176,8 @@ const ATTEMPTS: usize = 5;
 /// - Every operation that the checkpoint was built on has to be here, and none may be held back;
 ///   see [`fold_view`](crate::fold_view). This holds for every view, as whatever is part of a
 ///   protected head counts from then on. The tree has to be the one that the operations give.
+/// - The intents and contents that these operations name have to be here, too, and each content has
+///   to be the one its oid stands for, unless it was redacted.
 /// - Whoever asks has to be a member and have signed for it: with the role that the view's
 ///   protection names, or as a proposer if it has none.
 /// - What the checkpoint says about evidence is ignored. The required checks have to have passed
@@ -294,6 +323,7 @@ fn protection(store: &ObjectStore, oid: &str) -> Result<Protection, RepoError> {
 }
 
 /// Every operation that `heads` were built on, and `heads` themselves, with the author of each.
+/// They, their intents and their contents have to be here and in order.
 fn history(
     store: &ObjectStore,
     trust: &Trust,
@@ -328,9 +358,46 @@ fn history(
     if !missing.is_empty() {
         return Ok(Err(Refusal::Missing(missing)));
     }
-    intents(&mut records, &mut ops, &mut held)?;
+    let intents = intents(&mut records, &ops)?;
+    hold_back(&intents, &mut ops, &mut held);
+
+    let mut inspection = Inspection::default();
+    let (mut no_intent, mut no_content) = (Listed::default(), Listed::default());
+    let mut damaged = Listed::default();
+    for op in &ops {
+        let operation = op.oid.as_deref().unwrap_or_default();
+        let named = |oid: &String| Named {
+            operation: operation.to_owned(),
+            oid: oid.clone(),
+        };
+        if !intents.contains_key(&op.intent_oid) {
+            no_intent.push(named(&op.intent_oid));
+        }
+        let mut malformed = false;
+        let contents = [&op.body.blob_oid, &op.body.base_blob_oid];
+        for oid in contents.into_iter().flatten().filter(|o| !o.is_empty()) {
+            match inspection.content(store, oid)? {
+                Condition::Sound => (),
+                Condition::Missing => no_content.push(named(oid)),
+                Condition::Malformed => malformed = true,
+                Condition::Damaged => damaged.push(named(oid)),
+            }
+        }
+        if malformed {
+            held.push(operation.to_owned());
+        }
+    }
     if !held.is_empty() {
         return Ok(Err(Refusal::Quarantined(held.into_iter().collect())));
+    }
+    if !damaged.is_empty() {
+        return Ok(Err(Refusal::DamagedContents(damaged)));
+    }
+    if !no_intent.is_empty() {
+        return Ok(Err(Refusal::MissingIntents(no_intent)));
+    }
+    if !no_content.is_empty() {
+        return Ok(Err(Refusal::MissingContents(no_content)));
     }
     let authors = ops.into_iter();
     let authors = authors.filter_map(|op| Some((op.oid?, op.actor.id)));

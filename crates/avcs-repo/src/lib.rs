@@ -15,7 +15,7 @@ mod trust;
 mod view;
 
 pub use error::RepoError;
-pub use finalize::{Finalize, Refusal, Verdict, finalize, finalize_message};
+pub use finalize::{Finalize, Named, Refusal, Verdict, finalize, finalize_message};
 pub use read::{Listed, active_policy, get_view, landed_workspaces};
 pub use trust::Trust;
 pub use view::{Fold, FoldOptions, fold_view};

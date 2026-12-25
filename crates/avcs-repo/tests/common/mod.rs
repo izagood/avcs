@@ -83,6 +83,25 @@ impl Repo {
         self.put(m, Some(&self.root));
     }
 
+    /// The intent of every operation here.
+    pub fn intent(&self) -> String {
+        self.put(
+            json!({ "type": "intent", "title": "t", "owner": "o", "kind": "feature",
+                "priority": "normal", "constraints": [], "successCriteria": [],
+                "allowedScopes": [], "createdAt": "t" }),
+            None,
+        )
+    }
+
+    /// A content that is stored in parts.
+    pub fn in_parts(&self, parts: &[&str]) -> String {
+        self.put(
+            json!({ "type": "blob", "data": "", "encoding": "base64", "chunked": true,
+                "chunks": parts }),
+            None,
+        )
+    }
+
     pub fn blob(&self, content: &str) -> String {
         let data = base64::encode(content.as_bytes());
         self.put(
@@ -105,7 +124,7 @@ impl Repo {
     ) -> String {
         let blob = self.blob(path);
         self.put(
-            json!({ "type": "operation", "sessionOid": "s", "intentOid": "i",
+            json!({ "type": "operation", "sessionOid": "s", "intentOid": self.intent(),
                 "actor": { "kind": "ai_agent", "id": actor },
                 "target": { "entityKind": "file", "entityId": path },
                 "body": { "kind": "put_file", "path": path, "blobOid": blob },
@@ -118,7 +137,7 @@ impl Repo {
     /// Write `path` with the content `blob`, built on `deps`.
     pub fn write_blob(&self, path: &str, blob: &str, deps: &[&str], signer: &Keypair) -> String {
         self.put(
-            json!({ "type": "operation", "sessionOid": "s", "intentOid": "i",
+            json!({ "type": "operation", "sessionOid": "s", "intentOid": self.intent(),
                 "actor": { "kind": "ai_agent", "id": "ai:a" },
                 "target": { "entityKind": "file", "entityId": path },
                 "body": { "kind": "put_file", "path": path, "blobOid": blob },

@@ -15,7 +15,7 @@ import { computeOid } from "../../src/core/canonical.ts";
 import { generateKeypair, signMessage } from "../../src/core/identity.ts";
 import { Repo } from "../../src/api/repo.ts";
 import { defaultPolicy } from "../../src/reducer/policy.ts";
-import type { Actor, AnyObject, EvidenceKind, RoleName } from "../../src/objects/types.ts";
+import type { Actor, AnyObject, Checkpoint, EvidenceKind, Operation, RoleName } from "../../src/objects/types.ts";
 import { mulberry32, rust } from "./_xcheck.ts";
 
 const ONE = process.env.AVCS_CROSS_SEED;
@@ -39,6 +39,7 @@ type Answer = { finalized: boolean; code?: string; reason?: string };
 
 test("같은 요청에 같은 답을 한다", async () => {
   const seen: Record<string, number> = {};
+  const causes: Record<string, number> = {};
   const check = async (seed: number): Promise<void> => {
     const float = mulberry32(seed);
     const int = (n: number): number => Math.floor(float() * n);
@@ -98,7 +99,11 @@ test("같은 요청에 같은 답을 한다", async () => {
       checkpoints.push(checkpoint);
       for (const by of some(REVIEWERS, 0.5)) await put({ type: "approval", checkpointOid: checkpoint, by: by.actor.id, verdict: chance(0.9) ? "approve" : "request_changes" }, by);
       const late = chance(0.3); // 체크포인트 뒤에 온 작업
-      if (late) await operate(1);
+      const before = `${dir}-before`;
+      if (late) {
+        await cp(dir, before, { recursive: true });
+        await operate(1);
+      }
 
       const by = chance(0.8) ? REVIEWERS[3]! : pick(PEOPLE.filter((p) => p.role));
       const head = await repo.protectedHead("main");
@@ -106,17 +111,39 @@ test("같은 요청에 같은 답을 한다", async () => {
       const message = `finalize:main:${checkpoint}:${parent ?? ""}`;
       const copy = `${dir}-copy`;
       await cp(dir, copy, { recursive: true });
-      const got: Answer = await rust<Answer>("finalize", {
-        dir: copy, view: "main", checkpoint, parent, by: by.actor.id, signature: governed ? signMessage(by.key.privateKey, message) : undefined, roots: governed ? [root.publicKey] : [],
+      const ask = (dir: string): Promise<Answer> => rust<Answer>("finalize", {
+        dir, view: "main", checkpoint, parent, by: by.actor.id, signature: governed ? signMessage(by.key.privateKey, message) : undefined, roots: governed ? [root.publicKey] : [],
       });
+      const got = await ask(copy);
       const want: Answer = await (await Repo.open(dir)).finalize({ view: "main", newCheckpoint: checkpoint, parentHead: parent, by: by.actor.id });
       const what = `seed ${seed} · ${round} · ${JSON.stringify({ got, want })} — 다시 돌리기: AVCS_CROSS_SEED=${seed} npm run cross`;
       // 결정을 기다리는 작업이 있던 체크포인트는, 그 뒤에 작업이 더 오면 Rust 가 다시 만들라고 한다.
-      if (got.code === "tree" && late) { seen.tree = (seen.tree ?? 0) + 1; await rm(copy, { recursive: true, force: true }); break; }
+      if (got.code === "tree" && late) {
+        // 까닭이 그것뿐인지: 뒤에 온 작업이 없으면 답이 같고, 이력 밖에 결정되지 않은 작업이 있었다.
+        const then = await ask(before);
+        assert.equal(then.finalized, want.finalized, `${what} · 뒤에 온 작업이 없을 때 ${JSON.stringify(then)}`);
+        assert.notEqual(then.code, "tree", what);
+        const old = await Repo.open(before);
+        const { headOps } = await old.store.get<Checkpoint>(checkpoint);
+        const history = new Set<string>();
+        for (const todo = [...headOps]; todo.length; ) {
+          const oid = todo.pop()!;
+          if (history.has(oid)) continue;
+          history.add(oid);
+          todo.push(...(await old.store.get<Operation>(oid)).causalDeps);
+        }
+        const outside = [...(await old.materialize("main")).statuses].filter(([oid]) => !history.has(oid)).map(([, status]) => status);
+        const undecided = outside.filter((s) => s !== "accepted" && s !== "rejected" && s !== "quarantined");
+        assert.ok(undecided.length > 0, `${what} · 이력 밖의 작업 ${JSON.stringify(outside)}`);
+        causes[undecided.sort().join("+")] = (causes[undecided.sort().join("+")] ?? 0) + 1;
+        seen.tree = (seen.tree ?? 0) + 1;
+        for (const d of [copy, before]) await rm(d, { recursive: true, force: true });
+        break;
+      }
       assert.equal(got.finalized, want.finalized, what);
       assert.equal(got.code === "head_moved", /^head moved/.test(want.reason ?? ""), what);
       assert.equal(await (await Repo.open(copy)).protectedHead("main"), await repo.protectedHead("main"), what);
-      await rm(copy, { recursive: true, force: true });
+      for (const d of [copy, before]) await rm(d, { recursive: true, force: true });
       const code = got.code ?? "finalized";
       seen[code] = (seen[code] ?? 0) + 1;
       if (got.finalized) previous = head;
@@ -124,7 +151,7 @@ test("같은 요청에 같은 답을 한다", async () => {
     await rm(dir, { recursive: true, force: true });
   };
   for (let i = 0; i < SEEDS.length; i += 8) await Promise.all(SEEDS.slice(i, i + 8).map(check));
-  console.log(`# ${JSON.stringify(seen)}`);
+  console.log(`# ${JSON.stringify(seen)} · tree 의 까닭 ${JSON.stringify(causes)}`);
   if (ONE === undefined)
     for (const what of ["finalized", "head_moved", "role", "check", "unbound", "approvals"])
       assert.ok((seen[what] ?? 0) >= SEEDS.length / 40, `「${what}」 이 거의 나오지 않았다: ${JSON.stringify(seen)}`);

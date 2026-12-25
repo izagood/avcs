@@ -8,9 +8,11 @@ use std::time::Duration;
 use avcs_core::identity::{Keypair, sign_message};
 use avcs_objects::OperationStatus::{Accepted, Quarantined};
 use avcs_repo::{
-    Finalize, FoldOptions, Refusal, RepoError, Verdict, finalize, finalize_message, fold_view,
+    Finalize, FoldOptions, Named, Refusal, RepoError, Verdict, finalize, finalize_message,
+    fold_view,
 };
 use avcs_store::ObjectStore;
+use avcs_store::redaction::{apply_redactions, purged_stub, redacted_stub};
 use common::{Repo, keypair};
 use serde_json::{Value as Json, json};
 
@@ -44,7 +46,7 @@ impl Team {
     fn after(&self, path: &str, deps: &[&str], signer: Option<&Keypair>) -> String {
         let blob = self.r.blob(path);
         self.r.put(
-            json!({ "type": "operation", "sessionOid": "s", "intentOid": "i",
+            json!({ "type": "operation", "sessionOid": "s", "intentOid": self.r.intent(),
                 "actor": { "kind": "ai_agent", "id": "ai:a" },
                 "target": { "entityKind": "file", "entityId": path },
                 "body": { "kind": "put_file", "path": path, "blobOid": blob },
@@ -251,6 +253,184 @@ fn what_a_checkpoint_names_has_to_be_an_operation_of_the_right_form() {
         let cp = t.r.checkpoint(&[&oid], &t.r.tree_hash());
         let held = [oid].into_iter().collect();
         assert_eq!(t.refusal(&cp), Some(Refusal::Quarantined(held)));
+    }
+}
+
+#[test]
+fn what_an_operation_was_built_on_has_to_be_an_operation() {
+    let t = Team::new(json!({}));
+    let admin = t.r.member("human:z", "admin");
+    let blob = t.r.blob("x");
+    let gone = t.r.blob("y");
+    redact(&t, &gone, &admin);
+    let intent = t.r.intent();
+    for other in [&blob, &gone, &intent] {
+        let op = t.after("a", &[other], Some(&t.ai));
+        let cp = t.r.checkpoint(&[&op], &t.r.tree_hash());
+        let held = [other.clone()].into_iter().collect();
+        assert_eq!(t.refusal(&cp), Some(Refusal::Quarantined(held)));
+    }
+}
+
+#[test]
+fn the_intents_of_the_history_have_to_be_here() {
+    let t = Team::new(json!({}));
+    let write = |intent: &str| {
+        t.r.put(
+            json!({ "type": "operation", "sessionOid": "s", "intentOid": intent,
+                "actor": { "kind": "ai_agent", "id": "ai:a" },
+                "target": { "entityKind": "file", "entityId": "a" }, "body": { "kind": "note" },
+                "causalDeps": [], "declaredPurpose": "p", "lamport": 1, "createdAt": "t" }),
+            Some(&t.ai),
+        )
+    };
+    let late = json!({ "type": "intent", "title": "late", "owner": "o", "kind": "feature",
+        "priority": "normal", "constraints": [], "successCriteria": [], "allowedScopes": [],
+        "createdAt": "t" });
+    let oid = t.r.put(late.clone(), None);
+    t.r.store.delete_object(&oid).unwrap();
+    // The last one is here, but no intent.
+    for intent in [oid.clone(), String::new(), t.r.blob("x")] {
+        let operation = write(&intent);
+        // Below the head, too.
+        let top = t.after("b", &[&operation], Some(&t.ai));
+        let cp = t.r.checkpoint(&[&top], &t.r.tree_hash());
+        let oid = intent;
+        let named = [Named { operation, oid }].into_iter().collect();
+        assert_eq!(t.refusal(&cp), Some(Refusal::MissingIntents(named)));
+    }
+    let op = write(&oid);
+    t.r.put(late, None);
+    let hash = Repo::new().tree_hash();
+    assert_eq!(t.refusal(&t.r.checkpoint(&[&op], &hash)), None);
+}
+
+/// Redact `blob` and return the oid of the redaction.
+fn redact(t: &Team, blob: &str, admin: &Keypair) -> String {
+    let oid = t.r.put(
+        json!({ "type": "redaction", "blobOid": blob, "reason": "r", "by": "human:z",
+            "createdAt": "t" }),
+        Some(admin),
+    );
+    assert_eq!(apply_redactions(&t.r.store).unwrap().applied, 1);
+    oid
+}
+
+fn stub(blob: avcs_objects::Blob) -> avcs_core::Value {
+    avcs_objects::AnyObject::from(blob).to_value().unwrap()
+}
+
+#[test]
+fn the_contents_of_the_history_have_to_be_what_they_were_stored_as() {
+    let t = Team::new(json!({}));
+    let admin = t.r.member("human:z", "admin");
+    let (one, part) = (t.r.blob("one"), t.r.blob("part"));
+    let whole = t.r.in_parts(&[&t.r.blob("other part"), &part]);
+    let bottom = t.r.write_blob("a", &one, &[], &t.ai);
+    // A content of the history counts, also if a later one took its place in the tree.
+    let middle = t.r.write_blob("a", &whole, &[&bottom], &t.ai);
+    t.r.write_blob("a", &t.r.blob("last"), &[&middle], &t.ai);
+    let cp = t.now();
+    let refuse = |blob: &str, operation: &str, named: &str, why: fn(_) -> Refusal| {
+        let original = t.r.store.get(blob).unwrap();
+        let (operation, oid) = (operation.to_owned(), named.to_owned());
+        let named = [Named { operation, oid }].into_iter().collect();
+        (original, why(named))
+    };
+    for (blob, op, named) in [(&one, &bottom, &one), (&part, &middle, &whole)] {
+        let (original, damaged) = refuse(blob, op, named, Refusal::DamagedContents);
+        t.r.alter(blob, "data", json!("YWJj"));
+        assert_eq!(t.refusal(&cp), Some(damaged.clone()));
+        // Damaged so that it has no longer the form of a content.
+        t.r.alter(blob, "data", json!(1));
+        assert_eq!(t.refusal(&cp), Some(damaged.clone()));
+
+        // It says that it was redacted, but it was not, or not by this, or not like this.
+        let elsewhere = t.r.put(
+            json!({ "type": "redaction", "blobOid": "x", "reason": "r", "by": "human:z",
+                "createdAt": "t" }),
+            Some(&admin),
+        );
+        for by in [
+            format!("redaction_{}", "0".repeat(32)),
+            elsewhere,
+            "x".into(),
+        ] {
+            let marked = stub(redacted_stub("r", &by));
+            t.r.store.overwrite_at(blob, &marked).unwrap();
+            assert_eq!(t.refusal(&cp), Some(damaged.clone()), "{by}");
+        }
+        let purged = stub(purged_stub("r", "undo_1"));
+        t.r.store.overwrite_at(blob, &purged).unwrap();
+        assert_eq!(t.refusal(&cp), Some(damaged.clone()));
+
+        let (_, missing) = refuse(blob, op, named, Refusal::MissingContents);
+        t.r.store.delete_object(blob).unwrap();
+        assert_eq!(t.refusal(&cp), Some(missing));
+
+        t.r.store.overwrite_at(blob, &original).unwrap();
+        let redaction = redact(&t, blob, &admin);
+        let marked = t.r.store.get(blob).unwrap();
+        t.r.alter(blob, "data", json!("YWJj"));
+        assert_eq!(t.refusal(&cp), Some(damaged.clone()));
+        t.r.store.overwrite_at(blob, &marked).unwrap();
+        // The redaction itself has to be what it says, too.
+        let sound = t.r.store.get(&redaction).unwrap();
+        t.r.alter(&redaction, "createdAt", json!("u"));
+        assert_eq!(t.refusal(&cp), Some(damaged));
+        t.r.store.overwrite_at(&redaction, &sound).unwrap();
+    }
+    // Both are redacted now, and stay so when the key of the admin is revoked.
+    t.r.revoke("human:z", "admin", &admin);
+    assert_eq!(t.refusal(&cp), None);
+}
+
+#[test]
+fn operations_with_a_malformed_content_are_held_back() {
+    let t = Team::new(json!({}));
+    let nested = t.r.in_parts(&[&t.r.in_parts(&[&t.r.blob("x")])]);
+    let bad = t.r.put(json!({ "type": "blob", "data": 1 }), None);
+    for blob in [&nested, &bad, &t.r.in_parts(&[&bad]), &"x".to_owned()] {
+        let op = t.r.write_blob("a", blob, &[], &t.ai);
+        // It is not in the tree, whatever it says.
+        let top = t.after("a", &[&op], Some(&t.ai));
+        let cp = t.r.checkpoint(&[&top], &t.r.tree_hash());
+        let held = [op.clone()].into_iter().collect();
+        assert_eq!(t.refusal(&cp), Some(Refusal::Quarantined(held)));
+        t.r.store.delete_object(&op).unwrap();
+        t.r.store.delete_object(&top).unwrap();
+    }
+}
+
+#[test]
+fn a_checkpoint_has_to_have_the_form_of_one() {
+    let t = Team::new(json!({}));
+    t.write("a");
+    let good: Json = (&t.r.store.get(&t.now()).unwrap()).into();
+    let with = |field: &str, value: Json| {
+        let mut bad = good.clone();
+        bad.as_object_mut().unwrap().remove("oid");
+        bad[field] = value;
+        t.r.put(bad, None)
+    };
+    let mut without = good.clone();
+    let fields = without.as_object_mut().unwrap();
+    fields.remove("oid");
+    fields.remove("treeHash");
+    let bad = [
+        with("headOps", json!("x")),
+        with("headOps", json!([1])),
+        with("workspace", json!(1)),
+        t.r.put(without, None),
+        t.r.blob("x"),
+    ];
+    for cp in &bad {
+        let err = t.try_as("human:m", &t.maintainer, cp).unwrap_err();
+        assert!(
+            matches!(&err, RepoError::Malformed { oid, .. } if oid == cp),
+            "{err}"
+        );
+        assert_eq!(t.head(), None);
     }
 }
 

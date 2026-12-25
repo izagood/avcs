@@ -4,9 +4,12 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use avcs_core::base64::decode_lenient;
 use avcs_core::{Value, compute_oid};
-use avcs_objects::{Blob, Checkpoint, Operation, OperationStatus, Policy, View, ViewQuery};
+use avcs_objects::{
+    AnyObject, Blob, Checkpoint, Operation, OperationStatus, Policy, View, ViewQuery,
+};
 use avcs_reducer::policy::default_policy;
 use avcs_reducer::{Limit, ReduceError};
+use avcs_store::redaction::redacted_stub;
 use avcs_store::{ObjectStore, StoreError};
 use serde::de::DeserializeOwned;
 
@@ -344,6 +347,101 @@ impl Contents {
         }
         blob
     }
+}
+
+/// What is stored of a content. The greatest of several says how it is with all of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Condition {
+    /// What it was stored as, or a redaction took its place.
+    Sound,
+    /// It has not arrived.
+    Missing,
+    /// It does not have the form of a content, and never will.
+    Malformed,
+    /// It is not what its oid stands for.
+    Damaged,
+}
+
+/// Compares contents with their oids. Each blob is read once and not kept.
+#[derive(Default)]
+pub(crate) struct Inspection {
+    contents: HashMap<String, Condition>,
+    /// The blobs that are parts, and whether they have parts themselves.
+    parts: HashMap<String, (Condition, bool)>,
+}
+
+impl Inspection {
+    /// Look at the content `oid` with all its parts.
+    pub fn content(&mut self, store: &ObjectStore, oid: &str) -> Result<Condition, RepoError> {
+        if let Some(&seen) = self.contents.get(oid) {
+            return Ok(seen);
+        }
+        let (mut condition, parts) = inspect(store, oid)?;
+        for part in parts.into_iter().flatten() {
+            let (of_part, nested) = match self.parts.get(&part) {
+                Some(&seen) => seen,
+                None => {
+                    let (of_part, parts) = inspect(store, &part)?;
+                    let seen = (of_part, parts.is_some());
+                    self.parts.insert(part, seen);
+                    seen
+                }
+            };
+            condition = condition.max(of_part);
+            if nested {
+                condition = condition.max(Condition::Malformed);
+            }
+        }
+        self.contents.insert(oid.to_owned(), condition);
+        Ok(condition)
+    }
+}
+
+/// Look at one blob. Also returns its parts, if it has any.
+fn inspect(store: &ObjectStore, oid: &str) -> Result<(Condition, Option<Vec<String>>), RepoError> {
+    if !is_oid_of("blob", oid) {
+        return Ok((Condition::Malformed, None));
+    }
+    let Some(obj) = if_present(store.get(oid))? else {
+        return Ok((Condition::Missing, None));
+    };
+    if check_oid(oid, &obj).is_err() {
+        let redacted = is_redacted(store, oid, &obj)?;
+        let condition = if redacted {
+            Condition::Sound
+        } else {
+            Condition::Damaged
+        };
+        return Ok((condition, None));
+    }
+    Ok(match as_typed::<Blob>(oid, &obj, "blob") {
+        Ok(blob) => (Condition::Sound, parts(&blob).map(<[String]>::to_vec)),
+        Err(_) => (Condition::Malformed, None),
+    })
+}
+
+/// Whether `obj` is what a stored redaction of the blob `oid` puts in its place. That it says so
+/// itself is not enough. Who signed the redaction was checked when it was applied; their key may
+/// have been revoked since.
+fn is_redacted(store: &ObjectStore, oid: &str, obj: &Value) -> Result<bool, RepoError> {
+    let by = obj.str_field("redactionOid").unwrap_or_default();
+    if !is_oid_of("redaction", by) {
+        return Ok(false);
+    }
+    let Some(redaction) = if_present(store.get(by))? else {
+        return Ok(false);
+    };
+    let reason = redaction.str_field("reason");
+    let (Some(reason), Some(obj)) = (reason, obj.as_obj()) else {
+        return Ok(false);
+    };
+    if redaction.str_field("blobOid") != Some(oid) || check_oid(by, &redaction).is_err() {
+        return Ok(false);
+    }
+    let stub = AnyObject::from(redacted_stub(reason, by)).to_value();
+    let stub = stub.map_err(|e| RepoError::malformed(by, e))?;
+    let same = |stub| matches!((compute_oid("blob", stub), compute_oid("blob", obj)), (Ok(a), Ok(b)) if a == b);
+    Ok(stub.as_obj().is_some_and(same))
 }
 
 /// The parts of a content that is stored in parts.
