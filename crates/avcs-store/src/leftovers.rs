@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use crate::error::AtPath;
-use crate::fsio::{is_temporary, names, read_opt};
+use crate::fsio::{
+    Staged, Swapped, is_taken, is_temporary, names, put_new, random, read_opt, swap,
+};
 use crate::lock::LockGuard;
 use crate::store::{Judge, Prepared, decode_object};
 use crate::{ObjectStore, StoreError};
@@ -16,11 +18,15 @@ use crate::{ObjectStore, StoreError};
 /// along, and what is shared between working trees belongs to other programs.
 const NOT_OURS: [&str; 2] = ["locks", "shared"];
 
-/// Where pack number `pack` moves the loose copy at `path` before removing it. No pack has the
-/// number of another, so nothing is there yet.
-pub(crate) fn aside_path(path: &Path, pack: u64) -> PathBuf {
+/// Where a copy of the object at `path` waits until it is decided about. `number` is that of a
+/// pack, which no other has, or a random one, so nothing is there yet.
+///
+/// Whoever comes across such a file may move it to a name of their own, and only then decide.
+/// Nobody but the one who made up a name removes the file there or lets it change places, so what
+/// they read there is what they remove.
+pub(crate) fn aside_path(path: &Path, number: u64) -> PathBuf {
     let mut aside = path.as_os_str().to_owned();
-    aside.push(format!("{ASIDE}{pack}"));
+    aside.push(format!("{ASIDE}{number}"));
     PathBuf::from(aside)
 }
 
@@ -28,8 +34,8 @@ const ASIDE: &str = ".tmp.old-";
 
 /// The oid of the copy that was moved aside to a file of this name.
 fn aside_oid(file: &str) -> Option<&str> {
-    let (object, pack) = file.rsplit_once(ASIDE)?;
-    pack.parse::<u64>().ok()?;
+    let (object, number) = file.rsplit_once(ASIDE)?;
+    number.parse::<u64>().ok()?;
     object.strip_suffix(".json")
 }
 
@@ -74,8 +80,20 @@ enum Fate {
     LockLost,
 }
 
+/// What came of putting a copy in the place of another.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Supplanted {
+    /// It is in place.
+    Done,
+    /// It was, but there was a copy that had not been looked at, and the better of the two is in
+    /// place now. A pack may hold an even better one.
+    Doubtful,
+    /// It is not, and has to be compared again.
+    No,
+}
+
 /// Whether copies of this object can differ in who vouches for them, which the root keys tell.
-fn needs_roots(oid: &str) -> bool {
+pub(crate) fn needs_roots(oid: &str) -> bool {
     oid.starts_with("membership_") || oid.starts_with("redaction_")
 }
 
@@ -215,8 +233,9 @@ impl ObjectStore {
     /// Decide about a copy of `oid` that a pack moved to `aside`, and then could not or did not
     /// remove: put it back unless there is one that is as good.
     pub(crate) fn settle_aside(&self, oid: &str, aside: &Path) -> Result<(), StoreError> {
+        let own = self.take(oid, aside)?;
         // Losing the lock on the way takes a suspended process, so this ends.
-        while self.settle_aside_under(&self.lock_copies()?, oid, aside)? == Fate::LockLost {}
+        while self.settle_own(&self.lock_copies()?, oid, own.as_deref())? == Fate::LockLost {}
         Ok(())
     }
 
@@ -227,9 +246,55 @@ impl ObjectStore {
         oid: &str,
         aside: &Path,
     ) -> Result<Fate, StoreError> {
+        let own = self.take(oid, aside)?;
+        self.settle_own(lock, oid, own.as_deref())
+    }
+
+    /// Move the copy of `oid` at `from` to a name that only the caller uses; see [`aside_path`].
+    /// `None` if it is gone.
+    fn take(&self, oid: &str, from: &Path) -> Result<Option<PathBuf>, StoreError> {
+        let own = aside_path(&self.path_for(oid)?, random());
+        match fs::rename(from, &own) {
+            Ok(()) => Ok(Some(own)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).at(from),
+        }
+    }
+
+    fn settle_own(
+        &self,
+        lock: &LockGuard,
+        oid: &str,
+        own: Option<&Path>,
+    ) -> Result<Fate, StoreError> {
+        // If it is gone, somebody else settles it, or this did and then lost the lock.
+        if let Some(own) = own {
+            match self.put_back(lock, oid, own)? {
+                Fate::Gone => {}
+                fate => return Ok(fate),
+            }
+        }
+        // It may have been in place for a while, or be now, while a better copy got packed.
+        Ok(match self.uncover(lock, &[oid.to_owned()])? {
+            true => Fate::Gone,
+            false => Fate::LockLost,
+        })
+    }
+
+    /// Put the copy of `oid` at `own`, a name that only the caller uses, in place unless there is
+    /// one that is as good, and remove the other.
+    ///
+    /// No step of this relies on the lock where files can change places, so a copy that comes
+    /// between looking and acting is not lost. Elsewhere the lock is looked at right before.
+    fn put_back(&self, lock: &LockGuard, oid: &str, own: &Path) -> Result<Fate, StoreError> {
         let path = self.path_for(oid)?;
-        // If it is gone, somebody else has settled it, or this did and then lost the lock.
-        if let Some(raw) = read_opt(aside)? {
+        // Each round removes what is at `own` or changes what is in place for something better.
+        loop {
+            let Some(raw) = read_opt(own)? else {
+                // It may be a link to nowhere that was in place.
+                remove(own)?;
+                return Ok(Fate::Gone);
+            };
             let (loose, packed) = (read_opt(&path)?, self.read_packed(oid)?);
             let there = loose.as_ref().or(packed.as_ref());
             // Without a root key, neither copy can be told to be the better one.
@@ -241,22 +306,97 @@ impl ObjectStore {
                 (None, Some(packed)) => raw != *packed && !self.is_better(oid, packed, &raw)?,
                 (None, None) => true,
             };
-            if back {
+            if !back {
+                remove(own)?;
+                return Ok(Fate::Gone);
+            }
+            let alone = loose.is_none() && !is_taken(&path);
+            step::reached();
+            if alone {
+                match put_new(own, &path) {
+                    // Somebody else has it now.
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    put => _ = put.at(&path)?,
+                }
+            } else if swap(own, &path) == Swapped::Unsupported {
                 if !lock.is_held() {
                     return Ok(Fate::LockLost);
                 }
-                fs::rename(aside, &path).at(&path)?;
-                path.parent()
-                    .map_or(Ok(()), |dir| self.disk.sync_dir(dir))?;
-            } else {
-                remove(aside)?;
+                fs::rename(own, &path).at(&path)?;
+            }
+            // Before anything is removed.
+            self.sync_shard(&path)?;
+        }
+    }
+
+    /// Put `file`, a copy of `oid`, in the place of `old`, the bytes of one that it is better
+    /// than.
+    pub(crate) fn supplant(
+        &self,
+        lock: &LockGuard,
+        oid: &str,
+        file: Staged,
+        old: Option<&[u8]>,
+    ) -> Result<Supplanted, StoreError> {
+        let path = self.path_for(oid)?;
+        // What gets displaced must be found if this process is killed right after.
+        let own = aside_path(&path, random());
+        file.publish_as(&own)?;
+        step::reached();
+        match swap(&own, &path) {
+            Swapped::Done => {}
+            Swapped::Missing => {
+                remove(&own)?;
+                return Ok(Supplanted::No);
+            }
+            Swapped::Unsupported if lock.is_held() => {
+                fs::rename(&own, &path).at(&path)?;
+                return Ok(Supplanted::Done);
+            }
+            Swapped::Unsupported => {
+                remove(&own)?;
+                return Ok(Supplanted::No);
             }
         }
-        // It may have been in place for a while, or be now, while a better copy got packed.
-        Ok(match self.uncover(lock, &[oid.to_owned()])? {
-            true => Fate::Gone,
-            false => Fate::LockLost,
-        })
+        self.sync_shard(&path)?;
+        step::reached();
+        if read_opt(&own)?.as_deref() == old {
+            remove(&own)?;
+            return Ok(Supplanted::Done);
+        }
+        // Whatever cannot be decided now waits for `remove_leftovers`.
+        self.put_back(lock, oid, &own)?;
+        Ok(Supplanted::Doubtful)
+    }
+
+    /// Take the loose copy of `oid` away, for the one in a pack to be seen. It was `old`; if it is
+    /// not any more, the better of the loose ones stays, and this returns `false`: it has to be
+    /// compared with the packed one again.
+    pub(crate) fn withdraw(
+        &self,
+        lock: &LockGuard,
+        oid: &str,
+        old: &[u8],
+    ) -> Result<bool, StoreError> {
+        let path = self.path_for(oid)?;
+        step::reached();
+        let Some(own) = self.take(oid, &path)? else {
+            return Ok(true);
+        };
+        step::reached();
+        if read_opt(&own)?.is_some_and(|copy| copy != old) {
+            // Back at once if that is possible. Which copy stays is decided next.
+            let _ = fs::hard_link(&own, &path);
+            self.put_back(lock, oid, &own)?;
+            return Ok(false);
+        }
+        remove(&own)?;
+        self.sync_shard(&path)?;
+        Ok(true)
+    }
+
+    fn sync_shard(&self, path: &Path) -> Result<(), StoreError> {
+        path.parent().map_or(Ok(()), |dir| self.disk.sync_dir(dir))
     }
 
     /// Whether the stored bytes `new` should take the place of `old`, by the rules for an object
@@ -272,6 +412,39 @@ impl ObjectStore {
         match decode_object(old, oid) {
             Ok(old) => Judge::new(self).supersedes(&new, &old),
             Err(_) => Judge::new(self).replaces_damaged(&new),
+        }
+    }
+}
+
+#[cfg(not(test))]
+mod step {
+    pub(super) fn reached() {}
+}
+
+/// Lets a test step in right before and after a copy changes its place.
+#[cfg(test)]
+pub(crate) mod step {
+    use std::cell::RefCell;
+
+    type Hook = Box<dyn FnMut()>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// Call `hook` each time this thread gets there, but not from within itself.
+    pub(crate) fn on(hook: impl FnMut() + 'static) {
+        HOOK.set(Some(Box::new(hook)));
+    }
+
+    pub(crate) fn off() {
+        HOOK.set(None);
+    }
+
+    pub(super) fn reached() {
+        if let Some(mut hook) = HOOK.take() {
+            hook();
+            HOOK.set(Some(hook));
         }
     }
 }

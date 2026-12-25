@@ -16,6 +16,8 @@ avcs-objects = { path = "crates/avcs-objects", version = "0.1.0" }
 base64 = "0.23"
 ed25519-dalek = "3"
 getrandom = "0.4"
+# 두 파일을 한 번에 맞바꾸는 호출이 표준 라이브러리에 없다.
+rustix = { version = "1", default-features = false, features = ["fs", "std"] }
 serde = { version = "1", features = ["derive"] }
 # float_roundtrip: 기본 파서는 마지막 자리가 틀릴 수 있고, 그러면 같은 수가 다른 oid 가 된다.
 serde_json = { version = "1", features = ["float_roundtrip"] }

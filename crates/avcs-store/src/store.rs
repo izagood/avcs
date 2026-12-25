@@ -12,7 +12,7 @@ use avcs_core::{
 
 use crate::StoreError;
 use crate::fsio::{Durability, is_taken, is_temporary, mkdir, names, read_opt};
-use crate::leftovers::remove;
+use crate::leftovers::{Supplanted, remove};
 use crate::lock::{COPIES, LockGuard, LockOptions};
 use crate::logs::op_log_line;
 use crate::membership::{Admins, backing, endorsement};
@@ -81,11 +81,20 @@ pub(crate) enum Standing {
 /// An object to store, and its place in the chunk.
 type Item<'a> = (usize, &'a Prepared);
 
+/// An object to write, where, and as which bytes.
+struct Fresh<'a> {
+    object: &'a Prepared,
+    path: PathBuf,
+    bytes: Vec<u8>,
+    /// The loose copy that it is better than, for objects with copies to choose from.
+    old: Option<Vec<u8>>,
+}
+
 /// What storing some objects comes down to.
 struct Choice<'a> {
     results: Vec<(usize, Put)>,
-    /// What to write, where, and as which bytes.
-    fresh: Vec<(&'a Prepared, PathBuf, Vec<u8>)>,
+    /// What to write.
+    fresh: Vec<Fresh<'a>>,
     /// What the logs do not mention yet.
     logged: Vec<Item<'a>>,
 }
@@ -97,8 +106,9 @@ struct Round<'a> {
     placed: usize,
     /// The directories with new entries.
     shards: HashSet<PathBuf>,
-    /// The last one in place, if the lock was gone by then: a better copy may have come and gone
-    /// into a pack since the last look, and would be shadowed now.
+    /// The last one in place, if the lock was gone by then or there was another copy than the one
+    /// looked at: a better copy may have come and gone into a pack since, and would be shadowed
+    /// now.
     doubtful: Option<String>,
     /// Why it stopped, if not for the lock.
     result: Result<(), StoreError>,
@@ -449,7 +459,7 @@ impl ObjectStore {
         evicted: &HashSet<String>,
     ) -> Result<Choice<'a>, StoreError> {
         let mut results = Vec::with_capacity(items.len());
-        let mut fresh: Vec<(&Prepared, PathBuf, Vec<u8>)> = Vec::new();
+        let mut fresh: Vec<Fresh> = Vec::new();
         let mut logged = Vec::new();
         let mut staged: HashMap<&str, usize> = HashMap::new();
         let judge = Judge::new(self);
@@ -459,17 +469,29 @@ impl ObjectStore {
             let existed = again.is_some() || self.has(&p.oid)?;
             let mut unreadable = false;
             if let Some(i) = again {
-                if judge.supersedes(p, &fresh[i].0.value)? {
-                    fresh[i] = (p, path, encode_cbor(&p.value)?);
+                if judge.supersedes(p, &fresh[i].object.value)? {
+                    fresh[i].object = p;
+                    fresh[i].bytes = encode_cbor(&p.value)?;
                 }
             } else {
+                // Read before comparing: if another copy comes in between, that one is compared,
+                // and it is no worse than this. One that was not there is not compared at all.
+                let old = match existed && p.has_copies() {
+                    true => read_opt(&path)?,
+                    false => None,
+                };
                 let standing = match existed {
                     true => self.standing(p, &judge, evicted)?,
                     false => Standing::Wanted,
                 };
                 if standing == Standing::Wanted {
                     staged.insert(&p.oid, fresh.len());
-                    fresh.push((p, path, encode_cbor(&p.value)?));
+                    fresh.push(Fresh {
+                        object: p,
+                        path,
+                        bytes: encode_cbor(&p.value)?,
+                        old,
+                    });
                 }
                 unreadable = standing == Standing::Unreadable;
             }
@@ -514,7 +536,7 @@ impl ObjectStore {
             // again, it would count as logged.
             let rest: HashSet<&str> = round.choice.fresh[round.placed..]
                 .iter()
-                .map(|(p, ..)| p.oid.as_str())
+                .map(|f| f.object.oid.as_str())
                 .collect();
             let mut logged = round.choice.logged;
             logged.retain(|(_, p)| !rest.contains(p.oid.as_str()));
@@ -563,9 +585,7 @@ impl ObjectStore {
     ) -> Result<Round<'a>, StoreError> {
         let choice = self.choose(items, evicted)?;
         let shards = self.make_shards(&choice)?;
-        in_parallel(&choice.fresh, |(_, path, bytes)| {
-            self.disk.replace(path, bytes)
-        })?;
+        in_parallel(&choice.fresh, |f| self.disk.replace(&f.path, &f.bytes))?;
         Ok(Round {
             placed: choice.fresh.len(),
             choice,
@@ -579,8 +599,9 @@ impl ObjectStore {
     /// is a read and a write, and `pack` moves copies in between, so it takes the lock; and as
     /// others may take the lock from a process that was suspended, each copy goes in place right
     /// after a look at it. Whoever took it may have stored better copies of the rest, which are
-    /// chosen again. The first copy of an object only goes where there is none, so it cannot
-    /// replace one that came after the last look.
+    /// chosen again. The first copy of an object only goes where there is none, and any other
+    /// changes places with the one there, so neither can destroy one that came after the last
+    /// look.
     fn place_copies<'a>(
         &self,
         items: &[Item<'a>],
@@ -590,8 +611,8 @@ impl ObjectStore {
         let lock = self.lock_copies()?;
         let choice = self.choose(items, evicted)?;
         let shards = self.make_shards(&choice)?;
-        let staged = in_parallel(&choice.fresh, |(_, path, bytes)| {
-            Ok((is_taken(path), self.disk.stage(path, bytes)?))
+        let staged = in_parallel(&choice.fresh, |f| {
+            Ok((is_taken(&f.path), self.disk.stage(&f.path, &f.bytes)?))
         })?;
         let (mut placed, mut doubtful, mut result) = (0, None, Ok(()));
         for (replaces, file) in staged {
@@ -604,21 +625,26 @@ impl ObjectStore {
                 break;
             }
             at(Moment::Placing);
-            match (replaces, file) {
-                (true, file) => result = file.publish(),
-                (false, file) => match file.publish_new() {
-                    Ok(true) => {}
-                    Ok(false) => break,
-                    Err(e) => result = Err(e),
-                },
-            }
-            if result.is_err() {
-                break;
-            }
+            let Fresh { object, old, .. } = &choice.fresh[placed];
+            let put = match replaces {
+                true => self.supplant(&lock, &object.oid, file, old.as_deref()),
+                false => file.publish_new().map(|new| match new {
+                    true => Supplanted::Done,
+                    false => Supplanted::No,
+                }),
+            };
+            let put = match put {
+                Ok(Supplanted::No) => break,
+                Ok(put) => put,
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            };
             placed += 1;
             // Still held, it was held all along, and nobody packed anything.
-            if !lock.is_held() {
-                doubtful = Some(choice.fresh[placed - 1].0.oid.clone());
+            if put == Supplanted::Doubtful || !lock.is_held() {
+                doubtful = Some(object.oid.clone());
                 break;
             }
         }
@@ -631,35 +657,34 @@ impl ObjectStore {
         })
     }
 
-    /// Where a loose copy of one of `oids` shadows a better one in a pack, put that one in its
-    /// place. Only a writer that lost its lock leaves such a copy. Returns `false` if this lock was
-    /// lost before all was done.
+    /// Where a loose copy of one of `oids` shadows a better one in a pack, take it away. Only a
+    /// writer that lost its lock leaves such a copy. Returns `false` if this lock was lost before
+    /// all was done.
     pub(crate) fn uncover(&self, lock: &LockGuard, oids: &[String]) -> Result<bool, StoreError> {
         // The memberships first: they tell which copy of a redaction is the better one.
         for kind in ["membership_", "redaction_"] {
             let judge = Judge::new(self);
             for oid in oids.iter().filter(|oid| oid.starts_with(kind)) {
                 let path = self.path_for(oid)?;
-                let (Some(loose), Some(raw)) = (read_opt(&path)?, self.read_packed(oid)?) else {
+                let (Some(old), Some(raw)) = (read_opt(&path)?, self.read_packed(oid)?) else {
                     continue;
                 };
                 // What to do about a copy that cannot be read is decided when it is stored again.
-                let (Ok(loose), Ok(value)) = (decode_object(&loose, oid), decode_object(&raw, oid))
+                let (Ok(loose), Ok(value)) = (decode_object(&old, oid), decode_object(&raw, oid))
                 else {
                     continue;
                 };
-                let oid = oid.clone();
-                if !judge.supersedes(&Prepared { oid, value }, &loose)? {
+                let better = Prepared {
+                    oid: oid.clone(),
+                    value,
+                };
+                if !judge.supersedes(&better, &loose)? {
                     continue;
                 }
-                let better = self.disk.stage(&path, &raw)?;
-                // Whoever has the lock now may have stored another copy.
-                if !lock.is_held() {
+                // Without the lock, whoever has it now may have stored or packed another copy.
+                if !lock.is_held() || !self.withdraw(lock, oid, &old)? || !lock.is_held() {
                     return Ok(false);
                 }
-                better.publish()?;
-                path.parent()
-                    .map_or(Ok(()), |dir| self.disk.sync_dir(dir))?;
             }
         }
         Ok(true)
@@ -668,7 +693,7 @@ impl ObjectStore {
     /// Create the directories that `choice` writes to.
     fn make_shards(&self, choice: &Choice) -> Result<HashSet<PathBuf>, StoreError> {
         let mut shards = HashSet::new();
-        for dir in choice.fresh.iter().filter_map(|(_, path, _)| path.parent()) {
+        for dir in choice.fresh.iter().filter_map(|f| f.path.parent()) {
             if shards.insert(dir.to_owned()) {
                 mkdir(dir)?;
             }
@@ -710,12 +735,15 @@ impl ObjectStore {
         if let Some(raw) = self.read_packed(oid)? {
             return Ok(raw);
         }
-        Err(StoreError::NotFound(oid.to_owned()))
+        // On macOS a file can seem to be missing for a moment while it changes places with another.
+        read_opt(&path)?.ok_or_else(|| StoreError::NotFound(oid.to_owned()))
     }
 
     /// Whether an object is stored.
     pub fn has(&self, oid: &str) -> Result<bool, StoreError> {
-        Ok(self.path_for(oid)?.exists() || self.is_packed(oid)?)
+        let path = self.path_for(oid)?;
+        // Twice, for the same reason as in `read_raw`.
+        Ok(path.exists() || self.is_packed(oid)? || path.exists())
     }
 
     /// Oids of the loose objects, by file name, without reading them. Hidden files are not ours:

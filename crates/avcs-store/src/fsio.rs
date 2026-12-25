@@ -2,7 +2,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, Hasher, RandomState};
-use std::io::{ErrorKind, Write};
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,14 +18,14 @@ static TMP: AtomicU64 = AtomicU64::new(0);
 static PROCESS: LazyLock<u64> = LazyLock::new(random);
 
 /// A random number: the hash of nothing, under keys that the system picked at random.
-fn random() -> u64 {
+pub(crate) fn random() -> u64 {
     RandomState::new().build_hasher().finish()
 }
 
 /// Whether writes wait for the disk. `AVCS_NO_FSYNC=1` trades durability for bulk speed.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Durability {
-    fsync: bool,
+    pub(crate) fsync: bool,
 }
 
 impl Durability {
@@ -161,21 +161,12 @@ impl Staged {
     /// Put the file in place where there is none. Returns `false`, and leaves what is there, if
     /// there is one by now.
     pub(crate) fn publish_new(self) -> Result<bool, StoreError> {
-        self.publish_new_by(|tmp, path| fs::hard_link(tmp, path))
+        put_new(&self.tmp, &self.path).at(&self.path)
     }
 
-    /// [`publish_new`](Self::publish_new), given the step that fails if the target exists. Where
-    /// a filesystem has no hard links, looking first and renaming is the closest there is.
-    fn publish_new_by(
-        self,
-        link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
-    ) -> Result<bool, StoreError> {
-        match link(&self.tmp, &self.path) {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
-            Err(_) if is_taken(&self.path) => Ok(false),
-            Err(_) => self.publish().map(|()| true),
-        }
+    /// Put the file at another path instead, which is in the same directory.
+    pub(crate) fn publish_as(self, path: &Path) -> Result<(), StoreError> {
+        fs::rename(&self.tmp, path).at(path)
     }
 
     /// Put the file in place with a single rename.
@@ -189,6 +180,70 @@ impl Drop for Staged {
         // Already gone once published.
         let _ = fs::remove_file(&self.tmp);
     }
+}
+
+/// Put the file `from` at `to` if there is nothing. Returns `false`, and leaves what is there, if
+/// there is something. Afterwards `from` may still be there.
+pub(crate) fn put_new(from: &Path, to: &Path) -> io::Result<bool> {
+    put_new_by(from, to, |from, to| fs::hard_link(from, to))
+}
+
+/// [`put_new`], given the step that fails if the target exists. Where a filesystem has no hard
+/// links, looking first and renaming is the closest there is.
+fn put_new_by(
+    from: &Path,
+    to: &Path,
+    link: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<bool> {
+    match link(from, to) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
+        Err(_) if is_taken(to) => Ok(false),
+        Err(_) => fs::rename(from, to).map(|()| true),
+    }
+}
+
+/// What came of [`swap`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Swapped {
+    Done,
+    /// One of the two is not there, and nothing changed.
+    Missing,
+    /// It cannot be done here, and nothing changed.
+    Unsupported,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes this thread behave as where files cannot change places.
+    pub(crate) static NO_SWAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Let two files of one directory change places in a single step. Unlike a rename, this keeps
+/// what it displaces, so that it can be looked at.
+pub(crate) fn swap(a: &Path, b: &Path) -> Swapped {
+    #[cfg(test)]
+    if NO_SWAP.get() {
+        return Swapped::Unsupported;
+    }
+    match exchange(a, b) {
+        Ok(()) => Swapped::Done,
+        Err(e) if e.kind() == ErrorKind::NotFound => Swapped::Missing,
+        // Systems and filesystems have many ways to say so. If it is something else, whatever is
+        // done instead fails, too, and tells.
+        Err(_) => Swapped::Unsupported,
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn exchange(a: &Path, b: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    Ok(renameat_with(CWD, a, CWD, b, RenameFlags::EXCHANGE)?)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+fn exchange(_: &Path, _: &Path) -> io::Result<()> {
+    Err(ErrorKind::Unsupported.into())
 }
 
 /// Whether there is anything at `path`, even a link to nowhere.
@@ -333,6 +388,31 @@ mod tests {
     }
 
     #[test]
+    fn two_files_change_places_or_stay() {
+        let dir = std::env::temp_dir().join(format!("avcs-rs-swap-{}", std::process::id()));
+        mkdir(&dir).unwrap();
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        fs::write(&a, "a").unwrap();
+        for (from, to) in [(&a, &b), (&b, &a)] {
+            assert_ne!(swap(from, to), Swapped::Done);
+            assert_eq!(fs::read(&a).unwrap(), b"a");
+            assert!(!is_taken(&b));
+        }
+        fs::write(&b, "b").unwrap();
+        let swapped = swap(&a, &b);
+        // The systems this is tested on can do it.
+        if cfg!(any(target_os = "linux", target_vendor = "apple")) {
+            assert_eq!(swapped, Swapped::Done);
+        }
+        let expected: [&[u8]; 2] = match swapped {
+            Swapped::Done => [b"b", b"a"],
+            _ => [b"a", b"b"],
+        };
+        assert_eq!([&a, &b].map(|p| fs::read(p).unwrap()), expected);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_new_file_never_replaces_one_that_is_there() {
         let dir = std::env::temp_dir().join(format!("avcs-rs-fsio-{}", std::process::id()));
         mkdir(&dir).unwrap();
@@ -344,7 +424,7 @@ mod tests {
                 let staged = disk.stage(&path, data.as_bytes()).unwrap();
                 match links {
                     true => staged.publish_new().unwrap(),
-                    false => staged.publish_new_by(no_links).unwrap(),
+                    false => put_new_by(&staged.tmp, &path, no_links).unwrap(),
                 }
             };
             assert!(put("first"));
