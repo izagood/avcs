@@ -366,7 +366,7 @@ pub fn diff_hunks<'b>(a: &[&str], b: &[&'b str]) -> Vec<Hunk<'b>> {
     let (n, m) = (x.len(), y.len());
 
     // Lines as numbers, so that the inner loop compares integers.
-    let mut ids: HashMap<&str, usize> = HashMap::new();
+    let mut ids: HashMap<&str, usize> = HashMap::with_capacity(n + m);
     let mut numbers = Vec::with_capacity(n + m);
     for line in x.iter().chain(y) {
         let next = ids.len();

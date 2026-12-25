@@ -12,7 +12,7 @@ use serde::Serialize;
 use crate::aliases::Aliases;
 use crate::cmp_utf16;
 use crate::graph::oid;
-use crate::limits::{Limit, Meter};
+use crate::limits::{Limit, Meter, TextShape};
 use crate::merge3::{
     ConflictRegion, OnConflict, RegionOption, dedup_in_order, diff_hunks, merge3, merge3_metered,
     whole_file_region,
@@ -133,6 +133,7 @@ impl Incumbent {
 /// The content of a merged file.
 pub(crate) struct Synth {
     pub content: Vec<u8>,
+    text: TextShape,
     /// How many times a merge put it in the tree and nothing replaced it since.
     holders: usize,
 }
@@ -156,14 +157,15 @@ impl Projection<'_> {
         }
     }
 
-    /// Set the content of `path` to the result of a merge.
-    fn put_merged(&mut self, path: String, content: Vec<u8>) {
+    /// Set the content of `path` to the result of a merge, which reads as `text`.
+    fn put_merged(&mut self, path: String, content: Vec<u8>, text: TextShape) {
         let oid = synth_oid(&content);
         let size = &mut self.synth_bytes;
         let new = || {
             *size += content.len() as u64;
             Synth {
                 content,
+                text,
                 holders: 0,
             }
         };
@@ -321,6 +323,10 @@ fn edit<'a>(
         merged.or_else(|| run.input.blobs.get(oid))
     };
     let content = |oid: &str| -> &[u8] { find(oid).map_or(&[], |b| b) };
+    let shape = |oid: &str| {
+        let merged = p.synth.get(oid).map(|s| s.text);
+        merged.unwrap_or_else(|| run.shapes.get(Some(oid)).text)
+    };
     let present = |oid: &'a Option<String>| oid.as_deref().filter(|o| find(o).is_some());
     let op: &'a Operation = run.g.ops[i];
     let base_oid = present(&op.body.base_blob_oid);
@@ -328,17 +334,21 @@ fn edit<'a>(
     let new = content(blob);
     let held = p.tree.get(&path);
     let current = held.map_or(base, |oid| content(oid));
-    run.meter.read(base.len() + new.len() + current.len())?;
+    let base_shape = base_oid.map_or(TextShape::EMPTY, shape);
+    let new_shape = shape(blob);
+    let current_shape = held.map_or(base_shape, |oid| shape(oid));
+    run.meter
+        .read(base_shape.bytes + new_shape.bytes + current_shape.bytes)?;
 
-    let merged = if [base, new, current].into_iter().any(is_binary) {
+    let (merged, merged_shape) = if [base, new, current].into_iter().any(is_binary) {
         // Bytes cannot be merged by line. What is there stays.
         if held.is_some() {
             return Ok(());
         }
         trails.insert(path.clone(), Trail::default());
-        new.to_vec()
+        (new.to_vec(), new_shape)
     } else {
-        let base = text_of(base);
+        let base = text_of(base, base_shape);
         let trail = trails.entry(path.clone()).or_default();
         let applied = &trail.ops[..];
         let base_lines: Vec<&str> = base.split('\n').collect();
@@ -346,9 +356,9 @@ fn edit<'a>(
             let op: &'a Operation = run.g.ops[incumbent];
             let blob = present(&op.body.blob_oid);
             let spans = memo.get([base_oid, blob], || {
-                let blob = blob.map_or(&[][..], content);
-                run.meter.read(base.len() + blob.len())?;
-                let text = text_of(blob);
+                let blob_shape = blob.map_or(TextShape::EMPTY, shape);
+                run.meter.read(base_shape.bytes + blob_shape.bytes)?;
+                let text = text_of(blob.map_or(&[][..], content), blob_shape);
                 let lines: Vec<&str> = text.split('\n').collect();
                 run.meter.compare(base_lines.len(), lines.len())?;
                 let hunks = diff_hunks(&base_lines, &lines);
@@ -395,16 +405,17 @@ fn edit<'a>(
             };
             Ok(pick(region.options.iter().map(|o| weight(o.sides[0]))))
         };
-        let sides = [text_of(current), text_of(new)];
+        let sides = [text_of(current, current_shape), text_of(new, new_shape)];
         let sides = [sides[0].as_ref(), sides[1].as_ref()];
         let compare = |a, b| run.meter.compare(a, b);
         let m = merge3_metered(&base, &sides, OnConflict::First, arbitrate, compare)?;
         if keep {
             trail.seen = Some((base_oid, incumbents));
         }
-        m.merged.into_bytes()
+        let merged_shape = TextShape::utf8(m.merged.len() as u64);
+        (m.merged.into_bytes(), merged_shape)
     };
-    p.put_merged(path.clone(), merged);
+    p.put_merged(path.clone(), merged, merged_shape);
     trails.entry(path).or_default().ops.push(i);
     run.meter.check(Limit::MergedBytes, p.synth_bytes)
 }
@@ -484,10 +495,11 @@ fn check_contended(run: &Run, files: &[Contended]) -> Result<(), ReduceError> {
         run.meter.check_file(&run.shapes, &run.g, &f.ops)?;
         // A conflict quotes each distinct content at most once.
         let base = content(run, f.base);
-        let quoted = f.variants.iter().map(|v| text_len(content(run, v.blob)));
-        run.meter.quote(text_len(base) + quoted.sum::<u64>())?;
+        let shape = |b: &Option<String>| run.shapes.get(b.as_deref());
+        let quoted = f.variants.iter().map(|v| shape(v.blob).text.bytes);
+        run.meter
+            .quote(shape(f.base).text.bytes + quoted.sum::<u64>())?;
 
-        let shape = |b| run.shapes.get(b);
         let changed: Vec<&Variant> = f
             .variants
             .iter()
@@ -508,12 +520,14 @@ fn check_contended(run: &Run, files: &[Contended]) -> Result<(), ReduceError> {
 }
 
 /// `content` as text, where whatever is not UTF-8 is replaced. Same as
-/// [`String::from_utf8_lossy`], but takes no more memory than the text needs.
-fn text_of(content: &[u8]) -> Cow<'_, str> {
-    if let Ok(text) = std::str::from_utf8(content) {
-        return text.into();
+/// [`String::from_utf8_lossy`], but goes over a content of the given `shape` only once, and
+/// takes no more memory than the text.
+fn text_of(content: &[u8], shape: TextShape) -> Cow<'_, str> {
+    debug_assert_eq!(shape, TextShape::of(content));
+    if shape.utf8 {
+        return String::from_utf8_lossy(content);
     }
-    let mut text = String::with_capacity(text_len(content) as usize);
+    let mut text = String::with_capacity(shape.bytes as usize);
     for chunk in content.utf8_chunks() {
         text.push_str(chunk.valid());
         if !chunk.invalid().is_empty() {
@@ -521,20 +535,6 @@ fn text_of(content: &[u8]) -> Cow<'_, str> {
         }
     }
     text.into()
-}
-
-/// How many bytes `content` has as text, where whatever is not UTF-8 is replaced.
-fn text_len(content: &[u8]) -> u64 {
-    let replacement = char::REPLACEMENT_CHARACTER.len_utf8();
-    let len = |c: std::str::Utf8Chunk| {
-        c.valid().len()
-            + if c.invalid().is_empty() {
-                0
-            } else {
-                replacement
-            }
-    };
-    content.utf8_chunks().map(|c| len(c) as u64).sum()
 }
 
 /// A content by oid; a missing one reads as empty.
@@ -558,12 +558,12 @@ fn file_conflict(
 ) -> Result<Option<(FileConflict, Vec<usize>)>, ReduceError> {
     let base = content(run, f.base);
     let atomic = is_binary(base) || f.variants.iter().any(|v| is_binary(content(run, v.blob)));
-    let base = text_of(base);
-    let texts: Vec<_> = f
-        .variants
-        .iter()
-        .map(|v| text_of(content(run, v.blob)))
-        .collect();
+    let text = |oid: &Option<String>| {
+        let shape = run.shapes.get(oid.as_deref()).text;
+        text_of(content(run, oid), shape)
+    };
+    let base = text(f.base);
+    let texts: Vec<_> = f.variants.iter().map(|v| text(v.blob)).collect();
     let texts: Vec<&str> = texts.iter().map(|t| t.as_ref()).collect();
     let regions = if atomic {
         let distinct = dedup_in_order(texts.into_iter().filter(|t| *t != base));
@@ -694,6 +694,37 @@ pub(crate) fn materialize_within(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_is_the_same_as_when_it_is_replaced_by_the_standard_library() {
+        let parts: [&[u8]; 8] = [
+            b"",
+            b"a",
+            "\u{e9}".as_bytes(),
+            "\u{ac00}".as_bytes(),
+            "\u{1f600}".as_bytes(),
+            b"\xff",
+            b"\xe2\x82",
+            // Its replacement is as long as itself.
+            b"\xf0\x9f\x98",
+        ];
+        let mut same_size = 0;
+        for a in parts {
+            for b in parts {
+                for c in parts {
+                    let content = [a, b, c].concat();
+                    let shape = TextShape::of(&content);
+                    let expected = String::from_utf8_lossy(&content);
+                    assert_eq!(text_of(&content, shape), expected, "{content:?}");
+                    assert_eq!(shape.bytes, expected.len() as u64, "{content:?}");
+                    let utf8 = std::str::from_utf8(&content).is_ok();
+                    assert_eq!(shape.utf8, utf8, "{content:?}");
+                    same_size += u32::from(!utf8 && expected.len() == content.len());
+                }
+            }
+        }
+        assert!(same_size > 0);
+    }
 
     #[test]
     fn an_edit_touches_the_lines_it_changed_and_those_it_inserted_next_to() {
