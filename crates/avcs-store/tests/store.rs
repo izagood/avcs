@@ -11,10 +11,10 @@ use avcs_core::{Value, base64, compute_oid, identity};
 use avcs_objects::AnyObject;
 use avcs_store::keystore::{KeyFile, Keystore};
 use avcs_store::lock::{LockOptions, acquire};
-use avcs_store::membership::{Admins, Governance};
+use avcs_store::membership::{Admins, Governance, Roster};
 use avcs_store::redaction::{Redactions, apply_redactions, redacted_stub};
 use avcs_store::{
-    Leftovers, Listed, ObjectStore, Put, StoreError, find_repo_root, resolve_store_dir,
+    Leftovers, Listed, ObjectStore, PackLimit, Put, StoreError, find_repo_root, resolve_store_dir,
 };
 
 /// A scratch directory removed at the end of the test.
@@ -2078,6 +2078,104 @@ fn an_appointed_key_must_be_a_usable_public_key() {
 }
 
 #[test]
+fn redactions_go_by_the_list_of_members_that_was_read() {
+    let g = Governed::new();
+    let (admin, other) = (keypair(), keypair());
+    g.member("human:a", &admin, ADMIN, Some(&g.root));
+    g.member("human:b", &other, ADMIN, Some(&g.root));
+    let gone = g.member("human:b", &other, REVOKED, Some(&g.root));
+    let no_effect = g.member("human:b", &keypair(), REVOKED, Some(&other));
+    let refused = g.redaction("refused", "human:b", Some(&other));
+    g.redaction("leak", "human:a", Some(&admin));
+    let roster = Roster::load(&g.store).unwrap();
+    assert_eq!(roster.revocations(), std::slice::from_ref(&gone));
+    assert_eq!(roster.admins().unverified, [no_effect]);
+    assert_eq!(roster.admins(), &Admins::load(&g.store).unwrap());
+    // It still goes by a revocation that is not there any more.
+    fs::remove_file(object_file(&g.store, &gone)).unwrap();
+    // One without effect changes nothing.
+    g.member("human:a", &admin, REVOKED, Some(&other));
+    g.member("human:a", &admin, REVOKED, None);
+    assert!(roster.is_current().unwrap());
+    let done = roster.apply_redactions().unwrap().unwrap();
+    assert_eq!((done.applied, done.refused), (1, vec![refused]));
+    assert_eq!(&done.admins, roster.admins());
+    assert_ne!(g.content(), b"secret");
+}
+
+#[test]
+fn redactions_wait_for_the_members_to_be_read_again_if_another_came() {
+    let revocations: [(&str, bool); 2] = [("new", false), ("signed now", true)];
+    for (case, unsigned_first) in revocations {
+        let g = Governed::new();
+        let admin = keypair();
+        g.member("human:a", &admin, ADMIN, Some(&g.root));
+        if unsigned_first {
+            g.member("human:a", &admin, REVOKED, None);
+        }
+        let red = g.redaction("leak", "human:a", Some(&admin));
+        let roster = Roster::load(&g.store).unwrap();
+        assert!(roster.is_current().unwrap(), "{case}");
+        g.member("human:a", &admin, REVOKED, Some(&g.root));
+        assert!(!roster.is_current().unwrap(), "{case}");
+        assert!(roster.apply_redactions().unwrap().is_none(), "{case}");
+        assert_eq!(g.content(), b"secret", "{case}");
+        let again = Roster::load(&g.store).unwrap();
+        let done = again.apply_redactions().unwrap().unwrap();
+        assert_eq!((done.applied, done.refused), (0, vec![red]), "{case}");
+    }
+    // The first member, and a further one.
+    let g = Governed::new();
+    let (admin, other) = (keypair(), keypair());
+    let red = g.redaction("leak", "human:b", Some(&other));
+    for (actor, key, applied) in [("human:a", &admin, 0), ("human:b", &other, 1)] {
+        let roster = Roster::load(&g.store).unwrap();
+        g.member(actor, key, ADMIN, Some(&g.root));
+        assert!(roster.apply_redactions().unwrap().is_none(), "{actor}");
+        let done = g.apply();
+        assert_eq!(done.applied, applied, "{actor}");
+        assert_eq!(done.refused.contains(&red), applied == 0, "{actor}");
+    }
+    // One that is damaged may be a revocation.
+    let roster = Roster::load(&g.store).unwrap();
+    let revoked = g.member("human:b", &other, REVOKED, Some(&g.root));
+    fs::write(object_file(&g.store, &revoked), [0xff; 90]).unwrap();
+    let corrupt = |e| matches!(e, StoreError::Corrupt { .. });
+    assert!(roster.apply_redactions().is_err_and(corrupt));
+}
+
+#[test]
+fn what_the_root_signed_without_effect_is_told_as_well() {
+    let g = Governed::new();
+    let admin = keypair();
+    g.member("human:a", &admin, ADMIN, Some(&g.root));
+    let put = |body: &str| g.put(body, Some(&g.root));
+    let revoked = put(&membership("human:a", "none", REVOKED));
+    let appointed = put(&membership("human:a", "none", ADMIN));
+    let no_role = put(&membership(
+        "human:a",
+        &keypair().public_key,
+        r#""createdAt":"x""#,
+    ));
+    let foreign = g.member("human:a", &admin, REVOKED, Some(&admin));
+    let (s, r) = opened(&g);
+    assert!(r.ok());
+    let told = |oid: &String| {
+        let m = r.unverified.first.iter().find(|m| m.oid == *oid).unwrap();
+        (m.revocation, m.signed, m.endorsed)
+    };
+    assert_eq!(told(&revoked), (true, true, true));
+    assert_eq!(told(&foreign), (true, true, false));
+    assert_eq!(told(&appointed), (false, true, true));
+    assert_eq!(told(&no_role), (false, true, true));
+    let mut all: Vec<_> = r.unverified.first.iter().map(|m| m.oid.clone()).collect();
+    let mut without_effect = Admins::load(&s).unwrap().unverified;
+    all.sort();
+    without_effect.sort();
+    assert_eq!(all, without_effect);
+}
+
+#[test]
 fn without_a_root_key_nobody_is_an_admin_and_the_result_says_so() {
     let g = Governed::new();
     let admin = keypair();
@@ -2665,6 +2763,47 @@ fn packed_oids(s: &ObjectStore) -> Vec<Vec<String>> {
         .collect()
 }
 
+/// Packs of this size, however many objects that are.
+fn bytes(bytes: usize) -> PackLimit {
+    let objects = usize::MAX;
+    PackLimit { bytes, objects }
+}
+
+#[test]
+fn a_part_has_no_more_objects_than_asked_for() {
+    for (objects, bytes, calls) in [
+        (0, usize::MAX, 10),
+        (1, usize::MAX, 10),
+        (3, usize::MAX, 4),
+        (5, usize::MAX, 2),
+        (10, usize::MAX, 1),
+        (usize::MAX, usize::MAX, 1),
+        // Whichever is reached first.
+        (3, 1, 10),
+    ] {
+        let g = Governed::new();
+        let mut oids: Vec<_> = (0..10).map(|n| g.store.put(&op(n)).unwrap()).collect();
+        // These stay loose, and do not count.
+        for n in 0..4 {
+            let damaged = g.put(&format!(r#"{{"type":"note","n":{n}}}"#), None);
+            fs::write(object_file(&g.store, &damaged), [0xff; 9]).unwrap();
+        }
+        oids.sort();
+        for call in 1..=calls {
+            let done = g.store.pack_up_to(PackLimit { bytes, objects }).unwrap();
+            assert!((1..=objects.max(1)).contains(&done.packed), "{done:?}");
+            // Damaged ones at the end can be told only by looking.
+            assert!(done.more || call == calls, "{objects} {call}");
+            for oid in &oids {
+                assert!(g.store.get(oid).is_ok());
+            }
+        }
+        let done = g.store.pack_up_to(PackLimit { bytes, objects }).unwrap();
+        assert_eq!((done.packed, done.more), (0, false));
+        assert_eq!(packed_oids(&g.store).concat(), oids);
+    }
+}
+
 #[test]
 fn packing_in_parts_ends_and_leaves_nothing_out() {
     // The third is larger than a whole part, and one cannot be read.
@@ -2682,7 +2821,7 @@ fn packing_in_parts_ends_and_leaves_nothing_out() {
         oids.sort();
         let (mut calls, mut count) = (0, 0);
         loop {
-            let done = g.store.pack_up_to(most).unwrap();
+            let done = g.store.pack_up_to(bytes(most)).unwrap();
             (calls, count) = (calls + 1, count + done.packed);
             // Each part is complete by itself.
             for oid in &oids {
@@ -2710,7 +2849,7 @@ fn packing_in_parts_ends_and_leaves_nothing_out() {
         // What cannot be read stays where it can be replaced.
         assert!(object_file(&g.store, &damaged).exists());
         assert_eq!(g.store.pack().unwrap(), 0);
-        let again = g.store.pack_up_to(most).unwrap();
+        let again = g.store.pack_up_to(bytes(most)).unwrap();
         assert_eq!((again.packed, again.more), (0, false));
     }
 }

@@ -19,7 +19,7 @@ use avcs_store::keystore::{KeyFile, Keystore};
 use avcs_store::lock::LockOptions;
 use avcs_store::membership::Admins;
 use avcs_store::redaction::apply_redactions;
-use avcs_store::{ObjectStore, find_repo_root};
+use avcs_store::{ObjectStore, PackLimit, find_repo_root};
 use serde_json::{Value as Json, json};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
@@ -199,7 +199,10 @@ fn run(req: &Json) -> Res<Json> {
         }
         "pack" => json!(store()?.pack()?),
         "packUpTo" => {
-            let done = rooted(req)?.pack_up_to(typed(&req["most"])?)?;
+            let done = rooted(req)?.pack_up_to(PackLimit {
+                bytes: typed(&req["most"])?,
+                objects: typed::<Option<_>>(&req["objects"])?.unwrap_or(usize::MAX),
+            })?;
             json!({ "packed": done.packed, "more": done.more })
         }
         "salvage" => {

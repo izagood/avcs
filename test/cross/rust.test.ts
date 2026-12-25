@@ -416,7 +416,7 @@ test("Rust 가 나눠 묶은 저장소를 TS 가 읽고 이어서 묶는다", as
   for (let round = 0; round < 3; round++) {
     await put(round * 40);
     for (let more = true; more; parts++) {
-      ({ more } = await rust<{ more: boolean }>("packUpTo", { dir, roots, most: 1000 }));
+      ({ more } = await rust<{ more: boolean }>("packUpTo", { dir, roots, most: 1000, ...(round === 2 ? { objects: 3 } : {}) }));
       await check();
       if (round === 1 && parts % 3 === 0) break; // the reference goes on in the middle
     }
@@ -428,6 +428,88 @@ test("Rust 가 나눠 묶은 저장소를 TS 가 읽고 이어서 묶는다", as
     await check();
   }
   assert.ok(parts > 10, String(parts));
+});
+
+/** crates/README.md 의 「백업에서 팩을 되돌릴 때」 — `from` 의 팩을 `packs` 에 넣는다. */
+async function restore(packs: string, from: string): Promise<void> {
+  const read = async (file: string): Promise<string | null> => {
+    const hex = await readFile(file, "hex").catch(() => null);
+    return file.endsWith(".pack") && hex === "" ? null : hex; // 빈 팩은 없는 것으로 본다
+  };
+  const place = async (n: number, to: number): Promise<void> => {
+    for (const ext of ["pack", "idx"]) await cp(join(from, `pack-${n}.${ext}`), join(packs, `pack-${to}.${ext}`));
+  };
+  const differ: number[] = [];
+  for (const name of (await readdir(from)).filter((f) => f.endsWith(".pack")).sort()) {
+    const n = Number(/\d+/.exec(name)![0]);
+    let same = true;
+    for (const ext of ["pack", "idx"]) {
+      const now = await read(join(packs, `pack-${n}.${ext}`));
+      same &&= now === null || now === await read(join(from, `pack-${n}.${ext}`));
+    }
+    if (same) await place(n, n);
+    else differ.push(n);
+  }
+  const free = async (n: number, exts: string[]): Promise<boolean> => {
+    const names = await readdir(packs);
+    return exts.every((ext) => !names.includes(`pack-${n}.${ext}`));
+  };
+  for (const n of differ) {
+    let to = 0;
+    while (!(await free(to, ["pack", "idx"]))) to++;
+    await place(n, to);
+  }
+  const last = Math.max(...(await readdir(packs)).map((f) => Number(/\d+/.exec(f)![0])));
+  for (let n = 0; n < last; n++) if (await free(n, ["pack"])) await writeFile(join(packs, `pack-${n}.pack`), "");
+}
+
+test("백업의 팩을 안내대로 되돌린 뒤 TS 가 묶어도 두 구현이 모두 읽는다", async () => {
+  const [root, admin] = [generateKeypair(), generateKeypair()];
+  const roots = [root.publicKey];
+  const m = { type: "membership", actorId: "human:a", publicKey: admin.publicKey, issuedBy: "r", role: "admin", createdAt: "2026-01-02" };
+  const signed = (body: Json): AnyObject => ({
+    ...body, sig: { keyId: "root", alg: "ed25519", sig: signMessage(root.privateKey, computeOid("membership", body)) },
+  }) as unknown as AnyObject;
+  const revocation = { ...m, revokedAt: "2026-01-03" };
+  const [dir, other] = [await newDir(), await newDir()];
+  const s = new ObjectStore(dir);
+  await s.init();
+  const packs = join(dir, ".avcs", "packs");
+  const backup = join(other, "backup");
+  const oids: string[] = [];
+  const objects = [signed(m), signed(revocation), ...[2, 3, 4, 5, 6].map((n) => ({ type: "note", n }) as unknown as AnyObject)];
+  for (const [n, o] of objects.entries()) {
+    oids.push(await s.put(o));
+    assert.equal((await s.pack()).packed, 1);
+    if (n === 2) await cp(packs, backup, { recursive: true });
+  }
+  // 백업에 없는 팩 둘이 사라지고, 백업에 있는 번호 하나는 다른 팩이 쓰고 있다
+  for (const n of [1, 3, 5]) for (const ext of ["pack", "idx"]) await rm(join(packs, `pack-${n}.${ext}`));
+  const elsewhere = new ObjectStore(other);
+  await elsewhere.init();
+  await elsewhere.put(revocation as unknown as AnyObject);
+  await elsewhere.pack();
+  for (const ext of ["pack", "idx"]) await cp(join(other, ".avcs", "packs", `pack-0.${ext}`), join(packs, `pack-1.${ext}`));
+
+  await restore(packs, backup);
+  assert.deepEqual((await readdir(packs)).filter((f) => f.endsWith(".pack")).length, 7);
+  assert.deepEqual(await rust("open", { dir, roots }), { usable: true, noAdmin: true });
+  const kept = oids.filter((_, n) => n !== 3 && n !== 5);
+  for (let n = 7; n < 9; n++) {
+    const before = await files(packs);
+    const ts = new ObjectStore(dir);
+    kept.push(await ts.put({ type: "note", n } as unknown as AnyObject));
+    assert.ok((await ts.pack()).packed > 0);
+    const after = await files(packs);
+    for (const [name, bytes] of before) assert.equal(after.get(name), bytes, name);
+    const again = new ObjectStore(dir);
+    for (const oid of kept) assert.ok(await again.get(oid));
+    assert.ok((await again.get(oids[1]!) as unknown as Json).sig, "TS 가 서명된 폐기를 읽는다");
+    assert.deepEqual(await rust("open", { dir, roots }), { usable: true, noAdmin: true });
+    const seen = await rust<{ objects: Record<string, Json> }>("dump", { dir });
+    for (const oid of kept) assert.ok(seen.objects[oid]);
+    assert.ok(seen.objects[oids[1]!]!.sig, "Rust 가 서명된 폐기를 읽는다");
+  }
 });
 
 test("Rust 가 치워 둔 팩을 되돌리면 두 구현이 모두 읽는다", async () => {

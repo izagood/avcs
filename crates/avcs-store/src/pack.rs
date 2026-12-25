@@ -37,6 +37,24 @@ enum Step {
     Moved,
 }
 
+/// How much [`ObjectStore::pack_up_to`] packs at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackLimit {
+    /// The size of the pack. This bounds the memory it takes.
+    pub bytes: usize,
+    /// The number of objects in the pack. This bounds the time that others wait, as it grows with
+    /// the number rather than with the size.
+    pub objects: usize,
+}
+
+impl PackLimit {
+    /// All at once.
+    const NONE: Self = Self {
+        bytes: usize::MAX,
+        objects: usize::MAX,
+    };
+}
+
 /// What [`ObjectStore::pack_up_to`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use = "it tells whether to call again"]
@@ -639,34 +657,49 @@ impl ObjectStore {
         self.pack_at(|_| ())
     }
 
-    /// Like [`pack`](Self::pack), but stop before the new pack gets larger than `most` bytes. Call it
-    /// again as long as [`Packed::more`] says so:
+    /// Like [`pack`](Self::pack), but stop before the new pack gets larger than `most`. Call it again
+    /// as long as [`Packed::more`] says so, but not without end, and with a pause in between:
     ///
     /// ```no_run
     /// # fn pack(store: &avcs_store::ObjectStore) -> Result<(), avcs_store::StoreError> {
-    /// while store.pack_up_to(64 << 20)?.more {}
+    /// let most = avcs_store::PackLimit {
+    ///     bytes: 64 << 20,
+    ///     objects: 2_000,
+    /// };
+    /// // What is left after so many calls waits for the next time.
+    /// for _ in 0..1_000 {
+    ///     if !store.pack_up_to(most)?.more {
+    ///         break;
+    ///     }
+    ///     std::thread::sleep(std::time::Duration::from_millis(300));
+    /// }
     /// # Ok(())
     /// # }
     /// ```
     ///
-    /// An object that is larger by itself gets a pack of its own, so this always goes on. It takes
-    /// about as much memory as `most` or the largest object, whichever is more, and what the indexes
-    /// of all packs take.
+    /// Whoever stores a membership or a redaction, or replaces a copy, waits while this packs, and
+    /// gives up after ten seconds. The pause is for them. `more` stays true for as long as the
+    /// lock keeps getting lost, hence the end.
+    ///
+    /// Every call packs at least one object if there is any, however large, so this goes on whatever
+    /// the limit. It takes about as much memory as `most.bytes` or the largest object, whichever is
+    /// more, and what the indexes of all packs take. Damaged objects, which stay loose, do not count
+    /// but are read each time.
     ///
     /// Each call is complete by itself: it can be the last one, others may read and write in
     /// between, and if it is killed, the next one goes on. Every call makes a pack, and all of their
-    /// indexes are read whenever a store is opened, so do not choose a small number.
-    pub fn pack_up_to(&self, most: usize) -> Result<Packed, StoreError> {
+    /// indexes are read whenever a store is opened, so do not choose small numbers.
+    pub fn pack_up_to(&self, most: PackLimit) -> Result<Packed, StoreError> {
         self.pack_some(most, |_| ())
     }
 
     /// [`pack`](Self::pack), calling `at` on the way.
     fn pack_at(&self, at: impl FnMut(Step)) -> Result<usize, StoreError> {
-        Ok(self.pack_some(usize::MAX, at)?.packed)
+        Ok(self.pack_some(PackLimit::NONE, at)?.packed)
     }
 
     /// [`pack_up_to`](Self::pack_up_to), calling `at` on the way.
-    fn pack_some(&self, most: usize, mut at: impl FnMut(Step)) -> Result<Packed, StoreError> {
+    fn pack_some(&self, most: PackLimit, mut at: impl FnMut(Step)) -> Result<Packed, StoreError> {
         let lock = self.lock_copies()?;
         at(Step::Locked);
         // What an earlier pack moved aside and did not get to decide about goes into this one.
@@ -705,7 +738,9 @@ impl ObjectStore {
                 continue;
             }
             // The next pack begins with this one.
-            if !packed.is_empty() && raw.len() > most.saturating_sub(data.len()) {
+            let is_full =
+                packed.len() >= most.objects || raw.len() > most.bytes.saturating_sub(data.len());
+            if !packed.is_empty() && is_full {
                 more = true;
                 break;
             }
@@ -722,10 +757,10 @@ impl ObjectStore {
                 }
                 better = true;
             }
-            if data.is_empty() && most < usize::MAX {
+            if data.is_empty() && most.bytes < usize::MAX {
                 // Growing step by step would take up to three times as much. What is not used takes
                 // none, and without this it only takes more.
-                _ = data.try_reserve_exact(most.max(raw.len()));
+                _ = data.try_reserve_exact(most.bytes.max(raw.len()));
             }
             index.push_str(&format!("{oid} {} {}\n", data.len(), raw.len()));
             let start = data.len();
@@ -995,6 +1030,12 @@ mod tests {
         }
     }
 
+    /// One object at a time.
+    const ONE: PackLimit = PackLimit {
+        bytes: usize::MAX,
+        objects: 1,
+    };
+
     #[test]
     fn packing_in_parts_goes_on_after_the_lock_was_lost() {
         for when in [Step::Read, Step::Written, Step::Moving, Step::Moved] {
@@ -1003,7 +1044,7 @@ mod tests {
             let store = open_quiet(&dir.0, &root);
             let oids: Vec<_> = (0..4).map(|n| store.put(&operation(n)).unwrap()).collect();
             let mut lost = false;
-            let done = store.pack_some(1, |step| {
+            let done = store.pack_some(ONE, |step| {
                 if step == when && !lost {
                     lost = true;
                     lose_lock(&store);
@@ -1011,7 +1052,7 @@ mod tests {
             });
             assert!(done.unwrap().more, "{when:?}");
             let mut calls = 0;
-            while store.pack_up_to(1).unwrap().more {
+            while store.pack_up_to(ONE).unwrap().more {
                 calls += 1;
                 assert!(calls < 10, "{when:?}");
             }
@@ -1050,7 +1091,7 @@ mod tests {
             }
             let mut lost = false;
             // All of it fits, so only the lock is a reason to go on.
-            let done = store.pack_some(usize::MAX, |step| {
+            let done = store.pack_some(PackLimit::NONE, |step| {
                 if step == when {
                     lost = true;
                     lose_lock(&store);
@@ -1058,7 +1099,7 @@ mod tests {
             });
             assert!(done.unwrap().more && lost, "{case}");
             let mut calls = 0;
-            while store.pack_up_to(usize::MAX).unwrap().more {
+            while store.pack_up_to(PackLimit::NONE).unwrap().more {
                 calls += 1;
                 assert!(calls < 3, "{case}");
             }

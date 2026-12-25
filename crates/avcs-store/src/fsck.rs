@@ -5,6 +5,7 @@ use serde::Serialize;
 
 use crate::condition::{Condition, condition, is_evicted, object_in};
 use crate::fsio::read_opt;
+use crate::membership::{effect, is_revocation};
 use crate::oid::{has_type, is_oid, oid_like};
 use crate::orphan::Orphan;
 use crate::redaction::CHANGED;
@@ -23,7 +24,8 @@ pub struct Corrupt {
     pub reason: String,
 }
 
-/// A membership without effect, as no copy of it has a signature that a root key confirms.
+/// A membership without effect: no copy of it has a signature that a root key confirms, or it is
+/// [`endorsed`](Self::endorsed) but does not say what it would have to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Unverified {
     /// Its address.
@@ -31,9 +33,13 @@ pub struct Unverified {
     /// Whether it says that a key is revoked, or may say so because it cannot be read. **If so,
     /// the key may still be in use.**
     pub revocation: bool,
-    /// Whether a copy has a signature, which then is not of any of the root keys: another root made
-    /// it, or it is not what it was. Without one, the membership may never have been signed.
+    /// Whether a copy has a signature. Unless the membership is [`endorsed`](Self::endorsed), that is
+    /// not of any of the root keys: another root made it, or it is not what it was. Without one, the
+    /// membership may never have been signed.
     pub signed: bool,
+    /// Whether a root key confirms it, but it names no actor or role, or a key that cannot be used.
+    /// Getting it again does not help; a root has to make another one.
+    pub endorsed: bool,
 }
 
 /// The result of an integrity check.
@@ -67,7 +73,8 @@ pub struct FsckReport {
     pub outranked: Vec<String>,
     /// Objects that may have lost their signature; see [`Comparison::lost`](crate::Comparison::lost).
     pub lost: Listed<String>,
-    /// Memberships that no root key confirms, the revocations with a signature first. This is no
+    /// Memberships without effect, the same as in
+    /// [`Admins::unverified`](crate::membership::Admins::unverified), the revocations with a signature first. This is no
     /// damage that can be told, and older stores have such memberships, so it is no reason to
     /// stop by itself. A person has to decide about each that is a [revocation](Unverified::revocation),
     /// or get it from a peer again: storing a copy that a root signed takes it off this list.
@@ -267,6 +274,15 @@ impl ObjectStore {
         for oid in oids.iter().filter(|oid| has_type(oid, "membership")) {
             match self.endorsed_copy(oid) {
                 Ok(None) => {}
+                Ok(Some(m)) if effect(&m).is_none() => {
+                    found.push(Unverified {
+                        oid: oid.clone(),
+                        revocation: is_revocation(&m),
+                        signed: true,
+                        endorsed: true,
+                    });
+                    continue;
+                }
                 // One that is damaged is told of as such.
                 Ok(Some(_)) | Err(StoreError::Corrupt { .. } | StoreError::NotFound(_)) => continue,
                 Err(e) => return Err(e),
@@ -274,14 +290,12 @@ impl ObjectStore {
             let mut copies = self.packed_copies(judge, oid)?.0;
             copies.extend(read_opt(&self.path_for(oid)?)?);
             let copies: Vec<_> = copies.iter().map(|raw| decode_object(raw, oid)).collect();
-            let has = |field| {
-                let mut copies = copies.iter().flatten();
-                copies.any(|m| m.get(field).is_some_and(|v| *v != Value::Null))
-            };
+            let any = |is: fn(&Value) -> bool| copies.iter().flatten().any(is);
             found.push(Unverified {
                 oid: oid.clone(),
-                revocation: has("revokedAt") || copies.iter().all(Result::is_err),
-                signed: has("sig"),
+                revocation: any(is_revocation) || copies.iter().all(Result::is_err),
+                signed: any(|m| m.get("sig").is_some_and(|v| *v != Value::Null)),
+                endorsed: false,
             });
         }
         found.sort_by_key(|m| (!m.revocation, !m.signed));

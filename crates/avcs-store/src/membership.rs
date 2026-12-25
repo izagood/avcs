@@ -65,8 +65,17 @@ impl Admins {
         store: &ObjectStore,
         given_up: &HashSet<&str>,
     ) -> Result<Self, StoreError> {
+        Ok(Self::read(store, given_up)?.0)
+    }
+
+    /// [`load_without`](Self::load_without), and by which memberships that is so.
+    fn read(
+        store: &ObjectStore,
+        given_up: &HashSet<&str>,
+    ) -> Result<(Self, Effective), StoreError> {
         let mut governance = Governance::Ungoverned;
         let mut unverified = Vec::new();
+        let mut effective = Effective::default();
         let mut granted: Vec<(String, PublicKey, RoleName)> = Vec::new();
         let mut revoked: HashSet<PublicKey> = HashSet::new();
         for oid in store.list_oids(Some("membership"))? {
@@ -78,26 +87,19 @@ impl Admins {
                 Err(StoreError::Corrupt { .. }) if given_up.contains(oid.as_str()) => None,
                 endorsed => endorsed?,
             };
-            let Some(m) = endorsed else {
-                unverified.push(oid);
-                continue;
-            };
-            let pem = m.str_field("publicKey").unwrap_or_default();
-            if m.get("revokedAt").is_some_and(|t| *t != Value::Null) {
-                match PublicKey::from_peer_pem(pem) {
-                    Some(key) => _ = revoked.insert(key),
-                    None => unverified.push(oid),
+            match endorsed.as_ref().and_then(effect) {
+                Some(Effect::Revokes(key)) => {
+                    revoked.insert(key);
+                    effective.revocations.push(oid);
                 }
-            } else if let (Some(role), Some(actor)) = (m.str_field("role"), m.str_field("actorId"))
-            {
-                match PublicKey::from_pem(pem) {
-                    Ok(key) => granted.push((actor.to_owned(), key, role.into())),
-                    Err(_) => unverified.push(oid),
+                Some(Effect::Appoints(actor, key, role)) => {
+                    granted.push((actor, key, role));
+                    effective.appointments.insert(oid);
                 }
-            } else {
-                unverified.push(oid);
+                None => unverified.push(oid),
             }
         }
+        effective.revocations.sort();
 
         let people = people(&granted);
         let (mut keys, mut gone) = (HashMap::new(), HashMap::new());
@@ -108,13 +110,14 @@ impl Admins {
             };
             of.entry(actor).or_default().push((key, role));
         }
-        Ok(Self {
+        let admins = Self {
             governance,
             unverified,
             keys,
             revoked: gone,
             people,
-        })
+        };
+        Ok((admins, effective))
     }
 
     /// Whether nobody is an admin.
@@ -207,6 +210,120 @@ impl Admins {
     /// `message`. What is signed of an object is its oid.
     pub fn role_of(&self, actor_id: &str, message: &str, sig: &str) -> Option<RoleName> {
         key_in(&self.keys, actor_id, message, sig).map(|v| v.role.clone())
+    }
+}
+
+/// What a membership that a root signed does.
+pub(crate) enum Effect {
+    /// It turns this key off.
+    Revokes(PublicKey),
+    /// It gives the member this key, with this role.
+    Appoints(String, PublicKey, RoleName),
+}
+
+/// What `m`, a membership that a root signed, does. `None` if that is nothing, as it names no actor
+/// or role, or a key that cannot be used.
+pub(crate) fn effect(m: &Value) -> Option<Effect> {
+    let pem = m.str_field("publicKey").unwrap_or_default();
+    if is_revocation(m) {
+        return PublicKey::from_peer_pem(pem).map(Effect::Revokes);
+    }
+    let (role, actor) = (m.str_field("role")?, m.str_field("actorId")?);
+    let key = PublicKey::from_pem(pem).ok()?;
+    Some(Effect::Appoints(actor.to_owned(), key, role.into()))
+}
+
+/// Whether the membership `m` says that a key is revoked.
+pub(crate) fn is_revocation(m: &Value) -> bool {
+    m.get("revokedAt").is_some_and(|t| *t != Value::Null)
+}
+
+/// The memberships that have an effect.
+#[derive(Debug, Clone, Default)]
+struct Effective {
+    /// In order.
+    revocations: Vec<String>,
+    appointments: HashSet<String>,
+}
+
+/// The members of a store as they were when this was read, for doing several things that have to go
+/// by the same list, and for reading it, which takes long if there are many, before taking a lock
+/// that others wait for:
+///
+/// ```no_run
+/// # use avcs_store::{ObjectStore, StoreError, membership::Roster, redaction::Redactions};
+/// # fn redact(
+/// #     store: &ObjectStore,
+/// #     lock: impl Fn(),
+/// #     is_complete: impl Fn(&[String]) -> bool,
+/// # ) -> Result<Option<Redactions>, StoreError> {
+/// loop {
+///     let roster = Roster::load(store)?;
+///     let _guard = lock(); // from here on, no membership is stored
+///     if !is_complete(roster.revocations()) {
+///         return Ok(None); // one that was known is gone
+///     }
+///     if let Some(done) = roster.apply_redactions()? {
+///         return Ok(Some(done));
+///     }
+/// }
+/// # }
+/// ```
+#[derive(Debug, Clone)]
+pub struct Roster<'s> {
+    pub(crate) store: &'s ObjectStore,
+    admins: Admins,
+    effective: Effective,
+}
+
+impl<'s> Roster<'s> {
+    /// Read the memberships of `store`, as [`Admins::load`] does.
+    pub fn load(store: &'s ObjectStore) -> Result<Self, StoreError> {
+        let (admins, effective) = Admins::read(store, &HashSet::new())?;
+        Ok(Self {
+            store,
+            admins,
+            effective,
+        })
+    }
+
+    /// Who is an admin by this list.
+    pub fn admins(&self) -> &Admins {
+        &self.admins
+    }
+
+    /// The oids of the revocations that this list goes by, in order. Those without effect are in
+    /// [`Admins::unverified`].
+    ///
+    /// If one that was here before is missing, it was lost, and its key counts again. Do not go by
+    /// the list then.
+    pub fn revocations(&self) -> &[String] {
+        &self.effective.revocations
+    }
+
+    /// Whether the store has no membership with an effect that this list lacks. Only those that it
+    /// does not go by are read. One that is damaged is an error, as for [`load`](Self::load).
+    ///
+    /// That a membership is gone does not count: the list still goes by it.
+    pub fn is_current(&self) -> Result<bool, StoreError> {
+        for oid in self.store.list_oids(Some("membership"))? {
+            let Effective {
+                revocations,
+                appointments,
+            } = &self.effective;
+            if appointments.contains(&oid) || revocations.binary_search(&oid).is_ok() {
+                continue;
+            }
+            if self.admins.governance == Governance::Ungoverned
+                || self
+                    .store
+                    .endorsed_copy(&oid)?
+                    .is_some_and(|m| effect(&m).is_some())
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 
