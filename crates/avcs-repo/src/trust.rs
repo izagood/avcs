@@ -9,7 +9,7 @@ use avcs_store::ObjectStore;
 use avcs_store::membership::{Admins, Governance, role_weight};
 use serde::de::DeserializeOwned;
 
-use crate::read::{Meter, check_oid, footprint, if_present, protected};
+use crate::read::{Meter, check_oid, footprint, if_present, protected, typed};
 use crate::{Listed, RepoError};
 
 /// Who may say what in a repository.
@@ -125,7 +125,7 @@ impl<'a> Records<'a> {
         obj: &Value,
     ) -> Result<Option<T>, RepoError> {
         self.held.add(footprint(obj))?;
-        let kept = obj.to_typed().ok();
+        let kept = typed(oid, obj).ok();
         if kept.is_none() {
             self.malformed.push(oid.to_owned());
         }

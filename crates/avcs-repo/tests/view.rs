@@ -329,6 +329,133 @@ fn a_content_is_malformed_only_if_it_was_stored_like_that() {
     assert!(matches!(*source, RepoError::Mismatch(oid) if oid == blob));
 }
 
+/// Values that are not a signature.
+fn no_signatures() -> [Json; 4] {
+    [
+        json!(1),
+        json!(null),
+        json!({}),
+        json!({ "keyId": 1, "alg": "ed25519", "sig": "AAAA" }),
+    ]
+}
+
+#[test]
+fn the_form_of_a_content_does_not_depend_on_its_signature() {
+    for sig in no_signatures() {
+        let r = Repo::new();
+        let ai = r.member("ai:a", "proposer");
+        let reviewer = r.member("human:r", "reviewer");
+        let twice = |mut blob: Json| {
+            let plain = blob.clone();
+            blob["sig"] = sig.clone();
+            let oid = r.put(blob, None);
+            assert_eq!(r.put(plain, None), oid);
+            assert_eq!(
+                r.store.get(&oid).unwrap().get("sig"),
+                Some(&sig.clone().into())
+            );
+            oid
+        };
+        let data = |text: &str| {
+            let data = base64::encode(text.as_bytes());
+            json!({ "type": "blob", "data": data, "encoding": "base64" })
+        };
+        let in_parts = |parts: [&str; 2]| {
+            json!({ "type": "blob", "data": "", "encoding": "base64", "chunked": true,
+                "chunks": parts })
+        };
+        let part = twice(data("part"));
+        let blobs = [
+            twice(data("whole")),
+            r.put(in_parts([&r.blob("x"), &part]), None),
+            twice(in_parts([&r.blob("y"), &r.blob("z")])),
+        ];
+        let mut paths = Vec::new();
+        let (stranger, gone) = (keypair(), r.member("ai:gone", "proposer"));
+        let mut head = Vec::new();
+        for (i, blob) in blobs.iter().enumerate() {
+            r.write_blob(&format!("{i} signed"), blob, &[], &ai);
+            let op = r.write_blob(&format!("{i} promoted"), blob, &[], &stranger);
+            r.promote(&op, "human:r", &reviewer);
+            head.push(r.write_blob(&format!("{i} head"), blob, &[], &gone));
+            paths.extend(["head", "promoted", "signed"].map(|how| format!("{i} {how}")));
+        }
+        r.protect(&head.iter().map(String::as_str).collect::<Vec<_>>());
+        let fold = r.fold();
+        assert!(fold.malformed.is_empty(), "{sig}");
+        assert_eq!(fold.reduction.tree.into_keys().collect::<Vec<_>>(), paths);
+    }
+}
+
+#[test]
+fn the_form_of_a_record_does_not_depend_on_its_signature() {
+    for sig in no_signatures() {
+        let r = Repo::new();
+        let ai = r.member("ai:a", "proposer");
+        let reviewer = r.member("human:r", "reviewer");
+        // One without rules, as the default asks for evidence before the public API breaks.
+        let policy = r.put(
+            json!({ "type": "policy", "version": "1", "actorTrust": [], "rules": [],
+                "createdAt": "t" }),
+            None,
+        );
+        r.store.set_ref("policy", &policy).unwrap();
+        let intent = r.put(
+            json!({ "type": "intent", "title": "t", "owner": "h", "kind": "feature",
+                "priority": "p", "constraints": [], "successCriteria": [], "allowedScopes": [],
+                "createdAt": "t", "sig": sig }),
+            None,
+        );
+        let write = |path: &str, sig: Option<&Json>, signer| {
+            let mut op = json!({ "type": "operation", "sessionOid": "s", "intentOid": intent,
+                "actor": { "kind": "ai_agent", "id": "ai:a" },
+                "target": { "entityKind": "file", "entityId": path },
+                "body": { "kind": "put_file", "path": path, "blobOid": r.blob(path) },
+                "causalDeps": [], "declaredPurpose": "p", "lamport": 1, "createdAt": "t",
+                "effects": { "breaksPublicApi": true } });
+            if let Some(sig) = sig {
+                op["sig"] = sig.clone();
+            }
+            r.put(op, signer)
+        };
+        write("signed", None, Some(&ai));
+        let promoted = write("promoted", Some(&sig), None);
+        let head = write("head", Some(&sig), None);
+        // Without anybody else to vouch for it, that is no signature.
+        let held = write("held", Some(&sig), None);
+        r.promote(&promoted, "human:r", &reviewer);
+        r.protect(&[&head]);
+        let fold = r.fold();
+        assert!(fold.malformed.is_empty(), "{sig}");
+        let tree: Vec<_> = fold.reduction.tree.keys().collect();
+        assert_eq!(tree, ["head", "promoted", "signed"]);
+        assert_eq!(fold.reduction.statuses[&held], Quarantined);
+    }
+}
+
+#[test]
+fn what_a_member_signed_counts_whatever_else_the_signature_says() {
+    let r = Repo::new();
+    let ai = r.member("ai:a", "proposer");
+    let op = r.write("a", "ai:a", Some(&ai), json!({}));
+    let sig = r.store.get(&op).unwrap().get("sig").cloned().unwrap();
+    let sig = sig.str_field("sig").unwrap();
+    r.alter(&op, "sig", json!({ "keyId": 1, "sig": sig }));
+    let fold = r.fold();
+    assert!(fold.malformed.is_empty());
+    assert_eq!(fold.reduction.statuses[&op], Accepted);
+}
+
+#[test]
+fn a_rule_is_read_whatever_its_signature_is() {
+    let r = Repo::new();
+    let op = r.write("a", "human:out", None, json!({}));
+    let head = r.protect(&[&op]);
+    r.alter(&head, "sig", json!(1));
+    r.alter(&head, "oid", json!(1));
+    assert_eq!(r.status(&op), Accepted);
+}
+
 #[test]
 fn a_malformed_record_is_reported_and_leaves_the_rest_as_it_is() {
     let r = Repo::new();

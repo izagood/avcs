@@ -16,9 +16,26 @@ use serde::de::DeserializeOwned;
 use crate::RepoError;
 
 /// `obj`, stored as `oid`, as the type it says it has.
+///
+/// Its oid does not cover the fields `oid` and `sig`, so they say nothing about whether the object
+/// has the right form. If they do not have theirs, it is read as one without them. Whether
+/// somebody signed it has to be told from `obj`.
 pub(crate) fn typed<T: DeserializeOwned>(oid: &str, obj: &Value) -> Result<T, RepoError> {
-    obj.to_typed().map_err(|e| RepoError::malformed(oid, e))
+    let read = obj.to_typed().or_else(|e| match obj {
+        Value::Obj(fields) if UNCOVERED.iter().any(|f| fields.contains_key(*f)) => {
+            let covered = fields
+                .iter()
+                .filter(|(k, _)| !UNCOVERED.contains(&k.as_str()));
+            let covered = covered.map(|(k, v)| (k.clone(), v.clone())).collect();
+            Value::Obj(covered).to_typed()
+        }
+        _ => Err(e),
+    });
+    read.map_err(|e| RepoError::malformed(oid, e))
 }
+
+/// The fields that [`compute_oid`] leaves out.
+const UNCOVERED: [&str; 2] = ["oid", "sig"];
 
 /// Read the object `oid`, which has to be of type `kind`.
 pub(crate) fn read_typed<T: DeserializeOwned>(
