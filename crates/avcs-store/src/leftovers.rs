@@ -84,8 +84,8 @@ enum Fate {
 pub(crate) enum Supplanted {
     /// It is in place.
     Done,
-    /// It was, but there was a copy that had not been looked at, and the better of the two is in
-    /// place now. A pack may hold an even better one.
+    /// It was, but there was a copy that had not been looked at, or the lock was lost, and the
+    /// better of the two is in place now. A pack may hold an even better one.
     Doubtful,
     /// It is not, and has to be compared again.
     No,
@@ -356,7 +356,7 @@ impl ObjectStore {
         }
         self.sync_shard(&path)?;
         step::reached();
-        if read_opt(&own)?.as_deref() == old {
+        if read_opt(&own)?.as_deref() == old && self.still_holds(lock) {
             remove(&own)?;
             return Ok(Supplanted::Done);
         }
@@ -366,8 +366,8 @@ impl ObjectStore {
     }
 
     /// Take the loose copy of `oid` away, for the one in a pack to be seen. It was `old`; if it is
-    /// not any more, the better of the loose ones stays, and this returns `false`: it has to be
-    /// compared with the packed one again.
+    /// not any more, or the lock was lost, the better one stays, and this returns `false`: it has
+    /// to be compared with the packed one again.
     pub(crate) fn withdraw(
         &self,
         lock: &LockGuard,
@@ -380,7 +380,7 @@ impl ObjectStore {
             return Ok(true);
         };
         step::reached();
-        if read_opt(&own)?.is_some_and(|copy| copy != old) {
+        if read_opt(&own)?.is_some_and(|copy| copy != old || !self.still_holds(lock)) {
             // Back at once if that is possible. Which copy stays is decided next.
             let _ = fs::hard_link(&own, &path);
             self.put_back(lock, oid, &own)?;
@@ -389,6 +389,13 @@ impl ObjectStore {
         remove(&own)?;
         self.sync_shard(&path)?;
         Ok(true)
+    }
+
+    /// Whether a choice between copies that was made under `lock` still holds. Look after the copy
+    /// was moved out of the way, and before it is removed. Memberships are stored under the lock,
+    /// so nobody's role changed as long as it is held. Without a root key there are no roles.
+    pub(crate) fn still_holds(&self, lock: &LockGuard) -> bool {
+        self.roots.is_empty() || lock.is_held()
     }
 
     fn sync_shard(&self, path: &Path) -> Result<(), StoreError> {

@@ -7,13 +7,13 @@ use std::path::PathBuf;
 use std::sync::{MutexGuard, PoisonError};
 
 use crate::error::AtPath;
-use crate::fsio::{mkdir, names, read_opt, read_text};
+use crate::fsio::{mkdir, names, random, read_opt, read_text};
 use crate::leftovers::{Settled, aside_path, needs_roots, remove};
 use crate::store::Judge;
 use crate::{ObjectStore, StoreError};
 
 /// A point in packing, for tests to step in.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
     /// No loose copy shadows a better one in a pack; they are read next.
     Reading,
@@ -152,7 +152,8 @@ impl ObjectStore {
         let mut left_out = Vec::new();
         // The memberships do not change while the lock is held.
         let judge = Judge::new(self);
-        let mut judged = false;
+        // The packed copies that one in this pack is better than, by the index of that one.
+        let mut worse: Vec<(usize, Vec<u8>)> = Vec::new();
         let mut packed = Vec::with_capacity(oids.len());
         for oid in &oids {
             let raw = self.read_raw(oid)?;
@@ -167,7 +168,7 @@ impl ObjectStore {
                     left_out.push(oid.clone());
                     continue;
                 }
-                judged = true;
+                worse.push((packed.len(), there));
             }
             index.push_str(&format!("{oid} {} {}\n", data.len(), raw.len()));
             let start = data.len();
@@ -179,7 +180,7 @@ impl ObjectStore {
             self.uncover(&lock, &left_out)?;
         }
         // Without it, what is said to be better may not be any more. The next pack looks again.
-        if judged && !lock.is_held() {
+        if !worse.is_empty() && !lock.is_held() {
             packed.clear();
         }
         at(Step::Read);
@@ -195,7 +196,18 @@ impl ObjectStore {
         self.disk
             .write_atomic(&base.with_extension("idx"), index.as_bytes())?;
         at(Step::Written);
-        let mut other = None;
+        // It may have been lost right before this pack came to count. So let the copies that this
+        // one hides be compared with it again.
+        let mut unsettled = Vec::new();
+        if !worse.is_empty() && !self.still_holds(&lock) {
+            for (at, copy) in worse {
+                let oid = packed[at].0;
+                let path = self.path_for(oid)?;
+                let aside = aside_path(&path, random());
+                self.disk.stage(&path, &copy)?.publish_as(&aside)?;
+                unsettled.push((oid, aside));
+            }
+        }
         for (oid, range) in packed {
             // Without the lock, a copy could change between comparing and removing it. The ones
             // left behind go with the next pack.
@@ -217,18 +229,20 @@ impl ObjectStore {
                 moved => moved.at(&path)?,
             }
             at(Step::Moved);
-            if read_opt(&aside)?.is_none_or(|copy| is_packed(&copy)) {
+            // If the lock was lost, a later pack may hold another copy, which has to be compared.
+            let settled = !needs_roots(oid) || self.still_holds(&lock);
+            if read_opt(&aside)?.is_none_or(|copy| is_packed(&copy) && settled) {
                 remove(&aside)?;
                 continue;
             }
             // Back at once if that is possible. Which copy stays is decided below.
             let _ = fs::hard_link(&aside, &path);
-            other = Some((oid, aside));
+            unsettled.push((oid, aside));
             break;
         }
         // Somebody else has the lock now, or is done with it.
         drop(lock);
-        if let Some((oid, aside)) = other {
+        for (oid, aside) in unsettled {
             self.settle_aside(oid, &aside)?;
         }
         Ok(count)
@@ -1466,6 +1480,163 @@ mod tests {
             for expected in [1, 0] {
                 assert_eq!(store.get(&oid).unwrap().get("sig"), best.get("sig"));
                 assert_eq!(store.pack().unwrap(), expected);
+            }
+        }
+    }
+
+    /// Two copies of one object that its member signed with two keys, the second of which is
+    /// preferred until its revocation, and what they rest on.
+    struct TwoKeys {
+        first: Value,
+        second: Value,
+        members: [Value; 2],
+        revocation: Value,
+        roots: [PublicKey; 2],
+    }
+
+    fn two_keys(kind: &str) -> TwoKeys {
+        let [root, other, first, second] = [(); 4].map(|()| generate_keypair().unwrap());
+        let member = |key: &Keypair, more: &str| {
+            let json = format!(
+                r#"{{"type":"membership","actorId":"a","role":"admin","publicKey":"{}"{more}}}"#,
+                key.public_key.replace('\n', "\\n")
+            );
+            sign(Value::from_json(&json).unwrap(), &root)
+        };
+        let plain = match kind {
+            "redaction" => redaction(),
+            _ => Value::from_json(r#"{"type":"operation","actor":{"id":"a"}}"#).unwrap(),
+        };
+        let mut preferred = sign(plain.clone(), &second);
+        if let Value::Obj(m) = &mut preferred
+            && let Some(Value::Obj(sig)) = m.get_mut("sig")
+        {
+            sig.insert("keyId".into(), Value::Str("a".into()));
+        }
+        TwoKeys {
+            first: sign(plain, &first),
+            second: preferred,
+            members: [member(&first, ""), member(&second, "")],
+            revocation: member(&second, r#","revokedAt":"t""#),
+            roots: [&root, &other].map(|k| PublicKey::from_pem(&k.public_key).unwrap()),
+        }
+    }
+
+    /// Where a copy goes away, or out of sight, because another one was chosen.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Goes {
+        /// It is replaced, and the members change at this point.
+        Replaced(u32),
+        /// It is taken from above the packed one, by cleaning up.
+        Uncovered(u32),
+        /// The same, by packing.
+        UncoveredByPack(u32),
+        /// It is in the new pack.
+        Packed(Step),
+        /// The new pack has another one.
+        Hidden,
+    }
+
+    /// Call `then` once, when this thread gets to the `point`th place for a test to step in.
+    fn at_point(point: u32, then: impl Fn() + 'static) {
+        let mut reached = 0;
+        step::on(move || {
+            reached += 1;
+            if reached == point {
+                then();
+            }
+        });
+    }
+
+    #[test]
+    fn a_choice_between_copies_does_not_outlast_the_lock() {
+        let ways = [
+            Goes::Replaced(1),
+            Goes::Replaced(2),
+            Goes::Uncovered(1),
+            Goes::Uncovered(2),
+            Goes::UncoveredByPack(1),
+            Goes::UncoveredByPack(2),
+            Goes::Packed(Step::Moving),
+            Goes::Packed(Step::Moved),
+            Goes::Hidden,
+        ];
+        for (nth, way) in ways.into_iter().enumerate() {
+            for kind in ["redaction", "operation"] {
+                let case = format!("{kind}-{way:?}");
+                let dir = Scratch::new(&format!("outlast-{kind}-{nth}"));
+                let keys = two_keys(kind);
+                let (a, b) = (
+                    open_with(&dir.0, &keys.roots),
+                    open_with(&dir.0, &keys.roots),
+                );
+                a.put_many(&keys.members).unwrap();
+                a.pack().unwrap();
+                let oid = ObjectStore::prepare(&keys.first).unwrap().oid;
+
+                // Somebody else takes the lock, and the second key is revoked.
+                let (first, second) = (keys.first.clone(), keys.second.clone());
+                let revoke = move |before: &dyn Fn(&ObjectStore), after: &dyn Fn(&ObjectStore)| {
+                    let _ = fs::remove_dir_all(b.root().join("locks/pack.lock"));
+                    before(&b);
+                    b.put(&keys.revocation).unwrap();
+                    after(&b);
+                    b.put(&first).unwrap();
+                };
+                match way {
+                    Goes::Replaced(point) => {
+                        a.put(&keys.first).unwrap();
+                        at_point(point, move || revoke(&|_| (), &|_| ()));
+                        a.put(&keys.second).unwrap();
+                    }
+                    Goes::Uncovered(point) | Goes::UncoveredByPack(point) => {
+                        a.put(&keys.second).unwrap();
+                        a.pack().unwrap();
+                        leave(&a, &keys.first);
+                        at_point(point, move || revoke(&|_| (), &|_| ()));
+                        match way {
+                            Goes::Uncovered(_) => {
+                                _ = a.remove_leftovers(Duration::MAX).unwrap();
+                            }
+                            _ => _ = a.pack().unwrap(),
+                        }
+                    }
+                    Goes::Packed(at) => {
+                        a.put(&keys.first).unwrap();
+                        let pack = |b: &ObjectStore| {
+                            b.put(&second).unwrap();
+                            b.pack().unwrap();
+                        };
+                        let count = a.pack_at(|step| {
+                            if step == at {
+                                revoke(&pack, &|_| ());
+                            }
+                        });
+                        assert_eq!(count.unwrap(), 1, "{case}");
+                    }
+                    Goes::Hidden => {
+                        a.put(&keys.first).unwrap();
+                        a.pack().unwrap();
+                        a.put(&keys.second).unwrap();
+                        let count = a.pack_at(|step| {
+                            if step == Step::Read {
+                                revoke(&|_| (), &|b| {
+                                    _ = b.remove_leftovers(Duration::MAX).unwrap();
+                                });
+                            }
+                        });
+                        assert_eq!(count.unwrap(), 1, "{case}");
+                    }
+                }
+                step::off();
+                for _ in 0..2 {
+                    let sig = a.get(&oid).unwrap().get("sig").cloned();
+                    assert_eq!(sig.as_ref(), keys.first.get("sig"), "{case}");
+                    let left = a.remove_leftovers(Duration::MAX).unwrap();
+                    assert_eq!(left.undecided, 0, "{case}");
+                    a.pack().unwrap();
+                }
+                assert!(a.asides().unwrap().is_empty(), "{case}");
             }
         }
     }
