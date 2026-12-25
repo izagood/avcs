@@ -5,7 +5,7 @@ mod common;
 use avcs_core::identity::{Keypair, PublicKey};
 use avcs_core::{Value, base64};
 use avcs_objects::OperationStatus::{self, Accepted, Quarantined, Rejected};
-use avcs_repo::{Fold, FoldOptions, Missing, RepoError, fold_view, get_view};
+use avcs_repo::{Absent, Fold, FoldOptions, Missing, RepoError, fold_view, get_view};
 use avcs_store::redaction::redacted_stub;
 use avcs_store::{ObjectStore, StoreError};
 use common::{Dir, Repo, keypair};
@@ -944,6 +944,149 @@ fn a_protected_head_does_not_go_without_its_contents() {
     assert_eq!(open(&r).unwrap().pending, [op.as_str()]);
     r.protect(&[&op]);
     assert!(matches!(open(&r), Err(RepoError::Content { operation, .. }) if operation == op));
+}
+
+/// What `name`, looked at without members if `open`, lacks of what a protected head was built on.
+fn absent(r: &Repo, name: &str, open: bool) -> Vec<(String, String)> {
+    let unrooted = r.unrooted();
+    let store = if open { &unrooted } else { &r.store };
+    match fold_view(store, name, &FoldOptions::default()) {
+        Err(RepoError::Incomplete(absent)) => {
+            assert_eq!(absent.count, absent.first.len());
+            let pairs = absent.first.into_iter();
+            pairs
+                .map(|Absent { named_by, oid }| (named_by, oid))
+                .collect()
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_protected_head_does_not_go_without_what_it_was_built_on() {
+    let none = "0".repeat(32);
+    let of_others = [
+        format!("blob_{none}"),
+        format!("intent_{none}"),
+        format!("later_{none}"),
+        format!("operation_{none}"),
+        "x".to_owned(),
+    ];
+    for members in [true, false] {
+        let new = || {
+            let r = Repo::new();
+            let ai = match members {
+                true => r.member("ai:a", "proposer"),
+                false => keypair(),
+            };
+            (r, ai)
+        };
+        let named = |by: &str, oid: &str| (by.to_owned(), oid.to_owned());
+
+        // Named by the head, or further below.
+        for oid in &of_others {
+            for depth in 0..2 {
+                let (r, ai) = new();
+                let blob = r.blob("a");
+                let op = r.write_blob("a", &blob, &[oid], &ai);
+                let above = r.write_blob("b", &blob, &[&op], &ai);
+                let head = [&op, &above][depth];
+                // It only waits as long as it is not settled.
+                let other = r.write_blob("c", &blob, &[], &ai);
+                r.protect(&[&other]);
+                let open = || fold_view(&r.unrooted(), "main", &FoldOptions::default());
+                let fold = if members { r.try_fold() } else { open() }.unwrap();
+                assert_eq!(fold.pending.len(), 2);
+                r.protect(&[&other, head]);
+                assert_eq!(absent(&r, "main", !members), [named(&op, oid)]);
+            }
+        }
+
+        // The head itself, one below it, and one below that whose content is not here either.
+        for case in 0..3 {
+            let (r, ai) = new();
+            let (content, other) = (r.blob("content"), r.blob("other"));
+            let before = r.write_blob("before", &content, &[], &ai);
+            let between = r.write_blob("between", &other, &[&before], &ai);
+            let head = r.write_blob("head", &other, &[&between], &ai);
+            let checkpoint = r.protect(&[&head]);
+            let (gone, expected) = match case {
+                0 => (vec![&head], named(&checkpoint, &head)),
+                1 => (vec![&between], named(&head, &between)),
+                _ => (vec![&between, &content], named(&head, &between)),
+            };
+            let objects: Vec<Value> = gone.iter().map(|oid| r.take(oid)).collect();
+            assert_eq!(absent(&r, "main", !members), [expected]);
+            for obj in &objects {
+                r.store.put(obj).unwrap();
+            }
+            let unrooted = r.unrooted();
+            let store = if members { &r.store } else { &unrooted };
+            let fold = fold_view(store, "main", &FoldOptions::default()).unwrap();
+            assert_eq!(fold.reduction.tree.len(), 3);
+        }
+    }
+}
+
+#[test]
+fn what_the_head_of_another_view_was_built_on_matters_as_far_as_it_is_here() {
+    let r = Repo::new();
+    let ai = r.member("ai:a", "proposer");
+    let blob = r.blob("a");
+    let below = r.write_blob("below", &blob, &[], &ai);
+    let head = r.write_blob("head", &blob, &[&below], &ai);
+    r.write_blob("good", &blob, &[], &ai);
+    let checkpoint = r.checkpoint(&[&head], "h");
+    r.store.set_ref("head:other", &checkpoint).unwrap();
+    assert_eq!(r.fold().reduction.tree.len(), 3);
+    let kept = r.take(&below);
+    assert_eq!(absent(&r, "main", false), [(head.clone(), below)]);
+    r.store.put(&kept).unwrap();
+    // Whether this one belongs to the view cannot be told.
+    r.take(&head);
+    assert_eq!(r.fold().reduction.tree.len(), 2);
+}
+
+#[test]
+fn what_is_absent_is_found_whoever_else_names_it() {
+    for turned in [false, true] {
+        let r = Repo::new();
+        let ai = r.member("ai:a", "proposer");
+        let blob = r.blob("a");
+        let gone = r.write_blob("gone", &blob, &[], &ai);
+        let left_out = r.write_blob("left out", &blob, &[&gone], &ai);
+        let op = r.write_blob("a", &blob, &[&gone], &ai);
+        let view = json!({ "type": "view", "name": "main", "createdAt": "t", "baseViewOid": null,
+            "query": { "includeStatuses": ["accepted"], "excludeOps": [left_out] } });
+        let view = r.put(view, None);
+        r.store.set_ref("view:main", &view).unwrap();
+        let mut heads = [left_out.as_str(), &op];
+        if turned {
+            heads.reverse();
+        }
+        let checkpoint = r.checkpoint(&heads, "h");
+        r.store.set_ref("head:other", &checkpoint).unwrap();
+        r.take(&gone);
+        assert_eq!(absent(&r, "main", false), [(op, gone)]);
+    }
+}
+
+#[test]
+fn a_head_is_followed_through_operations_that_the_view_leaves_out() {
+    let r = Repo::new();
+    let ai = r.member("ai:a", "proposer");
+    let blob = r.blob("a");
+    let first = r.write_blob("first", &blob, &[], &ai);
+    let left_out = r.write_blob("left out", &blob, &[&first], &ai);
+    let head = r.write_blob("head", &blob, &[&left_out], &ai);
+    r.protect(&[&head]);
+    let view = json!({ "type": "view", "name": "main", "createdAt": "t", "baseViewOid": null,
+        "query": { "includeStatuses": ["accepted"], "excludeOps": [left_out] } });
+    let view = r.put(view, None);
+    r.store.set_ref("view:main", &view).unwrap();
+    assert_eq!(r.fold().reduction.tree.len(), 2);
+    r.take(&first);
+    assert_eq!(absent(&r, "main", false), [(left_out, first)]);
 }
 
 #[test]

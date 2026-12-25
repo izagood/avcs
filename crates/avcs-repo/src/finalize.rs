@@ -15,8 +15,8 @@ use avcs_store::lock::LockOptions;
 use avcs_store::membership::role_weight;
 
 use crate::read::{
-    Condition, Inspection, active_policy, as_typed, checkpoint, closure, deps, if_present, read,
-    read_typed,
+    Condition, Inspection, Source, active_policy, as_typed, checkpoint, closure, deps, if_present,
+    read, read_typed,
 };
 use crate::trust::{Records, Said};
 use crate::view::{Scope, fold, intents, is_unclear};
@@ -250,7 +250,7 @@ fn finalize_with(
     let lock = store.lock(&name, &LOCK)?;
     for _ in 0..ATTEMPTS {
         let basis = Basis::read(store, request.view)?;
-        if let Some(refusal) = judge(store, request, &basis)? {
+        if let Some(refusal) = judge(Source::new(store), request, &basis)? {
             return Ok(Verdict::Refused(refusal));
         }
         judged();
@@ -289,11 +289,7 @@ impl Basis {
     }
 }
 
-fn judge(
-    store: &ObjectStore,
-    request: &Finalize,
-    basis: &Basis,
-) -> Result<Option<Refusal>, RepoError> {
+fn judge(store: Source, request: &Finalize, basis: &Basis) -> Result<Option<Refusal>, RepoError> {
     let trust = &basis.trust;
     let protection = match &basis.protection {
         Some(oid) => Some(protection(store, oid)?),
@@ -412,7 +408,7 @@ fn judge(
 }
 
 /// The rules of a view.
-fn protection(store: &ObjectStore, oid: &str) -> Result<Protection, RepoError> {
+fn protection(store: Source, oid: &str) -> Result<Protection, RepoError> {
     let protection: Protection = read_typed(store, oid, "protection")?;
     let role = &protection.finalize_role;
     if role_weight(role) < role_weight(&RoleName::Maintainer) {
@@ -436,7 +432,7 @@ type History = HashMap<String, Written>;
 /// Every operation that `heads` were built on, and `heads` themselves, with who answers for each.
 /// They, their intents and their contents have to be here and in order.
 fn history(
-    store: &ObjectStore,
+    store: Source,
     trust: &Trust,
     view: &str,
     heads: &[String],
@@ -528,7 +524,7 @@ fn history(
 
 /// Folds the view that a checkpoint is for.
 struct Folds<'a> {
-    store: &'a ObjectStore,
+    store: Source<'a>,
     trust: &'a Trust,
     view: &'a str,
     /// The operations in the history of the checkpoint.
@@ -540,7 +536,12 @@ impl Folds<'_> {
     /// of the protected head, if given.
     fn fold(&self, whole: bool, head: Option<&HashSet<String>>) -> Result<Fold, RepoError> {
         let within = (!whole).then_some(self.within);
-        let scope = Scope { within, head };
+        let scope = Scope {
+            within,
+            head,
+            // See `history` and `lost`.
+            gaps: true,
+        };
         let options = FoldOptions::default();
         fold(self.store, self.trust, self.view, &options, scope)
     }
@@ -572,7 +573,7 @@ impl Folds<'_> {
         for oid in replaced.difference(self.within) {
             if kept.contains(oid)
                 || now.pending.binary_search(oid).is_ok()
-                || if_present(self.store.has(oid))? != Some(true)
+                || !self.store.has(oid)?
             {
                 lost.push(oid.clone());
             }
@@ -602,7 +603,7 @@ impl Folds<'_> {
 
 /// A checkpoint that is to become the head of a protected view.
 struct Case<'a> {
-    store: &'a ObjectStore,
+    store: Source<'a>,
     trust: &'a Trust,
     view: &'a str,
     checkpoint: &'a str,
@@ -627,7 +628,7 @@ impl Case<'_> {
             return Ok(None);
         }
         let mut records = Records::new(self.store, self.trust, self.view);
-        let signed = active_policy(self.store)?.require_signed_evidence == Some(true);
+        let signed = active_policy(&self.store)?.require_signed_evidence == Some(true);
         let (mut evidence, _) =
             records.read::<Evidence>("evidence", &RoleName::Proposer, signed)?;
         evidence.sort_by(|a, b| in_order(a, b, |e| &e.created_at));
@@ -703,7 +704,7 @@ impl Case<'_> {
                 // may be a request for changes, so it must not get lost.
                 Err(e @ RepoError::Malformed { .. }) => {
                     let reviewer = &RoleName::Reviewer;
-                    let texts = self.trust.vouched_texts(self.store, &oid, reviewer)?;
+                    let texts = self.trust.vouched_texts(&self.store, &oid, reviewer)?;
                     let of = texts.as_ref().and_then(|t| t.get("checkpointOid"));
                     if of.is_some_and(|of| of == self.checkpoint) {
                         return Err(e);
@@ -794,7 +795,7 @@ fn is_timestamp(text: &str) -> bool {
 
 #[cfg(test)]
 #[path = "../tests/common/mod.rs"]
-mod common;
+pub(crate) mod common;
 
 #[cfg(test)]
 mod tests {

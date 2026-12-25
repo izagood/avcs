@@ -10,7 +10,7 @@ use avcs_store::ObjectStore;
 use avcs_store::membership::{Admins, Governance, role_weight};
 use serde::de::DeserializeOwned;
 
-use crate::read::{Meter, check_oid, footprint, if_present, protected, read, typed};
+use crate::read::{Meter, Source, check_oid, footprint, if_present, protected, read, typed};
 use crate::{Listed, RepoError};
 
 /// Who may say what in a repository.
@@ -118,7 +118,7 @@ pub(crate) struct Said<T> {
 
 /// Reads what a store has to say about the operations of a view.
 pub(crate) struct Records<'a> {
-    pub store: &'a ObjectStore,
+    pub store: Source<'a>,
     pub trust: &'a Trust,
     /// The name of the view.
     view: &'a str,
@@ -147,7 +147,7 @@ struct Accepted {
 }
 
 impl<'a> Records<'a> {
-    pub fn new(store: &'a ObjectStore, trust: &'a Trust, view: &'a str) -> Self {
+    pub fn new(store: Source<'a>, trust: &'a Trust, view: &'a str) -> Self {
         Self {
             store,
             trust,

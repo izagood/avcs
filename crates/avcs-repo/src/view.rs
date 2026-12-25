@@ -8,15 +8,15 @@ use avcs_objects::{
     Policy, RoleName, ViewQuery,
 };
 use avcs_reducer::policy::compute_reliability;
-use avcs_reducer::{FileConflict, ReduceInput, Reduction, materialize};
+use avcs_reducer::{FileConflict, ReduceInput, Reduction, materialize_until};
 use avcs_store::{ObjectStore, StoreError};
 
 use crate::read::{
-    Contents, Reading, active_policy, closure, deps, get_view, if_present, landed_workspaces, read,
-    read_typed,
+    Contents, Reading, Source, active_policy, checkpoint, closure, deps, get_view, if_present,
+    is_oid_of, landed, read, read_typed,
 };
 use crate::trust::Records;
-use crate::{Listed, RepoError, Trust};
+use crate::{Absent, Listed, RepoError, Trust};
 
 /// How to look at a view.
 #[derive(Debug, Clone, Default)]
@@ -85,6 +85,9 @@ pub struct Missing {
 /// - An operation that names a content that has not arrived is left out for now, together with
 ///   what was built on it; see [`Fold::missing`]. If it is part of a protected head this is
 ///   [`RepoError::Content`], so that a file that was settled does not disappear.
+/// - For the same reason everything that the protected head of this view was built on has to be
+///   here, and so has what any operation of this view was built on that is part of the protected
+///   head of another one. If not, this is [`RepoError::Incomplete`].
 /// - Evidence that somebody produced for their own operation says nothing, neither about it nor
 ///   about their standing. Members who share a key are the same person. For an operation that no
 ///   member signed, the same goes for whoever promoted it, except that a failure counts. Once it
@@ -103,7 +106,25 @@ pub fn fold_view(
     name: &str,
     options: &FoldOptions,
 ) -> Result<Fold, RepoError> {
-    fold(store, &Trust::load(store)?, name, options, Scope::default())
+    fold_view_until(store, name, options, &|| false)
+}
+
+/// [`fold_view`], which gives up soon after `stop` returns true; [`RepoError::is_stopped`] tells
+/// that this is why there is no answer.
+///
+/// `stop` can look at the time or at a flag that somebody sets. It is asked again and again, before
+/// each object that is read and each piece of the reduction, so it has to be quick, and must not
+/// change its mind. It is not asked while the members are checked and the objects are listed.
+pub fn fold_view_until(
+    store: &ObjectStore,
+    name: &str,
+    options: &FoldOptions,
+    stop: &dyn Fn() -> bool,
+) -> Result<Fold, RepoError> {
+    let source = Source::until(store, stop);
+    source.go_on()?;
+    let trust = Trust::load(store)?;
+    fold(source, &trust, name, options, Scope::default())
 }
 
 /// What to take for given in a [`fold`].
@@ -113,23 +134,29 @@ pub(crate) struct Scope<'a> {
     pub within: Option<&'a HashSet<String>>,
     /// These are the operations that the protected head of the view was built on, and its own.
     pub head: Option<&'a HashSet<String>>,
+    /// Do not mind if what a protected head was built on has not all arrived: whoever asks looks at
+    /// that.
+    pub gaps: bool,
 }
 
 /// [`fold_view`], by the word of `trust`.
 pub(crate) fn fold(
-    store: &ObjectStore,
+    store: Source,
     trust: &Trust,
     name: &str,
     options: &FoldOptions,
     scope: Scope,
 ) -> Result<Fold, RepoError> {
-    let query = get_view(store, name)?.query;
+    let query = get_view(&store, name)?.query;
     let mut records = Records::new(store, trust, name);
     records.head = scope.head;
     let workspace = options.workspace.as_deref();
     let mut found = select(&mut records, &query, workspace, scope.within)?;
     let mut pending = Vec::new();
     let waiting = not_arrived(store, &found)?;
+    if !scope.gaps {
+        check_settled(store, name, &found, &waiting)?;
+    }
     hold_back(&mut found, &waiting, &mut pending);
     let intents = intents(&mut records, found.iter().filter_map(|f| f.op.as_ref()))?;
     for f in &mut found {
@@ -177,7 +204,7 @@ fn select(
 ) -> Result<Vec<Found>, RepoError> {
     let store = records.store;
     let line = query.line.as_deref().unwrap_or("main");
-    let landed = landed_workspaces(store)?;
+    let landed = landed(store)?;
     let inherited = inherited(store, line)?;
     let visible = |oid: &str, on: &str, ws: Option<&str>| {
         (on == line || inherited.contains(oid))
@@ -236,7 +263,7 @@ fn select(
 }
 
 /// What the line `name` had when it was forked.
-fn inherited(store: &ObjectStore, name: &str) -> Result<HashSet<String>, RepoError> {
+fn inherited(store: Source, name: &str) -> Result<HashSet<String>, RepoError> {
     let Some(oid) = store.get_ref(&format!("line:{name}"))? else {
         return Ok(HashSet::new());
     };
@@ -250,7 +277,7 @@ fn inherited(store: &ObjectStore, name: &str) -> Result<HashSet<String>, RepoErr
 
 /// Which of `found` were built on an operation that has not arrived. One that is stored but not
 /// among `found`, such as an operation of another line, has arrived.
-fn not_arrived(store: &ObjectStore, found: &[Found]) -> Result<Vec<usize>, RepoError> {
+fn not_arrived(store: Source, found: &[Found]) -> Result<Vec<usize>, RepoError> {
     let mut arrived: HashMap<&str, bool> = found.iter().map(|f| (f.oid.as_str(), true)).collect();
     let mut waiting = Vec::new();
     for (i, f) in found.iter().enumerate() {
@@ -258,7 +285,7 @@ fn not_arrived(store: &ObjectStore, found: &[Found]) -> Result<Vec<usize>, RepoE
             let here = match arrived.get(dep) {
                 Some(here) => *here,
                 None => {
-                    let here = if_present(store.has(dep))?.unwrap_or(false);
+                    let here = store.has(dep)?;
                     arrived.insert(dep, here);
                     here
                 }
@@ -270,6 +297,92 @@ fn not_arrived(store: &ObjectStore, found: &[Found]) -> Result<Vec<usize>, RepoE
         }
     }
     Ok(waiting)
+}
+
+/// Fail if something that was settled would be left out because not all of it has arrived: something
+/// that the protected head of the view `name` was built on, or that an operation of `found` was
+/// which is part of another protected head. `waiting` is what [`not_arrived`] says about `found`.
+fn check_settled(
+    store: Source,
+    name: &str,
+    found: &[Found],
+    waiting: &[usize],
+) -> Result<(), RepoError> {
+    // What is in the view does not have to be read again.
+    let known: HashMap<&str, &Found> = found.iter().map(|f| (f.oid.as_str(), f)).collect();
+    let own = format!("head:{name}");
+    let mut absent = Vec::new();
+    if let Some(head) = store.get_ref(&own)? {
+        absent = absent_below(store, [head], &known)?.0;
+    }
+    if absent.is_empty() && !waiting.is_empty() {
+        let heads = store.list_refs()?.into_iter();
+        let others = heads.filter(|(of, _)| of.starts_with("head:") && *of != own);
+        let (_, settled) = absent_below(store, others.map(|(_, oid)| oid), &known)?;
+        // Whether anything else that is absent belongs to this view cannot be told.
+        for f in waiting.iter().map(|&i| &found[i]) {
+            if !settled.contains(&f.oid) {
+                continue;
+            }
+            for dep in &f.deps {
+                if !known.contains_key(dep.as_str()) && !store.has(dep)? {
+                    absent.push(Absent {
+                        named_by: f.oid.clone(),
+                        oid: dep.clone(),
+                    });
+                }
+            }
+        }
+    }
+    if absent.is_empty() {
+        return Ok(());
+    }
+    absent.sort();
+    Err(RepoError::Incomplete(absent.into_iter().collect()))
+}
+
+/// What the checkpoints `heads` were built on, however indirectly, and is not stored. Only
+/// operations are followed, and those in `known` are not read. Also everything they were built on.
+fn absent_below(
+    store: Source,
+    heads: impl IntoIterator<Item = String>,
+    known: &HashMap<&str, &Found>,
+) -> Result<(Vec<Absent>, HashSet<String>), RepoError> {
+    let mut absent = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut todo: Vec<String> = Vec::new();
+    let mut look = |named_by: &str, named: &[String], todo: &mut Vec<String>| {
+        for oid in named {
+            if seen.contains(oid) {
+                continue;
+            }
+            seen.insert(oid.clone());
+            if !known.contains_key(oid.as_str()) && !store.has(oid)? {
+                absent.push(Absent {
+                    named_by: named_by.to_owned(),
+                    oid: oid.clone(),
+                });
+            } else if is_oid_of("operation", oid) {
+                todo.push(oid.clone());
+            }
+        }
+        Ok::<_, RepoError>(())
+    };
+    for head in heads {
+        look(&head, &checkpoint(store, &head)?.head_ops, &mut todo)?;
+    }
+    while let Some(oid) = todo.pop() {
+        store.go_on()?;
+        match known.get(oid.as_str()) {
+            Some(f) => look(&oid, &f.deps, &mut todo)?,
+            None => {
+                let op = read(store, &oid)?;
+                let deps: Vec<String> = deps(&op).map(str::to_owned).collect();
+                look(&oid, &deps, &mut todo)?;
+            }
+        }
+    }
+    Ok((absent, seen))
 }
 
 /// Move `waiting`, which are places in `found`, to `pending`, and with them everything that was
@@ -388,7 +501,7 @@ fn reduce_ops(
     project: &[OperationStatus],
 ) -> Result<Fold, RepoError> {
     let (store, trust) = (records.store, records.trust);
-    let policy: Policy = active_policy(store)?;
+    let policy: Policy = active_policy(&store)?;
     let signed = policy.require_signed_evidence == Some(true);
     let (evidence, no_evidence) =
         records.read::<Evidence>("evidence", &RoleName::Proposer, signed)?;
@@ -399,9 +512,9 @@ fn reduce_ops(
     let authority: Vec<i64> = decisions.iter().map(|d| d.weight).collect();
     let decisions: Vec<Decision> = decisions.into_iter().map(|d| d.what).collect();
     let evidence: Vec<Evidence> = evidence.into_iter().map(|e| e.what).collect();
-    let (evidence, lifting) = by_others(&records, ops, evidence);
+    let (evidence, lifting) = by_others(&records, ops, evidence)?;
     let reliability = compute_reliability(ops, &evidence, &decisions);
-    let (reduction, file_conflicts) = materialize(ReduceInput {
+    let input = ReduceInput {
         ops,
         evidence: &evidence,
         decisions: &decisions,
@@ -412,7 +525,8 @@ fn reduce_ops(
         reliability: &reliability,
         authority: &authority,
         lifting: &lifting,
-    })?;
+    };
+    let (reduction, file_conflicts) = materialize_until(input, store.stop())?;
     Ok(Fold {
         reduction,
         file_conflicts,
@@ -425,6 +539,9 @@ fn reduce_ops(
     })
 }
 
+/// See [`ReduceInput::lifting`].
+type Lifting = Vec<(usize, String)>;
+
 /// `evidence` without what its producers say about their own operations, under whatever name, and
 /// without what they say for those that they promoted and no member signed. That such an operation
 /// failed counts whoever says it.
@@ -435,12 +552,13 @@ fn by_others(
     records: &Records,
     ops: &[Operation],
     mut evidence: Vec<Evidence>,
-) -> (Vec<Evidence>, Vec<(usize, String)>) {
+) -> Result<(Vec<Evidence>, Lifting), RepoError> {
     let mut lifting = Vec::new();
     let trust = records.trust;
     let authors = ops.iter().filter_map(|op| Some((op.oid.as_deref()?, op)));
     let authors: HashMap<&str, &str> = authors.map(|(oid, op)| (oid, &*op.actor.id)).collect();
     for (i, e) in evidence.iter_mut().enumerate() {
+        records.store.go_on()?;
         let producer = &e.produced_by.id;
         let own = |op: &str| {
             let author = authors.get(op);
@@ -463,7 +581,7 @@ fn by_others(
             counts
         });
     }
-    (evidence, lifting)
+    Ok((evidence, lifting))
 }
 
 #[cfg(test)]
@@ -488,7 +606,7 @@ mod tests {
         let trust = Trust::load(&store).unwrap();
         let query = get_view(&store, "main").unwrap().query;
         let run = |operations, bytes| {
-            let mut records = Records::new(&store, &trust, "main");
+            let mut records = Records::new(Source::new(&store), &trust, "main");
             (records.operations.max, records.held.max) = (operations, bytes);
             let found = select(&mut records, &query, None, None);
             found.map(|f| f.len()).map_err(|e| e.limit())
@@ -497,5 +615,47 @@ mod tests {
         assert_eq!(run(1, 1 << 20), Err(Some(Limit::Operations)));
         assert_eq!(run(2, 1 << 10), Err(Some(Limit::ObjectBytes)));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn folding_stops_wherever_it_is_told_to() {
+        use std::cell::Cell;
+
+        use crate::finalize::common::{Repo, keypair};
+
+        let r = Repo::new();
+        let (ai, ci) = (r.member("ai:a", "proposer"), r.member("ci:x", "proposer"));
+        let reviewer = r.member("human:r", "reviewer");
+        let parts = r.in_parts(&[&r.blob("one"), &r.blob("two")]);
+        let below = r.write_blob("a", &parts, &[], &ai);
+        let head = r.risky("b", "ai:a", Some(&ai));
+        r.passes(&head, "ci:x", Some(&ci));
+        r.protect(&[&below, &head]);
+        let outside = r.write_blob("c", &r.blob("c"), &[&below], &keypair());
+        r.promote(&outside, "human:r", &reviewer);
+        // Without a content, and without what it was built on.
+        let gone = r.blob("gone");
+        r.write_blob("d", &gone, &[], &ai);
+        r.store.delete_object(&gone).unwrap();
+        r.write_blob("e", &parts, &[&gone], &ai);
+
+        let asked = Cell::new(0);
+        let fold = |times: usize| {
+            asked.set(0);
+            let stop = || asked.replace(asked.get() + 1) >= times;
+            fold_view_until(&r.store, "main", &FoldOptions::default(), &stop)
+        };
+        let whole = fold(usize::MAX).unwrap();
+        assert_eq!(whole.reduction.tree.len(), 3);
+        assert_eq!((whole.pending.len(), whole.missing.len()), (2, 1));
+        let all = asked.get();
+        // Once for every object, except for the memberships, and more.
+        assert!(all > r.store.list_oids(None).unwrap().len(), "{all}");
+        for times in 0..all {
+            let e = fold(times).unwrap_err();
+            assert!(e.is_stopped(), "{times}: {e}");
+            assert_eq!(asked.get(), times + 1);
+        }
+        fold(all).unwrap();
     }
 }

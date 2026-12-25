@@ -66,6 +66,10 @@ pub enum ReduceError {
         /// How much there is, as far as it was counted.
         actual: u64,
     },
+    /// Whoever asked for the reduction did not want to wait any longer; see
+    /// [`materialize_until`](crate::materialize_until).
+    #[error("stopped before it was done")]
+    Stopped,
     /// A value has no canonical form.
     #[error(transparent)]
     Core(#[from] CoreError),
@@ -348,9 +352,9 @@ pub(crate) struct Run<'a> {
 impl<'a> Run<'a> {
     pub fn new(input: ReduceInput<'a>, meter: Meter<'a>) -> Result<Self, ReduceError> {
         meter.check(Limit::Operations, input.ops.len() as u64)?;
-        let shapes = Shapes::new(&input);
+        let shapes = Shapes::new(&input, &meter)?;
         meter.check_contents(&shapes)?;
-        let g = Graph::new(input.ops);
+        let g = Graph::new(input.ops, &meter)?;
         meter.check_edits(&shapes, &g)?;
         let mut run = Run {
             input,
@@ -381,6 +385,7 @@ impl<'a> Run<'a> {
         }
         let verdicts = verdicts(&input);
         for (key, group) in &groups {
+            run.meter.go_on()?;
             run.decide(key, group, &verdicts)?;
         }
         for c in &mut run.conflicts {
@@ -429,7 +434,7 @@ impl<'a> Run<'a> {
         let heads = self.g.heads(group);
         let is_head: HashSet<usize> = heads.iter().copied().collect();
         let history = || group.iter().copied().filter(|i| !is_head.contains(i));
-        let subsumed = self.subsumed(history(), group);
+        let subsumed = self.subsumed(history(), group)?;
         for (i, covered) in history().zip(subsumed) {
             self.set(i, if covered { Superseded } else { Accepted });
         }
@@ -579,7 +584,11 @@ impl<'a> Run<'a> {
     /// For each `i` of `history`, whether some later operation in the group states the whole
     /// content of the file `i` wrote. Not so when a rename came between them: the later one is
     /// then a new file under the old name.
-    fn subsumed(&self, history: impl Iterator<Item = usize>, group: &[usize]) -> Vec<bool> {
+    fn subsumed(
+        &self,
+        history: impl Iterator<Item = usize>,
+        group: &[usize],
+    ) -> Result<Vec<bool>, ReduceError> {
         let g = &self.g;
         let writes = |i: &usize| {
             use OperationKind::{DeleteFile, EditFile, PutFile};
@@ -597,14 +606,13 @@ impl<'a> Run<'a> {
         let rewritten = |i: usize| has(&written, i) && has(&overwritten, i);
         let in_doubt = |i: &usize| rewritten(*i) && has(&moved, *i);
         let doubtful: Vec<usize> = history.iter().copied().filter(in_doubt).collect();
-        let mut settled = g.reached_directly(&doubtful, &renames, &writes).into_iter();
-        history
-            .iter()
-            .map(|i| match in_doubt(i) {
-                true => settled.next() == Some(true),
-                false => rewritten(*i),
-            })
-            .collect()
+        let mut settled = g.reached_directly(&doubtful, &renames, &writes, &self.meter)?;
+        let mut settled = settled.drain(..);
+        let subsumed = history.iter().map(|i| match in_doubt(i) {
+            true => settled.next() == Some(true),
+            false => rewritten(*i),
+        });
+        Ok(subsumed.collect())
     }
 
     /// Whether concurrent heads can all be accepted: text edits merge line by line, an edit
@@ -680,14 +688,15 @@ fn tree_hash(tree: &BTreeMap<String, String>) -> Result<String, CoreError> {
 /// Overlapping concurrent edits are settled in the tree but not reported; use
 /// [`materialize`](crate::materialize) for a complete list of conflicts.
 pub fn reduce(input: ReduceInput) -> Result<Reduction, ReduceError> {
-    reduce_within(input, &Limit::max)
+    reduce_within(input, &Limit::max, &|| false)
 }
 
 pub(crate) fn reduce_within(
     input: ReduceInput,
     max: &dyn Fn(Limit) -> u64,
+    stop: &dyn Fn() -> bool,
 ) -> Result<Reduction, ReduceError> {
-    let run = Run::new(input, Meter::new(max))?;
+    let run = Run::new(input, Meter::new(max, stop))?;
     // Not needed here, but whether a set of operations is too large must not depend on which
     // function is asked.
     file_conflicts(&run, |_, _| ())?;

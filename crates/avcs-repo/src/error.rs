@@ -1,5 +1,14 @@
 use avcs_reducer::{Limit, ReduceError};
-use avcs_store::StoreError;
+use avcs_store::{Listed, StoreError};
+
+/// An object that has not arrived although a protected head was built on it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Absent {
+    /// What names it: an operation that was built on it, or the checkpoint that is the head.
+    pub named_by: String,
+    /// The oid of what is not here.
+    pub oid: String,
+}
 
 /// Why a question about a repository has no answer.
 #[derive(Debug, thiserror::Error)]
@@ -32,6 +41,14 @@ pub enum RepoError {
         /// Why, naming the blob.
         source: Box<RepoError>,
     },
+    /// What a protected head was built on has not all arrived, so files that were settled would be
+    /// missing. Listed as far as [`Listed`] keeps them; there may be more once these are here.
+    #[error(
+        "{} object(s) that a protected head was built on have not arrived{}",
+        .0.count,
+        .0.first.first().map_or(String::new(), |a| format!(", such as {}, named by {}", a.oid, a.named_by))
+    )]
+    Incomplete(Listed<Absent>),
     /// The members or the rules of the repository changed each time that something was judged by
     /// them. Nothing was changed; try again.
     #[error("the members or rules of the repository keep changing")]
@@ -40,7 +57,8 @@ pub enum RepoError {
     /// changed; try again.
     #[error("lost the lock {0}")]
     LockLost(String),
-    /// The operations could not be reduced.
+    /// The operations could not be reduced, or whoever asked for it did not want to wait any
+    /// longer: [`ReduceError::Stopped`].
     #[error(transparent)]
     Reduce(#[from] ReduceError),
     /// The store could not be read.
@@ -55,6 +73,11 @@ impl RepoError {
             RepoError::Reduce(ReduceError::LimitExceeded { limit, .. }) => Some(*limit),
             _ => None,
         }
+    }
+
+    /// Whether [`fold_view_until`](crate::fold_view_until) was told to stop.
+    pub fn is_stopped(&self) -> bool {
+        matches!(self, RepoError::Reduce(ReduceError::Stopped))
     }
 
     pub(crate) fn malformed(oid: &str, reason: impl ToString) -> Self {
