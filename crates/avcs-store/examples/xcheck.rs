@@ -198,6 +198,10 @@ fn run(req: &Json) -> Res<Json> {
             Json::Null
         }
         "pack" => json!(store()?.pack()?),
+        "packUpTo" => {
+            let done = rooted(req)?.pack_up_to(typed(&req["most"])?)?;
+            json!({ "packed": done.packed, "more": done.more })
+        }
         "salvage" => {
             let done = rooted(req)?.salvage(&typed::<Vec<String>>(&req["giveUp"])?)?;
             json!({ "recovered": done.recovered, "setAside": done.set_aside.len(),
