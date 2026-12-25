@@ -39,11 +39,11 @@ pub struct ObjectStore {
 pub struct Put {
     /// The object's address.
     pub oid: String,
-    /// It was already stored (or repeated within the same call), so it was not logged again.
+    /// It was already stored, or repeated within the same call.
     pub existed: bool,
     /// It was already stored, and now another copy is: one that is better vouched for, or that
-    /// can be read. The oid is the same and is not logged again, so whoever has the object
-    /// already does not learn of this from the logs.
+    /// can be read. The oid is the same, and is in the object log once more, for whoever has the
+    /// object already to learn of this.
     pub replaced: bool,
     /// The stored copy cannot be read and was left as it is, so the object is still missing.
     /// This is so for a blob that a redaction or an undo names, or might name because the
@@ -397,12 +397,19 @@ impl ObjectStore {
     /// all this, the error is [`StoreError::Unreadable`]; [`Put::unreadable`] tells what to do
     /// then.
     pub fn put(&self, obj: &Value) -> Result<String, StoreError> {
-        let p = Self::prepare(obj)?;
-        let puts = self.write_chunk(&[&p], &HashSet::new(), &mut |_| ())?;
-        match puts.into_iter().any(|r| r.unreadable) {
-            true => Err(StoreError::Unreadable(p.oid)),
-            false => Ok(p.oid),
+        let put = self.put_one(obj)?;
+        match put.unreadable {
+            true => Err(StoreError::Unreadable(put.oid)),
+            false => Ok(put.oid),
         }
+    }
+
+    /// [`put`](Self::put), telling what came of it. An object that stays unreadable is not an
+    /// error here, so check [`Put::unreadable`].
+    pub fn put_one(&self, obj: &Value) -> Result<Put, StoreError> {
+        let p = Self::prepare(obj)?;
+        let mut puts = self.write_chunk(&[&p], &HashSet::new(), &mut |_| ())?;
+        Ok(puts.remove(0))
     }
 
     /// Store many objects, sharing the cost of making them durable. One that stays unreadable
@@ -585,10 +592,14 @@ impl ObjectStore {
             let rest = round.rest;
             let placed = round.choice.fresh.iter().filter(|f| f.exists);
             let placed = placed.map(|f| &f.object.oid);
-            replaced.extend(placed.filter(|oid| !rest.contains(*oid)).cloned());
+            let placed: Vec<&String> = placed.filter(|oid| !rest.contains(*oid)).collect();
             let mut logged = round.choice.logged;
             logged.retain(|(_, p)| !rest.contains(&p.oid));
             self.log(&round.shards, &logged)?;
+            // Where there are copies to choose from, this is done as each goes in place.
+            let repaired = placed.iter().filter(|oid| !needs_roots(oid));
+            self.log_again(repaired.map(|oid| oid.as_str()))?;
+            replaced.extend(placed.into_iter().cloned());
             round.result?;
             if !round.doubtful.is_empty() {
                 // If this lock is lost too, the next pack looks again.
@@ -606,7 +617,7 @@ impl ObjectStore {
         Ok(results)
     }
 
-    /// Append objects to the logs, after making their entries in `shards` durable.
+    /// Append objects that were not stored before to the logs, after making their entries in `shards` durable.
     fn log(&self, shards: &HashSet<PathBuf>, objects: &[Item]) -> Result<(), StoreError> {
         for s in shards {
             self.disk.sync_dir(s)?;
@@ -702,9 +713,15 @@ impl ObjectStore {
                 break;
             }
             at(Moment::Placing);
-            let Fresh { object, old, .. } = &choice.fresh[placed];
+            let Fresh {
+                object,
+                old,
+                exists,
+                ..
+            } = &choice.fresh[placed];
             let put = match replaces {
                 true => self.supplant(&lock, &object.oid, file, old.as_deref()),
+                false if *exists => self.cover(&object.oid, file),
                 false => file.publish_new().map(|new| match new {
                     true => Supplanted::Done,
                     false => Supplanted::No,
