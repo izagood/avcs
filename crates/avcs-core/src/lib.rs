@@ -14,7 +14,7 @@ pub mod identity;
 pub mod value;
 
 pub use canonical::{assert_interop_safe, canonicalize, compute_oid, sha256_hex};
-pub use cbor::{cbor_len, cbor_text, decode_cbor, encode_cbor, looks_like_cbor};
+pub use cbor::{cbor_fields, cbor_len, cbor_text, decode_cbor, encode_cbor, looks_like_cbor};
 pub use value::Value;
 
 /// How deeply arrays and objects may nest.
@@ -42,6 +42,9 @@ pub enum CoreError {
     /// Malformed CBOR.
     #[error("CBOR: {0}")]
     Cbor(String),
+    /// CBOR or JSON that nests deeper than [`MAX_DEPTH`]. It need not be malformed.
+    #[error("nested deeper than {MAX_DEPTH} levels")]
+    TooDeep,
     /// Malformed JSON.
     #[error("JSON: {0}")]
     Json(String),

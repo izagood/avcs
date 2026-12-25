@@ -277,7 +277,12 @@ impl ObjectStore {
         missing.sort();
         let mut rest = String::new();
         for oid in missing {
-            rest.push_str(&op_log_line(oid, &self.get(oid)?));
+            rest.push_str(&match self.get(oid) {
+                Ok(op) => op_log_line(oid, &op),
+                // Its line can say more once it can be read.
+                Err(StoreError::Corrupt { .. }) => log_line(oid, None),
+                Err(e) => return Err(e),
+            });
             added += 1;
         }
         self.disk.append(&path, &rest)?;

@@ -6,11 +6,10 @@ use std::sync::Mutex;
 
 use avcs_core::identity::PublicKey;
 use avcs_core::value::Map;
-use avcs_core::{
-    Value, assert_interop_safe, compute_oid, decode_cbor, encode_cbor, looks_like_cbor,
-};
+use avcs_core::{Value, assert_interop_safe, compute_oid, encode_cbor};
 
 use crate::StoreError;
+use crate::condition::{decode, object_in};
 use crate::fsio::{Durability, Swaps, is_taken, is_temporary, mkdir, names, read_opt};
 use crate::leftovers::{Supplanted, needs_roots, remove};
 use crate::lock::{COPIES, LockGuard, LockOptions};
@@ -801,6 +800,10 @@ impl ObjectStore {
                 if !judge.supersedes(&better, &loose)? {
                     continue;
                 }
+                // Without a confirmed signature in its place, nothing would tell of the damage.
+                if self.is_lost(oid, &old) && !judge.confirms(oid, &better.value)? {
+                    continue;
+                }
                 // Without the lock, whoever has it now may have stored or packed another copy.
                 if !lock.is_held() || !self.withdraw(lock, oid, &old)? || !lock.is_held() {
                     return Ok(false);
@@ -867,24 +870,73 @@ impl ObjectStore {
         Ok(path.exists() || self.is_packed(oid)? || path.exists())
     }
 
-    /// Oids of the loose objects, by file name, without reading them. A file that is not named
-    /// like an object, or is not where that object belongs, is not one; see
-    /// [`strays`](Self::strays).
+    /// Oids of the loose objects, by file name. A file that is not named like an object, or is not
+    /// where that object is looked for, is not one; see [`strays`](Self::strays).
     pub(crate) fn loose_oids(&self) -> Result<Vec<String>, StoreError> {
         let mut out = Vec::new();
         for shard in names(&self.objects_dir(), true)? {
-            let dir = self.objects_dir().join(shard);
-            for file in names(&dir, false)? {
-                let oid = file.strip_suffix(".json");
-                out.extend(oid.filter(|o| self.belongs(o, &dir)).map(str::to_owned));
-            }
+            out.extend(self.sort_dir(&self.objects_dir().join(shard))?.0);
         }
         Ok(out)
     }
 
-    /// Whether `dir` is where the object `oid` is stored.
+    /// The oids of the objects that are stored in `dir`, and the names of the other files there
+    /// that look like objects, without the extension.
+    ///
+    /// What counts is whether the object is found under its oid. The file system may take names
+    /// for the same that are written differently, and then keeps the one that was there first.
+    fn sort_dir(&self, dir: &Path) -> Result<(Vec<String>, Vec<String>), StoreError> {
+        let (mut oids, mut others) = (Vec::new(), Vec::new());
+        let files = names(dir, false)?;
+        for name in files.iter().filter_map(|f| f.strip_suffix(".json")) {
+            let oid = match is_oid(name) {
+                true => Some(name.to_owned()).filter(|oid| self.belongs(oid, dir)),
+                false => self.oid_of_alias(name, dir, &files)?,
+            };
+            match oid {
+                Some(oid) => oids.push(oid),
+                None => others.push(name.to_owned()),
+            }
+        }
+        Ok((oids, others))
+    }
+
+    /// Whether `dir` is where the object `oid` is stored, under whatever name.
     fn belongs(&self, oid: &str, dir: &Path) -> bool {
-        is_oid(oid) && self.path_for(oid).is_ok_and(|p| p.parent() == Some(dir))
+        let path = self.path_for(oid).ok();
+        path.as_deref().and_then(Path::parent).is_some_and(|own| {
+            let real = |dir: &Path| fs::canonicalize(dir).ok();
+            own == dir || real(own).is_some_and(|own| real(dir) == Some(own))
+        })
+    }
+
+    /// The object in the file `name` of `dir`, which is not named by an oid, if it is found under
+    /// its oid nevertheless. `files` is what there is in `dir`.
+    fn oid_of_alias(
+        &self,
+        name: &str,
+        dir: &Path,
+        files: &[String],
+    ) -> Result<Option<String>, StoreError> {
+        // Twice, for the same reason as in `read_raw`.
+        let exists = |path: &Path| path.exists() || path.exists();
+        // Saves reading the file where a name has one form only.
+        if name.starts_with('.') || !exists(&dir.join(format!("{name}.json").to_uppercase())) {
+            return Ok(None);
+        }
+        let path = dir.join(format!("{name}.json"));
+        let raw = match read_opt(&path)? {
+            None => read_opt(&path)?,
+            raw => raw,
+        };
+        let Some(oid) = raw.and_then(|raw| object_in(&raw)) else {
+            return Ok(None);
+        };
+        // If there is no file of this name and it is found, it is this one.
+        let found = self.belongs(&oid, dir)
+            && !files.contains(&format!("{oid}.json"))
+            && exists(&self.path_for(&oid)?);
+        Ok(found.then_some(oid))
     }
 
     /// Files that look like objects but are not among the [`loose_oids`](Self::loose_oids): where
@@ -897,17 +949,15 @@ impl ObjectStore {
             for sub in names(&dir, true)? {
                 dirs.push((dir.join(&sub), format!("{prefix}{sub}/")));
             }
-            for file in names(&dir, false)? {
-                let name = file.strip_suffix(".json").filter(|n| !n.starts_with('.'));
-                let name = name.filter(|n| !self.belongs(n, &dir));
-                out.extend(name.map(|n| format!("{prefix}{n}")));
-            }
+            let others = self.sort_dir(&dir)?.1.into_iter();
+            let others = others.filter(|name| !name.starts_with('.'));
+            out.extend(others.map(|name| format!("{prefix}{name}")));
         }
         out.sort();
         Ok(out)
     }
 
-    /// Every stored oid, optionally of one type, without reading any object.
+    /// Every stored oid, optionally of one type.
     pub fn list_oids(&self, object_type: Option<&str>) -> Result<Vec<String>, StoreError> {
         let mut out = self.loose_oids()?;
         let loose: HashSet<String> = out.iter().cloned().collect();
@@ -978,12 +1028,7 @@ fn with_oid(mut payload: Map, oid: &str) -> Value {
 
 /// Decode stored bytes: CBOR, or the JSON that older stores hold.
 pub(crate) fn decode_object(raw: &[u8], oid: &str) -> Result<Value, StoreError> {
-    let decoded = if looks_like_cbor(raw) {
-        decode_cbor(raw)
-    } else {
-        Value::from_json(&String::from_utf8_lossy(raw))
-    };
-    decoded.map_err(|e| StoreError::Corrupt {
+    decode(raw).map_err(|e| StoreError::Corrupt {
         oid: oid.to_owned(),
         reason: e.to_string(),
     })

@@ -38,7 +38,11 @@ pub enum Value {
 impl Value {
     /// Parse JSON text. A duplicated key keeps its last value, as `JSON.parse` does.
     pub fn from_json(text: &str) -> Result<Value, CoreError> {
-        serde_json::from_str(text).map_err(|e| CoreError::Json(e.to_string()))
+        serde_json::from_str(text).map_err(|e| match e.to_string() {
+            // It has no other way to tell.
+            e if e.starts_with("recursion limit exceeded") => CoreError::TooDeep,
+            e => CoreError::Json(e),
+        })
     }
 
     /// Convert any serializable type.
