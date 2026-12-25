@@ -197,3 +197,18 @@ jobs:
         run: |
           rustup toolchain install 1.88 --profile minimal
           cargo +1.88 check --workspace --locked
+
+  rust-macos:
+    # 저장소는 이름 바꾸기·잠금·대소문자·유니코드 이름에서 파일 시스템을 탄다. 그 시험은 macOS 에서도 돌린다.
+    # 나머지 crate 와 fmt·clippy 는 운영체제를 타지 않으므로 위의 rust 잡이 맡는다.
+    name: rust store tests (macOS)
+    runs-on: macos-latest
+    env:
+      RUSTUP_TOOLCHAIN: 1.98.1
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - name: Test
+        run: cargo test -p avcs-store --locked
