@@ -18,7 +18,7 @@ use avcs_store::membership::role_weight;
 use crate::head::{self, named_in};
 use crate::read::{
     Condition, Inspection, Source, active_policy, as_typed, check_oid, checkpoint, closure, deps,
-    if_present, read, read_typed,
+    get_view, if_present, read, read_typed,
 };
 use crate::trust::{Records, Said};
 use crate::view::{Scope, cut, fold, intents, is_unclear};
@@ -84,6 +84,10 @@ pub enum Refusal {
     /// The checkpoint shows a workspace that has not joined its line.
     #[error("the checkpoint is of workspace {0}, which has to land first")]
     Workspace(String),
+    /// The view shows operations with other statuses than `accepted`. What becomes a head has to be
+    /// accepted, so this one takes a view that shows nothing else.
+    #[error("the view does not show just the operations that are accepted")]
+    Statuses(Vec<OperationStatus>),
     /// Operations that the checkpoint was built on have not arrived.
     #[error("{} operation(s) in the history have not arrived", .0.count)]
     Missing(Listed<String>),
@@ -184,6 +188,7 @@ impl Refusal {
             Refusal::HeadMoved { .. } => "head_moved",
             Refusal::Role { .. } => "role",
             Refusal::Workspace(_) => "workspace",
+            Refusal::Statuses(_) => "statuses",
             Refusal::Missing(_) => "missing",
             Refusal::MissingIntents(_) => "missing_intents",
             Refusal::MissingContents(_) => "missing_contents",
@@ -227,6 +232,8 @@ const ATTEMPTS: usize = 5;
 ///   part of this one, unless the protection allows to force. A view without a protection does not.
 /// - If the head has other files now because a key was revoked that somebody passed its operations
 ///   with, that has to be settled first; see [`Refusal::Weakened`].
+/// - The view has to show the operations that are accepted and no others; see
+///   [`Refusal::Statuses`].
 /// - Whoever asks has to be a member and have signed for it: with the role that the view's
 ///   protection names, or as a maintainer if it has none.
 /// - What the checkpoint says about evidence is ignored. The required checks have to have passed
@@ -236,7 +243,9 @@ const ATTEMPTS: usize = 5;
 ///   - If operations of the head are not part of the history, those who decided about them, and those
 ///     who wrote or promoted others that are about the same files, or decided about these.
 ///   - If the operations of the head do not give its tree any more, those who decided about them, and
-///     those who promoted any that no member signed and that only their own word lets pass.
+///     those who promoted any that no member signed and that only their own word lets pass. Those
+///     without whose evidence they would give yet another tree do not approve it either, but the
+///     checks that they report count.
 /// - Whoever promoted a new operation that no member signed is taken for one of its authors. If
 ///   nobody did, a view with a protection refuses it, also if it is part of another view's head.
 ///   If the protection asks for approvals or checks, such an operation has to be accepted, or
@@ -346,6 +355,10 @@ fn judge(store: Source, request: &Finalize, basis: &Basis) -> Result<Option<Refu
     if !trust.is_governed() {
         return Ok(None);
     }
+    let statuses = get_view(&store, request.view)?.query.include_statuses;
+    if statuses.is_empty() || statuses.iter().any(|s| *s != OperationStatus::Accepted) {
+        return Ok(Some(Refusal::Statuses(statuses)));
+    }
     let within: HashSet<String> = history.keys().cloned().collect();
     let head = match &basis.head {
         Some(head) => Some(checkpoint(store, head)?),
@@ -364,7 +377,7 @@ fn judge(store: Source, request: &Finalize, basis: &Basis) -> Result<Option<Refu
         Ok(found) => found,
         Err(refusal) => return Ok(Some(refusal)),
     };
-    let mut authors: BTreeSet<String> = BTreeSet::new();
+    let (mut authors, mut passers) = (BTreeSet::<String>::new(), BTreeSet::new());
     // What the whole view gives can leave out something of the head although the history names it.
     if whole || !replaced.is_subset(&within) {
         let other = match whole {
@@ -387,6 +400,7 @@ fn judge(store: Source, request: &Finalize, basis: &Basis) -> Result<Option<Refu
             return Ok(Some(Refusal::Weakened(review.weakened)));
         }
         authors.extend(review.changed_by);
+        passers = review.passed_by;
     }
     let Some(protection) = protection else {
         return folds.as_head(&fold, whole);
@@ -432,6 +446,7 @@ fn judge(store: Source, request: &Finalize, basis: &Basis) -> Result<Option<Refu
         checkpoint: request.checkpoint,
         protection: &protection,
         authors,
+        passers,
     };
     if let Some(refusal) = case.checks(&history, &fold)? {
         return Ok(Some(refusal));
@@ -762,6 +777,10 @@ struct Case<'a> {
     protection: &'a Protection,
     /// Who wrote what is new in it, or promoted it if no member signed it, or changed what is not.
     authors: BTreeSet<String>,
+    /// Who changed what is not new by no more than reporting that something passes. They do not
+    /// approve that, but their checks count: what checks a view is often one member, who passes
+    /// everything.
+    passers: BTreeSet<String>,
 }
 
 impl Case<'_> {
@@ -958,7 +977,8 @@ impl Case<'_> {
         let mut owner = false;
         for approval in last.values().filter(|a| a.what.verdict == "approve") {
             let by = &approval.what.by;
-            if self.is_author(by) {
+            let mut passers = self.passers.iter();
+            if self.is_author(by) || passers.any(|p| self.trust.same_person(p, by)) {
                 continue;
             }
             owner |= approval.weight >= role_weight(&RoleName::Maintainer) as i64;

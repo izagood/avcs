@@ -2118,6 +2118,147 @@ fn nobody_approves_what_they_decided_because_others_decided_the_same() {
 }
 
 #[test]
+fn whoever_rejects_what_somebody_picked_does_not_approve_that() {
+    for all in [true, false] {
+        let t = Team::new(json!({ "requiredApprovals": 1 }));
+        let second = t.r.member("human:w", "reviewer");
+        let [one, other] = ["one", "other"].map(|c| t.r.write_blob("a", &t.r.blob(c), &[], &t.ai));
+        t.after("b", &[&one, &other], Some(&t.ai));
+        t.r.put(decision("human:w", &[&one], &[]), Some(&second));
+        advance(&t);
+        assert_eq!(paths(&t), ["a", "b"]);
+        let rejected: &[&String] = if all { &[&one, &other] } else { &[&one] };
+        let mut later = decision("human:r", &[], rejected);
+        later["createdAt"] = json!("u");
+        t.r.put(later, Some(&t.reviewer));
+        assert_eq!(paths(&t).len(), if all { 1 } else { 2 });
+        assert_eq!(approved_by(&t, "human:r", &t.reviewer), "approvals");
+        assert_eq!(approved_by(&t, "human:m", &t.maintainer), "finalized");
+    }
+}
+
+#[test]
+fn whoever_passes_what_changes_the_files_of_the_head_does_not_approve_that() {
+    // Alone, together with somebody else, and with a decision besides.
+    for case in 0..4 {
+        let t = Team::new(json!({ "requiredApprovals": 1 }));
+        let (w, v) = (
+            t.r.member("human:w", "reviewer"),
+            t.r.member("human:v", "reviewer"),
+        );
+        let [theirs, _] = overlap(&t, &json!({}));
+        advance(&t);
+        assert_eq!(content(&t, "a"), "ours\n");
+        t.result(&theirs, "human:w", Some(&w), json!({}));
+        match case {
+            0 => (),
+            1 => _ = t.result(&theirs, "human:v", Some(&v), json!({})),
+            2 => _ = t.result(&theirs, "human:v", Some(&v), json!({ "kind": "e2e_test" })),
+            _ => _ = t.r.put(decision("human:w", &[&theirs], &[]), Some(&w)),
+        }
+        assert_eq!(content(&t, "a"), "theirs\n");
+        assert_eq!(approved_by(&t, "human:w", &w), "approvals", "{case}");
+        let expected = match case {
+            1 | 2 => "approvals",
+            _ => "finalized",
+        };
+        assert_eq!(approved_by(&t, "human:v", &v), expected, "{case}");
+        if expected == "approvals" {
+            assert_eq!(approved_by(&t, "human:m", &t.maintainer), "finalized");
+        }
+    }
+}
+
+#[test]
+fn a_pass_and_a_decision_that_come_down_to_the_same_are_both_answered_for() {
+    let (t, risky, second) = without_a();
+    advance(&t);
+    t.r.put(decision("human:r", &[&risky], &[]), Some(&t.reviewer));
+    t.result(&risky, "human:w", Some(&second), json!({}));
+    assert_eq!(paths(&t), ["a", "b"]);
+    assert_eq!(approved_by(&t, "human:r", &t.reviewer), "approvals");
+    assert_eq!(approved_by(&t, "human:w", &second), "approvals");
+    assert_eq!(approved_by(&t, "human:m", &t.maintainer), "finalized");
+
+    // The same person said both, and neither would be missed by itself.
+    let (t, risky, second) = without_a();
+    advance(&t);
+    t.r.put(decision("human:w", &[&risky], &[]), Some(&second));
+    t.result(&risky, "human:w", Some(&second), json!({}));
+    assert_eq!(approved_by(&t, "human:w", &second), "approvals");
+    assert_eq!(approved_by(&t, "human:r", &t.reviewer), "finalized");
+}
+
+#[test]
+fn whoever_checks_a_view_may_have_passed_what_changes_its_head() {
+    let t = Team::new(json!({ "requiredApprovals": 1 }));
+    let risky = t.r.risky("a", "ai:a", Some(&t.ai));
+    let above = t.after("b", &[&risky], Some(&t.ai));
+    advance(&t);
+    assert_eq!(paths(&t), ["b"]);
+    t.r.protection(json!({ "requiredApprovals": 1, "requiredChecks": ["unit_test"] }));
+    t.result(&risky, "ci:x", Some(&t.ci), json!({}));
+    t.result(&above, "ci:x", Some(&t.ci), json!({}));
+    assert_eq!(paths(&t), ["a", "b"]);
+    assert_eq!(approved_by(&t, "human:r", &t.reviewer), "finalized");
+
+    // A pass that changes nothing keeps nobody from approving.
+    let new = t.write("c");
+    t.result(&new, "human:r", Some(&t.reviewer), json!({}));
+    t.result(&above, "human:r", Some(&t.reviewer), json!({}));
+    assert_eq!(approved_by(&t, "human:r", &t.reviewer), "finalized");
+}
+
+#[test]
+fn a_view_that_shows_more_than_what_is_accepted_has_no_head() {
+    let t = Team::new(json!({}));
+    t.write("a");
+    let shows = |statuses: Json| {
+        let view = json!({ "type": "view", "name": "main", "baseViewOid": null, "createdAt": "t",
+            "query": { "includeStatuses": statuses } });
+        let oid = t.r.put(view, None);
+        t.r.store.set_ref("view:main", &oid).unwrap();
+    };
+    for statuses in [json!(["accepted", "needs_decision"]), json!([])] {
+        shows(statuses);
+        assert_eq!(t.code(&t.now()), "statuses");
+    }
+    shows(json!(["accepted"]));
+    assert_eq!(t.code(&t.now()), "finalized");
+}
+
+#[test]
+fn the_head_of_another_view_that_is_not_read_stops_no_fold() {
+    let t = Team::new(json!({}));
+    let gone = t.r.member("ai:a", "proposer");
+    let old = t.r.risky("a", "ai:a", Some(&gone));
+    let ci = t.r.member("ci:g", "proposer");
+    t.result(&old, "ci:g", Some(&ci), json!({}));
+    assert_eq!(t.code(&t.now()), "finalized");
+    // Not in this view, so it is only followed.
+    let other = t.r.put(
+        json!({ "type": "operation", "sessionOid": "s", "intentOid": t.r.intent(), "line": "x",
+            "actor": { "kind": "ai_agent", "id": "ai:a" },
+            "target": { "entityKind": "file", "entityId": "z" },
+            "body": { "kind": "put_file", "path": "z", "blobOid": t.r.blob("z") },
+            "causalDeps": [], "declaredPurpose": "p", "lamport": 1, "createdAt": "t" }),
+        Some(&t.ai),
+    );
+    let checkpoint = t.r.checkpoint(&[&other], "h");
+    t.r.store.set_ref("head:other", &checkpoint).unwrap();
+    t.r.revoke("ai:a", "proposer", &gone);
+    t.r.revoke("ci:g", "proposer", &ci);
+    let sound = t.now();
+    t.r.put_raw(&other, b"{");
+    let fold = fold_view(&t.r.store, "main", &FoldOptions::default()).unwrap();
+    assert_eq!(fold.absent_elsewhere.first[0].oid, other);
+    assert_eq!(fold.weakened.first, [old]);
+    // But nothing becomes a head by that.
+    let verdict = t.try_as("human:m", &t.maintainer, &sound);
+    assert!(verdict.is_err(), "{verdict:?}");
+}
+
+#[test]
 fn whoever_overrules_a_decision_does_not_approve_that_but_who_was_overruled_may() {
     for by in ["human:r", "human:w", "human:v"] {
         let t = Team::new(json!({ "requiredApprovals": 1 }));

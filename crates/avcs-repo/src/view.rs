@@ -18,7 +18,7 @@ use crate::read::{
     is_oid_of, is_unusable, landed, read, read_typed,
 };
 use crate::trust::{Records, Said};
-use crate::{Absent, Listed, RepoError, Trust};
+use crate::{Absent, Listed, RepoError, Share, Trust};
 
 /// How to look at a view.
 #[derive(Debug, Clone, Default)]
@@ -49,6 +49,10 @@ pub struct Fold {
     /// files of the head are others without that. Somebody else has to pass them, or a reviewer
     /// has to decide about them, before another checkpoint can become the head. Tell the user.
     pub weakened: Listed<String>,
+    /// Set if `weakened` could not be found out because it would have been too much, with those who
+    /// signed most of what was read for it, as in [`RepoError::TooMuch`]. The files are the right
+    /// ones all the same, but no other checkpoint can become the head. Tell the user.
+    pub unchecked: Option<Vec<Share>>,
     /// The operations among `pending` that have a kind this version does not know. A newer one may
     /// give another tree, so tell the user.
     pub unknown: Vec<Unknown>,
@@ -134,7 +138,8 @@ pub struct Unknown {
 /// - Of contradictory decisions the one counts that was signed with the key of the higher role,
 ///   whatever other keys its author has.
 /// - What somebody passed counts no more once their key is revoked, also for the protected head.
-///   [`Fold::weakened`] lists the operations whose files are others for that.
+///   [`Fold::weakened`] lists the operations whose files are others for that. If there is too much
+///   to look at for it, that is no error here: see [`Fold::unchecked`].
 /// - Nothing is written, not even what the reference implementation fills in on the way.
 ///
 /// A store that another implementation writes to has to be prepared first; see
@@ -172,7 +177,13 @@ pub fn fold_view_until(
     {
         let heads = checkpoint(source, &oid)?.head_ops;
         let head = closure(source, heads, false, &HashSet::new())?;
-        fold.weakened = head::review(source, &trust, name, &head, None, true)?.weakened;
+        match head::review(source, &trust, name, &head, None, true) {
+            Ok(review) => fold.weakened = review.weakened,
+            // Whoever signed too much must not be able to stop everybody else with it.
+            Err(RepoError::TooMuch { shares, .. }) => fold.unchecked = Some(shares),
+            Err(e) if e.limit().is_some() => fold.unchecked = Some(Vec::new()),
+            Err(e) => return Err(e),
+        }
     }
     Ok(fold)
 }
@@ -208,6 +219,7 @@ pub(crate) fn fold(
         pending: found.pending,
         missing: found.missing,
         weakened: Listed::default(),
+        unchecked: None,
         unknown: found.unknown,
         absent_elsewhere: found.absent_elsewhere,
         overlong: found.overlong,
@@ -735,6 +747,43 @@ impl Gathered<'_> {
             lifting: &heard.lifting,
         };
         Ok(materialize_until(input, self.records.store.stop())?)
+    }
+}
+
+#[cfg(test)]
+impl<'a> Gathered<'a> {
+    /// `ops` with the contents `blobs`, which are nowhere stored.
+    pub fn of(records: Records<'a>, ops: Vec<Operation>, blobs: HashMap<String, Vec<u8>>) -> Self {
+        let mut contents = Contents::default();
+        contents.blobs = blobs;
+        Self {
+            records,
+            ops,
+            intents: HashMap::new(),
+            contents,
+            project: vec![OperationStatus::Accepted],
+            quarantined: Vec::new(),
+            pending: Vec::new(),
+            missing: Vec::new(),
+            unknown: Vec::new(),
+            absent_elsewhere: Listed::default(),
+            overlong: Listed::default(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Heard {
+    /// What the default policy makes of `evidence` and `decisions` of the same weight.
+    pub fn of(evidence: Vec<Evidence>, decisions: Vec<Decision>) -> Self {
+        Self {
+            policy: avcs_reducer::policy::default_policy(""),
+            evidence,
+            authority: vec![0; decisions.len()],
+            decisions,
+            lifting: Vec::new(),
+            untrusted: 0,
+        }
     }
 }
 

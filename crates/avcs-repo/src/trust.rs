@@ -236,6 +236,23 @@ impl<'a> Records<'a> {
         })
     }
 
+    /// Count `bytes` that are kept of `obj`, stored as `oid`, which was signed with a key that was
+    /// revoked.
+    pub fn hold_revoked(&mut self, bytes: u64, oid: &str, obj: &Value) -> Result<(), RepoError> {
+        let by = self.trust.revoked_voucher(oid, obj);
+        self.revoked.extend(by.map(|by| (by.actor, by.key)));
+        self.hold(bytes, by)
+    }
+
+    /// Count what `other` holds, too: all of it is kept at the same time.
+    pub fn hold_with(&mut self, other: Records<'a>) -> Result<(), RepoError> {
+        for (by, bytes) in other.signed {
+            *self.signed.entry(by).or_default() += bytes;
+        }
+        self.revoked.extend(other.revoked);
+        self.hold(other.held.sum(), None)
+    }
+
     /// Who signed most of what is kept.
     fn shares(&self) -> Vec<Share> {
         let shares = self.signed.iter().map(|((actor, key), bytes)| Share {
