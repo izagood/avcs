@@ -105,6 +105,11 @@ pub enum Refusal {
     /// protected view somebody has to answer for them: a reviewer can promote them.
     #[error("{} new operation(s) are neither signed by a member nor promoted", .0.count)]
     Unpromoted(Listed<String>),
+    /// New operations that no member signed are part of the history, but not accepted, so whoever
+    /// looks at the tree does not see them. A view that asks for approvals or checks takes them
+    /// only once somebody else reports that they pass, or a decision picks them.
+    #[error("{} new operation(s) that no member signed are not accepted", .0.count)]
+    Unaccepted(Listed<String>),
     /// The tree of the checkpoint is not the one its operations give. What was said about them may
     /// have changed since; make a new checkpoint.
     #[error("the operations of the checkpoint give the tree {actual}")]
@@ -158,6 +163,7 @@ impl Refusal {
             Refusal::DamagedContents(_) => "damaged_contents",
             Refusal::Quarantined(_) => "quarantined",
             Refusal::Unpromoted(_) => "unpromoted",
+            Refusal::Unaccepted(_) => "unaccepted",
             Refusal::Tree { .. } => "tree",
             Refusal::Check { .. } => "check",
             Refusal::Unbound { .. } => "unbound",
@@ -192,6 +198,8 @@ const ATTEMPTS: usize = 5;
 ///   The word of somebody who wrote part of what is new does not count for it, under whatever name.
 /// - Whoever promoted a new operation that no member signed is taken for one of its authors. If
 ///   nobody did, a view with a protection refuses it, also if it is part of another view's head.
+///   If the protection asks for approvals or checks, such an operation has to be accepted, or
+///   superseded by a later one, too.
 /// - With neither root keys nor memberships, only the parent, the workspace and the history are
 ///   looked at, and a view with a protection cannot be finalized: nobody has a role.
 /// - A protection, policy, view or head that is malformed is an error, and so are a protection that
@@ -288,7 +296,7 @@ fn judge(
     if let Some(workspace) = proposed.workspace.as_ref().filter(|w| !w.is_empty()) {
         return Ok(Some(Refusal::Workspace(workspace.clone())));
     }
-    let history = match history(store, trust, &proposed.head_ops)? {
+    let history = match history(store, trust, request.view, &proposed.head_ops)? {
         Ok(history) => history,
         Err(refusal) => return Ok(Some(refusal)),
     };
@@ -304,11 +312,16 @@ fn judge(
     };
 
     let replaced = match &basis.head {
-        Some(head) => closure(store, checkpoint(store, head)?.head_ops, false)?,
+        Some(head) => closure(
+            store,
+            checkpoint(store, head)?.head_ops,
+            false,
+            &HashSet::new(),
+        )?,
         None => HashSet::new(),
     };
     let mut authors: BTreeSet<&str> = BTreeSet::new();
-    let mut unpromoted = Vec::new();
+    let (mut unpromoted, mut unaccepted) = (Vec::new(), Vec::new());
     for (oid, written) in history.iter().filter(|(oid, _)| !replaced.contains(*oid)) {
         authors.insert(&written.by);
         if let Some(promoters) = &written.promoters {
@@ -316,12 +329,27 @@ fn judge(
             if promoters.is_empty() {
                 unpromoted.push(oid.clone());
             }
+            let status = fold.reduction.statuses.get(oid);
+            if !matches!(
+                status,
+                Some(OperationStatus::Accepted | OperationStatus::Superseded)
+            ) {
+                unaccepted.push(oid.clone());
+            }
         }
     }
     if !unpromoted.is_empty() {
         unpromoted.sort();
         let unpromoted = unpromoted.into_iter().collect();
         return Ok(Some(Refusal::Unpromoted(unpromoted)));
+    }
+    let asks = protection.required_approvals > 0
+        || protection.require_owner_approval
+        || !protection.required_checks.is_empty();
+    if asks && !unaccepted.is_empty() {
+        unaccepted.sort();
+        let unaccepted = unaccepted.into_iter().collect();
+        return Ok(Some(Refusal::Unaccepted(unaccepted)));
     }
     let case = Case {
         store,
@@ -364,9 +392,10 @@ type History = HashMap<String, Written>;
 fn history(
     store: &ObjectStore,
     trust: &Trust,
+    view: &str,
     heads: &[String],
 ) -> Result<Result<History, Refusal>, RepoError> {
-    let mut records = Records::new(store, trust);
+    let mut records = Records::new(store, trust, view);
     let (mut missing, mut held) = (Listed::default(), Vec::new());
     let mut ops: Vec<Operation> = Vec::new();
     let mut seen: HashSet<String> = heads.iter().cloned().collect();
@@ -496,7 +525,7 @@ impl Case<'_> {
         if required.is_empty() {
             return Ok(None);
         }
-        let mut records = Records::new(self.store, self.trust);
+        let mut records = Records::new(self.store, self.trust, self.view);
         let signed = active_policy(self.store)?.require_signed_evidence == Some(true);
         let (mut evidence, _) =
             records.read::<Evidence>("evidence", &RoleName::Proposer, signed)?;

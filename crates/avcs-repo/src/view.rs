@@ -67,7 +67,9 @@ pub struct Fold {
 ///   would loosen a rule or change the view.
 /// - Evidence that somebody produced for their own operation says nothing, neither about it nor
 ///   about their standing. Members who share a key are the same person. For an operation that no
-///   member signed, the same goes for whoever promoted it, except that a failure counts.
+///   member signed, the same goes for whoever promoted it, except that a failure counts. Once it
+///   is part of the protected head of this view, so does a pass, but not for anybody's standing:
+///   what was finalized stays when a key is revoked.
 /// - Of contradictory decisions the one counts that was signed with the key of the higher role,
 ///   whatever other keys its author has.
 /// - Nothing is written, not even what the reference implementation fills in on the way.
@@ -91,7 +93,7 @@ pub(crate) fn fold(
     within: Option<&HashSet<String>>,
 ) -> Result<Fold, RepoError> {
     let query = get_view(store, name)?.query;
-    let mut records = Records::new(store, trust);
+    let mut records = Records::new(store, trust, name);
     let found = select(&mut records, &query, options.workspace.as_deref(), within)?;
     let (found, pending) = causally_complete(store, found)?;
     let (mut ops, mut quarantined) = (Vec::new(), Vec::new());
@@ -192,7 +194,7 @@ fn inherited(store: &ObjectStore, name: &str) -> Result<HashSet<String>, RepoErr
         return Ok(HashSet::new());
     };
     let fork: Checkpoint = read_typed(store, &fork, "checkpoint")?;
-    closure(store, fork.head_ops, false)
+    closure(store, fork.head_ops, false, &HashSet::new())
 }
 
 /// Split off the operations that were built, however indirectly, on one that has not arrived.
@@ -328,9 +330,12 @@ fn reduce_ops(
     let authority: Vec<i64> = decisions.iter().map(|d| d.weight).collect();
     let decisions: Vec<Decision> = decisions.into_iter().map(|d| d.what).collect();
     let evidence: Vec<Evidence> = evidence.into_iter().map(|e| e.what).collect();
-    let evidence = by_others(&records, ops, evidence);
+    let (mut evidence, for_head) = by_others(&records, ops, evidence);
 
     let reliability = compute_reliability(ops, &evidence, &decisions);
+    for (i, op) in for_head {
+        evidence[i].for_ops.push(op);
+    }
     let (reduction, file_conflicts) = materialize(ReduceInput {
         ops,
         evidence: &evidence,
@@ -356,24 +361,42 @@ fn reduce_ops(
 /// `evidence` without what its producers say about their own operations, under whatever name, and
 /// without what they say for those that they promoted and no member signed. That such an operation
 /// failed counts whoever says it.
-fn by_others(records: &Records, ops: &[Operation], mut evidence: Vec<Evidence>) -> Vec<Evidence> {
+///
+/// Also returns what was taken out although it counts for the operation itself: that one passed
+/// which is part of the protected head of the view, with the index of the evidence.
+fn by_others(
+    records: &Records,
+    ops: &[Operation],
+    mut evidence: Vec<Evidence>,
+) -> (Vec<Evidence>, Vec<(usize, String)>) {
+    let mut for_head = Vec::new();
     let trust = records.trust;
     let authors = ops.iter().filter_map(|op| Some((op.oid.as_deref()?, op)));
     let authors: HashMap<&str, &str> = authors.map(|(oid, op)| (oid, &*op.actor.id)).collect();
-    for e in &mut evidence {
+    for (i, e) in evidence.iter_mut().enumerate() {
         let producer = &e.produced_by.id;
         let own = |op: &str| {
             let author = authors.get(op);
             author.is_some_and(|a| trust.same_person(a, producer))
         };
         let failed = e.result == EvidenceResult::Fail;
+        let passed = e.result == EvidenceResult::Pass;
         let promoted = |op: &str| {
             let mut promoters = records.promoters(op).unwrap_or_default().iter();
             promoters.any(|p| trust.same_person(p, producer))
         };
-        e.for_ops.retain(|op| !own(op) && (failed || !promoted(op)));
+        e.for_ops.retain(|op| {
+            if own(op) {
+                return false;
+            }
+            let counts = failed || !promoted(op);
+            if !counts && passed && records.in_head(op) {
+                for_head.push((i, op.clone()));
+            }
+            counts
+        });
     }
-    evidence
+    (evidence, for_head)
 }
 
 #[cfg(test)]
@@ -398,7 +421,7 @@ mod tests {
         let trust = Trust::load(&store).unwrap();
         let query = get_view(&store, "main").unwrap().query;
         let run = |operations, bytes| {
-            let mut records = Records::new(&store, &trust);
+            let mut records = Records::new(&store, &trust, "main");
             (records.operations.max, records.held.max) = (operations, bytes);
             let found = select(&mut records, &query, None, None);
             found.map(|f| f.len()).map_err(|e| e.limit())

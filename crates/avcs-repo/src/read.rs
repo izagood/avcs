@@ -127,16 +127,18 @@ pub(crate) fn check_oid(oid: &str, obj: &Value) -> Result<(), RepoError> {
 
 /// The operations that `heads` were built on, and `heads` themselves, as far as they are stored.
 /// Only operations are built on something, so whatever else is named is left out. If `checked`,
-/// each has to be what its oid stands for.
+/// each has to be what its oid stands for. The operations in `known`, a result of this function,
+/// are left out.
 pub(crate) fn closure(
     store: &ObjectStore,
     heads: impl IntoIterator<Item = String>,
     checked: bool,
+    known: &HashSet<String>,
 ) -> Result<HashSet<String>, RepoError> {
     let mut seen = HashSet::new();
     let mut todo: Vec<String> = heads.into_iter().collect();
     while let Some(oid) = todo.pop() {
-        if !is_oid_of("operation", &oid) || seen.contains(&oid) {
+        if !is_oid_of("operation", &oid) || seen.contains(&oid) || known.contains(&oid) {
             continue;
         }
         if let Some(op) = if_present(store.get(&oid))? {
@@ -150,15 +152,22 @@ pub(crate) fn closure(
     Ok(seen)
 }
 
-/// Every operation that is part of a protected head.
-pub(crate) fn protected(store: &ObjectStore) -> Result<HashSet<String>, RepoError> {
-    let mut heads = Vec::new();
+/// Every operation that is part of the protected head of `view`, and every other one that is part
+/// of the head of another view.
+pub(crate) fn protected(
+    store: &ObjectStore,
+    view: &str,
+) -> Result<[HashSet<String>; 2], RepoError> {
+    let (mut own, mut others) = (Vec::new(), Vec::new());
     for (name, oid) in store.list_refs()? {
-        if name.starts_with("head:") {
+        if let Some(of) = name.strip_prefix("head:") {
+            let heads = if of == view { &mut own } else { &mut others };
             heads.extend(checkpoint(store, &oid)?.head_ops);
         }
     }
-    closure(store, heads, true)
+    let own = closure(store, own, true, &HashSet::new())?;
+    let others = closure(store, others, true, &own)?;
+    Ok([own, others])
 }
 
 /// The checkpoint `oid`, which has to be what its oid stands for.

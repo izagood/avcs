@@ -96,6 +96,8 @@ pub(crate) struct Said<T> {
 pub(crate) struct Records<'a> {
     pub store: &'a ObjectStore,
     pub trust: &'a Trust,
+    /// The name of the view.
+    view: &'a str,
     /// The bytes of everything that is kept.
     pub held: Meter,
     /// The operations that count.
@@ -110,17 +112,20 @@ pub(crate) struct Records<'a> {
 
 /// The operations that others than their authors answer for.
 struct Accepted {
-    /// Those that are part of a protected head.
-    protected: HashSet<String>,
+    /// Those that are part of the protected head of the view.
+    head: HashSet<String>,
+    /// The others that are part of the protected head of another view.
+    elsewhere: HashSet<String>,
     /// Those that were promoted, each with everybody who did.
     promoters: HashMap<String, Vec<Rc<str>>>,
 }
 
 impl<'a> Records<'a> {
-    pub fn new(store: &'a ObjectStore, trust: &'a Trust) -> Self {
+    pub fn new(store: &'a ObjectStore, trust: &'a Trust, view: &'a str) -> Self {
         Self {
             store,
             trust,
+            view,
             held: Meter::new(Limit::ObjectBytes),
             operations: Meter::new(Limit::Operations),
             malformed: Listed::default(),
@@ -174,7 +179,8 @@ impl<'a> Records<'a> {
     pub fn operation(&mut self, oid: &str, obj: &Value) -> Result<Option<Operation>, RepoError> {
         if !self.trust.counts(oid, obj, &RoleName::Proposer) {
             let accepted = self.accepted_by_others()?;
-            if !accepted.protected.contains(oid) && !accepted.promoters.contains_key(oid) {
+            let protected = accepted.head.contains(oid) || accepted.elsewhere.contains(oid);
+            if !protected && !accepted.promoters.contains_key(oid) {
                 return Ok(None);
             }
             check_oid(oid, obj)?;
@@ -206,9 +212,10 @@ impl<'a> Records<'a> {
                         }
                     }
                 }
-                let protected = protected(self.store)?;
+                let [head, elsewhere] = protected(self.store, self.view)?;
                 Accepted {
-                    protected,
+                    head,
+                    elsewhere,
                     promoters,
                 }
             }
@@ -226,5 +233,12 @@ impl<'a> Records<'a> {
         let accepted = self.accepted.as_ref();
         let promoters = accepted.and_then(|a| a.promoters.get(oid));
         Some(promoters.map_or(&[], Vec::as_slice))
+    }
+
+    /// Whether the operation `oid`, for which no member vouches, is part of the protected head of
+    /// the view.
+    pub fn in_head(&self, oid: &str) -> bool {
+        let accepted = self.accepted.as_ref();
+        accepted.is_some_and(|a| a.head.contains(oid))
     }
 }

@@ -1065,3 +1065,132 @@ fn a_process_that_is_killed_leaves_a_head_that_was_judged() {
     assert_eq!(t.code(&bad), "quarantined");
     assert!(!seen.is_empty());
 }
+
+/// Pick `op` by a decision of the reviewer.
+fn decide(t: &Team, op: &str) {
+    let decision = json!({ "type": "decision", "conflictId": "c", "chosenOps": [op],
+        "rejectedOps": [], "decidedBy": { "kind": "human", "id": "human:r" }, "reason": "r",
+        "createdAt": "t" });
+    t.r.put(decision, Some(&t.reviewer));
+}
+
+/// The paths that `main` has now.
+fn paths(t: &Team) -> Vec<String> {
+    let fold = fold_view(&t.r.store, "main", &FoldOptions::default()).unwrap();
+    fold.reduction.tree.into_keys().collect()
+}
+
+#[test]
+fn what_was_finalized_stays_when_only_its_promoter_passed_it() {
+    // Whether the operation is the head itself or below it, and whether it was promoted before
+    // it was finalized or after.
+    for (below, before) in [(false, true), (false, false), (true, true), (true, false)] {
+        let t = Team::new(json!({ "requiredApprovals": 1 }));
+        let gone = t.r.member("ai:g", "proposer");
+        let op = t.r.risky("a", "ai:g", Some(&gone));
+        t.result(&op, "human:r", Some(&t.reviewer), json!({}));
+        if before {
+            t.r.promote(&op, "human:r", &t.reviewer);
+        }
+        if below {
+            t.after("b", &[&op], Some(&t.ai));
+        }
+        let finalize_now = || {
+            let cp = t.now();
+            t.approve(&cp, "human:m", Some(&t.maintainer), "approve", "1");
+            assert_eq!(t.refusal(&cp), None, "{below} {before}");
+        };
+        finalize_now();
+        let was = paths(&t);
+        t.r.revoke("ai:g", "proposer", &gone);
+        t.r.promote(&op, "human:r", &t.reviewer);
+        assert_eq!(paths(&t), was, "{below} {before}");
+        // Whether there is a protection makes no difference.
+        let rules = t.r.store.get_ref("protection:main").unwrap().unwrap();
+        t.unprotect();
+        assert_eq!(paths(&t), was, "{below} {before}");
+        t.r.store.set_ref("protection:main", &rules).unwrap();
+
+        t.write("c");
+        finalize_now();
+        assert_eq!(paths(&t), [was, vec!["c".to_owned()]].concat());
+    }
+}
+
+#[test]
+fn new_operations_that_no_member_signed_have_to_be_accepted() {
+    let rules = [
+        json!({ "requiredApprovals": 1 }),
+        json!({ "requireOwnerApproval": true }),
+        json!({ "requiredChecks": ["lint"] }),
+    ];
+    for rules in rules {
+        for decided in [false, true] {
+            let t = Team::new(rules.clone());
+            let outside = t.r.risky("a", "human:out", None);
+            t.r.promote(&outside, "human:r", &t.reviewer);
+            let top = t.after("b", &[&outside], Some(&t.ai));
+            t.result(&top, "ci:x", Some(&t.ci), json!({ "kind": "lint" }));
+            let approved = |by: &str, key: &Keypair| {
+                let cp = t.now();
+                t.approve(&cp, by, Some(key), "approve", "1");
+                t.refusal(&cp)
+            };
+            let unaccepted = Refusal::Unaccepted([outside.clone()].into_iter().collect());
+            assert_eq!(unaccepted.code(), "unaccepted");
+            assert_eq!(approved("human:m", &t.maintainer), Some(unaccepted.clone()));
+
+            // The word of whoever promoted it does not change that.
+            t.result(&outside, "human:r", Some(&t.reviewer), json!({}));
+            assert_eq!(approved("human:r", &t.reviewer), Some(unaccepted));
+            assert_eq!(paths(&t), ["b"]);
+            if decided {
+                // Picked by a decision it is in the tree, for others to approve.
+                decide(&t, &outside);
+                if rules.get("requiredChecks").is_none() {
+                    let code = approved("human:r", &t.reviewer).map(|r| r.code());
+                    let needs = ["approvals", "owner_approval"];
+                    assert!(code.is_some_and(|c| needs.contains(&c)), "{code:?}");
+                }
+            } else {
+                t.result(&outside, "ci:x", Some(&t.ci), json!({}));
+            }
+            assert_eq!(paths(&t), ["a", "b"]);
+            assert_eq!(approved("human:m", &t.maintainer), None);
+        }
+    }
+}
+
+#[test]
+fn which_operations_have_to_be_accepted() {
+    // One that a later operation superseded is fine.
+    let t = Team::new(json!({ "requiredApprovals": 1 }));
+    let outside = t.r.risky("a", "human:out", None);
+    t.r.promote(&outside, "human:r", &t.reviewer);
+    t.after("a", &[&outside], Some(&t.ai));
+    let cp = t.now();
+    t.approve(&cp, "human:m", Some(&t.maintainer), "approve", "1");
+    assert_eq!(t.refusal(&cp), None);
+
+    // One that a member signed is not looked at, nor is any if nothing is asked for.
+    for (rules, signed) in [
+        (json!({ "requiredApprovals": 1 }), true),
+        (json!({}), false),
+    ] {
+        let t = Team::new(rules);
+        let op = t.r.risky("a", "ai:a", signed.then_some(&t.ai));
+        t.r.promote(&op, "human:r", &t.reviewer);
+        t.after("b", &[&op], Some(&t.ai));
+        let cp = t.now();
+        t.approve(&cp, "human:m", Some(&t.maintainer), "approve", "1");
+        assert_eq!(t.refusal(&cp), None);
+
+        // What is part of the head is not asked about again.
+        t.r.revoke("ai:a", "proposer", &t.ai);
+        t.r.protection(json!({ "requiredApprovals": 1 }));
+        t.r.write("c", "ci:x", Some(&t.ci), json!({}));
+        let cp = t.now();
+        t.approve(&cp, "human:m", Some(&t.maintainer), "approve", "1");
+        assert_eq!(t.refusal(&cp), None);
+    }
+}

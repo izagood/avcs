@@ -122,6 +122,93 @@ fn passing_what_one_promoted_earns_nothing() {
 }
 
 #[test]
+fn passing_what_one_promoted_counts_in_the_head_of_the_view() {
+    let r = Repo::new();
+    let reviewer = r.member("human:r", "reviewer");
+    // Another name for the reviewer.
+    r.put(
+        r.membership("human:t", "reviewer", &reviewer),
+        Some(&r.root),
+    );
+    let op = r.risky("a", "human:t", None);
+    let other = r.risky("b", "human:out", None);
+    for op in [&op, &other] {
+        r.promote(op, "human:r", &reviewer);
+        r.passes(op, "human:r", Some(&reviewer));
+    }
+    let head = r.checkpoint(&[&op, &other], "h");
+    // Not in the head of another view, nor in what a line was forked from.
+    r.store.set_ref("head:other", &head).unwrap();
+    assert_eq!(r.status(&other), Rejected);
+    let line = json!({ "type": "line", "name": "side", "baseLine": "main", "forkCheckpointOid": head,
+        "createdAt": "t" });
+    let view = json!({ "type": "view", "name": "side", "baseViewOid": null, "createdAt": "t",
+        "query": { "includeStatuses": ["accepted"], "line": "side" } });
+    r.store.set_ref("line:side", &r.put(line, None)).unwrap();
+    r.store.set_ref("view:side", &r.put(view, None)).unwrap();
+    r.store.set_ref("head:main", &head).unwrap();
+    let side = fold_view(&r.store, "side", &FoldOptions::default()).unwrap();
+    assert_eq!(side.reduction.statuses[&other], Rejected);
+    // In that of this view, except for the author.
+    assert_eq!(r.status(&other), Accepted);
+    assert_eq!(r.status(&op), Rejected);
+
+    // Only a pass does.
+    let partial = json!([{ "name": "partial", "when": {}, "effect":
+        { "type": "require_evidence", "evidence": "unit_test", "result": "partial" } }]);
+    rules(&r, partial);
+    r.put(
+        json!({ "type": "evidence", "forOps": [other], "kind": "unit_test", "result": "partial",
+            "producedBy": { "kind": "human", "id": "human:r" }, "createdAt": "t" }),
+        Some(&reviewer),
+    );
+    assert_eq!(r.status(&other), Rejected);
+}
+
+#[test]
+fn passing_what_one_promoted_does_not_help_its_author() {
+    let r = Repo::new();
+    let reviewer = r.member("human:r", "reviewer");
+    let ci = r.member("ci:x", "proposer");
+    let write = |path: &str| {
+        let op = r.write(path, "human:out", None, json!({}));
+        r.promote(&op, "human:r", &reviewer);
+        op
+    };
+    let old = write("a");
+    r.protect(&[&old]);
+    let new = [
+        contend(&r, "human:out", None),
+        contend(&r, "ci:x", Some(&ci)),
+    ];
+    r.promote(&new[0], "human:r", &reviewer);
+    let scores = || -> Vec<f64> {
+        let conflicts = r.fold().reduction.conflicts;
+        conflicts[0].options.iter().map(|o| o.score).collect()
+    };
+    let before = scores();
+    r.passes(&old, "human:r", Some(&reviewer));
+    assert_eq!(scores(), before);
+    // Somebody else's word does.
+    r.passes(&old, "ci:x", Some(&ci));
+    assert!(r.fold().reduction.conflicts.is_empty());
+    assert_eq!(r.status(&new[0]), Accepted);
+}
+
+/// Write the file `f` with a content of one's own.
+fn contend(r: &Repo, by: &str, key: Option<&Keypair>) -> String {
+    let (blob, intent) = (r.blob(by), r.intent());
+    r.put(
+        json!({ "type": "operation", "sessionOid": "s", "intentOid": intent,
+            "actor": { "kind": "ai_agent", "id": by },
+            "target": { "entityKind": "file", "entityId": "f" },
+            "body": { "kind": "put_file", "path": "f", "blobOid": blob },
+            "causalDeps": [], "declaredPurpose": "p", "lamport": 1, "createdAt": "t" }),
+        key,
+    )
+}
+
+#[test]
 fn a_failure_counts_also_if_whoever_promoted_it_says_so() {
     let r = Repo::new();
     let reviewer = r.member("human:r", "reviewer");
