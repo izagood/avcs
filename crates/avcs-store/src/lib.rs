@@ -13,6 +13,7 @@
 //! ```
 
 mod batch;
+mod compare;
 mod error;
 mod fsck;
 mod fsio;
@@ -28,6 +29,7 @@ mod refs;
 mod store;
 
 pub use batch::Batch;
+pub use compare::Comparison;
 pub use error::StoreError;
 pub use fsck::{Corrupt, FsckReport};
 pub use leftovers::Leftovers;
