@@ -649,8 +649,8 @@ mod tests {
         assert_eq!(whole.reduction.tree.len(), 3);
         assert_eq!((whole.pending.len(), whole.missing.len()), (2, 1));
         let all = asked.get();
-        // Once for every object, except for the memberships, and more.
-        assert!(all > r.store.list_oids(None).unwrap().len(), "{all}");
+        // For every object that it reads or looks for, and in every step.
+        assert_eq!(all, 39);
         for times in 0..all {
             let e = fold(times).unwrap_err();
             assert!(e.is_stopped(), "{times}: {e}");

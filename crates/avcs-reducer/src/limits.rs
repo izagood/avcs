@@ -668,21 +668,17 @@ mod tests {
             }
             ops
         };
-        // To look at its content, to find what it was built on, to decide, and to apply it.
-        assert!(asked(&of_kind(OperationKind::PutFile), &blobs) >= 4 * 20);
-        // Also to count the edits of its file, to read, to compare, and to look for overlaps.
-        assert!(asked(&of_kind(OperationKind::EditFile), &blobs) >= 8 * 20);
-
-        // Overlapping edits: again for each comparison and each contended place.
-        let apart = asked(&edits(&["a", "c"]), &blobs);
-        let overlapping = asked(&edits(&["a", "b"]), &blobs);
-        assert!(overlapping > apart, "{overlapping} {apart}");
-
-        // One operation can be built on many.
+        // How often it asks tells whether it does so in every step, for each operation, file,
+        // comparison and contended place, and now and then in a long list of dependencies.
+        let count = |ops: &[Operation]| asked(ops, &blobs);
+        assert_eq!(count(&of_kind(OperationKind::PutFile)), 100);
+        assert_eq!(count(&of_kind(OperationKind::EditFile)), 180);
+        assert_eq!(count(&edits(&["a", "c"])), 21);
+        assert_eq!(count(&edits(&["a", "b"])), 27);
         let mut long = edits(&["a", "b"]);
         long[1].causal_deps = vec!["o0".into()];
-        let short = asked(&long, &blobs);
+        assert_eq!(count(&long), 12);
         long[1].causal_deps = vec!["o0".into(); 10 * 256];
-        assert!(asked(&long, &blobs) >= short + 5);
+        assert_eq!(count(&long), 22);
     }
 }

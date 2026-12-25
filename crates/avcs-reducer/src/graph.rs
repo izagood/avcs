@@ -306,6 +306,8 @@ impl<'a> Graph<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use avcs_core::Value;
 
     use super::*;
@@ -370,9 +372,13 @@ mod tests {
                 .collect();
             let directly = g.reached_directly(from, between, to, &meter);
             assert_eq!(directly.unwrap(), expected);
-            // Either way.
-            let among = g.reached_among(from, between, to, &meter);
+            // Either way. It asks whether to go on before each that it looks at.
+            let asked = Cell::new(0);
+            let count = || asked.replace(asked.get() + 1) == usize::MAX;
+            let counting = Meter::new(&|_| u64::MAX, &count);
+            let among = g.reached_among(from, between, to, &counting);
             assert_eq!(among.unwrap(), expected);
+            assert_eq!(asked.get(), between.len() + to.len());
             if !from.is_empty() && !to.is_empty() {
                 let stopped = Err(ReduceError::Stopped);
                 assert_eq!(g.reached_directly(from, between, to, &stop), stopped);
