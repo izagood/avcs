@@ -11,6 +11,9 @@ import fsp, { cp, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
 import { Buffer } from "node:buffer";
 import { assertInteropSafe, canonicalize, computeOid } from "../../src/core/canonical.ts";
 import { decodeCbor, encodeCbor } from "../../src/core/cbor.ts";
@@ -424,6 +427,32 @@ test("Rust 가 팩을 치운 저장소를 TS 가 묶어도 다른 팩은 그대�
   const again = new ObjectStore(dir);
   for (const oid of oids) assert.ok(await again.get(oid));
   assert.deepEqual(await rust("open", { dir, roots }), { usable: true, noAdmin: true });
+});
+
+test("Rust 가 팩을 치우다 어디서 멈췄든 TS 가 바로 묶어도 잃는 것이 없다", async () => {
+  const top = await newDir();
+  const args = ["test", "--locked", "-q", "-p", "avcs-store", "--lib", "leave_stores_that_were_stopped", "--", "--ignored"];
+  await promisify(execFile)("cargo", args, { env: { ...process.env, AVCS_STOPS: top }, cwd: fileURLToPath(new URL("../..", import.meta.url)) });
+  let stops = 0;
+  for (const scene of await readdir(top)) {
+    const oids = (await readFile(join(top, scene, "oids"), "utf8")).split("\n");
+    for (const stop of await readdir(join(top, scene, "stops"))) {
+      const dir = join(top, scene, "stops", stop);
+      const at = (...p: string[]): string => join(dir, ".avcs", ...p);
+      await rm(at("locks"), { recursive: true, force: true });
+      const before = [await files(at("packs")), await files(at("damaged")).catch(() => new Map<string, string>())];
+      const s = new ObjectStore(dir);
+      const added = await s.put({ type: "note", stop } as unknown as AnyObject);
+      assert.ok((await s.pack()).packed > 0);
+      const after = [await files(at("packs")), await files(at("damaged")).catch(() => new Map<string, string>())];
+      for (const [n, was] of before.entries())
+        for (const [name, bytes] of was) assert.equal(after[n]!.get(name), bytes, `${scene} ${stop} ${name}`);
+      const again = new ObjectStore(dir);
+      for (const oid of [...oids, added]) assert.ok(await again.get(oid), `${scene} ${stop} ${oid}`);
+      stops++;
+    }
+  }
+  assert.ok(stops >= 30, String(stops));
 });
 
 test("잠금은 두 구현 사이에서도 서로를 막는다", async () => {

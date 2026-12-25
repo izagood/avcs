@@ -36,7 +36,7 @@ mod unread;
 pub use batch::Batch;
 pub use compare::{Comparison, Listed};
 pub use error::StoreError;
-pub use fsck::{Corrupt, FsckReport};
+pub use fsck::{Corrupt, FsckReport, Unverified};
 pub use leftovers::Leftovers;
 pub use logs::{OpLogEntry, OpMeta};
 pub use salvage::Salvage;

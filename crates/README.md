@@ -242,12 +242,14 @@ AVCS_CROSS_SEED=<seed> npm run cross   # 차분 시험이 어긋났을 때 그 s
     | `Comparison::lost`, `FsckReport::lost` | 손상된 사본이 있는데 남은 것의 서명이 확인되지 않는다. 서명을 잃었을 수 있다 | **멈춘다.** 상대에게서 다시 받는다 |
     | `FsckReport::corrupt` | 손상됐거나 제자리에 없는 오브젝트, 팩과 맞지 않는 색인 | **멈춘다.** 상대에게서 다시 받는다 |
     | `FsckReport::foreign` | 손상된 것이 아니라 이 구현이 다루지 않는 기록·파일(`type` 형식이 다름, 너무 깊은 중첩, 너무 많은 메모리 등) | 알리기만 한다. admin 이 서명한 redaction 은 `apply_redactions` 가 적용한다 |
+    | `FsckReport::unverified` | root 서명이 확인된 사본이 없는 멤버십. 효력이 없다. `revocation` 이 참이면 폐기 기록이고, 거기 적힌 키를 아직 쓸 수 있을지 모른다. `signed` 는 확인되지 않는 서명이 있다는 뜻이다 | 옛 저장소에는 서명 없는 멤버십이 있으므로 그것만으로 멈추지 않는다. 사람에게 알리고, `revocation` 은 하나씩 정하거나 다시 받는다 |
     | `Comparison::undecided`, `Leftovers::undecided` | root 키를 주지 않아 견주지 못했다 | 알리기만 한다. root 키를 주고 다시 부른다 |
     | `Leftovers::again_in` | 아직 치우지 않은 임시 파일이 있다 | 알리기만 한다. 그만큼 지난 뒤 다시 부른다 |
     | `FsckReport::outranked` | 그 사이 더 나은 사본이 생겼다 | `compare_copies` 를 다시 부른다 |
     | `*_missing_from_log` | 로그에 빠진 것이 있었다 | `rebuild` 가 채운다 |
 
-    `FsckReport::is_damaged` 가 참이거나 `Comparison::lost` 가 비어 있지 않으면 멈춘다. `ok` 는 `foreign` 을 세지 않는다. `lost`·`undecided`·`foreign` 은 개수(`count`)와 앞의 1,000 개(`first`)만 준다.
+    `FsckReport::is_damaged` 가 참이거나 `Comparison::lost` 가 비어 있지 않으면 멈춘다. `ok` 는 `foreign` 과 `unverified` 를 세지 않는다. `unverified` 는 root 키 없이 열면 언제나
+    비어 있으니, 그때는 확인한 것이 아니다. `lost`·`undecided`·`foreign`·`unverified` 는 개수(`count`)와 앞의 1,000 개(`first`)만 준다.
   - 요청을 받는 쪽은 `fsck` 가 통과한 뒤 `apply_redactions` → `remove_leftovers` 를 다시 → 요청 받기 순서로 마저 한다.
     어느 단계든 오류가 나거나, `FsckReport::is_damaged` 가 참이거나, `Redactions::damaged` 가 비어 있지 않으면 요청을
     받지 않는다.
@@ -264,20 +266,33 @@ AVCS_CROSS_SEED=<seed> npm run cross   # 차분 시험이 어긋났을 때 그 s
     4. 여는 순서를 처음부터 끝까지 다시 한다: `remove_leftovers` → `compare_copies` → `fsck`(`rebuild`) →
        `apply_redactions` → `remove_leftovers`. 그 전에는 가렸던 내용이 다시 읽힐 수 있으므로 요청을 받지 않는다.
   - `salvage` 는 바꿀 팩 가운데 가장 큰 것의 3~4배만큼 메모리를 쓴다(276MB 팩에서 954MB).
-  - `salvage` 가 도중에 끝났으면 같은 `give_up` 으로 다시 부른다. 그 전에는 `fsck` 가 손상을 알릴 수 있다.
-  - 백업에서 팩을 되돌릴 때는 `.pack` 과 `.idx` 를 함께 되돌린다. `.pack` 만 있으면 읽히지 않는다. 그 안에 다른 곳에 없는 것이
-    있으면 `fsck` 가 알리니 `salvage` 를 부른다.
+  - `salvage` 가 도중에 끝났으면 같은 `give_up` 으로 다시 부른다. 그 전에는 `fsck` 가 손상을 알릴 수 있다. 바꾸던 팩에 대해
+    더 묻는 것이 있으면 보고 정한 뒤 `give_up` 에 더해 부른다.
+  - 백업에서 팩을 되돌릴 때는 아무도 저장소를 쓰지 않을 때 `.pack` 과 `.idx` 를 같은 백업에서 함께 되돌린다. 번호가 같아도 같은
+    팩이 아닐 수 있으니, 이름만 보지 말고 두 파일의 내용을 백업과 견준다. 빈 `pack-N.pack` 은 없는 것으로 본다.
+    - 두 파일이 모두 백업과 같으면 그대로 둔다.
+    - 없는 파일이 있고 남은 파일은 백업과 같으면, 없는 것을 그 번호로 넣는다. 둘 다 없을 때도 같다. 빈 `pack-N.pack` 은 덮어도 된다.
+    - 하나라도 백업과 다르면 **덮지 않는다.** 있던 파일은 그대로 두고, 백업의 두 파일을 쓰지 않는 번호로 이름을 바꿔 함께 넣는다.
+      번호는 `.pack` 도 `.idx` 도 없는 가장 작은 것으로 한다. 번호를 건너뛰면 `.pack` 의 개수로 다음 번호를 정하는 TS 가 나중에
+      있는 팩의 번호를 다시 쓸 수 있다. 여러 팩을 되돌리면 제 번호로 넣을 것을 먼저 넣는다.
+    - 다 넣은 뒤 여는 순서를 처음부터 다시 한다. `fsck` 가 손상을 알리면 `salvage` 를 부른다. 이때 앞서 쓰던 `give_up` 은
+      버리고 `salvage(&[])` 부터 시작한다. 앞에서 포기한 것은 다른 파일을 보고 정한 것이다.
+    - `.pack` 만 되돌리면 읽히지 않는다. 그 안에 다른 곳에 없는 것이 있으면 `fsck` 가 알린다.
   - 가리거나 지웠을 수 있는 blob 이 제자리에 없고 다른 곳이나 살릴 팩에만 있으면, 제자리에 넣지 않고 `.avcs/damaged/` 로만 옮겨
-    `withheld` 로 알린다. 다시 부르면 나오지 않으니 그때 확인한다. 내용이 필요하면 그 blob 을 다시 저장한다.
+    `withheld` 로 알린다. 다시 부르면 나오지 않으니 그때 확인한다. 내용이 필요하면 그 blob 을 다시 저장한다. 다른 팩에도 있어
+    여전히 읽히는 것은 `withheld` 가 아니라 `still_read` 로 알린다. 가려야 하는 것이면 `apply_redactions` 를 부르고, undo 가
+    지운 것이면 `purged_stub` 을 `overwrite_at` 으로 제자리에 넣는다.
   - 손상된 blob 을 되살리는 일(`delete_object` → `put` → `apply_redactions`)은 서버를 닫고 한다. `put` 부터
     `apply_redactions` 까지는 내용이 읽힌다. admin 서명이 확인되지 않는 redaction 은 적용되지 않으므로, 그런 것만 있는 blob 을
     되살리면 내용이 계속 남는다.
   - 팩은 없고 색인만 남았으면 색인에 적힌 것을 모두 손상으로 본다. 색인이 없는 팩은 다른 곳에 없는 것이 들어 있을 때만
     `fsck` 가 팩 파일 이름으로 알리고 `salvage` 가 살린다. 쓰다가 강제 종료되어 남은 것은 손상이 아니며, 저장소에 모두 있는
     것이 확인되면 `remove_leftovers` 가 `.avcs/damaged/` 로 옮긴다. TS 가 `.pack` 파일의 개수로 다음 번호를 정하므로 그 자리에는
-    빈 파일을 남긴다. 옮기다 강제 종료되었으면 다음 `remove_leftovers` 가 만든다.
+    빈 파일을 남긴다. 옮길 때 이름이 비는 순간은 없다. `damaged/` 에 만든 빈 파일과 팩을 한 번에 맞바꾸고, 그럴 수 없는 파일
+    시스템에서는 하드 링크나 복사본을 `damaged/` 에 먼저 만든 뒤 빈 파일로 덮는다. 도중에 강제 종료되면 `damaged/` 에 빈 파일이나
+    같은 사본이 하나 더 남을 수 있다.
   - `fsck` 가 `pack-N.idx` 를 알리고 `packs/pack-N.pack` 이 비어 있으면, 먼저 `.avcs/damaged/` 에서 이름이 `pack-N.pack` 으로
-    끝나는 파일을 찾는다. 있으면 아무도 저장소를 쓰지 않을 때 `packs/pack-N.pack` 으로 복사하고 여는 순서를 처음부터 다시 한다.
+    끝나는, 비어 있지 않은 파일을 찾는다. 여러 개면 하나씩 넣어 본다. 틀린 것을 넣으면 `fsck` 가 계속 알리니 다른 것으로 바꾼다. 있으면 아무도 저장소를 쓰지 않을 때 `packs/pack-N.pack` 으로 복사하고 여는 순서를 처음부터 다시 한다.
     없거나 그래도 알리면 `salvage` 를 부른다.
   - `.avcs/damaged/` 는 아무도 읽지 않는다. 그 뒤에 가려진 내용이 남아 있을 수 있으니, 다른 프로그램의 `pack` 이 끝나고
     `fsck` 가 통과한 것을 확인한 뒤 사람이 지운다. `pack` 이 도중에 강제 종료될 때마다 그때 묶던 만큼 늘 수 있다.

@@ -3934,7 +3934,7 @@ fn a_pack_that_was_put_back_without_its_index_is_looked_at() {
 }
 
 #[test]
-fn what_was_given_up_of_a_pack_need_not_be_named_otherwise_later() {
+fn salvaging_ends_after_the_index_was_set_aside_alone() {
     for (n, damage) in DAMAGE.iter().enumerate() {
         let g = Governed::new();
         let objects = [1, 2, 3].map(|n| as_stored(&obj(&format!(r#"{{"type":"note","n":{n}}}"#))));
@@ -3961,7 +3961,11 @@ fn what_was_given_up_of_a_pack_need_not_be_named_otherwise_later() {
         fs::write(base.with_extension("pack"), &data).unwrap();
         let (s, _) = opened(&g);
         let done = s.salvage(&give_up).unwrap();
-        assert!(done.is_complete(), "{n}: {give_up:?} {done:?}");
+        // It asks about what the pack alone does not tell, and once only.
+        let more = [done.missing, done.unconfirmed, done.unnamed].concat();
+        assert!(more.len() <= 1, "{n}: {give_up:?} {more:?}");
+        let done = s.salvage(&[give_up, more].concat()).unwrap();
+        assert!(done.is_complete(), "{n}: {done:?}");
         let (_, r) = opened(&g);
         assert!(!r.is_damaged(), "{n}: {r:?}");
         assert_eq!(fs::read(base.with_extension("pack")).unwrap(), b"");
@@ -4018,5 +4022,146 @@ fn a_blob_that_may_have_been_evicted_is_not_put_in_its_place() {
             ))
             .unwrap();
         assert_eq!(g.content(), b"secret");
+    }
+}
+
+#[test]
+fn an_index_that_was_set_aside_does_not_answer_for_another_pack() {
+    let g = Governed::new();
+    let objects = [1, 2].map(|n| as_stored(&obj(&format!(r#"{{"type":"note","n":{n}}}"#))));
+    write_pack(&g.store, 0, &objects);
+    let base = g.store.root().join("packs/pack-0");
+    fs::create_dir_all(g.store.root().join("damaged")).unwrap();
+    let index = g.store.root().join("damaged/pack-0.idx");
+    fs::rename(base.with_extension("idx"), index).unwrap();
+    // The first object is the same.
+    let other = [&objects[0].1[..], &vec![0xff; objects[1].1.len()]].concat();
+    fs::write(base.with_extension("pack"), other).unwrap();
+    g.put(r#"{"type":"note","n":2}"#, None);
+    let done = opened(&g).0.salvage(&[]).unwrap();
+    assert_eq!(done.unnamed, ["pack-0.pack"]);
+    let done = g.store.salvage(&done.unnamed).unwrap();
+    assert!(done.is_complete(), "{done:?}");
+    assert!(!opened(&g).1.is_damaged());
+}
+
+#[test]
+fn an_index_that_was_set_aside_tells_what_else_there_was() {
+    let g = Governed::new();
+    let objects = [1, 2].map(|n| as_stored(&obj(&format!(r#"{{"type":"note","n":{n}}}"#))));
+    write_pack(&g.store, 0, &objects);
+    let base = g.store.root().join("packs/pack-0");
+    fs::create_dir_all(g.store.root().join("damaged")).unwrap();
+    let index = g.store.root().join("damaged/pack-0.idx");
+    fs::rename(base.with_extension("idx"), index).unwrap();
+    fs::write(base.with_extension("pack"), &objects[0].1).unwrap();
+    let done = opened(&g).0.salvage(&[]).unwrap();
+    assert_eq!(done.missing, [&objects[1].0[..]], "{done:?}");
+    assert!(g.store.salvage(&done.missing).unwrap().is_complete());
+    assert!(g.store.get(&objects[0].0).is_ok());
+}
+
+#[test]
+fn an_object_with_an_address_that_is_wrong_is_told() {
+    // Whether what is written there still looks like an address.
+    for is_one in [false, true] {
+        let g = Governed::new();
+        let key = keypair();
+        g.member("human:a", &key, ADMIN, Some(&g.root));
+        let body = membership("human:a", &key.public_key, REVOKED);
+        let (oid, mut raw) = as_stored(&signed(&body, Some(&g.root)));
+        let at = raw.windows(oid.len()).position(|w| w == oid.as_bytes());
+        match is_one {
+            true => raw[at.unwrap()] ^= 1,
+            false => raw[at.unwrap() + oid.len() - 1] = b'~',
+        }
+        write_pack(&g.store, 0, &[(oid, raw)]);
+        fs::remove_file(g.store.root().join("packs/pack-0.idx")).unwrap();
+        let (s, r) = opened(&g);
+        assert!(r.is_damaged());
+        let done = s.salvage(&[]).unwrap();
+        assert_eq!(
+            (done.unnamed.len(), done.missing.len()),
+            (usize::from(!is_one), usize::from(is_one))
+        );
+        assert!(opened(&g).1.is_damaged());
+        let give_up = [done.unnamed, done.missing].concat();
+        assert!(s.salvage(&give_up).unwrap().is_complete());
+        assert!(!opened(&g).1.is_damaged());
+    }
+}
+
+#[test]
+fn a_blob_that_another_pack_has_is_told_apart_from_one_that_is_gone() {
+    let blob = as_stored(&obj(r#"{"type":"blob","data":"eA==","encoding":"base64"}"#));
+    for elsewhere in [false, true] {
+        let g = Governed::new();
+        g.put(
+            &format!(r#"{{"type":"undo","purged":["{}"]}}"#, blob.0),
+            None,
+        );
+        let note = as_stored(&obj(r#"{"type":"note"}"#));
+        write_pack(&g.store, 0, &[blob.clone(), note]);
+        fs::remove_file(g.store.root().join("packs/pack-0.idx")).unwrap();
+        if elsewhere {
+            write_pack(&g.store, 1, std::slice::from_ref(&blob));
+        }
+        let done = g.store.salvage(&[]).unwrap();
+        assert!(done.is_complete(), "{done:?}");
+        let (told, other) = match elsewhere {
+            true => (&done.still_read, &done.withheld),
+            false => (&done.withheld, &done.still_read),
+        };
+        assert_eq!((&told[..], &other[..]), (&[blob.0.clone()][..], &[][..]));
+        assert_eq!(g.store.get(&blob.0).is_ok(), elsewhere);
+    }
+}
+
+#[test]
+fn a_membership_that_no_root_confirms_is_told_and_is_no_damage() {
+    let other_root = keypair();
+    for packed in [false, true] {
+        let g = Governed::new();
+        let key = keypair();
+        let admin = g.member("human:a", &key, ADMIN, Some(&g.root));
+        assert!(g.store.fsck(true).unwrap().unverified.is_empty());
+        let bare = g.member("human:b", &keypair(), ADMIN, None);
+        let revoked = g.member("human:a", &key, REVOKED, Some(&g.root));
+        let foreign = g.member("human:c", &keypair(), REVOKED, Some(&other_root));
+        assert_eq!(opened(&g).1.unverified.count, 2);
+        // The signature is not what it was.
+        let file = object_file(&g.store, &revoked);
+        let mut raw = fs::read(&file).unwrap();
+        let sig = g.store.get(&revoked).unwrap();
+        let sig = sig.get("sig").unwrap().str_field("sig").unwrap().to_owned();
+        let at = raw.windows(sig.len()).position(|w| w == sig.as_bytes());
+        let at = at.unwrap();
+        raw[at] = if raw[at] == b'A' { b'B' } else { b'A' };
+        fs::write(&file, raw).unwrap();
+        if packed {
+            g.store.pack().unwrap();
+        }
+        let (s, r) = opened(&g);
+        assert!(r.ok(), "{r:?}");
+        let mut told: Vec<_> = r.unverified.first.iter().collect();
+        told[..2].sort_by_key(|m| m.oid != revoked);
+        let told: Vec<_> = told
+            .iter()
+            .map(|m| (&m.oid, m.revocation, m.signed))
+            .collect();
+        let all = [
+            (&revoked, true, true),
+            (&foreign, true, true),
+            (&bare, false, false),
+        ];
+        assert_eq!(told, all, "{packed}");
+        assert!(!told.iter().any(|(oid, ..)| **oid == admin));
+        // Without root keys nobody can tell.
+        let unrooted = ObjectStore::new(&g._dir.0);
+        assert!(unrooted.fsck(false).unwrap().unverified.is_empty());
+        // The signed copy again takes it off the list.
+        g.member("human:a", &key, REVOKED, Some(&g.root));
+        assert_eq!(opened(&g).1.unverified.count, 2);
+        assert!(Admins::load(&s).unwrap().is_empty());
     }
 }

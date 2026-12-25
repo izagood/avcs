@@ -1,14 +1,14 @@
 //! Packs without an index. Nothing reads them.
 
 use std::fs::{self, File};
-use std::io::ErrorKind;
-use std::path::Path;
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use crate::condition::{Condition, condition};
 use crate::error::AtPath;
-use crate::fsio::{is_taken, mkdir, names, read_opt};
-use crate::leftovers::needs_roots;
+use crate::fsio::{Swapped, is_taken, mkdir, names, read_opt};
+use crate::leftovers::{needs_roots, remove};
 use crate::oid::is_oid;
 use crate::pack::{pack_number, records};
 use crate::salvage::DAMAGED;
@@ -24,6 +24,46 @@ pub(crate) enum Orphan {
     Undecided,
     /// It has, or may have, something that is nowhere else.
     Unique,
+}
+
+/// Tells the file at a path from another one that takes its place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Identity {
+    /// Its device and number, where files have them.
+    file: Option<(u64, u64)>,
+    length: u64,
+    written: Option<SystemTime>,
+}
+
+impl Identity {
+    /// `None` if there is no file.
+    pub(crate) fn of(path: &Path) -> Result<Option<Self>, StoreError> {
+        let meta = match fs::metadata(path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            meta => meta.at(path)?,
+        };
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::MetadataExt;
+            Some((meta.dev(), meta.ino()))
+        };
+        #[cfg(not(unix))]
+        let file = None;
+        Ok(Some(Self {
+            file,
+            length: meta.len(),
+            written: meta.modified().ok(),
+        }))
+    }
+}
+
+/// What came of [`ObjectStore::vacate`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Vacated {
+    /// There is an empty file now, and what was there is here.
+    Moved(PathBuf),
+    /// Another file has come since, or none is there any more. It is as it was.
+    Changed,
 }
 
 impl ObjectStore {
@@ -106,13 +146,14 @@ impl ObjectStore {
             let judge = Judge::new(self);
             let mut names = Vec::new();
             for name in self.orphans()? {
-                let written = fs::metadata(self.root.join("packs").join(&name));
-                let written = written.and_then(|m| m.modified());
+                let Some(was) = Identity::of(&self.root.join("packs").join(&name))? else {
+                    continue;
+                };
                 let age = |t| SystemTime::now().duration_since(t).unwrap_or_default();
-                if written.is_ok_and(|t| age(t) >= older_than)
+                if was.written.is_some_and(|t| age(t) >= older_than)
                     && self.look_at_orphan(&judge, &name)? == Orphan::Repeated
                 {
-                    names.push(name);
+                    names.push((name, was));
                 }
             }
             Ok::<_, StoreError>(names)
@@ -123,18 +164,103 @@ impl ObjectStore {
         // Whoever writes one holds the lock.
         let lock = self.lock_copies_of_the_dead()?;
         let mut moved = 0;
-        for name in repeated()? {
+        for (name, was) in repeated()? {
             // The next call goes on.
             if !lock.is_held() {
                 break;
             }
             let pack = self.root.join("packs").join(&name);
-            moved += usize::from(self.move_aside(&pack, &name)?.is_some());
-            step::reached();
-            self.take_name(&pack)?;
+            moved += usize::from(self.vacate(&pack, &was)? != Vacated::Changed);
             step::reached();
         }
         Ok(moved)
+    }
+
+    /// Move the file `pack` to `damaged/` and leave an empty one in its place, if it is still the
+    /// one that `was` there. At no time is there none: the names of packs are taken for good, and
+    /// the reference implementation counts the files to find the next one.
+    ///
+    /// Where files can change places, no other file that comes in between is lost, whoever holds
+    /// the lock. Elsewhere it is looked at right before.
+    pub(crate) fn vacate(&self, pack: &Path, was: &Identity) -> Result<Vacated, StoreError> {
+        let name = pack.file_name().unwrap_or_default().to_string_lossy();
+        let is_same = |path: &Path| Ok::<_, StoreError>(Identity::of(path)?.as_ref() == Some(was));
+        let to = self.place_aside(&name)?;
+        File::create_new(&to).at(&to)?;
+        step::reached();
+        match self.swaps.swap(&to, pack) {
+            Swapped::Done => {
+                step::reached();
+                if !is_same(&to)? {
+                    // Back at once. If yet another one came, that is kept here instead.
+                    self.swaps.swap(&to, pack);
+                    self.discard_empty(&to)?;
+                    return Ok(Vacated::Changed);
+                }
+            }
+            Swapped::Missing => {
+                self.discard_empty(&to)?;
+                return Ok(Vacated::Changed);
+            }
+            Swapped::Unsupported => {
+                self.discard_empty(&to)?;
+                return self.vacate_by_rename(pack, was, |from, to| fs::hard_link(from, to));
+            }
+        }
+        self.sync_parents([&to, pack])?;
+        Ok(Vacated::Moved(to))
+    }
+
+    /// [`vacate`](Self::vacate) where files cannot change places, given how to have a file under
+    /// another name as well. If that cannot be done either, the content is copied.
+    fn vacate_by_rename(
+        &self,
+        pack: &Path,
+        was: &Identity,
+        link: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    ) -> Result<Vacated, StoreError> {
+        let name = pack.file_name().unwrap_or_default().to_string_lossy();
+        // Whoever did this before may have been killed right after.
+        let mut to = self.root.join(DAMAGED).join(&*name);
+        let is_kept = match Identity::of(&to)? {
+            Some(kept) if kept == *was => true,
+            Some(kept) if kept.length == was.length => read_opt(&to)? == read_opt(pack)?,
+            _ => false,
+        };
+        if !is_kept {
+            to = self.place_aside(&name)?;
+            if link(pack, &to).is_err() {
+                let Some(data) = read_opt(pack)? else {
+                    return Ok(Vacated::Changed);
+                };
+                self.disk.write_atomic(&to, &data)?;
+            }
+        }
+        self.sync_parents([&to])?;
+        step::reached();
+        let empty = self.disk.stage(pack, b"")?;
+        if Identity::of(pack)?.as_ref() != Some(was) {
+            return Ok(Vacated::Changed);
+        }
+        empty.publish()?;
+        self.sync_parents([pack])?;
+        Ok(Vacated::Moved(to))
+    }
+
+    /// Delete `file`, which this made, unless there is something in it.
+    fn discard_empty(&self, file: &Path) -> Result<(), StoreError> {
+        match size_of(file)? {
+            0 => remove(file).map(|_| ()),
+            _ => Ok(()),
+        }
+    }
+
+    fn sync_parents<'p>(
+        &self,
+        files: impl IntoIterator<Item = &'p (impl AsRef<Path> + ?Sized + 'p)>,
+    ) -> Result<(), StoreError> {
+        let mut dirs = files.into_iter().filter_map(|file| file.as_ref().parent());
+        dirs.try_for_each(|dir| self.disk.sync_dir(dir))
     }
 
     /// See to it that the names of all packs that were set aside are still taken; whoever was doing
@@ -194,3 +320,88 @@ mod step {
 
 #[cfg(test)]
 use crate::leftovers::step;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fsio::{EXCHANGE, Exchange};
+
+    struct Dir(PathBuf);
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn store(name: &str) -> (Dir, ObjectStore, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("avcs-rs-{name}-{}", std::process::id()));
+        let store = ObjectStore::new(&dir);
+        store.init().unwrap();
+        let pack = store.root().join("packs/pack-0.pack");
+        mkdir(pack.parent().unwrap()).unwrap();
+        fs::write(&pack, "one").unwrap();
+        (Dir(dir), store, pack)
+    }
+
+    fn set_aside(store: &ObjectStore) -> Vec<(String, Vec<u8>)> {
+        let dir = store.root().join(DAMAGED);
+        let files = names(&dir, false).unwrap().into_iter();
+        files
+            .map(|name| (name.clone(), fs::read(dir.join(name)).unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn a_pack_that_comes_in_between_stays() {
+        // Where it can come: before anything is done, or at any step on the way.
+        for (how, points) in [(Exchange::Real, 2), (Exchange::Refused, 3)] {
+            for point in 0..points {
+                let (_dir, store, pack) = store(&format!("between-{how:?}-{point}"));
+                let was = Identity::of(&pack).unwrap().unwrap();
+                let (mut at, to) = (0, pack.clone());
+                let mut come = move || {
+                    if at == point {
+                        let new = to.with_extension("new");
+                        fs::write(&new, "two").unwrap();
+                        fs::rename(new, &to).unwrap();
+                    }
+                    at += 1;
+                };
+                come();
+                EXCHANGE.set(how);
+                step::on(come);
+                let done = store.vacate(&pack, &was);
+                step::off();
+                EXCHANGE.set(Exchange::Real);
+                assert_eq!(done.unwrap(), Vacated::Changed, "{how:?} {point}");
+                assert_eq!(fs::read(&pack).unwrap(), b"two", "{how:?} {point}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pack_is_copied_where_it_cannot_have_two_names() {
+        let (_dir, store, pack) = store("copied");
+        let no_link = |_: &Path, _: &Path| Err(ErrorKind::Unsupported.into());
+        // The second time it is as if it was stopped right after the copy.
+        for before in [None, Some("one"), Some("other")] {
+            let _ = fs::remove_dir_all(store.root().join(DAMAGED));
+            mkdir(&store.root().join(DAMAGED)).unwrap();
+            let first = store.root().join(DAMAGED).join("pack-0.pack");
+            if let Some(before) = before {
+                fs::write(first, before).unwrap();
+            }
+            fs::write(&pack, "one").unwrap();
+            let was = Identity::of(&pack).unwrap().unwrap();
+            let done = store.vacate_by_rename(&pack, &was, no_link).unwrap();
+            let Vacated::Moved(to) = done else {
+                panic!("{before:?}")
+            };
+            assert_eq!(fs::read(to).unwrap(), b"one");
+            assert_eq!(fs::read(&pack).unwrap(), b"");
+            let files = 1 + usize::from(before == Some("other"));
+            assert_eq!(set_aside(&store).len(), files, "{before:?}");
+        }
+    }
+}
