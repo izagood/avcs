@@ -200,6 +200,11 @@ impl Record {
         }
     }
 
+    /// Where it starts and ends.
+    pub(crate) fn place(&self) -> (u64, u64) {
+        (self.offset, self.offset + self.length)
+    }
+
     /// Its bytes in the pack `data`.
     pub(crate) fn raw<'d>(&self, data: &'d [u8]) -> &'d [u8] {
         &data[self.offset as usize..(self.offset + self.length) as usize]
@@ -754,7 +759,7 @@ impl ObjectStore {
 
     /// Create the next `.pack` file, empty, and return its number and its path without the
     /// extension. A pack counts only once it has an index, so one that is never finished does no
-    /// harm; [`remove_leftovers`](Self::remove_leftovers) empties it.
+    /// harm; [`remove_leftovers`](Self::remove_leftovers) sets it aside.
     pub(crate) fn reserve_pack(&self) -> Result<(u64, PathBuf), StoreError> {
         let dir = self.root.join("packs");
         mkdir(&dir)?;

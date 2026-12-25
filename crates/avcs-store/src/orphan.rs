@@ -1,16 +1,16 @@
 //! Packs without an index. Nothing reads them.
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use crate::condition::{Condition, condition};
 use crate::error::AtPath;
-use crate::fsio::{is_taken, names, read_opt};
+use crate::fsio::{is_taken, mkdir, names, read_opt};
 use crate::leftovers::needs_roots;
 use crate::oid::is_oid;
-use crate::pack::records;
+use crate::pack::{pack_number, records};
 use crate::salvage::DAMAGED;
 use crate::store::{Judge, decode_object};
 use crate::{ObjectStore, StoreError};
@@ -27,15 +27,15 @@ pub(crate) enum Orphan {
 }
 
 impl ObjectStore {
-    /// The packs that have something in them but no index, by file name, oldest first. Those that
-    /// [`salvage`](Self::salvage) was setting aside are not among them, as it goes on with them.
+    /// The packs that have something in them but no index, by file name, oldest first.
+    /// [`salvage`](Self::salvage) may have been setting one aside, or a person has put it back;
+    /// what is in it tells whether anything is left to do.
     pub(crate) fn orphans(&self) -> Result<Vec<String>, StoreError> {
         let dir = self.root.join("packs");
         let mut out = Vec::new();
         for name in names(&dir, false)? {
             let index = Path::new(&name).with_extension("idx");
             if name.ends_with(".pack")
-                && !is_taken(&self.root.join(DAMAGED).join(&index))
                 && size_of(&dir.join(&name))? > 0
                 // Last, as the index comes after the pack.
                 && !is_taken(&dir.join(&index))
@@ -97,12 +97,11 @@ impl ObjectStore {
         Ok(all)
     }
 
-    /// Empty the packs without an index that only repeat what the store has, if they are at least
-    /// `older_than` old. Returns how many that were.
+    /// Set the packs without an index aside that only repeat what the store has, if they are at
+    /// least `older_than` old. Returns how many that were.
     ///
-    /// The files stay: their names are taken for good, and the reference implementation counts
-    /// them to find the next one.
-    pub(crate) fn empty_orphans(&self, older_than: Duration) -> Result<usize, StoreError> {
+    /// Whoever was writing one may only have been suspended, and go on. So it is not deleted.
+    pub(crate) fn set_orphans_aside(&self, older_than: Duration) -> Result<usize, StoreError> {
         let repeated = || {
             let judge = Judge::new(self);
             let mut names = Vec::new();
@@ -123,23 +122,58 @@ impl ObjectStore {
         }
         // Whoever writes one holds the lock.
         let lock = self.lock_copies_of_the_dead()?;
-        let mut emptied = 0;
+        let mut moved = 0;
         for name in repeated()? {
             // The next call goes on.
             if !lock.is_held() {
                 break;
             }
-            self.empty_pack(&self.root.join("packs").join(name))?;
-            emptied += 1;
+            let pack = self.root.join("packs").join(&name);
+            moved += usize::from(self.move_aside(&pack, &name)?.is_some());
+            step::reached();
+            self.take_name(&pack)?;
+            step::reached();
         }
-        Ok(emptied)
+        Ok(moved)
     }
 
-    /// See to it that the file `pack` is there, with nothing in it.
+    /// See to it that the names of all packs that were set aside are still taken; whoever was doing
+    /// that may have been killed.
+    pub(crate) fn keep_names_taken(&self) -> Result<(), StoreError> {
+        let free = || {
+            let mut packs = Vec::new();
+            for file in names(&self.root.join(DAMAGED), false)? {
+                let name = Path::new(&file).with_extension("pack");
+                let pack = self.root.join("packs").join(name);
+                if pack_number(&file).is_some() && !is_taken(&pack) {
+                    packs.push(pack);
+                }
+            }
+            Ok::<_, StoreError>(packs)
+        };
+        if free()?.is_empty() {
+            return Ok(());
+        }
+        let _lock = self.lock_copies_of_the_dead()?;
+        free()?.iter().try_for_each(|pack| self.take_name(pack))
+    }
+
+    /// Put an empty file where the pack was, unless there is another one by now.
+    ///
+    /// The names of packs are taken for good, and the reference implementation counts the files to
+    /// find the next one.
+    pub(crate) fn take_name(&self, pack: &Path) -> Result<(), StoreError> {
+        pack.parent().map_or(Ok(()), mkdir)?;
+        match File::create_new(pack) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(()),
+            file => file.at(pack)?,
+        };
+        pack.parent().map_or(Ok(()), |dir| self.disk.sync_dir(dir))
+    }
+
+    /// Leave nothing in the file `pack`, which this wrote itself and nobody read.
     pub(crate) fn empty_pack(&self, pack: &Path) -> Result<(), StoreError> {
-        let mut file = OpenOptions::new();
-        let file = file.write(true).create(true).truncate(true).open(pack);
-        file.at(pack)?;
+        File::create(pack).at(pack)?;
         pack.parent().map_or(Ok(()), |dir| self.disk.sync_dir(dir))
     }
 }
@@ -152,3 +186,11 @@ pub(crate) fn size_of(path: &Path) -> Result<u64, StoreError> {
         Err(e) => Err(e).at(path),
     }
 }
+
+#[cfg(not(test))]
+mod step {
+    pub(super) fn reached() {}
+}
+
+#[cfg(test)]
+use crate::leftovers::step;
