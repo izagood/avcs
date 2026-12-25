@@ -1067,58 +1067,70 @@ fn mixed_redactions(
 
 #[test]
 fn a_redaction_that_is_too_heavy_to_read_is_listed_and_the_rest_apply() {
-    let check = &|form: usize, packed: bool| {
-        let g = Governed::new();
-        let (s, admin, other) = (&g.store, keypair(), keypair());
-        g.member("human:a", &admin, ADMIN, Some(&g.root));
-        let mut n = 0;
-        // The body of a redaction and the blob it is for. No two are the same.
-        let mut next = || {
-            n += 1;
-            let blob = obj(&format!(r#"{{"type":"blob","data":"","n":{n}}}"#));
-            let blob = s.put(&blob).unwrap();
-            let red =
-                format!(r#"{{"type":"redaction","blobOid":"{blob}","reason":"r","by":"human:a"}}"#);
-            (red, blob)
-        };
-        let mut records = Vec::new();
-        for (signer, in_sig, fate) in [
-            (Some(&admin), false, Fate::Foreign),
-            (Some(&other), false, Fate::Foreign),
-            (None, false, Fate::Foreign),
-            (Some(&admin), true, Fate::Applied),
-            (Some(&other), true, Fate::Refused),
-        ] {
-            let (body, blob) = next();
-            let (oid, raw) = heavy_records(&body, signer, in_sig)[form].clone();
-            records.push((oid, raw, blob, fate));
-        }
-        // By oid, one that is as usual comes before all of them and one after.
-        let oids = || records.iter().map(|(oid, ..)| oid.clone());
-        let (first, last) = (oids().min().unwrap(), oids().max().unwrap());
-        for before in [true, false] {
-            let usual = std::iter::repeat_with(&mut next).find_map(|(body, blob)| {
-                let mut v = signed(&body, Some(&admin));
-                let oid = oid_of(&v);
-                let Value::Obj(m) = &mut v else { panic!() };
-                m.insert("oid".into(), oid.as_str().into());
+    let (admin, other) = (keypair(), keypair());
+    let mut n = 0;
+    // The body of a redaction and the blob it is for. No two are the same.
+    let mut next = || {
+        n += 1;
+        let blob = obj(&format!(r#"{{"type":"blob","data":"","n":{n}}}"#));
+        let red = format!(
+            r#"{{"type":"redaction","blobOid":"{}","reason":"r","by":"human:a"}}"#,
+            oid_of(&blob)
+        );
+        (red, blob)
+    };
+    let usual = |body: &str| {
+        let mut v = signed(body, Some(&admin));
+        let oid = oid_of(&v);
+        let Value::Obj(m) = &mut v else { panic!() };
+        m.insert("oid".into(), oid.as_str().into());
+        (oid, FORMS.map(|form| form(&v)))
+    };
+    // Each in either form. The blob of the last one cannot be read either.
+    let mut blobs = Vec::new();
+    let mut records = Vec::new();
+    for (signer, in_sig, fate) in [
+        (Some(&admin), false, Fate::Foreign),
+        (Some(&other), false, Fate::Foreign),
+        (None, false, Fate::Foreign),
+        (Some(&admin), true, Fate::Applied),
+        (Some(&other), true, Fate::Refused),
+    ] {
+        let (body, blob) = next();
+        let [(oid, cbor), (_, json)] = heavy_records(&body, signer, in_sig);
+        records.push((oid, [cbor, json], oid_of(&blob), fate));
+        blobs.push(blob);
+    }
+    // By oid, one that is as usual comes before all of them and one after.
+    let oids = || records.iter().map(|(oid, ..)| oid.clone());
+    let (first, last) = (oids().min().unwrap(), oids().max().unwrap());
+    for before in [true, false] {
+        let (oid, raws, blob) = std::iter::repeat_with(&mut next)
+            .find_map(|(body, blob)| {
+                let (oid, raws) = usual(&body);
                 let there = if before { oid < first } else { oid > last };
-                there.then(|| (oid, FORMS[form](&v), blob, Fate::Applied))
-            });
-            records.push(usual.unwrap());
-        }
-        // One whose blob cannot be read either.
-        let (blob, heavy) =
-            heavy_records(r#"{"type":"blob","data":""}"#, None, false)[form].clone();
-        let red =
-            format!(r#"{{"type":"redaction","blobOid":"{blob}","reason":"r","by":"human:a"}}"#);
-        let red = signed(&red, Some(&admin));
-        records.push((oid_of(&red), FORMS[form](&red), blob.clone(), Fate::Applied));
-        let files = records.iter().map(|(oid, raw, ..)| (oid, raw));
-        for (oid, raw) in files.chain([(&blob, &heavy)]) {
+                there.then_some((oid, raws, blob))
+            })
+            .unwrap();
+        records.push((oid, raws, oid_of(&blob), Fate::Applied));
+        blobs.push(blob);
+    }
+    let [(blob, cbor), (_, json)] = heavy_records(r#"{"type":"blob","data":""}"#, None, false);
+    let red = format!(r#"{{"type":"redaction","blobOid":"{blob}","reason":"r","by":"human:a"}}"#);
+    let (oid, raws) = usual(&red);
+    records.push((oid, raws, blob.clone(), Fate::Applied));
+    let heavy_blob = (blob, [cbor, json]);
+
+    for (form, packed) in [(0, false), (0, true), (1, false), (1, true)] {
+        let g = Governed::new();
+        let s = &g.store;
+        g.member("human:a", &admin, ADMIN, Some(&g.root));
+        s.put_many(&blobs).unwrap();
+        let files = records.iter().map(|(oid, raws, ..)| (oid, raws));
+        for (oid, raws) in files.chain([(&heavy_blob.0, &heavy_blob.1)]) {
             let file = object_file(s, oid);
             fs::create_dir_all(file.parent().unwrap()).unwrap();
-            fs::write(file, raw).unwrap();
+            fs::write(file, &raws[form]).unwrap();
         }
         if packed {
             s.pack().unwrap();
@@ -1148,12 +1160,7 @@ fn a_redaction_that_is_too_heavy_to_read_is_listed_and_the_rest_apply() {
                 assert_eq!(blob.str_field("redactionOid"), by, "{fate:?}");
             }
         }
-    };
-    std::thread::scope(|scope| {
-        for (form, packed) in [(0, false), (0, true), (1, false), (1, true)] {
-            scope.spawn(move || check(form, packed));
-        }
-    });
+    }
 }
 
 /// The redactions that `r` says were left out for this reason.
