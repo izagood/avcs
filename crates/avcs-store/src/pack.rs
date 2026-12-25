@@ -34,6 +34,29 @@ struct Loc {
     length: u64,
 }
 
+impl Loc {
+    /// The bytes there, which are a copy of `oid`.
+    fn read(&self, oid: &str) -> Result<Vec<u8>, StoreError> {
+        let mut f = File::open(&self.file).at(&self.file)?;
+        f.seek(SeekFrom::Start(self.offset)).at(&self.file)?;
+        let mut buf = Vec::new();
+        f.take(self.length).read_to_end(&mut buf).at(&self.file)?;
+        if buf.len() as u64 != self.length {
+            return Err(StoreError::Corrupt {
+                oid: oid.to_owned(),
+                reason: format!("packfile {} is cut short", self.file.display()),
+            });
+        }
+        Ok(buf)
+    }
+}
+
+/// The number of the pack that a file of this name belongs to.
+fn pack_number(file: &str) -> Option<u64> {
+    let stem = file.strip_prefix("pack-")?.split('.').next()?;
+    stem.parse().ok()
+}
+
 /// The index files that were read and what they contain.
 #[derive(Debug)]
 pub(crate) struct PackIndex {
@@ -46,11 +69,8 @@ impl ObjectStore {
     /// process may pack — and delete the loose copies — while this store is open. An index
     /// file never changes once written, so its name is enough to tell.
     fn with_packs<T>(&self, f: impl FnOnce(&BTreeMap<String, Loc>) -> T) -> Result<T, StoreError> {
-        let dir = self.root.join("packs");
-        let mut files = names(&dir, false)?;
-        files.retain(|n| n.ends_with(".idx"));
-        // Oldest first, so that the newest copy of an oid wins below: pack-10 is after pack-9.
-        files.sort_by_key(|n| (n.len(), n.clone()));
+        // Oldest first, so that the newest copy of an oid wins below.
+        let files = self.index_files()?;
         let mut cache: MutexGuard<'_, Option<PackIndex>> =
             self.packs.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(index) = cache.as_ref().filter(|c| c.files == files) {
@@ -58,25 +78,47 @@ impl ObjectStore {
         }
         let mut locs = BTreeMap::new();
         for name in &files {
-            let file = dir.join(name).with_extension("pack");
-            for line in read_text(&dir.join(name))?.lines() {
-                let mut it = line.split(' ');
-                let (oid, offset, length) = (it.next(), it.next(), it.next());
-                let num = |s: Option<&str>| s.and_then(|s| s.parse::<u64>().ok());
-                if let (Some(oid), Some(offset), Some(length)) = (oid, num(offset), num(length)) {
-                    let file = file.clone();
-                    locs.insert(
-                        oid.to_owned(),
-                        Loc {
-                            file,
-                            offset,
-                            length,
-                        },
-                    );
-                }
-            }
+            locs.extend(self.read_index(name)?);
         }
         Ok(f(&cache.insert(PackIndex { files, locs }).locs))
+    }
+
+    /// The names of the index files, oldest first: pack-10 is after pack-9.
+    fn index_files(&self) -> Result<Vec<String>, StoreError> {
+        let mut files = names(&self.root.join("packs"), false)?;
+        files.retain(|n| n.ends_with(".idx"));
+        files.sort_by_key(|n| (n.len(), n.clone()));
+        Ok(files)
+    }
+
+    /// The index files of the packs before the one with this number.
+    fn index_files_before(&self, number: u64) -> Result<Vec<String>, StoreError> {
+        let mut files = self.index_files()?;
+        files.retain(|n| pack_number(n).is_some_and(|n| n < number));
+        Ok(files)
+    }
+
+    /// What the pack with this index file contains, and where.
+    fn read_index(&self, name: &str) -> Result<Vec<(String, Loc)>, StoreError> {
+        let path = self.root.join("packs").join(name);
+        let file = path.with_extension("pack");
+        let text = read_text(&path)?;
+        let entry = |line: &str| {
+            let mut it = line.split(' ');
+            let oid = it.next()?.to_owned();
+            let mut number = || it.next()?.parse::<u64>().ok();
+            let (offset, length) = (number()?, number()?);
+            let file = file.clone();
+            Some((
+                oid,
+                Loc {
+                    file,
+                    offset,
+                    length,
+                },
+            ))
+        };
+        Ok(text.lines().filter_map(entry).collect())
     }
 
     pub(crate) fn is_packed(&self, oid: &str) -> Result<bool, StoreError> {
@@ -96,20 +138,8 @@ impl ObjectStore {
     }
 
     pub(crate) fn read_packed(&self, oid: &str) -> Result<Option<Vec<u8>>, StoreError> {
-        let Some(loc) = self.with_packs(|m| m.get(oid).cloned())? else {
-            return Ok(None);
-        };
-        let mut f = File::open(&loc.file).at(&loc.file)?;
-        f.seek(SeekFrom::Start(loc.offset)).at(&loc.file)?;
-        let mut buf = Vec::new();
-        f.take(loc.length).read_to_end(&mut buf).at(&loc.file)?;
-        if buf.len() as u64 != loc.length {
-            return Err(StoreError::Corrupt {
-                oid: oid.to_owned(),
-                reason: format!("packfile {} is cut short", loc.file.display()),
-            });
-        }
-        Ok(Some(buf))
+        let loc = self.with_packs(|m| m.get(oid).cloned())?;
+        loc.map(|loc| loc.read(oid)).transpose()
     }
 
     /// Fold every loose non-blob object into a new packfile; returns how many. Blobs stay
@@ -147,13 +177,14 @@ impl ObjectStore {
         if !self.uncover(&lock, &oids)? {
             return Ok(0);
         }
+        let earlier = self.index_files_before(number)?;
         at(Step::Reading);
         let (mut data, mut index) = (Vec::new(), String::new());
         let mut left_out = Vec::new();
         // The memberships do not change while the lock is held.
         let judge = Judge::new(self);
-        // The packed copies that one in this pack is better than, by the index of that one.
-        let mut worse: Vec<(usize, Vec<u8>)> = Vec::new();
+        // Whether this pack has a copy that is better than a packed one.
+        let mut better = false;
         let mut packed = Vec::with_capacity(oids.len());
         for oid in &oids {
             let raw = self.read_raw(oid)?;
@@ -168,7 +199,7 @@ impl ObjectStore {
                     left_out.push(oid.clone());
                     continue;
                 }
-                worse.push((packed.len(), there));
+                better = true;
             }
             index.push_str(&format!("{oid} {} {}\n", data.len(), raw.len()));
             let start = data.len();
@@ -180,7 +211,7 @@ impl ObjectStore {
             self.uncover(&lock, &left_out)?;
         }
         // Without it, what is said to be better may not be any more. The next pack looks again.
-        if !worse.is_empty() && !lock.is_held() {
+        if better && !lock.is_held() {
             packed.clear();
         }
         at(Step::Read);
@@ -196,16 +227,33 @@ impl ObjectStore {
         self.disk
             .write_atomic(&base.with_extension("idx"), index.as_bytes())?;
         at(Step::Written);
-        // It may have been lost right before this pack came to count. So let the copies that this
-        // one hides be compared with it again.
+        // The lock may have been lost before this pack came to count, or an earlier one that had
+        // lost it came to count only after this one was read. So let the copies that this one hides
+        // be compared with it again.
         let mut unsettled = Vec::new();
-        if !worse.is_empty() && !self.still_holds(&lock) {
-            for (at, copy) in worse {
-                let oid = packed[at].0;
-                let path = self.path_for(oid)?;
-                let aside = aside_path(&path, random());
-                self.disk.stage(&path, &copy)?.publish_as(&aside)?;
-                unsettled.push((oid, aside));
+        let late = || Ok::<_, StoreError>(self.index_files_before(number)? != earlier);
+        if !self.roots.is_empty() && (!lock.is_held() || late()?) {
+            let ours = |oid: &str| {
+                let at = packed.binary_search_by(|(o, _)| o.as_str().cmp(oid)).ok()?;
+                Some((packed[at].0, &data[packed[at].1.clone()]))
+            };
+            for name in self.index_files_before(number)? {
+                for (oid, loc) in self.read_index(&name)? {
+                    let Some((oid, new)) = ours(&oid).filter(|(oid, _)| needs_roots(oid)) else {
+                        continue;
+                    };
+                    let copy = match loc.read(oid) {
+                        // It cannot be the better one.
+                        Err(StoreError::Corrupt { .. }) => continue,
+                        copy => copy?,
+                    };
+                    if copy != new {
+                        let path = self.path_for(oid)?;
+                        let aside = aside_path(&path, random());
+                        self.disk.stage(&path, &copy)?.publish_as(&aside)?;
+                        unsettled.push((oid, aside));
+                    }
+                }
             }
         }
         for (oid, range) in packed {
@@ -254,11 +302,8 @@ impl ObjectStore {
     fn reserve_pack(&self) -> Result<(u64, PathBuf), StoreError> {
         let dir = self.root.join("packs");
         mkdir(&dir)?;
-        let number = |f: &String| {
-            let stem = f.strip_prefix("pack-")?.split('.').next()?;
-            stem.parse::<u64>().ok()?.checked_add(1)
-        };
-        let mut n = names(&dir, false)?.iter().filter_map(number).max();
+        let next = |f: &String| pack_number(f)?.checked_add(1);
+        let mut n = names(&dir, false)?.iter().filter_map(next).max();
         loop {
             let base = dir.join(format!("pack-{}", n.unwrap_or(0)));
             let path = base.with_extension("pack");
@@ -1637,6 +1682,60 @@ mod tests {
                     a.pack().unwrap();
                 }
                 assert!(a.asides().unwrap().is_empty(), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pack_that_comes_late_looks_at_all_that_it_hides() {
+        use std::sync::mpsc::channel;
+
+        // The later one loses its lock, too, or not.
+        for (kind, lost) in KINDS[1..].iter().flat_map(|k| [(k, true), (k, false)]) {
+            let dir = Scratch::new(&format!("hides-{kind}-{lost}"));
+            let keys = two_keys(kind);
+            let [a, b, c] = [(); 3].map(|()| open_with(&dir.0, &keys.roots));
+            c.put_many(&keys.members).unwrap();
+            c.pack().unwrap();
+            let oid = c.put(&keys.first).unwrap();
+            let ((read, is_read), (go, may_go)) = (channel(), channel());
+            thread::scope(|scope| {
+                // The earlier one of two packs is complete only after the later one has read.
+                let earlier = scope.spawn(move || {
+                    a.pack_at(|step| {
+                        if step == Step::Read {
+                            read.send(()).unwrap();
+                            may_go.recv().unwrap();
+                        }
+                    })
+                });
+                is_read.recv().unwrap();
+                lose_lock(&c);
+                c.put(&keys.second).unwrap();
+                if !lost {
+                    c.put(&keys.revocation).unwrap();
+                }
+                let mut earlier = Some(earlier);
+                let later = b.pack_at(|step| {
+                    if step == Step::Read {
+                        go.send(()).unwrap();
+                        assert_eq!(earlier.take().unwrap().join().unwrap().unwrap(), 1);
+                        if lost {
+                            lose_lock(&c);
+                            c.put(&keys.revocation).unwrap();
+                            _ = c.remove_leftovers(Duration::MAX).unwrap();
+                            let seen = c.get(&oid).unwrap();
+                            assert_eq!(seen.get("sig"), keys.first.get("sig"));
+                        }
+                    }
+                });
+                assert_eq!(later.unwrap(), if lost { 1 } else { 2 });
+            });
+            for _ in 0..2 {
+                let seen = c.get(&oid).unwrap();
+                assert_eq!(seen.get("sig"), keys.first.get("sig"), "{kind} {lost}");
+                assert_eq!(removed(&c, Duration::ZERO), 0);
+                c.pack().unwrap();
             }
         }
     }
