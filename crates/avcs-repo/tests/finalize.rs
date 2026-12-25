@@ -2577,6 +2577,23 @@ fn whoever_said_something_else_before_answers_for_what_counts_now() {
 }
 
 #[test]
+fn whoever_said_the_same_as_others_answers_for_it_whatever_they_said_before() {
+    let t = Team::new(json!({ "requiredApprovals": 1 }));
+    let second = t.r.member("human:w", "reviewer");
+    let one = t.r.write_blob("a", &t.r.blob("one"), &[], &t.ai);
+    let other = write_of(&t, "a", "other", "ci_bot", "ci:x", &t.ci);
+    t.after("b", &[&one, &other], Some(&t.ai));
+    Say::Pick.of(&t, "human:r", &t.reviewer, [&one, &other], "1");
+    advance(&t);
+    Say::Pick.of(&t, "human:r", &t.reviewer, [&other, &one], "2");
+    Say::Pick.of(&t, "human:w", &second, [&other, &one], "3");
+    assert_eq!(content(&t, "a"), "other");
+    assert_eq!(approved_by(&t, "human:r", &t.reviewer), "approvals");
+    assert_eq!(approved_by(&t, "human:w", &second), "approvals");
+    assert_eq!(approved_by(&t, "human:m", &t.maintainer), "finalized");
+}
+
+#[test]
 fn whoever_decided_before_may_approve_what_others_change() {
     let t = Team::new(json!({ "requiredApprovals": 1 }));
     let second = t.r.member("human:w", "reviewer");

@@ -1257,6 +1257,31 @@ mod tests {
     }
 
     #[test]
+    fn nothing_is_written_once_it_is_told_to_stop() {
+        let r = Repo::new();
+        let (ai, m) = (
+            r.member("ai:a", "proposer"),
+            r.member("human:m", "maintainer"),
+        );
+        let op = r.write("a", "ai:a", Some(&ai), json!({}));
+        let checkpoint = r.checkpoint(&[&op], &r.tree_hash());
+        let message = finalize_message("main", &checkpoint, None);
+        let signature = sign_message(&m.private_key, &message).unwrap();
+        let request = Finalize {
+            view: "main",
+            checkpoint: &checkpoint,
+            parent: None,
+            by: "human:m",
+            signature: Some(&signature),
+        };
+        let told = std::cell::Cell::new(false);
+        let stop = || told.get();
+        let verdict = finalize_with(Source::until(&r.store, &stop), &request, || told.set(true));
+        assert!(verdict.unwrap_err().is_stopped());
+        assert_eq!(r.store.get_ref("head:main").unwrap(), None);
+    }
+
+    #[test]
     fn nothing_is_written_without_the_lock() {
         let (verdict, _, head) = while_judging(|r, _, _| {
             let locks = r.store.root().join("locks");
