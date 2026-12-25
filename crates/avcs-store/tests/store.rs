@@ -497,8 +497,11 @@ fn a_signature_counts_however_much_is_in_its_other_parts() {
             assert!(s.compare_copies().unwrap().lost.is_empty(), "{case}");
             let r = s.fsck(true).unwrap();
             assert!(!r.is_damaged() && r.foreign.count == 0, "{case}: {r:?}");
-            let weights = Admins::load(&s).unwrap().weights();
-            assert_eq!(weights.into_keys().collect::<Vec<_>>(), ["human:a"]);
+            let admins = Admins::load(&s).unwrap();
+            for (actor, key, counts) in [("human:a", &admin, true), ("human:b", &gone, false)] {
+                let sig = identity::sign_message(&key.private_key, "m").unwrap();
+                assert_eq!(admins.role_of(actor, "m", &sig).is_some(), counts, "{case}");
+            }
             let r = apply_redactions(&s).unwrap();
             assert_eq!((r.applied, r.refused.len()), (1, 0), "{case}");
         }

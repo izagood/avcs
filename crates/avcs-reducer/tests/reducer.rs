@@ -41,7 +41,8 @@ fn materialize_all(
         project: &[OperationStatus::Accepted],
         blobs,
         reliability: &HashMap::new(),
-        authority: &HashMap::new(),
+        authority: &[],
+        lifting: &[],
     };
     materialize(input).unwrap()
 }

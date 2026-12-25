@@ -1,0 +1,1601 @@
+//! Which checkpoints become the protected head of a view.
+
+mod common;
+
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use avcs_core::identity::{Keypair, sign_message};
+use avcs_objects::OperationStatus::{Accepted, NeedsDecision, Quarantined, Rejected, Superseded};
+use avcs_repo::{
+    Finalize, FoldOptions, Named, Refusal, RepoError, Verdict, finalize, finalize_message,
+    fold_view,
+};
+use avcs_store::ObjectStore;
+use avcs_store::redaction::{apply_redactions, purged_stub, redacted_stub};
+use common::{Repo, keypair};
+use serde_json::{Value as Json, json};
+
+/// A repository with a protected `main` and one member of each kind.
+struct Team {
+    r: Repo,
+    ai: Keypair,
+    ci: Keypair,
+    reviewer: Keypair,
+    maintainer: Keypair,
+}
+
+impl Team {
+    fn new(protection: Json) -> Self {
+        let r = Repo::new();
+        r.protection(protection);
+        Self {
+            ai: r.member("ai:a", "proposer"),
+            ci: r.member("ci:x", "proposer"),
+            reviewer: r.member("human:r", "reviewer"),
+            maintainer: r.member("human:m", "maintainer"),
+            r,
+        }
+    }
+
+    fn write(&self, path: &str) -> String {
+        self.r.write(path, "ai:a", Some(&self.ai), json!({}))
+    }
+
+    /// An operation built on `deps`.
+    fn after(&self, path: &str, deps: &[&str], signer: Option<&Keypair>) -> String {
+        let blob = self.r.blob(path);
+        self.r.put(
+            json!({ "type": "operation", "sessionOid": "s", "intentOid": self.r.intent(),
+                "actor": { "kind": "ai_agent", "id": "ai:a" },
+                "target": { "entityKind": "file", "entityId": path },
+                "body": { "kind": "put_file", "path": path, "blobOid": blob },
+                "causalDeps": deps, "declaredPurpose": "p", "lamport": 2, "createdAt": "t" }),
+            signer,
+        )
+    }
+
+    /// Another view of the same operations, without a protection.
+    fn view(&self, name: &str) {
+        let view = json!({ "type": "view", "name": name, "baseViewOid": null, "createdAt": "t",
+            "query": { "includeStatuses": ["accepted"] } });
+        let oid = self.r.put(view, None);
+        self.r.store.set_ref(&format!("view:{name}"), &oid).unwrap();
+    }
+
+    /// Finalize the first head of `view`.
+    fn start(&self, view: &str, by: &str, key: &Keypair, checkpoint: &str) -> Verdict {
+        ask_for(&self.r.store, view, by, key, checkpoint, None).unwrap()
+    }
+
+    fn unprotect(&self) {
+        for file in std::fs::read_dir(self.r.store.root().join("refs")).unwrap() {
+            let path = file.unwrap().path();
+            if path.to_string_lossy().contains("protection") {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        assert_eq!(self.r.store.get_ref("protection:main").unwrap(), None);
+    }
+
+    /// A checkpoint of `main` as it is.
+    fn now(&self) -> String {
+        let fold = fold_view(&self.r.store, "main", &FoldOptions::default()).unwrap();
+        let heads: Vec<&str> = fold.reduction.head_ops.iter().map(String::as_str).collect();
+        self.r.checkpoint(&heads, &fold.reduction.tree_hash)
+    }
+
+    fn head(&self) -> Option<String> {
+        self.r.store.get_ref("head:main").unwrap()
+    }
+
+    fn try_as(&self, by: &str, key: &Keypair, checkpoint: &str) -> Result<Verdict, RepoError> {
+        let parent = self.head();
+        ask(&self.r.store, by, key, checkpoint, parent.as_deref())
+    }
+
+    /// Finalize as the maintainer; `None` if that worked.
+    fn refusal(&self, checkpoint: &str) -> Option<Refusal> {
+        let before = self.head();
+        match self
+            .try_as("human:m", &self.maintainer, checkpoint)
+            .unwrap()
+        {
+            Verdict::Finalized => {
+                assert_eq!(self.head().as_deref(), Some(checkpoint));
+                None
+            }
+            Verdict::Refused(why) => {
+                assert_eq!(self.head(), before);
+                Some(why)
+            }
+        }
+    }
+
+    fn code(&self, checkpoint: &str) -> &'static str {
+        self.refusal(checkpoint).map_or("finalized", |r| r.code())
+    }
+
+    fn approve(
+        &self,
+        cp: &str,
+        by: &str,
+        key: Option<&Keypair>,
+        verdict: &str,
+        at: &str,
+    ) -> String {
+        self.r.put(
+            json!({ "type": "approval", "checkpointOid": cp, "by": by, "verdict": verdict,
+                "createdAt": at }),
+            key,
+        )
+    }
+
+    /// Evidence for `op`, besides what `fields` say.
+    fn result(&self, op: &str, by: &str, key: Option<&Keypair>, fields: Json) -> String {
+        let mut e = json!({ "type": "evidence", "forOps": [op], "kind": "unit_test",
+            "result": "pass", "producedBy": { "kind": "ci_bot", "id": by }, "createdAt": "1" });
+        let set = e.as_object_mut().unwrap();
+        set.extend(fields.as_object().unwrap().clone());
+        self.r.put(e, key)
+    }
+}
+
+fn ask(
+    store: &ObjectStore,
+    by: &str,
+    key: &Keypair,
+    checkpoint: &str,
+    parent: Option<&str>,
+) -> Result<Verdict, RepoError> {
+    ask_for(store, "main", by, key, checkpoint, parent)
+}
+
+fn ask_for(
+    store: &ObjectStore,
+    view: &str,
+    by: &str,
+    key: &Keypair,
+    checkpoint: &str,
+    parent: Option<&str>,
+) -> Result<Verdict, RepoError> {
+    let message = finalize_message(view, checkpoint, parent);
+    let signature = sign_message(&key.private_key, &message).unwrap();
+    let request = Finalize {
+        view,
+        checkpoint,
+        parent,
+        by,
+        signature: Some(&signature),
+    };
+    finalize(store, &request)
+}
+
+#[test]
+fn it_takes_the_role_that_goes_with_the_key() {
+    let t = Team::new(json!({}));
+    t.write("a");
+    let cp = t.now();
+    let refused = |by: &str, key: &Keypair| {
+        let verdict = t.try_as(by, key, &cp).unwrap();
+        assert!(
+            matches!(&verdict, Verdict::Refused(Refusal::Role { .. })),
+            "{verdict:?}"
+        );
+        assert_eq!(t.head(), None);
+    };
+    refused("human:r", &t.reviewer);
+    refused("human:m", &t.reviewer);
+    refused("human:out", &keypair());
+    // The other key of a maintainer.
+    refused("human:m", &t.r.member("human:m", "reviewer"));
+    // Without a signature, and with one of something else.
+    let mut request = Finalize {
+        view: "main",
+        checkpoint: &cp,
+        parent: None,
+        by: "human:m",
+        signature: None,
+    };
+    let role = |v| matches!(v, Ok(Verdict::Refused(Refusal::Role { .. })));
+    assert!(role(finalize(&t.r.store, &request)));
+    let message = finalize_message("other", &cp, None);
+    let signature = sign_message(&t.maintainer.private_key, &message).unwrap();
+    request.signature = Some(&signature);
+    assert!(role(finalize(&t.r.store, &request)));
+
+    let gone = t.r.member("human:n", "maintainer");
+    t.r.revoke("human:n", "maintainer", &gone);
+    refused("human:n", &gone);
+    assert_eq!(t.refusal(&cp), None);
+}
+
+#[test]
+fn only_the_head_that_was_seen_is_replaced() {
+    let t = Team::new(json!({}));
+    t.write("a");
+    let first = t.now();
+    assert_eq!(t.refusal(&first), None);
+    t.write("b");
+    let second = t.now();
+    let ask = |parent| ask(&t.r.store, "human:m", &t.maintainer, &second, parent).unwrap();
+    let moved = Refusal::HeadMoved {
+        current: Some(first.clone()),
+    };
+    assert_eq!(ask(None), Verdict::Refused(moved.clone()));
+    assert_eq!(ask(Some(&second)), Verdict::Refused(moved));
+    t.r.protection(json!({ "allowForcePush": true }));
+    // Not with a parent that would make the signature readable as one of something else.
+    assert_ne!(ask(Some("a:b")), Verdict::Finalized);
+    assert_eq!(ask(None), Verdict::Finalized);
+    // Back to the first one.
+    assert_eq!(t.refusal(&first), None);
+}
+
+#[test]
+fn the_whole_history_has_to_be_here_and_to_count() {
+    for protected in [true, false] {
+        let t = Team::new(json!({}));
+        if !protected {
+            t.unprotect();
+        }
+        let gone = "operation_00000000000000000000000000000000";
+        let waiting = t.after("w", &[gone], Some(&t.ai));
+        let cp = t.r.checkpoint(&[&waiting], &t.r.tree_hash());
+        let missing = [gone.to_owned()].into_iter().collect();
+        assert_eq!(t.refusal(&cp), Some(Refusal::Missing(missing)));
+
+        // Nobody signed the operation at the bottom, and it is not in the tree either.
+        let unsigned = t.after("same", &[], None);
+        let middle = t.after("same", &[&unsigned], Some(&t.ai));
+        let top = t.after("same", &[&middle], Some(&t.ai));
+        let hash = |ops: &[&str]| {
+            let r = Repo::new();
+            for path in ops {
+                r.write(path, "ai:a", None, json!({}));
+            }
+            let fold = fold_view(&r.unrooted(), "main", &FoldOptions::default());
+            fold.unwrap().reduction.tree_hash
+        };
+        let cp = t.r.checkpoint(&[&top], &hash(&["same"]));
+        let held = [unsigned.clone()].into_iter().collect();
+        assert_eq!(t.refusal(&cp), Some(Refusal::Quarantined(held)));
+        t.r.promote(&unsigned, "human:r", &t.reviewer);
+        assert_eq!(t.refusal(&cp), None, "{protected}");
+    }
+}
+
+#[test]
+fn what_a_checkpoint_names_has_to_be_an_operation_of_the_right_form() {
+    let t = Team::new(json!({}));
+    let blob = t.r.blob("x");
+    let bad = t.r.put(
+        json!({ "type": "operation", "actor": { "id": "ai:a" } }),
+        Some(&t.ai),
+    );
+    let intent = t.r.put(json!({ "type": "intent", "title": 1 }), None);
+    let mut op = json!({ "type": "operation", "sessionOid": "s", "intentOid": intent,
+        "actor": { "kind": "ai_agent", "id": "ai:a" }, "line": "side",
+        "target": { "entityKind": "file", "entityId": "f" }, "body": { "kind": "note" },
+        "causalDeps": [], "declaredPurpose": "p", "lamport": 1, "createdAt": "t" });
+    op["effects"] = json!({ "breaksPublicApi": true });
+    let breaking = t.r.put(op, Some(&t.ai));
+    for oid in [blob, bad, breaking] {
+        let cp = t.r.checkpoint(&[&oid], &t.r.tree_hash());
+        let held = [oid].into_iter().collect();
+        assert_eq!(t.refusal(&cp), Some(Refusal::Quarantined(held)));
+    }
+}
+
+#[test]
+fn what_an_operation_was_built_on_has_to_be_an_operation() {
+    let t = Team::new(json!({}));
+    let admin = t.r.member("human:z", "admin");
+    let blob = t.r.blob("x");
+    let gone = t.r.blob("y");
+    redact(&t, &gone, &admin);
+    let intent = t.r.intent();
+    for other in [&blob, &gone, &intent] {
+        let op = t.after("a", &[other], Some(&t.ai));
+        let cp = t.r.checkpoint(&[&op], &t.r.tree_hash());
+        let held = [other.clone()].into_iter().collect();
+        assert_eq!(t.refusal(&cp), Some(Refusal::Quarantined(held)));
+    }
+}
+
+#[test]
+fn the_intents_of_the_history_have_to_be_here() {
+    let t = Team::new(json!({}));
+    let write = |intent: &str| {
+        t.r.put(
+            json!({ "type": "operation", "sessionOid": "s", "intentOid": intent,
+                "actor": { "kind": "ai_agent", "id": "ai:a" },
+                "target": { "entityKind": "file", "entityId": "a" }, "body": { "kind": "note" },
+                "causalDeps": [], "declaredPurpose": "p", "lamport": 1, "createdAt": "t" }),
+            Some(&t.ai),
+        )
+    };
+    let late = json!({ "type": "intent", "title": "late", "owner": "o", "kind": "feature",
+        "priority": "normal", "constraints": [], "successCriteria": [], "allowedScopes": [],
+        "createdAt": "t" });
+    let oid = t.r.put(late.clone(), None);
+    t.r.store.delete_object(&oid).unwrap();
+    // The last one is here, but no intent.
+    for intent in [oid.clone(), String::new(), t.r.blob("x")] {
+        let operation = write(&intent);
+        // Below the head, too.
+        let top = t.after("b", &[&operation], Some(&t.ai));
+        let cp = t.r.checkpoint(&[&top], &t.r.tree_hash());
+        let oid = intent;
+        let named = [Named { operation, oid }].into_iter().collect();
+        assert_eq!(t.refusal(&cp), Some(Refusal::MissingIntents(named)));
+    }
+    let op = write(&oid);
+    t.r.put(late, None);
+    let hash = Repo::new().tree_hash();
+    assert_eq!(t.refusal(&t.r.checkpoint(&[&op], &hash)), None);
+}
+
+/// Redact `blob` and return the oid of the redaction.
+fn redact(t: &Team, blob: &str, admin: &Keypair) -> String {
+    let oid = t.r.put(
+        json!({ "type": "redaction", "blobOid": blob, "reason": "r", "by": "human:z",
+            "createdAt": "t" }),
+        Some(admin),
+    );
+    assert_eq!(apply_redactions(&t.r.store).unwrap().applied, 1);
+    oid
+}
+
+fn stub(blob: avcs_objects::Blob) -> avcs_core::Value {
+    avcs_objects::AnyObject::from(blob).to_value().unwrap()
+}
+
+#[test]
+fn the_contents_of_the_history_have_to_be_what_they_were_stored_as() {
+    let t = Team::new(json!({}));
+    let admin = t.r.member("human:z", "admin");
+    let (one, part) = (t.r.blob("one"), t.r.blob("part"));
+    let whole = t.r.in_parts(&[&t.r.blob("other part"), &part]);
+    let bottom = t.r.write_blob("a", &one, &[], &t.ai);
+    // A content of the history counts, also if a later one took its place in the tree.
+    let middle = t.r.write_blob("a", &whole, &[&bottom], &t.ai);
+    t.r.write_blob("a", &t.r.blob("last"), &[&middle], &t.ai);
+    let cp = t.now();
+    let refuse = |blob: &str, operation: &str, named: &str, why: fn(_) -> Refusal| {
+        let original = t.r.store.get(blob).unwrap();
+        let (operation, oid) = (operation.to_owned(), named.to_owned());
+        let named = [Named { operation, oid }].into_iter().collect();
+        (original, why(named))
+    };
+    for (blob, op, named) in [(&one, &bottom, &one), (&part, &middle, &whole)] {
+        let (original, damaged) = refuse(blob, op, named, Refusal::DamagedContents);
+        t.r.alter(blob, "data", json!("YWJj"));
+        assert_eq!(t.refusal(&cp), Some(damaged.clone()));
+        // Damaged so that it has no longer the form of a content.
+        t.r.alter(blob, "data", json!(1));
+        assert_eq!(t.refusal(&cp), Some(damaged.clone()));
+
+        // It says that it was redacted, but it was not, or not by this, or not like this.
+        let elsewhere = t.r.put(
+            json!({ "type": "redaction", "blobOid": "x", "reason": "r", "by": "human:z",
+                "createdAt": "t" }),
+            Some(&admin),
+        );
+        for by in [
+            format!("redaction_{}", "0".repeat(32)),
+            elsewhere,
+            "x".into(),
+        ] {
+            let marked = stub(redacted_stub("r", &by));
+            t.r.store.overwrite_at(blob, &marked).unwrap();
+            assert_eq!(t.refusal(&cp), Some(damaged.clone()), "{by}");
+        }
+        let purged = stub(purged_stub("r", "undo_1"));
+        t.r.store.overwrite_at(blob, &purged).unwrap();
+        assert_eq!(t.refusal(&cp), Some(damaged.clone()));
+
+        let (_, missing) = refuse(blob, op, named, Refusal::MissingContents);
+        t.r.store.delete_object(blob).unwrap();
+        assert_eq!(t.refusal(&cp), Some(missing));
+
+        t.r.store.overwrite_at(blob, &original).unwrap();
+        let redaction = redact(&t, blob, &admin);
+        let marked = t.r.store.get(blob).unwrap();
+        t.r.alter(blob, "data", json!("YWJj"));
+        assert_eq!(t.refusal(&cp), Some(damaged.clone()));
+        t.r.store.overwrite_at(blob, &marked).unwrap();
+        // The redaction itself has to be what it says, too.
+        let sound = t.r.store.get(&redaction).unwrap();
+        t.r.alter(&redaction, "createdAt", json!("u"));
+        assert_eq!(t.refusal(&cp), Some(damaged));
+        t.r.store.overwrite_at(&redaction, &sound).unwrap();
+    }
+    // Both are redacted now, and stay so when the key of the admin is revoked.
+    t.r.revoke("human:z", "admin", &admin);
+    assert_eq!(t.refusal(&cp), None);
+}
+
+#[test]
+fn contents_are_judged_without_their_signature() {
+    for sig in [
+        json!(1),
+        json!(null),
+        json!({}),
+        json!({ "keyId": 1, "alg": "ed25519", "sig": "AAAA" }),
+    ] {
+        let t = Team::new(json!({}));
+        // Whoever stores a content first may have put anything there.
+        let first = |mut blob: Json| {
+            let unsigned = blob.clone();
+            blob["sig"] = sig.clone();
+            let oid = t.r.put(blob, None);
+            assert_eq!(t.r.put(unsigned, None), oid);
+            let stored = t.r.store.get(&oid).unwrap();
+            assert_eq!(stored.get("sig"), Some(&sig.clone().into()));
+            oid
+        };
+        let blob = |data: Json| json!({ "type": "blob", "data": data, "encoding": "base64" });
+        let in_parts = |parts: &[&String]| {
+            let mut whole = blob(json!(""));
+            whole["chunked"] = json!(true);
+            whole["chunks"] = json!(parts);
+            whole
+        };
+        let (one, part) = (first(blob(json!("b25l"))), first(blob(json!("cGFydA=="))));
+        let whole = first(in_parts(&[&part]));
+        let bottom = t.r.write_blob("a", &one, &[], &t.ai);
+        let top = t.r.write_blob("b", &whole, &[&bottom], &t.ai);
+        let cp = t.now();
+        assert_eq!(t.refusal(&cp), None);
+
+        // What the oid does cover still counts.
+        let next = t.r.write_blob("c", &one, &[&top], &t.ai);
+        let cp = t.now();
+        for (changed, by) in [
+            (&one, vec![(&bottom, &one), (&next, &one)]),
+            (&part, vec![(&top, &whole)]),
+            (&whole, vec![(&top, &whole)]),
+        ] {
+            let original = t.r.store.get(changed).unwrap();
+            for data in [json!("YWJj"), json!(1)] {
+                t.r.alter(changed, "data", data);
+                let Some(Refusal::DamagedContents(named)) = t.refusal(&cp) else {
+                    panic!("{changed}");
+                };
+                let mut named: Vec<_> = named.first.iter().collect();
+                named.sort_by_key(|n| n.operation != *by[0].0);
+                let named: Vec<_> = named.iter().map(|n| (&n.operation, &n.oid)).collect();
+                assert_eq!(named, by);
+            }
+            t.r.store.overwrite_at(changed, &original).unwrap();
+        }
+        let bad = first(blob(json!(1)));
+        for blob in [&bad, &first(in_parts(&[&bad]))] {
+            let op = t.r.write_blob("d", blob, &[&next], &t.ai);
+            let cp = t.r.checkpoint(&[&op], &t.r.tree_hash());
+            let held = [op].into_iter().collect();
+            assert_eq!(t.refusal(&cp), Some(Refusal::Quarantined(held)));
+        }
+        assert_eq!(t.refusal(&cp), None);
+    }
+}
+
+#[test]
+fn operations_with_a_malformed_content_are_held_back() {
+    let t = Team::new(json!({}));
+    let nested = t.r.in_parts(&[&t.r.in_parts(&[&t.r.blob("x")])]);
+    let bad = t.r.put(json!({ "type": "blob", "data": 1 }), None);
+    for blob in [&nested, &bad, &t.r.in_parts(&[&bad]), &"x".to_owned()] {
+        let op = t.r.write_blob("a", blob, &[], &t.ai);
+        // It is not in the tree, whatever it says.
+        let top = t.after("a", &[&op], Some(&t.ai));
+        let cp = t.r.checkpoint(&[&top], &t.r.tree_hash());
+        let held = [op.clone()].into_iter().collect();
+        assert_eq!(t.refusal(&cp), Some(Refusal::Quarantined(held)));
+        t.r.store.delete_object(&op).unwrap();
+        t.r.store.delete_object(&top).unwrap();
+    }
+}
+
+#[test]
+fn a_checkpoint_has_to_have_the_form_of_one() {
+    let t = Team::new(json!({}));
+    t.write("a");
+    let good: Json = (&t.r.store.get(&t.now()).unwrap()).into();
+    let with = |field: &str, value: Json| {
+        let mut bad = good.clone();
+        bad.as_object_mut().unwrap().remove("oid");
+        bad[field] = value;
+        t.r.put(bad, None)
+    };
+    let mut without = good.clone();
+    let fields = without.as_object_mut().unwrap();
+    fields.remove("oid");
+    fields.remove("treeHash");
+    let bad = [
+        with("headOps", json!("x")),
+        with("headOps", json!([1])),
+        with("workspace", json!(1)),
+        t.r.put(without, None),
+        t.r.blob("x"),
+    ];
+    for cp in &bad {
+        let err = t.try_as("human:m", &t.maintainer, cp).unwrap_err();
+        assert!(
+            matches!(&err, RepoError::Malformed { oid, .. } if oid == cp),
+            "{err}"
+        );
+        assert_eq!(t.head(), None);
+    }
+}
+
+#[test]
+fn a_checkpoint_has_to_be_what_it_says() {
+    let t = Team::new(json!({}));
+    let op = t.write("a");
+    let actual = t.r.tree_hash();
+    let cp = t.r.checkpoint(&[&op], "another tree");
+    assert_eq!(t.refusal(&cp), Some(Refusal::Tree { actual }));
+
+    let cp = t.now();
+    let changed = t.r.store.get(&cp).unwrap();
+    t.r.alter(&cp, "headOps", json!([]));
+    let err = t.try_as("human:m", &t.maintainer, &cp).unwrap_err();
+    assert!(matches!(err, RepoError::Mismatch(oid) if oid == cp));
+    t.r.store.overwrite_at(&cp, &changed).unwrap();
+
+    t.r.alter(&cp, "workspace", json!("w"));
+    let mut scoped: Json = (&t.r.store.get(&cp).unwrap()).into();
+    scoped.as_object_mut().unwrap().remove("oid");
+    let scoped = t.r.put(scoped, None);
+    assert_eq!(t.refusal(&scoped), Some(Refusal::Workspace("w".into())));
+    t.r.store.overwrite_at(&cp, &changed).unwrap();
+    // Operations that arrive later do not matter.
+    t.write("b");
+    assert_eq!(t.refusal(&cp), None);
+}
+
+#[test]
+fn an_operation_that_is_still_contended_may_hold_back_part_of_the_history() {
+    let t = Team::new(json!({}));
+    t.r.put(
+        json!({ "type": "policy", "version": "1", "actorTrust": [], "createdAt": "t", "rules": [
+            { "name": "ask", "when": { "onConflict": true }, "effect": { "type": "require_human" } }] }),
+        None,
+    );
+    let policy = t.r.store.list_oids(Some("policy")).unwrap();
+    t.r.store.set_ref("policy", &policy[0]).unwrap();
+    let one = t.write("f");
+    let other = t.r.write("f", "ci:x", Some(&t.ci), json!({ "reads": [] }));
+    let top = t.after("g", &[&one], Some(&t.ai));
+    let fold = fold_view(&t.r.store, "main", &FoldOptions::default()).unwrap();
+    assert_ne!(fold.reduction.statuses[&other], Accepted);
+    assert_eq!(fold.reduction.head_ops, [top]);
+    assert_eq!(fold.reduction.tree.keys().collect::<Vec<_>>(), ["g"]);
+    assert_eq!(t.refusal(&t.now()), None);
+}
+
+#[test]
+fn checks_have_to_have_passed_by_what_is_stored() {
+    let t = Team::new(json!({ "requiredChecks": ["unit_test"] }));
+    let op = t.write("a");
+    // The checkpoint itself says that they did.
+    let cp = t.now();
+    assert_eq!(t.code(&cp), "check");
+    let hash = t.r.tree_hash();
+    let ci = Some(&t.ci);
+    t.result(&op, "ci:x", None, json!({}));
+    t.result(&op, "ci:x", ci, json!({ "kind": "lint" }));
+    t.result(&op, "ci:x", ci, json!({ "treeHash": "another" }));
+    t.result(&op, "ci:x", ci, json!({ "fromUntrustedRunner": true }));
+    let ai = json!({ "producedBy": { "kind": "ai_agent", "id": "ci:x" } });
+    t.result(&op, "ci:x", ci, ai);
+    assert_eq!(t.code(&cp), "check");
+    // By who wrote it, also under another name.
+    t.result(&op, "ai:a", Some(&t.ai), json!({}));
+    t.r.put(t.r.membership("ci:y", "proposer", &t.ai), Some(&t.r.root));
+    t.result(&op, "ci:y", Some(&t.ai), json!({}));
+    assert_eq!(t.code(&cp), "check");
+
+    let pass = t.result(&op, "ci:x", ci, json!({}));
+    let fail = t.result(
+        &op,
+        "ci:x",
+        ci,
+        json!({ "result": "fail", "createdAt": "2" }),
+    );
+    let check = avcs_objects::EvidenceKind::UnitTest;
+    let refusal = |evidence| Refusal::Check {
+        check: check.clone(),
+        evidence,
+    };
+    assert_eq!(t.refusal(&cp), Some(refusal(Some(fail.clone()))));
+    t.r.store.delete_object(&fail).unwrap();
+    t.r.protection(json!({ "requiredChecks": ["unit_test"], "requireBoundEvidence": true }));
+    let evidence = pass;
+    assert_eq!(
+        t.refusal(&cp),
+        Some(Refusal::Unbound {
+            check: check.clone(),
+            evidence
+        })
+    );
+    // What was found for this very tree counts, also if there is something later.
+    t.result(&op, "ci:x", ci, json!({ "treeHash": hash }));
+    t.result(
+        &op,
+        "ci:x",
+        ci,
+        json!({ "result": "fail", "createdAt": "3" }),
+    );
+    t.r.revoke("ci:x", "proposer", &t.ci);
+    assert_eq!(t.refusal(&cp), Some(refusal(None)));
+}
+
+#[test]
+fn evidence_for_this_very_tree_goes_before_the_rest() {
+    let t = Team::new(json!({ "requiredChecks": ["unit_test"], "requireBoundEvidence": true }));
+    let op = t.write("a");
+    let hash = t.r.tree_hash();
+    t.result(&op, "ci:x", Some(&t.ci), json!({ "treeHash": hash }));
+    let later = json!({ "result": "fail", "createdAt": "3" });
+    t.result(&op, "ci:x", Some(&t.ci), later);
+    assert_eq!(t.refusal(&t.now()), None);
+}
+
+#[test]
+fn an_admin_can_waive_a_check_for_a_time() {
+    let t = Team::new(json!({ "requiredChecks": ["unit_test"] }));
+    t.write("a");
+    let cp = t.now();
+    let admin = t.r.member("human:a", "admin");
+    let waive = |by: &str, key: Option<&Keypair>, view: &str, until: &str| {
+        t.r.put(
+            json!({ "type": "override", "view": view, "waiveChecks": ["unit_test"], "reason": "r",
+                "by": by, "expiresAt": until, "createdAt": "t" }),
+            key,
+        );
+    };
+    let late = "2999-01-01T00:00:00.000Z";
+    waive("human:a", None, "main", late);
+    waive("human:m", Some(&t.maintainer), "main", late);
+    waive("human:a", Some(&admin), "other", late);
+    waive("human:a", Some(&admin), "main", "2020-01-01T00:00:00.000Z");
+    waive("human:a", Some(&admin), "main", "later");
+    assert_eq!(t.code(&cp), "check");
+    waive("human:a", Some(&admin), "main", late);
+    assert_eq!(t.refusal(&cp), None);
+}
+
+#[test]
+fn approvals_are_of_other_people_with_the_role_for_it() {
+    let t = Team::new(json!({ "requiredApprovals": 2, "requireOwnerApproval": true }));
+    t.write("a");
+    let cp = t.now();
+    let has = |n: usize| match t.refusal(&cp) {
+        Some(Refusal::Approvals {
+            needs: 2,
+            approvals,
+        }) => assert_eq!(approvals.count, n),
+        other => panic!("{other:?}"),
+    };
+    let yes = |by: &str, key: Option<&Keypair>| t.approve(&cp, by, key, "approve", "1");
+    has(0);
+    yes("human:r", None);
+    yes("ci:x", Some(&t.ci));
+    // The key of a proposer, who is a reviewer with another one.
+    yes("human:r", Some(&t.r.member("human:r", "proposer")));
+    // The author, and the author under another name.
+    let author = t.r.member("ai:a", "maintainer");
+    yes("ai:a", Some(&author));
+    t.r.put(
+        t.r.membership("human:b", "reviewer", &t.ai),
+        Some(&t.r.root),
+    );
+    yes("human:b", Some(&t.ai));
+    has(0);
+    t.approve(&cp, "human:r", Some(&t.reviewer), "approve", "2");
+    has(1);
+    // The same reviewer under another name.
+    t.r.put(
+        t.r.membership("human:q", "reviewer", &t.reviewer),
+        Some(&t.r.root),
+    );
+    yes("human:q", Some(&t.reviewer));
+    has(1);
+    let gone = t.r.member("human:g", "reviewer");
+    yes("human:g", Some(&gone));
+    assert_eq!(t.refusal(&cp), Some(Refusal::OwnerApproval));
+    t.r.revoke("human:g", "reviewer", &gone);
+    has(1);
+
+    let no = t.approve(&cp, "human:m", Some(&t.maintainer), "request_changes", "1");
+    let requests = [no].into_iter().collect();
+    assert_eq!(t.refusal(&cp), Some(Refusal::ChangesRequested(requests)));
+    t.approve(&cp, "human:m", Some(&t.maintainer), "approve", "2");
+    assert_eq!(t.refusal(&cp), None);
+
+    // Whoever wrote only what the head already has may approve what is new.
+    t.r.write("b", "ci:x", Some(&t.ci), json!({}));
+    let cp = t.now();
+    t.approve(&cp, "ai:a", Some(&author), "approve", "1");
+    t.approve(&cp, "human:r", Some(&t.reviewer), "approve", "1");
+    assert_eq!(t.refusal(&cp), None);
+}
+
+#[test]
+fn malformed_rules_and_approvals_are_errors() {
+    let t = Team::new(json!({ "requiredApprovals": 1 }));
+    t.write("a");
+    let cp = t.now();
+    let malformed = |oid: &str| {
+        let err = t.try_as("human:m", &t.maintainer, &cp).unwrap_err();
+        assert!(matches!(err, RepoError::Malformed { oid: o, .. } if o == oid));
+        assert_eq!(t.head(), None);
+    };
+    let bad = t.r.put(
+        json!({ "type": "approval", "checkpointOid": cp, "by": "human:r" }),
+        Some(&t.reviewer),
+    );
+    malformed(&bad);
+    for role in ["owner", "reader", "proposer", "reviewer"] {
+        malformed(&t.r.protection(json!({ "finalizeRole": role })));
+    }
+    malformed(&t.r.protection(json!({ "requiredChecks": "unit_test" })));
+}
+
+/// Whether `verdict` is an error that tells why `oid` is not read.
+fn is_unread(t: &Team, verdict: Result<Verdict, RepoError>, oid: &str) -> bool {
+    let why = t.r.store.unread(oid).unwrap().unwrap();
+    let err = verdict.unwrap_err();
+    matches!(&err, RepoError::Malformed { oid: o, .. } if o == oid) && err.to_string().contains(why)
+}
+
+#[test]
+fn an_operation_that_is_not_read_does_not_become_part_of_the_head() {
+    for protected in [true, false] {
+        let t = Team::new(json!({}));
+        if !protected {
+            t.unprotect();
+        }
+        t.write("a");
+        let head = t.now();
+        assert_eq!(t.refusal(&head), None);
+        let actor = json!({ "kind": "ai_agent", "id": "ai:a" });
+        let op = json!({ "type": "operation", "actor": actor });
+        let heavy = t.r.put_heavy(op, Some(&t.ai));
+        let on_it = t.after("b", &[&heavy], Some(&t.ai));
+        for of in [&heavy, &on_it] {
+            let cp = t.r.checkpoint(&[of], &t.r.tree_hash());
+            let verdict = t.try_as("human:m", &t.maintainer, &cp);
+            assert!(is_unread(&t, verdict, &heavy));
+            assert_eq!(t.head().as_deref(), Some(&*head));
+        }
+    }
+}
+
+#[test]
+fn an_approval_that_is_not_read_matters_only_if_a_reviewer_gave_it() {
+    let t = Team::new(json!({ "requiredApprovals": 1 }));
+    t.write("a");
+    let cp = t.now();
+    t.approve(&cp, "human:r", Some(&t.reviewer), "approve", "1");
+    let heavy = |of: &str, by: &str, verdict: &str, key: Option<&Keypair>| {
+        let approval = json!({ "type": "approval", "checkpointOid": of, "by": by,
+            "verdict": verdict, "createdAt": "2" });
+        t.r.put_heavy(approval, key)
+    };
+    let changes = "request_changes";
+    // Nobody signed these, or not who they name, or somebody without the role.
+    heavy(&cp, "human:x", changes, None);
+    heavy(&cp, "human:y", changes, Some(&keypair()));
+    heavy(&cp, "human:m", changes, Some(&t.reviewer));
+    heavy(&cp, "ai:a", changes, Some(&t.ai));
+    // This one is about something else.
+    heavy("checkpoint_0", "human:r", changes, Some(&t.reviewer));
+    let first = t.now();
+    assert_eq!(first, cp);
+    assert_eq!(t.refusal(&cp), None);
+
+    t.write("b");
+    let next = t.now();
+    t.approve(&next, "human:r", Some(&t.reviewer), "approve", "1");
+    let other = t.r.member("human:o", "reviewer");
+    let asked = heavy(&next, "human:o", changes, Some(&other));
+    let stopped = || {
+        let verdict = t.try_as("human:m", &t.maintainer, &next);
+        assert!(is_unread(&t, verdict, &asked));
+        assert_eq!(t.head().as_deref(), Some(&*cp));
+    };
+    stopped();
+    // Also if only a copy in a pack has the signature.
+    t.r.store.pack().unwrap();
+    assert_eq!(heavy(&next, "human:o", changes, None), asked);
+    stopped();
+    // It says nothing any more once the key is revoked.
+    t.r.revoke("human:o", "reviewer", &other);
+    assert_eq!(t.refusal(&next), None);
+}
+
+#[test]
+fn an_approval_that_was_changed_is_an_error_if_a_reviewer_signed_it() {
+    let t = Team::new(json!({ "requiredApprovals": 1 }));
+    t.write("a");
+    let cp = t.now();
+    let changed = |by: &str, key: &Keypair| {
+        let approval = json!({ "type": "approval", "checkpointOid": cp, "by": by,
+            "verdict": "request_changes", "createdAt": "2" });
+        let oid = t.r.put_heavy(approval, Some(key));
+        let hex = &oid["approval_".len()..][..2];
+        let file = t.r.store.root().join(format!("objects/{hex}/{oid}.json"));
+        let mut raw = std::fs::read(&file).unwrap();
+        let at = raw.windows(cp.len()).position(|w| w == cp.as_bytes());
+        let last = at.unwrap() + cp.len() - 1;
+        raw[last] = if raw[last] == b'0' { b'1' } else { b'0' };
+        std::fs::write(&file, raw).unwrap();
+    };
+    changed("ai:a", &t.ai);
+    assert_eq!(t.code(&cp), "approvals");
+    t.approve(&cp, "human:r", Some(&t.reviewer), "approve", "1");
+    changed("human:m", &t.maintainer);
+    let verdict = t.try_as("human:m", &t.maintainer, &cp);
+    assert!(matches!(verdict, Err(RepoError::Store(_))), "{verdict:?}");
+    assert_eq!(t.head(), None);
+}
+
+#[test]
+fn contents_that_are_not_read_hold_the_operation_back() {
+    let t = Team::new(json!({}));
+    let blob = json!({ "type": "blob", "data": "", "encoding": "base64" });
+    let blob = t.r.put_heavy(blob, None);
+    let op = t.r.write_blob("a", &blob, &[], &t.ai);
+    let cp = t.r.checkpoint(&[&op], &t.r.tree_hash());
+    assert_eq!(t.code(&cp), "quarantined");
+}
+
+#[test]
+fn without_members_only_an_unprotected_view_is_finalized() {
+    let r = Repo::new();
+    let op = r.write("a", "ai:a", None, json!({}));
+    let cp = r.checkpoint(&[&op], "h");
+    let request = Finalize {
+        view: "main",
+        checkpoint: &cp,
+        parent: None,
+        by: "anybody",
+        signature: None,
+    };
+    // A root key says that there should be members.
+    let role = |v| matches!(v, Ok(Verdict::Refused(Refusal::Role { .. })));
+    assert!(role(finalize(&r.store, &request)));
+    r.protection(json!({}));
+    assert!(role(finalize(&r.unrooted(), &request)));
+    std::fs::remove_dir_all(r.store.root().join("refs")).unwrap();
+    std::fs::create_dir(r.store.root().join("refs")).unwrap();
+    let gone = "operation_00000000000000000000000000000000";
+    let checkpoint = r.checkpoint(&[&op, gone], "h");
+    let request2 = Finalize {
+        checkpoint: &checkpoint,
+        ..request
+    };
+    let verdict = finalize(&r.unrooted(), &request2).unwrap();
+    assert!(matches!(verdict, Verdict::Refused(Refusal::Missing(_))));
+    assert_eq!(
+        finalize(&r.unrooted(), &request).unwrap(),
+        Verdict::Finalized
+    );
+
+    r.member("ai:a", "proposer");
+    let err = finalize(&r.unrooted(), &request).unwrap_err();
+    assert!(matches!(err, RepoError::NoRoot));
+}
+
+#[test]
+fn what_was_promoted_stays_once_it_is_part_of_the_head() {
+    let t = Team::new(json!({}));
+    let old = t.after("a", &[], None);
+    let top = t.after("b", &[&old], None);
+    let late = t.after("c", &[], None);
+    let both = json!({ "type": "promotion", "ops": [old, top, late], "by": "human:r",
+        "createdAt": "t" });
+    t.r.put(both, Some(&t.reviewer));
+    let cp = t.r.checkpoint(&[&top], &{
+        let r = Repo::new();
+        for path in ["a", "b"] {
+            r.write(path, "ai:a", None, json!({}));
+        }
+        let fold = fold_view(&r.unrooted(), "main", &FoldOptions::default());
+        fold.unwrap().reduction.tree_hash
+    });
+    assert_eq!(t.refusal(&cp), None);
+    t.r.revoke("human:r", "reviewer", &t.reviewer);
+    let fold = fold_view(&t.r.store, "main", &FoldOptions::default()).unwrap();
+    let status = |op: &String| fold.reduction.statuses[op].clone();
+    assert_eq!([status(&old), status(&top)], [Accepted, Accepted]);
+    assert_eq!(status(&late), Quarantined);
+    // And the next head can be built on it.
+    t.after("d", &[&top], Some(&t.ai));
+    assert_eq!(t.refusal(&t.now()), None);
+}
+
+#[test]
+fn a_view_without_a_protection_takes_a_maintainer() {
+    let t = Team::new(json!({}));
+    t.unprotect();
+    t.view("side");
+    t.write("a");
+    let cp = t.now();
+    let needs = avcs_objects::RoleName::Maintainer;
+    for view in ["main", "side"] {
+        for (by, key) in [("ai:a", &t.ai), ("human:r", &t.reviewer)] {
+            let refused = Refusal::Role {
+                by: by.into(),
+                needs: needs.clone(),
+            };
+            assert_eq!(t.start(view, by, key, &cp), Verdict::Refused(refused));
+        }
+        let head = format!("head:{view}");
+        assert_eq!(t.r.store.get_ref(&head).unwrap(), None);
+        assert_eq!(
+            t.start(view, "human:m", &t.maintainer, &cp),
+            Verdict::Finalized
+        );
+    }
+}
+
+/// Another name for the person who has `key`.
+fn alias(t: &Team, name: &str, role: &str, key: &Keypair) {
+    let membership = t.r.membership(name, role, key);
+    t.r.put(membership, Some(&t.r.root));
+}
+
+#[test]
+fn whoever_promotes_what_no_member_signed_is_an_author_of_it() {
+    let t = Team::new(json!({ "requiredApprovals": 1 }));
+    let second = t.r.member("human:s", "reviewer");
+    alias(&t, "human:t", "reviewer", &t.reviewer);
+    let op = t.r.write("a", "human:out", None, json!({}));
+    t.r.promote(&op, "human:r", &t.reviewer);
+    t.r.promote(&op, "human:s", &second);
+    let cp = t.now();
+    t.approve(&cp, "human:r", Some(&t.reviewer), "approve", "1");
+    t.approve(&cp, "human:t", Some(&t.reviewer), "approve", "1");
+    t.approve(&cp, "human:s", Some(&second), "approve", "1");
+    let none = Refusal::Approvals {
+        needs: 1,
+        approvals: Default::default(),
+    };
+    assert_eq!(t.refusal(&cp), Some(none));
+    t.approve(&cp, "human:m", Some(&t.maintainer), "approve", "1");
+    assert_eq!(t.refusal(&cp), None);
+
+    // For the checks the same goes, but a failure counts.
+    t.r.protection(json!({ "requiredChecks": ["unit_test"] }));
+    let op = t.r.write("b", "human:out", None, json!({}));
+    t.r.promote(&op, "human:r", &t.reviewer);
+    let cp = t.now();
+    t.result(&op, "human:r", Some(&t.reviewer), json!({}));
+    t.result(&op, "human:t", Some(&t.reviewer), json!({}));
+    assert_eq!(t.code(&cp), "check");
+    t.result(&op, "ci:x", Some(&t.ci), json!({}));
+    let fail = json!({ "result": "fail", "createdAt": "2" });
+    let fail = t.result(&op, "human:r", Some(&t.reviewer), fail);
+    assert_eq!(t.code(&cp), "check");
+    t.r.store.delete_object(&fail).unwrap();
+    assert_eq!(t.refusal(&cp), None);
+}
+
+#[test]
+fn a_contribution_takes_one_to_promote_it_and_another_to_approve_it() {
+    let t = Team::new(json!({ "requiredApprovals": 1, "requiredChecks": ["unit_test"] }));
+    let op = t.r.risky("a", "human:out", Some(&keypair()));
+    t.r.promote(&op, "human:r", &t.reviewer);
+    t.result(&op, "ci:x", Some(&t.ci), json!({}));
+    let cp = t.now();
+    assert_eq!(t.code(&cp), "approvals");
+    t.approve(&cp, "human:m", Some(&t.maintainer), "approve", "1");
+    assert_eq!(t.refusal(&cp), None);
+}
+
+#[test]
+fn promoting_what_a_member_signed_makes_nobody_an_author() {
+    let t = Team::new(json!({ "requiredApprovals": 1, "requiredChecks": ["unit_test"] }));
+    let op = t.r.risky("a", "ai:a", Some(&t.ai));
+    t.r.promote(&op, "human:r", &t.reviewer);
+    t.result(&op, "human:r", Some(&t.reviewer), json!({}));
+    let cp = t.now();
+    t.approve(&cp, "human:r", Some(&t.reviewer), "approve", "1");
+    assert_eq!(t.refusal(&cp), None);
+}
+
+#[test]
+fn a_protected_view_takes_only_what_somebody_answers_for() {
+    let t = Team::new(json!({ "requiredApprovals": 1 }));
+    t.view("side");
+    let gone = t.r.member("human:g", "reviewer");
+    let op = t.r.write("a", "human:out", None, json!({}));
+    t.r.promote(&op, "human:g", &gone);
+    let cp = t.now();
+    let start = |view| t.start(view, "human:m", &t.maintainer, &cp);
+    assert_eq!(start("side"), Verdict::Finalized);
+    t.r.revoke("human:g", "reviewer", &gone);
+    let again = t.r.member("human:g", "reviewer");
+    t.approve(&cp, "human:g", Some(&again), "approve", "1");
+    let fold = fold_view(&t.r.store, "main", &FoldOptions::default()).unwrap();
+    assert_eq!(fold.reduction.statuses[&op], Accepted);
+    let unpromoted = [op.clone()].into_iter().collect();
+    assert_eq!(t.refusal(&cp), Some(Refusal::Unpromoted(unpromoted)));
+
+    // Without a protection it is enough to be part of another head.
+    t.view("other");
+    assert_eq!(start("other"), Verdict::Finalized);
+
+    t.r.promote(&op, "human:g", &again);
+    assert_eq!(t.code(&cp), "approvals");
+    t.approve(&cp, "human:r", Some(&t.reviewer), "approve", "1");
+    assert_eq!(t.refusal(&cp), None);
+}
+
+#[test]
+fn an_old_repository_is_moved_by_one_person() {
+    let t = Team::new(json!({}));
+    let old = t.after("a", &[], None);
+    let top = t.after("b", &[&old], None);
+    let promote = |by: &str, key: &Keypair| {
+        let all = json!({ "type": "promotion", "ops": [old, top], "by": by, "createdAt": "t" });
+        t.r.put(all, Some(key));
+    };
+    promote("human:m", &t.maintainer);
+    assert_eq!(t.refusal(&t.now()), None);
+    let moved = t.head().unwrap();
+
+    // What is part of the head is not new, whatever the rules are from now on.
+    t.r.protection(json!({ "requiredApprovals": 1 }));
+    t.after("c", &[&top], Some(&t.ai));
+    let cp = t.now();
+    assert_eq!(t.code(&cp), "approvals");
+    t.approve(&cp, "human:m", Some(&t.maintainer), "approve", "1");
+    assert_eq!(t.refusal(&cp), None);
+
+    // Nor does it matter for this view that the key is revoked. For the first head of another
+    // protected view everything is new, so somebody has to promote it again.
+    let next = t.r.member("human:n", "maintainer");
+    t.r.revoke("human:m", "maintainer", &t.maintainer);
+    t.after("d", &[&top], Some(&t.ai));
+    let cp = t.now();
+    t.approve(&cp, "human:r", Some(&t.reviewer), "approve", "1");
+    let verdict = t.try_as("human:n", &next, &cp).unwrap();
+    assert_eq!(verdict, Verdict::Finalized);
+
+    t.view("release");
+    let protection = t.r.store.get_ref("protection:main").unwrap().unwrap();
+    let name = "protection:release";
+    t.r.store.set_ref(name, &protection).unwrap();
+    let start = || t.start("release", "human:n", &next, &cp);
+    let mut both = [old.clone(), top.clone()];
+    both.sort();
+    let unpromoted = Refusal::Unpromoted(both.into_iter().collect());
+    assert_eq!(start(), Verdict::Refused(unpromoted));
+    promote("human:n", &next);
+    assert_eq!(start(), Verdict::Finalized);
+    assert_ne!(t.head(), Some(moved));
+}
+
+#[test]
+fn of_requests_at_the_same_time_one_is_carried_out() {
+    let t = Team::new(json!({}));
+    for round in 0..5 {
+        let parent = t.head();
+        let checkpoints: Vec<String> = (0..6)
+            .map(|n| {
+                t.write(&format!("{round}-{n}"));
+                t.now()
+            })
+            .collect();
+        let verdicts: Vec<Verdict> = std::thread::scope(|s| {
+            let each = checkpoints.iter().map(|cp| {
+                let (store, parent) = (&t.r.store, parent.as_deref());
+                let key = &t.maintainer;
+                s.spawn(move || ask(store, "human:m", key, cp, parent).unwrap())
+            });
+            let each: Vec<_> = each.collect();
+            each.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        let mut won = checkpoints.iter().zip(&verdicts);
+        let (winner, _) = won.find(|(_, v)| **v == Verdict::Finalized).unwrap();
+        assert!(won.all(|(_, v)| *v != Verdict::Finalized));
+        assert_eq!(t.head().as_ref(), Some(winner));
+    }
+}
+
+/// Finalizes for ever, for the test below, which runs it in a process of its own.
+#[test]
+#[ignore = "run by another test"]
+fn finalize_until_killed() {
+    let Ok(plan) = std::env::var("AVCS_FINALIZE_PLAN") else {
+        return;
+    };
+    let plan: Json = serde_json::from_str(&plan).unwrap();
+    let text = |k: &str| plan[k].as_str().unwrap().to_owned();
+    let key = Keypair {
+        public_key: String::new(),
+        private_key: text("key"),
+    };
+    let root = avcs_core::identity::PublicKey::from_pem(&text("root")).unwrap();
+    let store = ObjectStore::new(text("dir")).with_roots([root]);
+    let [a, b, bad] = ["a", "b", "bad"].map(text);
+    loop {
+        for cp in [&a, &bad, &b, &bad] {
+            let parent = store.get_ref("head:main").unwrap();
+            let verdict = ask(&store, "human:m", &key, cp, parent.as_deref()).unwrap();
+            assert_eq!(verdict == Verdict::Finalized, *cp != bad);
+        }
+    }
+}
+
+#[test]
+fn a_process_that_is_killed_leaves_a_head_that_was_judged() {
+    // It goes back and forth between two checkpoints.
+    let t = Team::new(json!({ "allowForcePush": true }));
+    t.write("a");
+    let a = t.now();
+    t.write("b");
+    let b = t.now();
+    let bad = t.r.checkpoint(&[&t.after("c", &[], None)], "h");
+    let plan = json!({ "dir": t.r.dir.0, "key": t.maintainer.private_key,
+        "root": t.r.root.public_key, "a": a, "b": b, "bad": bad });
+    let rounds: u64 = std::env::var("AVCS_KILLS").map_or(8, |n| n.parse().unwrap());
+    let mut seen = std::collections::HashSet::new();
+    for round in 0..rounds {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "finalize_until_killed"])
+            .env("AVCS_FINALIZE_PLAN", plan.to_string())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        // Until it is under way, and then a little longer each time.
+        let before = t.head();
+        for _ in 0..500 {
+            if t.head() != before {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_ne!(t.head(), before);
+        std::thread::sleep(Duration::from_millis(round * 7 % 40));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let head = t.head().unwrap();
+        assert!(head == a || head == b);
+        seen.insert(head);
+        // Its lock would expire by itself, but not soon.
+        let _ = std::fs::remove_dir_all(t.r.store.root().join("locks"));
+    }
+    assert_eq!(t.code(&bad), "quarantined");
+    assert!(!seen.is_empty());
+}
+
+/// Pick `op` by a decision of the reviewer.
+fn decide(t: &Team, op: &str) {
+    let decision = json!({ "type": "decision", "conflictId": "c", "chosenOps": [op],
+        "rejectedOps": [], "decidedBy": { "kind": "human", "id": "human:r" }, "reason": "r",
+        "createdAt": "t" });
+    t.r.put(decision, Some(&t.reviewer));
+}
+
+/// Finalize `main` as it is, approved by the maintainer.
+fn advance(t: &Team) -> String {
+    let cp = t.now();
+    t.approve(&cp, "human:m", Some(&t.maintainer), "approve", "1");
+    assert_eq!(t.refusal(&cp), None);
+    cp
+}
+
+/// Two edits of the same line, on top of an operation of a member: one that no member signed and
+/// the reviewer promoted, and one of a member. Both have `effects`.
+fn overlap(t: &Team, effects: &Json) -> [String; 2] {
+    let base = t.r.blob("base\n");
+    let first = t.r.write_blob("a", &base, &[], &t.ai);
+    let edit = |by: &str, content: &str, lamport: i64, key: Option<&Keypair>| {
+        let blob = t.r.blob(content);
+        t.r.put(
+            json!({ "type": "operation", "sessionOid": "s", "intentOid": t.r.intent(),
+                "actor": { "kind": "ai_agent", "id": by },
+                "target": { "entityKind": "file", "entityId": "a" },
+                "body": { "kind": "edit_file", "path": "a", "blobOid": blob, "baseBlobOid": base },
+                "causalDeps": [first], "declaredPurpose": "p", "lamport": lamport,
+                "createdAt": "t", "effects": effects }),
+            key,
+        )
+    };
+    let theirs = edit("human:out", "theirs\n", 3, None);
+    t.r.promote(&theirs, "human:r", &t.reviewer);
+    [theirs, edit("ai:a", "ours\n", 2, Some(&t.ai))]
+}
+
+/// What `main` has at `path` now.
+fn content(t: &Team, path: &str) -> String {
+    let fold = fold_view(&t.r.store, "main", &FoldOptions::default()).unwrap();
+    let blob = &fold.reduction.tree[path];
+    let bytes = match fold.reduction.synth_blobs.get(blob) {
+        Some(merged) => merged.clone(),
+        None => {
+            let blob = t.r.store.get(blob).unwrap();
+            avcs_core::base64::decode_lenient(blob.str_field("data").unwrap())
+        }
+    };
+    String::from_utf8(bytes).unwrap()
+}
+
+#[test]
+fn whoever_promoted_an_operation_does_not_make_its_lines_win() {
+    for before in [true, false] {
+        let t = Team::new(json!({ "requiredApprovals": 1 }));
+        let [theirs, _] = overlap(&t, &json!({}));
+        let ours = "ours\n";
+        assert_eq!(content(&t, "a"), ours);
+        let pass = || t.result(&theirs, "human:r", Some(&t.reviewer), json!({}));
+        if before {
+            pass();
+        }
+        advance(&t);
+        assert_eq!(content(&t, "a"), ours, "{before}");
+        pass();
+        assert_eq!(content(&t, "a"), ours, "{before}");
+        // Somebody else does.
+        t.result(&theirs, "ci:x", Some(&t.ci), json!({}));
+        assert_ne!(content(&t, "a"), ours, "{before}");
+    }
+}
+
+#[test]
+fn lines_of_operations_that_a_decision_picked_stay() {
+    let t = Team::new(json!({ "requiredApprovals": 1 }));
+    let both = overlap(&t, &json!({ "changesBehavior": true }));
+    let other = t.r.member("human:s", "reviewer");
+    let decision = json!({ "type": "decision", "conflictId": "c", "chosenOps": both,
+        "rejectedOps": [], "decidedBy": { "kind": "human", "id": "human:s" }, "reason": "r",
+        "createdAt": "t" });
+    t.r.put(decision, Some(&other));
+    assert_eq!(content(&t, "a"), "ours\n");
+    advance(&t);
+    assert_eq!(content(&t, "a"), "ours\n");
+    t.result(&both[0], "human:r", Some(&t.reviewer), json!({}));
+    assert_eq!(content(&t, "a"), "ours\n");
+    t.result(&both[0], "ci:x", Some(&t.ci), json!({}));
+    assert_eq!(content(&t, "a"), "theirs\n");
+}
+
+#[test]
+fn whoever_promoted_an_operation_does_not_make_its_file_win() {
+    let t = Team::new(json!({ "requiredApprovals": 1 }));
+    let op = t.r.write("a", "human:out", None, json!({}));
+    t.r.promote(&op, "human:r", &t.reviewer);
+    advance(&t);
+    let other = t.r.write_blob("a", &t.r.blob("other"), &[], &t.ai);
+    let status = || {
+        let fold = fold_view(&t.r.store, "main", &FoldOptions::default()).unwrap();
+        [&op, &other].map(|o| fold.reduction.statuses[o].clone())
+    };
+    assert_eq!(status(), [NeedsDecision, NeedsDecision]);
+    t.result(&op, "human:r", Some(&t.reviewer), json!({}));
+    assert_eq!(status(), [NeedsDecision, NeedsDecision]);
+    t.result(&op, "ci:x", Some(&t.ci), json!({}));
+    assert_eq!(status(), [Accepted, Rejected]);
+}
+
+#[test]
+fn the_tree_has_to_stay_once_the_checkpoint_is_the_head() {
+    for protected in [true, false] {
+        let t = Team::new(json!({}));
+        if !protected {
+            t.unprotect();
+        }
+        let outside = t.r.risky("a", "human:out", None);
+        t.r.promote(&outside, "human:r", &t.reviewer);
+        t.result(&outside, "human:r", Some(&t.reviewer), json!({}));
+        t.after("b", &[&outside], Some(&t.ai));
+        assert_eq!(paths(&t), ["b"]);
+        let cp = t.now();
+        match t.refusal(&cp) {
+            Some(Refusal::TreeAsHead { changed, .. }) => {
+                assert_eq!(changed, [outside.clone()].into_iter().collect());
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(t.code(&t.now()), "tree_as_head");
+        t.result(&outside, "ci:x", Some(&t.ci), json!({}));
+        assert_eq!(t.code(&cp), "tree");
+        assert_eq!(t.refusal(&t.now()), None);
+        assert_eq!(paths(&t), ["a", "b"]);
+    }
+}
+
+#[test]
+fn the_head_does_not_go_back() {
+    for protected in [true, false] {
+        let t = Team::new(json!({ "requiredApprovals": 1 }));
+        if !protected {
+            t.unprotect();
+        }
+        t.write("a");
+        let first = advance(&t);
+        let gone = t.r.member("ai:g", "proposer");
+        let second = t.r.write("b", "ai:g", Some(&gone), json!({}));
+        // One that was approved, but never was the head.
+        let between = t.now();
+        t.approve(&between, "human:m", Some(&t.maintainer), "approve", "1");
+        let third = t.write("c");
+        let top = advance(&t);
+        let lost = |ops: &[&String]| {
+            let mut ops: Vec<String> = ops.iter().map(|o| (*o).clone()).collect();
+            ops.sort();
+            Some(Refusal::Rollback(ops.into_iter().collect()))
+        };
+        assert_eq!(t.refusal(&first), lost(&[&second, &third]));
+        assert_eq!(t.refusal(&between), lost(&[&third]));
+        assert_eq!(t.refusal(&top), None);
+        // Whether the key of an author still counts does not matter,
+        t.r.revoke("ai:g", "proposer", &gone);
+        assert_eq!(t.refusal(&first), lost(&[&second, &third]));
+        // nor does it help if something is not here.
+        let kept = t.r.store.get(&third).unwrap();
+        t.r.store.delete_object(&third).unwrap();
+        assert_eq!(t.refusal(&between), lost(&[&third]));
+        t.r.store.put(&kept).unwrap();
+
+        t.r.protection(json!({ "requiredApprovals": 1, "allowForcePush": true }));
+        assert_eq!(t.refusal(&between), None);
+        assert_eq!(t.refusal(&first), None);
+    }
+}
+
+#[test]
+fn what_was_built_on_something_missing_is_not_lost_in_silence() {
+    let t = Team::new(json!({}));
+    t.write("a");
+    let first = advance(&t);
+    let below = t.write("b");
+    let above = t.after("c", &[&below], Some(&t.ai));
+    advance(&t);
+    t.r.store.delete_object(&below).unwrap();
+    let mut both = [below, above];
+    both.sort();
+    let lost = both.into_iter().collect();
+    assert_eq!(t.refusal(&first), Some(Refusal::Rollback(lost)));
+}
+
+#[test]
+fn what_no_longer_counts_may_leave_the_head() {
+    let decision = |t: &Team, chosen: &[&str], rejected: &[&str]| {
+        let decision = json!({ "type": "decision", "conflictId": "c", "chosenOps": chosen,
+            "rejectedOps": rejected, "decidedBy": { "kind": "human", "id": "human:r" },
+            "reason": "r", "createdAt": "t" });
+        t.r.put(decision, Some(&t.reviewer));
+    };
+    for protected in [true, false] {
+        // Contended, and then lost to another operation.
+        let t = Team::new(json!({ "requiredApprovals": 1 }));
+        if !protected {
+            t.unprotect();
+        }
+        let op = t.write("a");
+        t.write("b");
+        advance(&t);
+        let other = t.r.write_blob("a", &t.r.blob("other"), &[], &t.ai);
+        advance(&t);
+        assert_eq!(paths(&t), ["b"]);
+        decision(&t, &[&other], &[]);
+        advance(&t);
+        assert_eq!(paths(&t), ["a", "b"]);
+        assert_eq!(content(&t, "a"), "other");
+        // Lost while it is part of the head.
+        let third = t.r.write_blob("a", &t.r.blob("third"), &[], &t.ai);
+        decision(&t, &[&third], &[&other, &op]);
+        advance(&t);
+
+        // Turned down.
+        let t = Team::new(json!({ "requiredApprovals": 1 }));
+        if !protected {
+            t.unprotect();
+        }
+        let op = t.write("a");
+        t.write("b");
+        advance(&t);
+        decision(&t, &[], &[&op]);
+        advance(&t);
+        assert_eq!(paths(&t), ["b"]);
+    }
+}
+
+#[test]
+fn what_was_replaced_leaves_the_head_with_what_replaced_it() {
+    for protected in [true, false] {
+        for decided in [false, true] {
+            let t = Team::new(json!({ "requiredApprovals": 1 }));
+            if !protected {
+                t.unprotect();
+            }
+            t.write("b");
+            let below = t.write("a");
+            let above = t.r.write_blob("a", &t.r.blob("above"), &[&below], &t.ai);
+            advance(&t);
+            let other = t.r.write_blob("a", &t.r.blob("other"), &[], &t.ai);
+            if decided {
+                decide(&t, &other);
+            }
+            let fold = fold_view(&t.r.store, "main", &FoldOptions::default()).unwrap();
+            let status = |op: &String| fold.reduction.statuses[op].clone();
+            assert_eq!(status(&below), Superseded);
+            let expected = if decided { Rejected } else { NeedsDecision };
+            assert_eq!(status(&above), expected);
+            advance(&t);
+            let left: &[&str] = if decided { &["a", "b"] } else { &["b"] };
+            assert_eq!(paths(&t), left);
+        }
+    }
+}
+
+#[test]
+fn what_is_built_on_the_head_does_not_let_it_go_back() {
+    for protected in [true, false] {
+        let t = Team::new(json!({ "requiredApprovals": 1 }));
+        if !protected {
+            t.unprotect();
+        }
+        t.write("b");
+        let first = advance(&t);
+        let below = t.write("a");
+        advance(&t);
+        // Not part of the head yet.
+        t.r.write_blob("a", &t.r.blob("above"), &[&below], &t.ai);
+        let fold = fold_view(&t.r.store, "main", &FoldOptions::default()).unwrap();
+        assert_eq!(fold.reduction.statuses[&below], Superseded);
+        let lost = [below].into_iter().collect();
+        assert_eq!(t.refusal(&first), Some(Refusal::Rollback(lost)));
+        advance(&t);
+    }
+}
+
+/// The paths that `main` has now.
+fn paths(t: &Team) -> Vec<String> {
+    let fold = fold_view(&t.r.store, "main", &FoldOptions::default()).unwrap();
+    fold.reduction.tree.into_keys().collect()
+}
+
+#[test]
+fn what_was_finalized_stays_when_only_its_promoter_passed_it() {
+    // Whether the operation is the head itself or below it, and whether it was promoted before
+    // it was finalized or after.
+    for (below, before) in [(false, true), (false, false), (true, true), (true, false)] {
+        let t = Team::new(json!({ "requiredApprovals": 1 }));
+        let gone = t.r.member("ai:g", "proposer");
+        let op = t.r.risky("a", "ai:g", Some(&gone));
+        t.result(&op, "human:r", Some(&t.reviewer), json!({}));
+        if before {
+            t.r.promote(&op, "human:r", &t.reviewer);
+        }
+        if below {
+            t.after("b", &[&op], Some(&t.ai));
+        }
+        let finalize_now = || {
+            let cp = t.now();
+            t.approve(&cp, "human:m", Some(&t.maintainer), "approve", "1");
+            assert_eq!(t.refusal(&cp), None, "{below} {before}");
+        };
+        finalize_now();
+        let was = paths(&t);
+        t.r.revoke("ai:g", "proposer", &gone);
+        t.r.promote(&op, "human:r", &t.reviewer);
+        assert_eq!(paths(&t), was, "{below} {before}");
+        // Whether there is a protection makes no difference.
+        let rules = t.r.store.get_ref("protection:main").unwrap().unwrap();
+        t.unprotect();
+        assert_eq!(paths(&t), was, "{below} {before}");
+        t.r.store.set_ref("protection:main", &rules).unwrap();
+
+        t.write("c");
+        finalize_now();
+        assert_eq!(paths(&t), [was, vec!["c".to_owned()]].concat());
+    }
+}
+
+#[test]
+fn new_operations_that_no_member_signed_have_to_be_accepted() {
+    let rules = [
+        json!({ "requiredApprovals": 1 }),
+        json!({ "requireOwnerApproval": true }),
+        json!({ "requiredChecks": ["lint"] }),
+    ];
+    for rules in rules {
+        for decided in [false, true] {
+            let t = Team::new(rules.clone());
+            let outside = t.r.risky("a", "human:out", None);
+            t.r.promote(&outside, "human:r", &t.reviewer);
+            let top = t.after("b", &[&outside], Some(&t.ai));
+            t.result(&top, "ci:x", Some(&t.ci), json!({ "kind": "lint" }));
+            let approved = |by: &str, key: &Keypair| {
+                let cp = t.now();
+                t.approve(&cp, by, Some(key), "approve", "1");
+                t.refusal(&cp)
+            };
+            let unaccepted = Refusal::Unaccepted([outside.clone()].into_iter().collect());
+            assert_eq!(unaccepted.code(), "unaccepted");
+            assert_eq!(approved("human:m", &t.maintainer), Some(unaccepted.clone()));
+
+            // The word of whoever promoted it does not change that.
+            t.result(&outside, "human:r", Some(&t.reviewer), json!({}));
+            assert_eq!(approved("human:r", &t.reviewer), Some(unaccepted));
+            assert_eq!(paths(&t), ["b"]);
+            if decided {
+                // Picked by a decision it is in the tree, for others to approve.
+                decide(&t, &outside);
+                if rules.get("requiredChecks").is_none() {
+                    let code = approved("human:r", &t.reviewer).map(|r| r.code());
+                    let needs = ["approvals", "owner_approval"];
+                    assert!(code.is_some_and(|c| needs.contains(&c)), "{code:?}");
+                }
+            } else {
+                t.result(&outside, "ci:x", Some(&t.ci), json!({}));
+            }
+            assert_eq!(paths(&t), ["a", "b"]);
+            assert_eq!(approved("human:m", &t.maintainer), None);
+        }
+    }
+}
+
+#[test]
+fn which_operations_have_to_be_accepted() {
+    // One that a later operation superseded is fine.
+    let t = Team::new(json!({ "requiredApprovals": 1 }));
+    let outside = t.r.risky("a", "human:out", None);
+    t.r.promote(&outside, "human:r", &t.reviewer);
+    t.after("a", &[&outside], Some(&t.ai));
+    let cp = t.now();
+    t.approve(&cp, "human:m", Some(&t.maintainer), "approve", "1");
+    assert_eq!(t.refusal(&cp), None);
+
+    // One that a member signed is not looked at, nor is any if nothing is asked for.
+    for (rules, signed) in [
+        (json!({ "requiredApprovals": 1 }), true),
+        (json!({}), false),
+    ] {
+        let t = Team::new(rules);
+        let op = t.r.risky("a", "ai:a", signed.then_some(&t.ai));
+        t.r.promote(&op, "human:r", &t.reviewer);
+        t.after("b", &[&op], Some(&t.ai));
+        let cp = t.now();
+        t.approve(&cp, "human:m", Some(&t.maintainer), "approve", "1");
+        assert_eq!(t.refusal(&cp), None);
+
+        // What is part of the head is not asked about again.
+        t.r.revoke("ai:a", "proposer", &t.ai);
+        t.r.protection(json!({ "requiredApprovals": 1 }));
+        t.r.write("c", "ci:x", Some(&t.ci), json!({}));
+        let cp = t.now();
+        t.approve(&cp, "human:m", Some(&t.maintainer), "approve", "1");
+        assert_eq!(t.refusal(&cp), None);
+    }
+}
+
+#[test]
+fn what_waits_for_its_content_holds_up_only_what_needs_it() {
+    let t = Team::new(json!({}));
+    let first = t.write("a");
+    let blob = t.r.blob("late");
+    let late = t.r.write_blob("late", &blob, &[], &t.ai);
+    t.r.store.delete_object(&blob).unwrap();
+    let fold = || fold_view(&t.r.store, "main", &FoldOptions::default());
+    assert_eq!(fold().unwrap().pending, std::slice::from_ref(&late));
+    assert_eq!(t.refusal(&t.now()), None);
+    let hash = t.r.tree_hash();
+    let refused = t.refusal(&t.r.checkpoint(&[&first, &late], &hash)).unwrap();
+    assert_eq!(refused.code(), "missing_contents");
+
+    // Once it is part of a head, also that of another view, it is not left out in silence.
+    t.view("other");
+    let head = t.r.checkpoint(&[&late], &hash);
+    t.r.store.set_ref("head:other", &head).unwrap();
+    assert!(matches!(fold(), Err(RepoError::Content { operation, .. }) if operation == late));
+}

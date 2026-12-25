@@ -1,0 +1,940 @@
+//! Making a checkpoint the protected head of a view.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use avcs_objects::{
+    ActorKind, Approval, Checkpoint, Evidence, EvidenceKind, EvidenceResult, Operation,
+    OperationStatus, Override, Protection, RoleName,
+};
+use avcs_reducer::cmp_utf16;
+use avcs_store::ObjectStore;
+use avcs_store::lock::LockOptions;
+use avcs_store::membership::role_weight;
+
+use crate::read::{
+    Condition, Inspection, active_policy, as_typed, checkpoint, closure, deps, if_present, read,
+    read_typed,
+};
+use crate::trust::{Records, Said};
+use crate::view::{Scope, fold, intents, is_unclear};
+use crate::{Fold, FoldOptions, Listed, RepoError, Trust};
+
+/// A request to make a checkpoint the protected head of a view.
+#[derive(Debug, Clone, Copy)]
+pub struct Finalize<'a> {
+    /// The name of the view.
+    pub view: &'a str,
+    /// The checkpoint.
+    pub checkpoint: &'a str,
+    /// The head it is to replace, or `None` if there is none yet.
+    pub parent: Option<&'a str>,
+    /// Who asks for it.
+    pub by: &'a str,
+    /// Their signature of [`finalize_message`]. Not needed in a repository without members.
+    pub signature: Option<&'a str>,
+}
+
+/// What whoever finalizes has to sign.
+pub fn finalize_message(view: &str, checkpoint: &str, parent: Option<&str>) -> String {
+    format!("finalize:{view}:{checkpoint}:{}", parent.unwrap_or(""))
+}
+
+/// The answer to a [`Finalize`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use = "the checkpoint may have been refused"]
+pub enum Verdict {
+    /// The checkpoint is the protected head now.
+    Finalized,
+    /// The head is what it was.
+    Refused(Refusal),
+}
+
+/// Something that an operation names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Named {
+    /// The operation.
+    pub operation: String,
+    /// The oid of what it names.
+    pub oid: String,
+}
+
+/// Why a checkpoint does not become the head. Oids are listed as far as [`Listed`] keeps them.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Refusal {
+    /// The head is not the one to be replaced. It is the checkpoint itself if an earlier request
+    /// was carried out but its answer got lost.
+    #[error("head moved: it is {}", current.as_deref().unwrap_or("not set"))]
+    HeadMoved {
+        /// The head.
+        current: Option<String>,
+    },
+    /// Whoever asks did not sign for it with a key that goes with the role it takes.
+    #[error("{by} did not sign with a key of the role {needs} or a higher one")]
+    Role {
+        /// Who asks.
+        by: String,
+        /// The least role.
+        needs: RoleName,
+    },
+    /// The checkpoint shows a workspace that has not joined its line.
+    #[error("the checkpoint is of workspace {0}, which has to land first")]
+    Workspace(String),
+    /// Operations that the checkpoint was built on have not arrived.
+    #[error("{} operation(s) in the history have not arrived", .0.count)]
+    Missing(Listed<String>),
+    /// The intents of operations that the checkpoint was built on have not arrived. An intent can
+    /// hold an operation back.
+    #[error("the intent of {} operation(s) in the history has not arrived", .0.count)]
+    MissingIntents(Listed<Named>),
+    /// Contents that operations in the history name have not arrived, or not with all their parts.
+    #[error("{} content(s) in the history have not arrived", .0.count)]
+    MissingContents(Listed<Named>),
+    /// Contents that operations in the history name are not what they were stored as, and no
+    /// redaction took their place. This copy of them, or of a part of them, was changed.
+    #[error("{} content(s) in the history are damaged", .0.count)]
+    DamagedContents(Listed<Named>),
+    /// Operations that the checkpoint was built on are held back: nobody vouches for them, they
+    /// do not have the form of one, or a content they name is malformed. A reviewer can promote
+    /// the first. Whatever else is named as an operation is listed here, too.
+    #[error("{} operation(s) in the history are held back", .0.count)]
+    Quarantined(Listed<String>),
+    /// New operations that no member signed count only as part of the head of another view. For a
+    /// protected view somebody has to answer for them: a reviewer can promote them.
+    #[error("{} new operation(s) are neither signed by a member nor promoted", .0.count)]
+    Unpromoted(Listed<String>),
+    /// New operations that no member signed are part of the history, but not accepted, so whoever
+    /// looks at the tree does not see them. A view that asks for approvals or checks takes them
+    /// only once somebody else reports that they pass, or a decision picks them.
+    #[error("{} new operation(s) that no member signed are not accepted", .0.count)]
+    Unaccepted(Listed<String>),
+    /// The tree of the checkpoint is not the one its operations give. What was said about them may
+    /// have changed since; make a new checkpoint.
+    #[error("the operations of the checkpoint give the tree {actual}")]
+    Tree {
+        /// The hash of the tree they give.
+        actual: String,
+    },
+    /// As the head, the checkpoint would not give its own tree: its operations count for more once
+    /// they are part of it. A new checkpoint would be refused as well. Somebody who did not promote
+    /// them has to report that they pass, or a decision has to pick them or turn them down.
+    #[error(
+        "as the head, the operations of the checkpoint would give the tree {actual}; they need the evidence of somebody else, or a decision"
+    )]
+    TreeAsHead {
+        /// The hash of the tree they would give.
+        actual: String,
+        /// The operations that would get another status.
+        changed: Listed<String>,
+    },
+    /// Operations of the head that a checkpoint of the view as it is now would keep are not part
+    /// of this one, or it cannot be told because they have not all arrived. Make a new checkpoint
+    /// of the view as it is now. To go back to an old one, the protection has to allow it
+    /// (`allowForcePush`).
+    #[error("{} operation(s) of the head would be lost", .0.count)]
+    Rollback(Listed<String>),
+    /// A check that the view requires did not pass.
+    #[error("required check {check} did not pass")]
+    Check {
+        /// The check.
+        check: EvidenceKind,
+        /// The evidence of the result that counts, if there is any.
+        evidence: Option<String>,
+    },
+    /// A check that the view requires passed, but not for this very tree.
+    #[error("required check {check} did not pass for this very tree")]
+    Unbound {
+        /// The check.
+        check: EvidenceKind,
+        /// The evidence.
+        evidence: String,
+    },
+    /// Reviewers asked for changes.
+    #[error("changes requested in {} approval(s)", .0.count)]
+    ChangesRequested(Listed<String>),
+    /// Too few people approved the checkpoint, not counting who wrote what is new in it, or
+    /// promoted it if no member signed it.
+    #[error("needs {needs} approval(s), has {}", approvals.count)]
+    Approvals {
+        /// How many it takes.
+        needs: i64,
+        /// Those that count.
+        approvals: Listed<String>,
+    },
+    /// No maintainer is among those who approved the checkpoint.
+    #[error("needs the approval of a maintainer")]
+    OwnerApproval,
+}
+
+impl Refusal {
+    /// A name for programs to go by.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Refusal::HeadMoved { .. } => "head_moved",
+            Refusal::Role { .. } => "role",
+            Refusal::Workspace(_) => "workspace",
+            Refusal::Missing(_) => "missing",
+            Refusal::MissingIntents(_) => "missing_intents",
+            Refusal::MissingContents(_) => "missing_contents",
+            Refusal::DamagedContents(_) => "damaged_contents",
+            Refusal::Quarantined(_) => "quarantined",
+            Refusal::Unpromoted(_) => "unpromoted",
+            Refusal::Unaccepted(_) => "unaccepted",
+            Refusal::Tree { .. } => "tree",
+            Refusal::TreeAsHead { .. } => "tree_as_head",
+            Refusal::Rollback(_) => "rollback",
+            Refusal::Check { .. } => "check",
+            Refusal::Unbound { .. } => "unbound",
+            Refusal::ChangesRequested(_) => "changes_requested",
+            Refusal::Approvals { .. } => "approvals",
+            Refusal::OwnerApproval => "owner_approval",
+        }
+    }
+}
+
+/// Judging a large repository can take longer than others wait before they take a lock for
+/// abandoned.
+const LOCK: LockOptions = LockOptions {
+    max_wait: Duration::from_secs(10),
+    stale: Duration::from_secs(30),
+    heartbeat: Some(Duration::from_secs(5)),
+};
+/// How often to judge again when the members or the rules have changed meanwhile.
+const ATTEMPTS: usize = 5;
+
+/// Make a checkpoint the protected head of a view, if the rules of the repository allow it.
+///
+/// - Every operation that the checkpoint was built on has to be here, and none may be held back;
+///   see [`fold_view`](crate::fold_view). This holds for every view, as whatever is part of a
+///   protected head counts from then on. The tree has to be the one that the operations give.
+/// - The intents and contents that these operations name have to be here, too, and each content has
+///   to be the one its oid stands for, unless it was redacted.
+/// - The tree must still be the same once the checkpoint is the head, which can make an operation
+///   count for more. This holds for every view, too.
+/// - What is part of the head and would be part of a checkpoint of the view as it is now has to be
+///   part of this one, unless the protection allows to force. A view without a protection does not.
+/// - Whoever asks has to be a member and have signed for it: with the role that the view's
+///   protection names, or as a maintainer if it has none.
+/// - What the checkpoint says about evidence is ignored. The required checks have to have passed
+///   by what is stored, unless an admin waived them, and the required approvals have to be there.
+///   The word of somebody who wrote part of what is new does not count for it, under whatever name.
+/// - Whoever promoted a new operation that no member signed is taken for one of its authors. If
+///   nobody did, a view with a protection refuses it, also if it is part of another view's head.
+///   If the protection asks for approvals or checks, such an operation has to be accepted, or
+///   superseded by a later one, too.
+/// - With neither root keys nor memberships, only the parent, the workspace and the history are
+///   looked at, and a view with a protection cannot be finalized: nobody has a role.
+/// - A protection, policy, view or head that is malformed is an error, and so are a protection that
+///   lets a lower role than maintainer finalize and a malformed approval of this checkpoint, which
+///   may be a request for changes. An approval in a form that is not read here (see
+///   [`ObjectStore::unread`]) is malformed, too, but only a reviewer's holds the checkpoint up.
+/// - An operation of the history that is stored in such a form is an error that tells why.
+///
+/// The head is written last and at once, under a lock that other processes and the reference
+/// implementation respect. Just before that the members, revocations and rules are read again, and
+/// if they have changed the checkpoint is judged anew. A revocation that is stored later than that
+/// takes effect with the next checkpoint.
+pub fn finalize(store: &ObjectStore, request: &Finalize) -> Result<Verdict, RepoError> {
+    finalize_with(store, request, || ())
+}
+
+/// [`finalize`]; `judged` is called each time that the checkpoint was found to be fine.
+fn finalize_with(
+    store: &ObjectStore,
+    request: &Finalize,
+    mut judged: impl FnMut(),
+) -> Result<Verdict, RepoError> {
+    let name = format!("finalize:{}", request.view);
+    let lock = store.lock(&name, &LOCK)?;
+    for _ in 0..ATTEMPTS {
+        let basis = Basis::read(store, request.view)?;
+        if let Some(refusal) = judge(store, request, &basis)? {
+            return Ok(Verdict::Refused(refusal));
+        }
+        judged();
+        if Basis::read(store, request.view)? != basis {
+            continue;
+        }
+        if !lock.renew() {
+            return Err(RepoError::LockLost(name));
+        }
+        store.set_ref(&format!("head:{}", request.view), request.checkpoint)?;
+        return Ok(Verdict::Finalized);
+    }
+    Err(RepoError::Unsettled)
+}
+
+/// What a judgment rests on that must not change before it is carried out.
+#[derive(PartialEq)]
+struct Basis {
+    trust: Trust,
+    head: Option<String>,
+    protection: Option<String>,
+    policy: Option<String>,
+    view: Option<String>,
+}
+
+impl Basis {
+    fn read(store: &ObjectStore, view: &str) -> Result<Self, RepoError> {
+        Ok(Self {
+            head: store.get_ref(&format!("head:{view}"))?,
+            protection: store.get_ref(&format!("protection:{view}"))?,
+            policy: store.get_ref("policy")?,
+            view: store.get_ref(&format!("view:{view}"))?,
+            // Whoever may store something can add a membership without effect at any time.
+            trust: Trust::load(store)?.effective(),
+        })
+    }
+}
+
+fn judge(
+    store: &ObjectStore,
+    request: &Finalize,
+    basis: &Basis,
+) -> Result<Option<Refusal>, RepoError> {
+    let trust = &basis.trust;
+    let protection = match &basis.protection {
+        Some(oid) => Some(protection(store, oid)?),
+        None => None,
+    };
+
+    let force = protection.as_ref().is_some_and(|p| p.allow_force_push);
+    // A signature must not be readable as one of something else.
+    let readable = !request.parent.is_some_and(|p| p.contains(':'));
+    if basis.head.as_deref() != request.parent && !(force && readable) {
+        let current = basis.head.clone();
+        return Ok(Some(Refusal::HeadMoved { current }));
+    }
+    if trust.is_governed() || protection.is_some() {
+        let needs = protection
+            .as_ref()
+            .map_or(RoleName::Maintainer, |p| p.finalize_role.clone());
+        let message = finalize_message(request.view, request.checkpoint, request.parent);
+        let signature = request.signature.unwrap_or_default();
+        if !trust.signed(request.by, &message, signature, &needs) {
+            let by = request.by.to_owned();
+            return Ok(Some(Refusal::Role { by, needs }));
+        }
+    }
+
+    let proposed = checkpoint(store, request.checkpoint)?;
+    if let Some(workspace) = proposed.workspace.as_ref().filter(|w| !w.is_empty()) {
+        return Ok(Some(Refusal::Workspace(workspace.clone())));
+    }
+    let history = match history(store, trust, request.view, &proposed.head_ops)? {
+        Ok(history) => history,
+        Err(refusal) => return Ok(Some(refusal)),
+    };
+    if !trust.is_governed() {
+        return Ok(None);
+    }
+    let within: HashSet<String> = history.keys().cloned().collect();
+    let folds = Folds {
+        store,
+        trust,
+        view: request.view,
+        within: &within,
+    };
+    let (fold, whole) = match folds.matching(&proposed)? {
+        Ok(found) => found,
+        Err(refusal) => return Ok(Some(refusal)),
+    };
+    let replaced = match &basis.head {
+        Some(head) => closure(
+            store,
+            checkpoint(store, head)?.head_ops,
+            false,
+            &HashSet::new(),
+        )?,
+        None => HashSet::new(),
+    };
+    if !force && !replaced.is_subset(&within) {
+        let lost = match whole {
+            true => folds.lost(&replaced, &fold)?,
+            false => folds.lost(&replaced, &folds.fold(true, None)?)?,
+        };
+        if !lost.is_empty() {
+            return Ok(Some(Refusal::Rollback(lost)));
+        }
+    }
+    let Some(protection) = protection else {
+        return folds.as_head(&fold, whole);
+    };
+
+    let mut authors: BTreeSet<&str> = BTreeSet::new();
+    let (mut unpromoted, mut unaccepted) = (Vec::new(), Vec::new());
+    for (oid, written) in history.iter().filter(|(oid, _)| !replaced.contains(*oid)) {
+        authors.insert(&written.by);
+        if let Some(promoters) = &written.promoters {
+            authors.extend(promoters.iter().map(|p| &**p));
+            if promoters.is_empty() {
+                unpromoted.push(oid.clone());
+            }
+            let status = fold.reduction.statuses.get(oid);
+            if !matches!(
+                status,
+                Some(OperationStatus::Accepted | OperationStatus::Superseded)
+            ) {
+                unaccepted.push(oid.clone());
+            }
+        }
+    }
+    if !unpromoted.is_empty() {
+        unpromoted.sort();
+        let unpromoted = unpromoted.into_iter().collect();
+        return Ok(Some(Refusal::Unpromoted(unpromoted)));
+    }
+    let asks = protection.required_approvals > 0
+        || protection.require_owner_approval
+        || !protection.required_checks.is_empty();
+    if asks && !unaccepted.is_empty() {
+        unaccepted.sort();
+        let unaccepted = unaccepted.into_iter().collect();
+        return Ok(Some(Refusal::Unaccepted(unaccepted)));
+    }
+    if let Some(refusal) = folds.as_head(&fold, whole)? {
+        return Ok(Some(refusal));
+    }
+    let case = Case {
+        store,
+        trust,
+        view: request.view,
+        checkpoint: request.checkpoint,
+        protection: &protection,
+        authors,
+    };
+    if let Some(refusal) = case.checks(&history, &fold)? {
+        return Ok(Some(refusal));
+    }
+    case.approvals()
+}
+
+/// The rules of a view.
+fn protection(store: &ObjectStore, oid: &str) -> Result<Protection, RepoError> {
+    let protection: Protection = read_typed(store, oid, "protection")?;
+    let role = &protection.finalize_role;
+    if role_weight(role) < role_weight(&RoleName::Maintainer) {
+        let reason = format!("finalizeRole has to be maintainer or admin, not {role}");
+        return Err(RepoError::malformed(oid, reason));
+    }
+    Ok(protection)
+}
+
+/// Who answers for an operation.
+struct Written {
+    /// The author that it names.
+    by: String,
+    /// See [`Records::promoters`].
+    promoters: Option<Vec<Rc<str>>>,
+}
+
+/// The operations of a history.
+type History = HashMap<String, Written>;
+
+/// Every operation that `heads` were built on, and `heads` themselves, with who answers for each.
+/// They, their intents and their contents have to be here and in order.
+fn history(
+    store: &ObjectStore,
+    trust: &Trust,
+    view: &str,
+    heads: &[String],
+) -> Result<Result<History, Refusal>, RepoError> {
+    let mut records = Records::new(store, trust, view);
+    let (mut missing, mut held) = (Listed::default(), Vec::new());
+    let mut ops: Vec<Operation> = Vec::new();
+    let mut seen: HashSet<String> = heads.iter().cloned().collect();
+    let mut todo: Vec<String> = seen.iter().cloned().collect();
+    todo.sort();
+    while let Some(oid) = todo.pop() {
+        let Some(obj) = if_present(read(store, &oid))? else {
+            missing.push(oid);
+            continue;
+        };
+        for dep in deps(&obj) {
+            if !seen.contains(dep) {
+                seen.insert(dep.to_owned());
+                todo.push(dep.to_owned());
+            }
+        }
+        let op = match obj.str_field("type") {
+            Some("operation") => records.operation(&oid, &obj)?,
+            _ => None,
+        };
+        match op {
+            Some(op) => ops.push(op),
+            None => held.push(oid),
+        }
+    }
+    if !missing.is_empty() {
+        return Ok(Err(Refusal::Missing(missing)));
+    }
+    let intents = intents(&mut records, &ops)?;
+    ops.retain_mut(|op| {
+        let unclear = is_unclear(op, &intents);
+        if unclear {
+            held.extend(op.oid.take());
+        }
+        !unclear
+    });
+
+    let mut inspection = Inspection::default();
+    let (mut no_intent, mut no_content) = (Listed::default(), Listed::default());
+    let mut damaged = Listed::default();
+    for op in &ops {
+        let operation = op.oid.as_deref().unwrap_or_default();
+        let named = |oid: &String| Named {
+            operation: operation.to_owned(),
+            oid: oid.clone(),
+        };
+        if !intents.contains_key(&op.intent_oid) {
+            no_intent.push(named(&op.intent_oid));
+        }
+        let mut malformed = false;
+        let contents = [&op.body.blob_oid, &op.body.base_blob_oid];
+        for oid in contents.into_iter().flatten().filter(|o| !o.is_empty()) {
+            match inspection.content(store, oid)? {
+                Condition::Sound => (),
+                Condition::Missing => no_content.push(named(oid)),
+                Condition::Malformed => malformed = true,
+                Condition::Damaged => damaged.push(named(oid)),
+            }
+        }
+        if malformed {
+            held.push(operation.to_owned());
+        }
+    }
+    if !held.is_empty() {
+        return Ok(Err(Refusal::Quarantined(held.into_iter().collect())));
+    }
+    if !damaged.is_empty() {
+        return Ok(Err(Refusal::DamagedContents(damaged)));
+    }
+    if !no_intent.is_empty() {
+        return Ok(Err(Refusal::MissingIntents(no_intent)));
+    }
+    if !no_content.is_empty() {
+        return Ok(Err(Refusal::MissingContents(no_content)));
+    }
+    let history = ops.into_iter().filter_map(|op| {
+        let oid = op.oid?;
+        let promoters = records.promoters(&oid).map(<[_]>::to_vec);
+        let by = op.actor.id;
+        Some((oid, Written { by, promoters }))
+    });
+    Ok(Ok(history.collect()))
+}
+
+/// Folds the view that a checkpoint is for.
+struct Folds<'a> {
+    store: &'a ObjectStore,
+    trust: &'a Trust,
+    view: &'a str,
+    /// The operations in the history of the checkpoint.
+    within: &'a HashSet<String>,
+}
+
+impl Folds<'_> {
+    /// The view, or if not `whole` only what is in the history. `head` is taken for the operations
+    /// of the protected head, if given.
+    fn fold(&self, whole: bool, head: Option<&HashSet<String>>) -> Result<Fold, RepoError> {
+        let within = (!whole).then_some(self.within);
+        let scope = Scope { within, head };
+        let options = FoldOptions::default();
+        fold(self.store, self.trust, self.view, &options, scope)
+    }
+
+    /// The state that `proposed` stands for, if the operations in its history give its tree, and
+    /// whether it took the whole view for that.
+    fn matching(&self, proposed: &Checkpoint) -> Result<Result<(Fold, bool), Refusal>, RepoError> {
+        let own = self.fold(false, None)?;
+        if own.reduction.tree_hash == proposed.tree_hash {
+            return Ok(Ok((own, false)));
+        }
+        // An operation that is still contended, or lost to another one, is not part of the
+        // history, but can hold back or replace others that are. So the checkpoint is also fine if
+        // it is how the view looks now.
+        let whole = self.fold(true, None)?;
+        if whole.reduction.tree_hash == proposed.tree_hash {
+            return Ok(Ok((whole, true)));
+        }
+        let actual = own.reduction.tree_hash;
+        Ok(Err(Refusal::Tree { actual }))
+    }
+
+    /// The operations among `replaced`, those of the head, that are not in the history although
+    /// they would be in that of a checkpoint of `now`, the whole view, or cannot be judged yet.
+    fn lost(&self, replaced: &HashSet<String>, now: &Fold) -> Result<Listed<String>, RepoError> {
+        let heads = now.reduction.head_ops.iter().cloned();
+        let kept = closure(self.store, heads, false, &HashSet::new())?;
+        let mut lost = Vec::new();
+        for oid in replaced.difference(self.within) {
+            if kept.contains(oid)
+                || now.pending.binary_search(oid).is_ok()
+                || if_present(self.store.has(oid))? != Some(true)
+            {
+                lost.push(oid.clone());
+            }
+        }
+        lost.sort();
+        Ok(lost.into_iter().collect())
+    }
+
+    /// Whether the tree of `fold`, made of the `whole` view or not, stays once the checkpoint is
+    /// the head.
+    fn as_head(&self, fold: &Fold, whole: bool) -> Result<Option<Refusal>, RepoError> {
+        let after = self.fold(whole, Some(self.within))?.reduction;
+        if after.tree_hash == fold.reduction.tree_hash {
+            return Ok(None);
+        }
+        let before = &fold.reduction.statuses;
+        let changed = after
+            .statuses
+            .iter()
+            .filter(|(o, s)| before.get(*o) != Some(s));
+        Ok(Some(Refusal::TreeAsHead {
+            changed: changed.map(|(oid, _)| oid.clone()).collect(),
+            actual: after.tree_hash,
+        }))
+    }
+}
+
+/// A checkpoint that is to become the head of a protected view.
+struct Case<'a> {
+    store: &'a ObjectStore,
+    trust: &'a Trust,
+    view: &'a str,
+    checkpoint: &'a str,
+    protection: &'a Protection,
+    /// Who wrote what is new in it, or promoted it if no member signed it.
+    authors: BTreeSet<&'a str>,
+}
+
+impl Case<'_> {
+    /// Whether `actor` is among the authors of what is new.
+    fn is_author(&self, actor: &str) -> bool {
+        self.authors
+            .iter()
+            .any(|a| self.trust.same_person(a, actor))
+    }
+
+    /// Whether the required checks passed. Of several results of one kind the last one counts,
+    /// but one that was obtained for this very tree goes before the others.
+    fn checks(&self, history: &History, fold: &Fold) -> Result<Option<Refusal>, RepoError> {
+        let required = &self.protection.required_checks;
+        if required.is_empty() {
+            return Ok(None);
+        }
+        let mut records = Records::new(self.store, self.trust, self.view);
+        let signed = active_policy(self.store)?.require_signed_evidence == Some(true);
+        let (mut evidence, _) =
+            records.read::<Evidence>("evidence", &RoleName::Proposer, signed)?;
+        evidence.sort_by(|a, b| in_order(a, b, |e| &e.created_at));
+
+        let statuses = &fold.reduction.statuses;
+        let accepted = |op: &String| {
+            history.contains_key(op) && statuses.get(op) == Some(&OperationStatus::Accepted)
+        };
+        let mut results: HashMap<&EvidenceKind, (bool, &Said<Evidence>)> = HashMap::new();
+        for said in &evidence {
+            let e = &said.what;
+            let stamp = e.tree_hash.as_deref().filter(|h| !h.is_empty());
+            let bound = stamp.is_some();
+            if e.produced_by.kind == ActorKind::AiAgent
+                || !e.for_ops.iter().any(accepted)
+                || stamp.is_some_and(|h| h != fold.reduction.tree_hash)
+            {
+                continue;
+            }
+            // A failure counts whoever reports it.
+            let partial =
+                e.from_untrusted_runner == Some(true) || self.is_author(&e.produced_by.id);
+            if e.result == EvidenceResult::Pass && partial {
+                continue;
+            }
+            if bound || results.get(&e.kind).is_none_or(|(bound, _)| !bound) {
+                results.insert(&e.kind, (bound, said));
+            }
+        }
+
+        let waived = self.waived(&mut records)?;
+        for check in required.iter().filter(|c| !waived.contains(c)) {
+            let check = check.clone();
+            match results.get(&check) {
+                Some((bound, said)) if said.what.result == EvidenceResult::Pass => {
+                    if !bound && self.protection.require_bound_evidence == Some(true) {
+                        let evidence = said.oid.clone();
+                        return Ok(Some(Refusal::Unbound { check, evidence }));
+                    }
+                }
+                other => {
+                    let evidence = other.map(|(_, said)| said.oid.clone());
+                    return Ok(Some(Refusal::Check { check, evidence }));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// The checks that an admin waived for now.
+    fn waived(&self, records: &mut Records) -> Result<Vec<EvidenceKind>, RepoError> {
+        let (waivers, _) = records.read::<Override>("override", &RoleName::Admin, false)?;
+        let now = timestamp(SystemTime::now());
+        let waivers = waivers.into_iter().map(|w| w.what).filter(|w| {
+            // Times are compared as text, so only the one form that is written counts.
+            w.view == self.view && is_timestamp(&w.expires_at) && w.expires_at > now
+        });
+        Ok(waivers.flat_map(|w| w.waive_checks).collect())
+    }
+
+    /// Whether enough people approved the checkpoint and nobody asks for changes. The last word of
+    /// each reviewer counts.
+    fn approvals(&self) -> Result<Option<Refusal>, RepoError> {
+        let needs = self.protection.required_approvals;
+        let by_owner = self.protection.require_owner_approval;
+        if needs <= 0 && !by_owner {
+            return Ok(None);
+        }
+        let mut said: Vec<Said<Approval>> = Vec::new();
+        for oid in self.store.list_oids(Some("approval"))? {
+            let obj = match if_present(read(self.store, &oid)) {
+                // Anybody can store one, so it is left out. But one of this checkpoint that counts
+                // may be a request for changes, so it must not get lost.
+                Err(e @ RepoError::Malformed { .. }) => {
+                    let reviewer = &RoleName::Reviewer;
+                    let texts = self.trust.vouched_texts(self.store, &oid, reviewer)?;
+                    let of = texts.as_ref().and_then(|t| t.get("checkpointOid"));
+                    if of.is_some_and(|of| of == self.checkpoint) {
+                        return Err(e);
+                    }
+                    continue;
+                }
+                obj => obj?,
+            };
+            let Some(obj) = obj else {
+                continue;
+            };
+            if obj.str_field("checkpointOid") == Some(self.checkpoint)
+                && self.trust.counts(&oid, &obj, &RoleName::Reviewer)
+            {
+                let weight = self.trust.weight(&oid, &obj);
+                let what = as_typed(&oid, &obj, "approval")?;
+                said.push(Said { oid, what, weight });
+            }
+        }
+        said.sort_by(|a, b| in_order(a, b, |a| &a.created_at));
+        let mut last: BTreeMap<&str, &Said<Approval>> = BTreeMap::new();
+        for approval in &said {
+            last.insert(&approval.what.by, approval);
+        }
+
+        let requests = last
+            .values()
+            .filter(|a| a.what.verdict == "request_changes");
+        let requests: Listed<String> = requests.map(|a| a.oid.clone()).collect();
+        if !requests.is_empty() {
+            return Ok(Some(Refusal::ChangesRequested(requests)));
+        }
+        let mut people: Vec<&Said<Approval>> = Vec::new();
+        let mut owner = false;
+        for approval in last.values().filter(|a| a.what.verdict == "approve") {
+            let by = &approval.what.by;
+            if self.is_author(by) {
+                continue;
+            }
+            owner |= approval.weight >= role_weight(&RoleName::Maintainer) as i64;
+            if !people
+                .iter()
+                .any(|p| self.trust.same_person(&p.what.by, by))
+            {
+                people.push(approval);
+            }
+        }
+        if (people.len() as i64) < needs {
+            let approvals = people.iter().map(|a| a.oid.clone()).collect();
+            return Ok(Some(Refusal::Approvals { needs, approvals }));
+        }
+        Ok((by_owner && !owner).then_some(Refusal::OwnerApproval))
+    }
+}
+
+/// The order in which things were said, the same on every replica.
+fn in_order<T>(a: &Said<T>, b: &Said<T>, at: impl Fn(&T) -> &String) -> Ordering {
+    cmp_utf16(at(&a.what), at(&b.what)).then_with(|| a.oid.cmp(&b.oid))
+}
+
+/// `at` as `2026-01-31T23:59:59.999Z`.
+fn timestamp(at: SystemTime) -> String {
+    let ms = at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let (days, ms) = ((ms / 86_400_000) as i64, ms % 86_400_000);
+    // Years that begin in March, so that a leap day comes last; eras of 400 of them.
+    let z = days + 719_468;
+    let (era, doe) = (z / 146_097, z % 146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let (s, ms) = (ms / 1000, ms % 1000);
+    let (h, m, s) = (s / 3600, s / 60 % 60, s % 60);
+    format!("{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{s:02}.{ms:03}Z")
+}
+
+/// Whether `text` has the form that [`timestamp`] gives.
+fn is_timestamp(text: &str) -> bool {
+    let form = b"0000-00-00T00:00:00.000Z";
+    text.len() == form.len()
+        && text.bytes().zip(form).all(|(b, f)| match f {
+            b'0' => b.is_ascii_digit(),
+            _ => b == *f,
+        })
+}
+
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;
+
+#[cfg(test)]
+mod tests {
+    use avcs_core::identity::{Keypair, sign_message};
+    use serde_json::json;
+
+    use super::common::Repo;
+    use super::*;
+
+    #[test]
+    fn times_are_written_as_the_reference_implementation_does() {
+        let at = |ms| timestamp(UNIX_EPOCH + Duration::from_millis(ms));
+        assert_eq!(at(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(at(951_782_399_999), "2000-02-28T23:59:59.999Z");
+        assert_eq!(at(951_782_400_000), "2000-02-29T00:00:00.000Z");
+        assert_eq!(at(1_798_761_599_001), "2026-12-31T23:59:59.001Z");
+        assert_eq!(at(4_107_542_400_000), "2100-03-01T00:00:00.000Z");
+        assert!(is_timestamp(&at(5)) && !is_timestamp("2026-12-31T23:59:59Z"));
+        assert!(!is_timestamp("2026-12-31T23:59:59.001+"));
+    }
+
+    /// Finalize the only operation of a new repository, with `meanwhile` happening after it was
+    /// judged for the first time. Returns the verdict, how often it was judged, and the head.
+    fn while_judging(
+        meanwhile: impl Fn(&Repo, &str, [&Keypair; 2]),
+    ) -> (Result<Verdict, RepoError>, usize, Option<String>) {
+        each_time(|time, r, op, keys| {
+            if time == 1 {
+                meanwhile(r, op, keys);
+            }
+        })
+    }
+
+    /// The same with `meanwhile` happening each time, given how often it was judged by then.
+    fn each_time(
+        meanwhile: impl Fn(usize, &Repo, &str, [&Keypair; 2]),
+    ) -> (Result<Verdict, RepoError>, usize, Option<String>) {
+        let r = Repo::new();
+        let (ai, m) = (
+            r.member("ai:a", "proposer"),
+            r.member("human:m", "maintainer"),
+        );
+        r.protection(json!({}));
+        let op = r.write("a", "ai:a", Some(&ai), json!({}));
+        let checkpoint = r.checkpoint(&[&op], &r.tree_hash());
+        let message = finalize_message("main", &checkpoint, None);
+        let signature = sign_message(&m.private_key, &message).unwrap();
+        let request = Finalize {
+            view: "main",
+            checkpoint: &checkpoint,
+            parent: None,
+            by: "human:m",
+            signature: Some(&signature),
+        };
+        let mut times = 0;
+        let verdict = finalize_with(&r.store, &request, || {
+            times += 1;
+            meanwhile(times, &r, &op, [&ai, &m]);
+        });
+        (verdict, times, r.store.get_ref("head:main").unwrap())
+    }
+
+    #[test]
+    fn what_changes_while_judging_is_judged_again() {
+        let (verdict, times, head) = while_judging(|_, _, _| ());
+        assert_eq!((verdict.unwrap(), times), (Verdict::Finalized, 1));
+        assert!(head.is_some());
+
+        // A new member changes nothing for this checkpoint.
+        let (verdict, times, _) = while_judging(|r, _, _| _ = r.member("ai:b", "proposer"));
+        assert_eq!((verdict.unwrap(), times), (Verdict::Finalized, 2));
+
+        // Revoking the key of whoever finalizes does, and that of an author, too.
+        let (verdict, _, head) = while_judging(|r, _, [_, m]| r.revoke("human:m", "maintainer", m));
+        assert!(matches!(
+            verdict,
+            Ok(Verdict::Refused(Refusal::Role { .. }))
+        ));
+        assert_eq!(head, None);
+        let (verdict, _, head) = while_judging(|r, _, [ai, _]| r.revoke("ai:a", "proposer", ai));
+        assert!(matches!(
+            verdict,
+            Ok(Verdict::Refused(Refusal::Quarantined(_)))
+        ));
+        assert_eq!(head, None);
+
+        // A rule does.
+        let (verdict, _, head) =
+            while_judging(|r, _, _| _ = r.protection(json!({ "requiredApprovals": 1 })));
+        let refused = Verdict::Refused(Refusal::Approvals {
+            needs: 1,
+            approvals: Listed::default(),
+        });
+        assert_eq!((verdict.unwrap(), head), (refused, None));
+
+        // So does another head.
+        let (verdict, _, head) = while_judging(|r, op, _| _ = r.protect(&[op]));
+        assert_eq!(
+            verdict.unwrap(),
+            Verdict::Refused(Refusal::HeadMoved { current: head })
+        );
+    }
+
+    #[test]
+    fn memberships_without_effect_do_not_hold_it_up() {
+        let stray = |r: &Repo, fields: serde_json::Value| {
+            let key = common::keypair();
+            let mut m = r.membership("human:x", "admin", &key);
+            let more = fields.as_object().unwrap().clone();
+            m.as_object_mut().unwrap().extend(more);
+            r.put(m, Some(&key));
+        };
+        let (verdict, times, _) = each_time(|_, r, _, _| {
+            stray(r, json!({}));
+            stray(r, json!({ "revokedAt": "t" }));
+        });
+        assert_eq!((verdict.unwrap(), times), (Verdict::Finalized, 1));
+
+        // One that has an effect is noticed among them.
+        let (verdict, times, _) = each_time(|time, r, _, _| {
+            stray(r, json!({}));
+            if time <= 2 {
+                r.member(&format!("ai:{time}"), "proposer");
+            }
+        });
+        assert_eq!((verdict.unwrap(), times), (Verdict::Finalized, 3));
+        let (verdict, times, head) = each_time(|time, r, _, _| {
+            r.member(&format!("ai:{time}"), "proposer");
+        });
+        assert!(matches!(verdict, Err(RepoError::Unsettled)));
+        assert_eq!((times, head), (ATTEMPTS, None));
+    }
+
+    #[test]
+    fn nothing_is_written_without_the_lock() {
+        let (verdict, _, head) = while_judging(|r, _, _| {
+            let locks = r.store.root().join("locks");
+            std::fs::remove_dir_all(locks).unwrap();
+        });
+        assert!(matches!(verdict, Err(RepoError::LockLost(_))));
+        assert_eq!(head, None);
+    }
+}

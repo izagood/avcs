@@ -22,7 +22,7 @@ pub enum Governance {
 }
 
 /// The admins of a store.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Admins {
     /// Tells "nobody is an admin" from "no root key is registered".
     pub governance: Governance,
@@ -31,6 +31,8 @@ pub struct Admins {
     pub unverified: Vec<String>,
     /// The keys of every member that a root vouches for, by actor, with the role of each.
     keys: HashMap<String, Vec<(PublicKey, RoleName)>>,
+    /// Everybody a root ever appointed, with a number that those who are the same person share.
+    people: HashMap<String, usize>,
 }
 
 impl Admins {
@@ -82,6 +84,7 @@ impl Admins {
             }
         }
 
+        let people = people(&granted);
         let mut keys: HashMap<String, Vec<(PublicKey, RoleName)>> = HashMap::new();
         for (actor, key, role) in granted {
             if !revoked.contains(&key) {
@@ -92,6 +95,7 @@ impl Admins {
             governance,
             unverified,
             keys,
+            people,
         })
     }
 
@@ -121,6 +125,20 @@ impl Admins {
         keys.any(|(key, role)| *role == RoleName::Admin && key.verify(oid, sig))
     }
 
+    /// Whether `sig` is a signature of `oid` made with a key of anybody that goes with the role
+    /// `min` or a higher one.
+    pub(crate) fn anybody_signed(&self, oid: &str, sig: &str, min: &RoleName) -> bool {
+        let mut keys = self.keys.values().flatten();
+        keys.any(|(key, role)| role_weight(role) >= role_weight(min) && key.verify(oid, sig))
+    }
+
+    /// Whether `sig` is a signature of `oid` made with a key of `actor_id` that goes with the role
+    /// `min` or a higher one.
+    pub(crate) fn has_signed(&self, actor_id: &str, oid: &str, sig: &str, min: &RoleName) -> bool {
+        self.role_of(actor_id, oid, sig)
+            .is_some_and(|role| role_weight(&role) >= role_weight(min))
+    }
+
     /// Whether somebody that `obj`, stored as `oid`, names as its author signed it, with a key
     /// that goes with the role `min` or a higher one. Who that is depends on the type, e.g.
     /// `producedBy` for evidence. The content has to be that of `oid`.
@@ -128,33 +146,35 @@ impl Admins {
     /// Of several copies of an object only the one given counts. See
     /// [`ObjectStore::compare_copies`] for having the best one read.
     pub fn vouched(&self, oid: &str, obj: &Value, min: &RoleName) -> bool {
+        self.voucher_role(oid, obj)
+            .is_some_and(|role| role_weight(&role) >= role_weight(min))
+    }
+
+    /// The role that goes with the key which signed `obj`, stored as `oid`, if it is a key of
+    /// somebody that `obj` names as its author; see [`vouched`](Self::vouched). Other keys of the
+    /// same member may go with a higher role, which does not count here.
+    pub fn voucher_role(&self, oid: &str, obj: &Value) -> Option<RoleName> {
         let kind = obj.str_field("type").unwrap_or_default();
-        let Some((_, sig)) = signature(obj, kind).filter(|(signed, _)| signed == oid) else {
-            return false;
-        };
+        let (_, sig) = signature(obj, kind).filter(|(signed, _)| signed == oid)?;
         signers(kind, obj)
             .into_iter()
             .filter_map(|actor| self.role_of(actor, oid, sig))
-            .any(|role| weight(&role) >= weight(min))
+            .max_by_key(role_weight)
     }
 
-    /// How much each member's word weighs: 0 for a reader up to 4 for an admin. Of an actor with
-    /// several keys the highest role counts.
-    pub fn weights(&self) -> HashMap<String, i64> {
-        let highest = |keys: &[(PublicKey, RoleName)]| keys.iter().map(|(_, r)| weight(r)).max();
-        self.keys
-            .iter()
-            .map(|(actor, keys)| (actor.clone(), highest(keys).unwrap_or(0) as i64))
-            .collect()
+    /// Whether two members are the same person as far as their keys tell: they have the same name,
+    /// or have shared a key, directly or through others. Revoked keys tell, too.
+    pub fn same_person(&self, a: &str, b: &str) -> bool {
+        a == b || matches!((self.people.get(a), self.people.get(b)), (Some(a), Some(b)) if a == b)
     }
 
     /// The highest role of `actor_id` that goes with a key which made `sig`, a signature of
-    /// `oid`.
-    fn role_of(&self, actor_id: &str, oid: &str, sig: &str) -> Option<RoleName> {
+    /// `message`. What is signed of an object is its oid.
+    pub fn role_of(&self, actor_id: &str, message: &str, sig: &str) -> Option<RoleName> {
         let keys = self.keys.get(actor_id)?.iter();
-        keys.filter(|(key, _)| key.verify(oid, sig))
+        keys.filter(|(key, _)| key.verify(message, sig))
             .map(|(_, role)| role.clone())
-            .max_by_key(weight)
+            .max_by_key(role_weight)
     }
 }
 
@@ -194,8 +214,35 @@ fn signers<'v>(kind: &str, v: &'v Value) -> HashSet<&'v str> {
     one.into_iter().collect()
 }
 
-/// Roles by what they allow. One that this version does not know allows nothing.
-fn weight(role: &RoleName) -> usize {
+/// Number those who were appointed, so that whoever shares a key has the same number.
+fn people(granted: &[(String, PublicKey, RoleName)]) -> HashMap<String, usize> {
+    fn first(of: &[usize], mut i: usize) -> usize {
+        while of[i] != i {
+            i = of[i];
+        }
+        i
+    }
+    // Each appointment points at an earlier one of the same person, or at itself.
+    let mut same: Vec<usize> = (0..granted.len()).collect();
+    let (mut names, mut keys) = (HashMap::new(), HashMap::new());
+    for (i, (actor, key, _)) in granted.iter().enumerate() {
+        for j in [
+            *names.entry(actor).or_insert(i),
+            *keys.entry(key).or_insert(i),
+        ] {
+            let (a, b) = (first(&same, i), first(&same, j));
+            same[a.max(b)] = a.min(b);
+        }
+    }
+    let numbered = granted.iter().enumerate();
+    numbered
+        .map(|(i, (actor, ..))| (actor.clone(), first(&same, i)))
+        .collect()
+}
+
+/// Roles by what they allow, 0 for a reader up to 4 for an admin. One that this version does not
+/// know allows nothing.
+pub fn role_weight(role: &RoleName) -> usize {
     RoleName::KNOWN.iter().position(|r| r == role).unwrap_or(0)
 }
 
@@ -231,7 +278,7 @@ pub(crate) fn backing(admins: Option<&Admins>, kind: &str, oid: &str, v: &Value)
         .filter_map(|actor| Some((actor, admins.role_of(actor, oid, sig)?)))
         .filter(|(_, role)| kind != "redaction" || *role == RoleName::Admin)
         .map(|(actor, role)| Backing::Member {
-            role: weight(&role),
+            role: role_weight(&role),
             named: key_id == Some(actor),
         })
         .max()

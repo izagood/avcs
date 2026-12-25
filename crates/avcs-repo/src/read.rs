@@ -4,9 +4,12 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use avcs_core::base64::decode_lenient;
 use avcs_core::{Value, compute_oid};
-use avcs_objects::{Blob, Operation, OperationStatus, Policy, View, ViewQuery};
+use avcs_objects::{
+    AnyObject, Blob, Checkpoint, Operation, OperationStatus, Policy, View, ViewQuery,
+};
 use avcs_reducer::policy::default_policy;
 use avcs_reducer::{Limit, ReduceError};
+use avcs_store::redaction::redacted_stub;
 use avcs_store::{ObjectStore, StoreError};
 use serde::de::DeserializeOwned;
 
@@ -136,16 +139,18 @@ pub(crate) fn check_oid(oid: &str, obj: &Value) -> Result<(), RepoError> {
 
 /// The operations that `heads` were built on, and `heads` themselves, as far as they are stored.
 /// Only operations are built on something, so whatever else is named is left out. If `checked`,
-/// each has to be what its oid stands for.
+/// each has to be what its oid stands for. The operations in `known`, a result of this function,
+/// are left out.
 pub(crate) fn closure(
     store: &ObjectStore,
     heads: impl IntoIterator<Item = String>,
     checked: bool,
+    known: &HashSet<String>,
 ) -> Result<HashSet<String>, RepoError> {
     let mut seen = HashSet::new();
     let mut todo: Vec<String> = heads.into_iter().collect();
     while let Some(oid) = todo.pop() {
-        if !is_oid_of("operation", &oid) || seen.contains(&oid) {
+        if !is_oid_of("operation", &oid) || seen.contains(&oid) || known.contains(&oid) {
             continue;
         }
         if let Some(op) = if_present(read(store, &oid))? {
@@ -159,6 +164,39 @@ pub(crate) fn closure(
     Ok(seen)
 }
 
+/// Every operation that is part of the protected head of `view`, and every other one that is part
+/// of the head of another view. If `head` is given, it is taken for the former.
+pub(crate) fn protected(
+    store: &ObjectStore,
+    view: &str,
+    head: Option<&HashSet<String>>,
+) -> Result<[HashSet<String>; 2], RepoError> {
+    let (mut own, mut others) = (Vec::new(), Vec::new());
+    for (name, oid) in store.list_refs()? {
+        if let Some(of) = name.strip_prefix("head:") {
+            let heads = match of == view {
+                true if head.is_some() => continue,
+                true => &mut own,
+                false => &mut others,
+            };
+            heads.extend(checkpoint(store, &oid)?.head_ops);
+        }
+    }
+    let own = match head {
+        Some(head) => head.clone(),
+        None => closure(store, own, true, &HashSet::new())?,
+    };
+    let others = closure(store, others, true, &own)?;
+    Ok([own, others])
+}
+
+/// The checkpoint `oid`, which has to be what its oid stands for.
+pub(crate) fn checkpoint(store: &ObjectStore, oid: &str) -> Result<Checkpoint, RepoError> {
+    let obj = read(store, oid)?;
+    check_oid(oid, &obj)?;
+    as_typed(oid, &obj, "checkpoint")
+}
+
 /// The operations that `op` was built on.
 pub(crate) fn deps(op: &Value) -> impl Iterator<Item = &str> {
     let deps = match op.get("causalDeps") {
@@ -166,42 +204,6 @@ pub(crate) fn deps(op: &Value) -> impl Iterator<Item = &str> {
         _ => &[],
     };
     deps.iter().filter_map(Value::as_str)
-}
-
-/// Something found in a repository, as a number and the first few. There can be any number of
-/// them, so not all are kept.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Listed<T> {
-    /// How many there are.
-    pub count: usize,
-    /// Some of them, at most [`MAX`](Self::MAX).
-    pub first: Vec<T>,
-}
-
-impl<T> Listed<T> {
-    /// How many are kept.
-    pub const MAX: usize = 1000;
-
-    /// Whether there is none.
-    pub fn is_empty(&self) -> bool {
-        self.count == 0
-    }
-
-    pub(crate) fn push(&mut self, item: T) {
-        self.count += 1;
-        if self.first.len() < Self::MAX {
-            self.first.push(item);
-        }
-    }
-}
-
-impl<T> Default for Listed<T> {
-    fn default() -> Self {
-        Self {
-            count: 0,
-            first: Vec::new(),
-        }
-    }
 }
 
 /// About how many bytes `v` takes up in memory. Encoded it can be hundreds of times smaller.
@@ -260,7 +262,7 @@ pub(crate) struct Contents {
 }
 
 /// What became of the contents that an operation names.
-pub(crate) enum Named {
+pub(crate) enum Reading {
     /// They were read.
     Read,
     /// One is malformed.
@@ -288,16 +290,16 @@ impl Default for Contents {
 
 impl Contents {
     /// Read the contents that `op` names, up to the first that is malformed or has not arrived.
-    pub fn add(&mut self, store: &ObjectStore, op: &Operation) -> Result<Named, RepoError> {
+    pub fn add(&mut self, store: &ObjectStore, op: &Operation) -> Result<Reading, RepoError> {
         for oid in [&op.body.blob_oid, &op.body.base_blob_oid] {
             let Some(oid) = oid.as_ref().filter(|oid| !oid.is_empty()) else {
                 continue;
             };
             if self.malformed.contains(oid) {
-                return Ok(Named::Malformed);
+                return Ok(Reading::Malformed);
             }
             if let Some(blob) = self.missing.get(oid) {
-                return Ok(Named::Missing(blob.clone()));
+                return Ok(Reading::Missing(blob.clone()));
             }
             if self.blobs.contains_key(oid) {
                 continue;
@@ -308,11 +310,11 @@ impl Contents {
                 }
                 Err(RepoError::Malformed { .. }) => {
                     self.malformed.insert(oid.clone());
-                    return Ok(Named::Malformed);
+                    return Ok(Reading::Malformed);
                 }
                 Err(RepoError::Store(StoreError::NotFound(blob))) => {
                     self.missing.insert(oid.clone(), blob.clone());
-                    return Ok(Named::Missing(blob));
+                    return Ok(Reading::Missing(blob));
                 }
                 Err(e) if e.limit().is_some() => return Err(e),
                 Err(e) => {
@@ -323,7 +325,7 @@ impl Contents {
                 }
             }
         }
-        Ok(Named::Read)
+        Ok(Reading::Read)
     }
 
     /// Read one content.
@@ -367,6 +369,105 @@ impl Contents {
         }
         blob
     }
+}
+
+/// What is stored of a content. The greatest of several says how it is with all of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Condition {
+    /// What it was stored as, or a redaction took its place.
+    Sound,
+    /// It has not arrived.
+    Missing,
+    /// It does not have the form of a content, and never will.
+    Malformed,
+    /// It is not what its oid stands for.
+    Damaged,
+}
+
+/// Compares contents with their oids. Each blob is read once and not kept.
+#[derive(Default)]
+pub(crate) struct Inspection {
+    contents: HashMap<String, Condition>,
+    /// The blobs that are parts, and whether they have parts themselves.
+    parts: HashMap<String, (Condition, bool)>,
+}
+
+impl Inspection {
+    /// Look at the content `oid` with all its parts.
+    pub fn content(&mut self, store: &ObjectStore, oid: &str) -> Result<Condition, RepoError> {
+        if let Some(&seen) = self.contents.get(oid) {
+            return Ok(seen);
+        }
+        let (mut condition, parts) = inspect(store, oid)?;
+        for part in parts.into_iter().flatten() {
+            let (of_part, nested) = match self.parts.get(&part) {
+                Some(&seen) => seen,
+                None => {
+                    let (of_part, parts) = inspect(store, &part)?;
+                    let seen = (of_part, parts.is_some());
+                    self.parts.insert(part, seen);
+                    seen
+                }
+            };
+            condition = condition.max(of_part);
+            if nested {
+                condition = condition.max(Condition::Malformed);
+            }
+        }
+        self.contents.insert(oid.to_owned(), condition);
+        Ok(condition)
+    }
+}
+
+/// Look at one blob. Also returns its parts, if it has any.
+fn inspect(store: &ObjectStore, oid: &str) -> Result<(Condition, Option<Vec<String>>), RepoError> {
+    if !is_oid_of("blob", oid) {
+        return Ok((Condition::Malformed, None));
+    }
+    let obj = match if_present(read(store, oid)) {
+        Err(RepoError::Malformed { .. }) => return Ok((Condition::Malformed, None)),
+        obj => obj?,
+    };
+    let Some(obj) = obj else {
+        return Ok((Condition::Missing, None));
+    };
+    if check_oid(oid, &obj).is_err() {
+        let redacted = is_redacted(store, oid, &obj)?;
+        let condition = if redacted {
+            Condition::Sound
+        } else {
+            Condition::Damaged
+        };
+        return Ok((condition, None));
+    }
+    Ok(match as_typed::<Blob>(oid, &obj, "blob") {
+        Ok(blob) => (Condition::Sound, parts(&blob).map(<[String]>::to_vec)),
+        Err(_) => (Condition::Malformed, None),
+    })
+}
+
+/// Whether `obj` is what a stored redaction of the blob `oid` puts in its place. That it says so
+/// itself is not enough. Who signed the redaction was checked when it was applied; their key may
+/// have been revoked since.
+fn is_redacted(store: &ObjectStore, oid: &str, obj: &Value) -> Result<bool, RepoError> {
+    let by = obj.str_field("redactionOid").unwrap_or_default();
+    if !is_oid_of("redaction", by) {
+        return Ok(false);
+    }
+    let Some(redaction) = if_present(read(store, by))? else {
+        return Ok(false);
+    };
+    let reason = redaction.str_field("reason");
+    let (Some(reason), Some(obj)) = (reason, obj.as_obj()) else {
+        return Ok(false);
+    };
+    if redaction.str_field("blobOid") != Some(oid) || check_oid(by, &redaction).is_err() {
+        return Ok(false);
+    }
+    let stub = AnyObject::from(redacted_stub(reason, by)).to_value();
+    let stub = stub.map_err(|e| RepoError::malformed(by, e))?;
+    let same = |stub| matches!((compute_oid("blob", stub), compute_oid("blob", obj)), (Ok(a), Ok(b)) if a == b);
+    Ok(stub.as_obj().is_some_and(same))
 }
 
 /// The parts of a content that is stored in parts.
@@ -461,14 +562,5 @@ mod tests {
         meter.add(5).unwrap();
         let err = meter.add(1).unwrap_err();
         assert_eq!(err.limit(), Some(Limit::ObjectBytes));
-    }
-
-    #[test]
-    fn a_list_counts_all_and_keeps_the_first() {
-        let mut list = Listed::default();
-        assert!(list.is_empty());
-        (0..Listed::<usize>::MAX + 5).for_each(|n| list.push(n));
-        assert_eq!(list.count, Listed::<usize>::MAX + 5);
-        assert_eq!(list.first, (0..Listed::<usize>::MAX).collect::<Vec<_>>());
     }
 }
