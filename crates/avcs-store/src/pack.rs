@@ -23,6 +23,8 @@ use crate::{ObjectStore, StoreError};
 /// A point in packing, for tests to step in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
+    /// The lock is held, and nothing was looked at yet.
+    Locked,
     /// No loose copy shadows a better one in a pack; they are read next.
     Reading,
     /// The loose copies were read.
@@ -666,6 +668,7 @@ impl ObjectStore {
     /// [`pack_up_to`](Self::pack_up_to), calling `at` on the way.
     fn pack_some(&self, most: usize, mut at: impl FnMut(Step)) -> Result<Packed, StoreError> {
         let lock = self.lock_copies()?;
+        at(Step::Locked);
         // What an earlier pack moved aside and did not get to decide about goes into this one.
         if !self.asides()?.is_empty() && !self.settle_asides(&lock, &mut Settled::default())? {
             return Ok(Packed::AGAIN);
@@ -907,7 +910,7 @@ mod tests {
             self.pack_at(|step| match step {
                 Step::Read => read.take().unwrap()(),
                 Step::Written => written.take().unwrap()(),
-                Step::Reading | Step::Moving | Step::Moved => {}
+                Step::Locked | Step::Reading | Step::Moving | Step::Moved => {}
             })
         }
     }
@@ -1016,6 +1019,58 @@ mod tests {
             for oid in &oids {
                 assert!(store.get(oid).is_ok(), "{when:?}");
             }
+        }
+    }
+
+    #[test]
+    fn a_pack_that_lost_its_lock_says_to_call_again() {
+        // With a copy that was left aside before, and one after the other as it goes on.
+        for (left_aside, when) in [
+            (true, Step::Locked),
+            (false, Step::Locked),
+            (false, Step::Reading),
+            (false, Step::Written),
+            (false, Step::Moving),
+        ] {
+            let case = format!("{when:?}-{left_aside}");
+            let (dir, root) = (Scratch::new(&case), generate_keypair().unwrap());
+            let store = open_quiet(&dir.0, &root);
+            let (plain, signed) = copies(&root);
+            // Before anything is read, the packed copy is the better one, and then the loose one.
+            let (packed, loose) = match when {
+                Step::Locked => (&signed, &plain),
+                _ => (&plain, &signed),
+            };
+            let oid = store.put(packed).unwrap();
+            assert_eq!(store.pack().unwrap(), 1);
+            leave(&store, loose);
+            let path = store.path_for(&oid).unwrap();
+            if left_aside {
+                fs::copy(&path, aside_path(&path, 7)).unwrap();
+            }
+            let mut lost = false;
+            // All of it fits, so only the lock is a reason to go on.
+            let done = store.pack_some(usize::MAX, |step| {
+                if step == when {
+                    lost = true;
+                    lose_lock(&store);
+                }
+            });
+            assert!(done.unwrap().more && lost, "{case}");
+            let mut calls = 0;
+            while store.pack_up_to(usize::MAX).unwrap().more {
+                calls += 1;
+                assert!(calls < 3, "{case}");
+            }
+            assert!(
+                !path.exists() && store.asides().unwrap().is_empty(),
+                "{case}"
+            );
+            assert_eq!(
+                store.get(&oid).unwrap().get("sig"),
+                signed.get("sig"),
+                "{case}"
+            );
         }
     }
 
