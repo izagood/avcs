@@ -21,6 +21,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 
+[target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))'.dependencies]
+rustix = { workspace = true }
+
 [dev-dependencies]
 # examples/xcheck only. No version, so publishing drops it.
 avcs-reducer = { path = "../avcs-reducer" }
