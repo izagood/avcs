@@ -12,10 +12,12 @@ use avcs_objects::{
 };
 use avcs_reducer::policy::default_policy;
 use avcs_reducer::{Limit, ReduceError};
+use avcs_store::membership::Voucher;
 use avcs_store::redaction::redacted_stub;
 use avcs_store::{ObjectStore, StoreError};
 use serde::de::DeserializeOwned;
 
+use crate::trust::Records;
 use crate::{Absent, RepoError};
 
 /// Where to read from, and whether to go on.
@@ -179,7 +181,7 @@ pub(crate) fn landed(store: Source) -> Result<BTreeSet<String>, RepoError> {
     let Some(oid) = store.get_ref("workspaces.landed")? else {
         return Ok(BTreeSet::new());
     };
-    let content = Contents::default().read(store, &oid)?;
+    let (content, _) = Contents::default().read(store, &oid, |_| Ok(()))?;
     serde_json::from_slice(&content).map_err(|e| RepoError::malformed(&oid, e))
 }
 
@@ -348,6 +350,15 @@ pub(crate) fn size_of_names(names: &[String]) -> u64 {
     names.iter().map(|n| (EACH + n.len()) as u64).sum()
 }
 
+/// About how many bytes a text of `len` bytes takes up besides the [`String`] itself. Whatever is
+/// allocated takes a few bytes more than were asked for, and no less than 32.
+fn text(len: usize) -> u64 {
+    match len {
+        0 => 0,
+        len => (len as u64 + 8).next_multiple_of(16).max(32),
+    }
+}
+
 /// About how many bytes `v` takes up in memory. Encoded it can be hundreds of times smaller.
 pub(crate) fn footprint(v: &Value) -> u64 {
     const VALUE: u64 = size_of::<Value>() as u64;
@@ -357,7 +368,7 @@ pub(crate) fn footprint(v: &Value) -> u64 {
     VALUE
         + match v {
             Value::Null | Value::Bool(_) | Value::Num(_) => 0,
-            Value::Str(s) => s.len() as u64,
+            Value::Str(s) => text(s.len()),
             Value::Arr(items) if items.is_empty() => 0,
             Value::Arr(items) => {
                 let spare = MIN_ITEMS.saturating_sub(items.len()) as u64;
@@ -365,7 +376,7 @@ pub(crate) fn footprint(v: &Value) -> u64 {
             }
             Value::Obj(map) if map.is_empty() => 0,
             Value::Obj(map) => {
-                let entries = map.iter().map(|(k, v)| k.len() as u64 + footprint(v));
+                let entries = map.iter().map(|(k, v)| text(k.len()) + footprint(v));
                 NODE.max(ENTRY * map.len() as u64) + entries.sum::<u64>()
             }
         }
@@ -405,6 +416,11 @@ impl Meter {
         }
     }
 
+    /// Whether [`add`](Self::add) would fail.
+    pub fn is_over_with(&self, more: u64) -> bool {
+        self.sum.saturating_add(more) > self.max
+    }
+
     /// How much it was so far.
     pub fn sum(&self) -> u64 {
         self.sum
@@ -423,6 +439,8 @@ impl Meter {
 /// Contents read so far, by the oid of the blob.
 pub(crate) struct Contents {
     pub blobs: HashMap<String, Vec<u8>>,
+    /// About how many bytes each of them takes up.
+    sizes: HashMap<String, u64>,
     /// The blobs that are malformed, or have a part that is.
     malformed: HashSet<String>,
     /// The blobs that have not arrived, or have a part that has not, and which blob that is.
@@ -443,6 +461,12 @@ pub(crate) enum Reading {
 /// The least that reading one part of a content counts for. Parts are 64 KiB, except for the last,
 /// but a few objects can name a small one any number of times.
 const LEAST_PART: u64 = 16 << 10;
+/// What a content takes up besides its bytes: its places in the tables here and in those of the
+/// reduction, with the oid.
+const CONTENT: u64 = 512;
+/// A content that is put together gets room for one part in so many of what it has already, so
+/// that it is not moved for each part of its own.
+const GROWTH: usize = 8;
 /// What a blob may hold besides its data before that counts.
 const BLOB_FIELDS: u64 = 4 << 10;
 
@@ -450,6 +474,7 @@ impl Default for Contents {
     fn default() -> Self {
         Self {
             blobs: HashMap::new(),
+            sizes: HashMap::new(),
             malformed: HashSet::new(),
             missing: HashMap::new(),
             read: Meter::new(Limit::ReadBytes),
@@ -459,7 +484,14 @@ impl Default for Contents {
 
 impl Contents {
     /// Read the contents that `op` names, up to the first that is malformed or has not arrived.
-    pub fn add(&mut self, store: Source, op: &Operation) -> Result<Reading, RepoError> {
+    /// What is kept counts as held by `records`, for `by`, who signed `op`.
+    pub fn add<'a>(
+        &mut self,
+        records: &mut Records<'a>,
+        op: &Operation,
+        by: Option<Voucher<'a>>,
+    ) -> Result<Reading, RepoError> {
+        let store = records.store;
         for oid in [&op.body.blob_oid, &op.body.base_blob_oid] {
             let Some(oid) = oid.as_ref().filter(|oid| !oid.is_empty()) else {
                 continue;
@@ -470,11 +502,20 @@ impl Contents {
             if let Some(blob) = self.missing.get(oid) {
                 return Ok(Reading::Missing(blob.clone()));
             }
-            if self.blobs.contains_key(oid) {
+            if let Some(&size) = self.sizes.get(oid) {
+                records.hold_content(oid, size, false, by)?;
                 continue;
             }
-            match self.read(store, oid) {
-                Ok(content) => {
+            // Nothing is counted until all of it is here, except to say whose it is that is too
+            // much.
+            let read = self.read(store, oid, |size| match records.held.is_over_with(size) {
+                true => records.hold_content(oid, size, true, by),
+                false => Ok(()),
+            });
+            match read {
+                Ok((content, size)) => {
+                    records.hold_content(oid, size, true, by)?;
+                    self.sizes.insert(oid.clone(), size);
                     self.blobs.insert(oid.clone(), content);
                 }
                 Err(RepoError::Malformed { .. }) => {
@@ -485,7 +526,7 @@ impl Contents {
                     self.missing.insert(oid.clone(), blob.clone());
                     return Ok(Reading::Missing(blob));
                 }
-                Err(e @ RepoError::Reduce(_)) => return Err(e),
+                Err(e @ (RepoError::Reduce(_) | RepoError::TooMuch { .. })) => return Err(e),
                 Err(e) => {
                     return Err(RepoError::Content {
                         operation: op.oid.clone().unwrap_or_default(),
@@ -497,17 +538,37 @@ impl Contents {
         Ok(Reading::Read)
     }
 
-    /// Read one content.
-    fn read(&mut self, store: Source, oid: &str) -> Result<Vec<u8>, RepoError> {
+    /// Read one content. Also returns about how many bytes it takes up. As soon as more of that is
+    /// known, and before the memory is used, `room` is asked whether there is so much.
+    fn read(
+        &mut self,
+        store: Source,
+        oid: &str,
+        mut room: impl FnMut(u64) -> Result<(), RepoError>,
+    ) -> Result<(Vec<u8>, u64), RepoError> {
+        let decoded = |blob: &Blob| (blob.data.len() / 4 * 3 + 3) as u64;
         let whole = self.blob(store, oid, false)?;
+        let mut size = CONTENT;
         let Some(parts) = parts(&whole) else {
-            return Ok(decode_lenient(&whole.data));
+            size += decoded(&whole);
+            room(size)?;
+            let mut content = decode_lenient(&whole.data);
+            content.shrink_to_fit();
+            return Ok((content, size));
         };
         let mut out = Vec::new();
         for oid in parts {
-            out.extend(decode_lenient(&self.blob(store, oid, true)?.data));
+            let part = self.blob(store, oid, true)?;
+            size += decoded(&part);
+            room(size)?;
+            let part = decode_lenient(&part.data);
+            if out.capacity() - out.len() < part.len() {
+                out.reserve_exact(part.len().max(out.len() / GROWTH));
+            }
+            out.extend(part);
         }
-        Ok(out)
+        out.shrink_to_fit();
+        Ok((out, size))
     }
 
     /// Read one blob, which counts for the size of its data, or of everything else in it if that
@@ -682,10 +743,13 @@ mod tests {
         // As large as parts are.
         let part = put(&store, &"YWJj".repeat(20_000));
         let twice = whole(&store, &[&part, &part]);
-        let content = within(120_000).read(Source::new(&store), &twice).unwrap();
+        let content = within(120_000)
+            .read(Source::new(&store), &twice, |_| Ok(()))
+            .unwrap()
+            .0;
         assert_eq!(content, b"abc".repeat(40_000));
         let err = within(119_999)
-            .read(Source::new(&store), &twice)
+            .read(Source::new(&store), &twice, |_| Ok(()))
             .unwrap_err();
         assert_eq!(err.limit(), Some(Limit::ReadBytes));
         std::fs::remove_dir_all(&dir).unwrap();
@@ -698,15 +762,24 @@ mod tests {
         let twice = whole(&store, &[&part, &part]);
         let max = 2 * LEAST_PART;
         assert_eq!(
-            within(max).read(Source::new(&store), &twice).unwrap(),
+            within(max)
+                .read(Source::new(&store), &twice, |_| Ok(()))
+                .unwrap()
+                .0,
             b"abcabc"
         );
         let err = within(max - 1)
-            .read(Source::new(&store), &twice)
+            .read(Source::new(&store), &twice, |_| Ok(()))
             .unwrap_err();
         assert_eq!(err.limit(), Some(Limit::ReadBytes));
         // A content that is not in parts counts as it is.
-        assert_eq!(within(3).read(Source::new(&store), &part).unwrap(), b"abc");
+        assert_eq!(
+            within(3)
+                .read(Source::new(&store), &part, |_| Ok(()))
+                .unwrap()
+                .0,
+            b"abc"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -714,7 +787,8 @@ mod tests {
     fn parts_have_no_parts() {
         let (dir, store) = store("parts");
         let part = whole(&store, &[&put(&store, "YWJj")]);
-        let err = Contents::default().read(Source::new(&store), &whole(&store, &[&part]));
+        let whole = whole(&store, &[&part]);
+        let err = Contents::default().read(Source::new(&store), &whole, |_| Ok(()));
         assert!(matches!(err, Err(RepoError::Malformed { oid, .. }) if oid == part));
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -725,10 +799,15 @@ mod tests {
         let blob = json!({ "type": "blob", "data": "YWJj", "encoding": "base64",
             "more": vec![0; 1000] });
         let blob = store.put(&blob.into()).unwrap();
-        let err = within(20_000).read(Source::new(&store), &blob).unwrap_err();
+        let err = within(20_000)
+            .read(Source::new(&store), &blob, |_| Ok(()))
+            .unwrap_err();
         assert_eq!(err.limit(), Some(Limit::ReadBytes));
         assert_eq!(
-            within(40_000).read(Source::new(&store), &blob).unwrap(),
+            within(40_000)
+                .read(Source::new(&store), &blob, |_| Ok(()))
+                .unwrap()
+                .0,
             b"abc"
         );
         std::fs::remove_dir_all(&dir).unwrap();
@@ -741,6 +820,35 @@ mod tests {
         meter.add(5).unwrap();
         let err = meter.add(1).unwrap_err();
         assert_eq!(err.limit(), Some(Limit::ObjectBytes));
+    }
+
+    #[test]
+    fn a_short_text_takes_more_than_its_length() {
+        let texts = |n: usize| Value::Arr(vec![Value::Str("x".repeat(n)); 100]);
+        let each = |n: usize| (footprint(&texts(n)) - footprint(&texts(0))) / 100;
+        assert_eq!([1, 24, 25, 40, 41].map(each), [32, 32, 48, 48, 64]);
+        let key = |n: usize| footprint(&json!({ "k".repeat(n): 0 }).into());
+        assert_eq!(key(41) - key(1), 32);
+    }
+
+    #[test]
+    fn what_is_put_together_has_no_room_to_spare() {
+        let (dir, store) = store("spare");
+        let part = put(&store, &"YWJj".repeat(20_000));
+        for oid in [&part, &whole(&store, &[&part; 21])] {
+            let mut most = 0;
+            let room = |size| {
+                most = size;
+                Ok(())
+            };
+            let (content, size) = Contents::default()
+                .read(Source::new(&store), oid, room)
+                .unwrap();
+            assert_eq!(content.capacity(), content.len());
+            assert_eq!(size, most);
+            assert!(size >= CONTENT + content.len() as u64);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
