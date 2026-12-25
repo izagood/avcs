@@ -231,6 +231,17 @@ impl ObjectStore {
     pub(crate) fn lock_copies(&self) -> Result<LockGuard, StoreError> {
         self.lock("pack", &self.copies)
     }
+
+    /// [`lock_copies`](Self::lock_copies) for whoever cleans up after a process that was killed:
+    /// waits until a lock that it took along has expired, and for others that wait for the same.
+    pub(crate) fn lock_copies_of_the_dead(&self) -> Result<LockGuard, StoreError> {
+        let max_wait = self.copies.max_wait + 2 * self.copies.stale;
+        let opts = LockOptions {
+            max_wait,
+            ..self.copies.clone()
+        };
+        self.lock("pack", &opts)
+    }
 }
 
 /// How [`ObjectStore::lock_copies`] holds its lock.

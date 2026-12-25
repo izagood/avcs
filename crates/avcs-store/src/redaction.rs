@@ -70,6 +70,9 @@ pub struct Redactions {
 ///
 /// Only redactions signed by an admin count, so in a store without memberships none does;
 /// [`Admins::load`] says who is an admin.
+///
+/// A writer that was killed may have left the original in a temporary file. Call
+/// [`ObjectStore::remove_leftovers`] afterwards, and again for as long as it says so.
 pub fn apply_redactions(store: &ObjectStore) -> Result<Redactions, StoreError> {
     let admins = Admins::load(store)?;
     let mut applied = 0;

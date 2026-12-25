@@ -29,5 +29,6 @@ mod store;
 pub use batch::Batch;
 pub use error::StoreError;
 pub use fsck::{Corrupt, FsckReport};
+pub use leftovers::Leftovers;
 pub use logs::{OpLogEntry, OpMeta};
 pub use store::{ObjectStore, Put, find_repo_root, is_repo, resolve_store_dir};
