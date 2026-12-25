@@ -110,6 +110,327 @@ fn oids_and_types_cannot_escape_the_store() {
     assert_eq!(s.read_aux("cache/snap").unwrap().unwrap(), b"1");
 }
 
+const BAD_TYPES: [&str; 20] = [
+    "",
+    " ",
+    "a b",
+    " a",
+    "a ",
+    "A",
+    "a.b",
+    ".",
+    "..",
+    "../a",
+    "../../a",
+    "a/b",
+    "/a",
+    "a\\b",
+    "a:b",
+    "a\nb",
+    "a\rb",
+    "a\tb",
+    "a\0b",
+    "a\u{2028}b",
+];
+
+/// Every file under `dir` with its content.
+fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        match path.is_dir() {
+            true => {
+                out.push((path.clone(), Vec::new()));
+                out.extend(snapshot(&path));
+            }
+            false => out.push((path.clone(), fs::read(&path).unwrap())),
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn an_object_type_has_a_fixed_form_however_it_is_stored() {
+    let t = Scratch::new();
+    let stores = ["one", "two"].map(|name| {
+        let s = ObjectStore::new(t.0.join(name));
+        s.init().unwrap();
+        s.put(&op(1)).unwrap();
+        s
+    });
+    let s = &stores[0];
+    let long = "a".repeat(65);
+    let before = snapshot(&t.0);
+    for kind in BAD_TYPES.into_iter().chain([long.as_str()]) {
+        let mut bad = op(7);
+        let Value::Obj(m) = &mut bad else { panic!() };
+        m.insert("type".into(), kind.into());
+        let refused = |r: Result<(), StoreError>| matches!(r, Err(StoreError::Invalid(_)));
+        assert!(refused(s.put(&bad).map(drop)), "{kind:?}");
+        assert!(refused(s.put_one(&bad).map(drop)), "{kind:?}");
+        assert!(
+            refused(s.put_many(&[op(8), bad.clone()]).map(drop)),
+            "{kind:?}"
+        );
+        let mut batch = s.batch();
+        batch.put(&op(8)).unwrap();
+        assert!(refused(batch.put(&bad).map(drop)), "{kind:?}");
+    }
+    assert_eq!(snapshot(&t.0), before);
+
+    for kind in avcs_objects::ObjectType::KNOWN {
+        let v = obj(&format!(r#"{{"type":"{}","n":1}}"#, kind.as_str()));
+        let oid = s.put(&v).unwrap();
+        assert!(s.list_oids(Some(kind.as_str())).unwrap().contains(&oid));
+    }
+    // One type is not another one that it starts with.
+    let other = s.put(&obj(r#"{"type":"operation_x-1"}"#)).unwrap();
+    assert!(!s.list_oids(Some("operation")).unwrap().contains(&other));
+    assert_eq!(s.list_oids(Some("operation_x-1")).unwrap(), [other]);
+    assert!(s.fsck(false).unwrap().ok());
+}
+
+#[test]
+fn nothing_outside_the_store_is_read_or_changed_by_oid() {
+    let t = Scratch::new();
+    let s = t.store();
+    let oid = s.put(&op(1)).unwrap();
+    let bytes = fs::read(object_file(&s, &oid)).unwrap();
+    // Where a path made of these names would lead.
+    let hex = oid.split_once('_').unwrap().1;
+    for dir in ["", "objects", "objects/a", "objects/..", "x"] {
+        fs::create_dir_all(s.root().join(dir)).unwrap();
+        for name in ["x", "a_x", &format!("a_{hex}")] {
+            fs::write(s.root().join(dir).join(format!("{name}.json")), &bytes).unwrap();
+        }
+    }
+    let before = snapshot(&t.0);
+    let up = [
+        "../x",
+        "../../x",
+        "a_../../x",
+        "a_../x",
+        "../x/x",
+        "..\\x",
+        "C:x",
+    ]
+    .map(str::to_owned);
+    let mut names = up.to_vec();
+    names.push(s.root().join("x").to_str().unwrap().to_owned());
+    names.extend(BAD_TYPES.map(|kind| format!("{kind}/../../a_{hex}")));
+    names.extend(BAD_TYPES[1..].iter().map(|kind| format!("{kind}_{hex}")));
+    names.push("a".repeat(5000));
+    for bad in &names {
+        let refused = |r: Result<(), StoreError>| matches!(r, Err(StoreError::InvalidOid(_)));
+        assert!(refused(s.get(bad).map(drop)), "{bad:?}");
+        assert!(refused(s.has(bad).map(drop)), "{bad:?}");
+        assert!(refused(s.batch().get(bad).map(drop)), "{bad:?}");
+        assert!(refused(s.batch().has(bad).map(drop)), "{bad:?}");
+        assert!(refused(s.delete_object(bad)), "{bad:?}");
+        assert!(refused(s.overwrite_at(bad, &op(1))), "{bad:?}");
+        assert!(refused(s.append_entity_index("k", bad)), "{bad:?}");
+        let mut named = op(1);
+        let Value::Obj(m) = &mut named else { panic!() };
+        m.insert("oid".into(), bad.as_str().into());
+        assert!(
+            refused(s.append_op_log_records(&[named]).map(drop)),
+            "{bad:?}"
+        );
+        let mut batch = s.batch();
+        batch.put(&op(2)).unwrap();
+        batch.append_entity_index("k", bad);
+        assert!(refused(batch.commit().map(drop)), "{bad:?}");
+    }
+    assert_eq!(snapshot(&t.0), before);
+}
+
+#[test]
+fn files_that_are_not_objects_do_not_get_in_the_way() {
+    let g = Governed::new();
+    let (s, admin) = (&g.store, keypair());
+    g.member("human:a", &admin, ADMIN, Some(&g.root));
+    let revoked = g.member("human:a", &admin, REVOKED, Some(&g.root));
+    let kept = s.put(&op(1)).unwrap();
+    let mut oids = s.list_oids(None).unwrap();
+    let hex = "0123456789abcdef0123456789abcdef";
+    let strays = [
+        format!("01/a b_{hex}"),
+        format!("01/a\nb_{hex}"),
+        format!("01/A_{hex}"),
+        "01/a_1".to_owned(),
+        // Not where an object of this name belongs.
+        format!("02/membership_{hex}"),
+        format!("02/operation_{hex}"),
+        format!("redaction_{hex}"),
+        format!("01/a/b_{hex}"),
+    ];
+    for stray in &strays {
+        let file = s.objects_file(stray);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, br#"{"type":"a"}"#).unwrap();
+    }
+    fs::remove_file(s.root().join("objlog")).unwrap();
+    for packed in [false, true] {
+        let r = s.fsck(true).unwrap();
+        let mut found: Vec<String> = r.corrupt.into_iter().map(|c| c.oid).collect();
+        found.sort();
+        let mut expected = strays.to_vec();
+        expected.sort();
+        assert_eq!(found, expected);
+        assert!(r.ops_missing_from_log.is_empty() && r.objects_missing_from_log.is_empty());
+        let mut now = s.list_oids(None).unwrap();
+        now.sort();
+        oids.sort();
+        assert_eq!(now, oids);
+        let mut logged = s.read_obj_log().unwrap();
+        logged.sort();
+        assert_eq!(logged, oids);
+        assert!(s.list(None).unwrap().all(|v| v.is_ok()));
+        assert!(s.get(&kept).is_ok() && s.get(&revoked).is_ok());
+        let r = g.apply();
+        assert!(r.admins.is_empty() && r.admins.unverified.is_empty());
+        _ = s.remove_leftovers(Duration::ZERO).unwrap();
+        if !packed {
+            assert_eq!(s.pack().unwrap(), oids.len() - 1, "all but the blob");
+        }
+    }
+}
+
+/// Paths into the objects directory.
+trait ObjectsFile {
+    fn objects_file(&self, name: &str) -> PathBuf;
+}
+
+impl ObjectsFile for ObjectStore {
+    fn objects_file(&self, name: &str) -> PathBuf {
+        self.root().join(format!("objects/{name}.json"))
+    }
+}
+
+/// Put `objects`, as the file names and contents they have, into a pack of their own.
+fn write_pack(s: &ObjectStore, n: u32, objects: &[(String, Vec<u8>)]) {
+    let (mut index, mut data) = (String::new(), Vec::new());
+    for (name, raw) in objects {
+        index.push_str(&format!("{name} {} {}\n", data.len(), raw.len()));
+        data.extend(raw);
+    }
+    fs::create_dir_all(s.root().join("packs")).unwrap();
+    fs::write(s.root().join(format!("packs/pack-{n}.pack")), data).unwrap();
+    fs::write(s.root().join(format!("packs/pack-{n}.idx")), index).unwrap();
+}
+
+/// An object of any type, as a file.
+fn raw_object(kind: &str, note: &str) -> (String, Vec<u8>) {
+    let mut v = obj(r#"{"type":"","n":1}"#);
+    let Value::Obj(m) = &mut v else { panic!() };
+    m.insert("type".into(), kind.into());
+    m.insert("note".into(), note.into());
+    (oid_of(&v), avcs_core::encode_cbor(&v).unwrap())
+}
+
+#[test]
+fn an_index_line_that_does_not_fit_hides_nothing() {
+    let g = Governed::new();
+    let (s, admin) = (&g.store, keypair());
+    g.member("human:a", &admin, ADMIN, Some(&g.root));
+    let revoked = g.member("human:a", &admin, REVOKED, Some(&g.root));
+    let kept = s.put(&op(1)).unwrap();
+    let want = [&revoked, &kept].map(|oid| s.get(oid).unwrap());
+    s.pack().unwrap();
+    let objects = ["a", "b", "c"].map(|note| raw_object("note", note));
+    let first = objects[0].1.len();
+    for oid in [&revoked, &kept] {
+        for line in [
+            format!("{oid} 0 {first}"),
+            format!("{oid} {first} 5"),
+            format!("{oid} {first} 0"),
+            format!("{oid} 99999 5"),
+            format!("{oid} 0 {first} 0"),
+            format!("{oid} 0"),
+            format!(" {oid} 0 {first}"),
+        ] {
+            for at in 0..=objects.len() {
+                write_pack(s, 1, &objects);
+                let index = s.root().join("packs/pack-1.idx");
+                let text = fs::read_to_string(&index).unwrap();
+                let mut lines: Vec<&str> = text.lines().collect();
+                lines.insert(at, &line);
+                fs::write(&index, lines.join("\n") + "\n").unwrap();
+
+                let trusted = PublicKey::from_pem(&g.root.public_key).unwrap();
+                let s = ObjectStore::new(&g._dir.0).with_roots([trusted]);
+                assert_eq!(s.get(&revoked).unwrap(), want[0], "{line:?} at {at}");
+                assert_eq!(s.get(&kept).unwrap(), want[1], "{line:?} at {at}");
+                for (oid, _) in &objects {
+                    assert!(s.get(oid).is_ok(), "{line:?} at {at}");
+                }
+                assert!(apply_redactions(&s).unwrap().admins.is_empty());
+                let r = s.fsck(false).unwrap();
+                let found: Vec<&str> = r.corrupt.iter().map(|c| c.oid.as_str()).collect();
+                assert_eq!(found, ["pack-1.idx"], "{line:?} at {at}");
+            }
+        }
+    }
+    // Packing goes on, and what it writes is in order.
+    let more = s.put(&op(3)).unwrap();
+    assert_eq!(s.pack().unwrap(), 1);
+    assert!(s.get(&more).is_ok() && s.get(&revoked).unwrap() == want[0]);
+    assert_eq!(s.fsck(false).unwrap().corrupt.len(), 1);
+}
+
+#[test]
+fn an_object_with_another_kind_of_name_does_not_keep_a_pack_from_being_read() {
+    let t = Scratch::new();
+    let s = t.store();
+    let good = ["a", "b", "c"].map(|note| raw_object("note", note));
+    let odd = ["x y", "x\ny", "X", "x/y"].map(|kind| {
+        let (oid, raw) = raw_object(kind, "");
+        (oid.rsplit('/').next().unwrap().to_owned(), raw)
+    });
+    let mut all = Vec::new();
+    for (i, odd) in odd.iter().enumerate() {
+        all.extend([odd.clone(), good[i % 3].clone()]);
+    }
+    write_pack(&s, 0, &all);
+    let mut oids = s.list_oids(None).unwrap();
+    let mut expected = good.clone().map(|(oid, _)| oid);
+    oids.sort();
+    expected.sort();
+    assert_eq!(oids, expected);
+    assert!(s.list(None).unwrap().all(|v| v.is_ok()));
+    let r = s.fsck(false).unwrap();
+    assert!(r.corrupt.len() == 1 && r.corrupt[0].oid == "pack-0.idx");
+}
+
+#[test]
+fn what_is_damaged_in_a_pack_is_not_passed_over_in_silence() {
+    let t = Scratch::new();
+    let s = t.store();
+    let objects: Vec<_> = ["a", "b", "c"].map(|n| raw_object("note", n)).to_vec();
+    let odd = raw_object("x y", "");
+    let damaged: [&[u8]; 3] = [b"", b"\xff\xff", br#"{"type":"note","n":2}"#];
+    for (n, bytes) in damaged.into_iter().enumerate() {
+        let mut packed = objects.clone();
+        packed[1].1 = bytes.to_vec();
+        packed.insert(0, odd.clone());
+        write_pack(&s, n as u32, &packed);
+        let s = ObjectStore::new(&t.0);
+        assert!(s.get(&objects[0].0).is_ok() && s.get(&objects[2].0).is_ok());
+        assert!(s.has(&objects[1].0).unwrap());
+        assert!(matches!(
+            s.get(&objects[1].0),
+            Err(StoreError::Corrupt { .. })
+        ));
+        let r = s.fsck(false).unwrap();
+        assert!(r.corrupt.iter().any(|c| c.oid == objects[1].0));
+    }
+    // A good copy in any pack is the one to read.
+    write_pack(&s, 3, &objects);
+    write_pack(&s, 4, &[odd, (objects[1].0.clone(), vec![0xff])]);
+    assert!(ObjectStore::new(&t.0).get(&objects[1].0).is_ok());
+}
+
 #[test]
 fn a_redaction_whose_target_is_not_a_blob_oid_is_skipped_and_the_rest_apply() {
     let g = Governed::new();
@@ -1531,7 +1852,7 @@ fn whoever_stores_a_blob_that_stays_unreadable_is_told() {
         fs::remove_file(object_file(&s, &oid)).unwrap();
         b.put(&blob).unwrap();
         b.put(&op(2)).unwrap();
-        b.append_entity_index("k", "o");
+        b.append_entity_index("k", &oid);
         b
     };
     fs::write(object_file(&s, &oid), [0xff]).unwrap();
@@ -1546,7 +1867,10 @@ fn whoever_stores_a_blob_that_stays_unreadable_is_told() {
     assert!(s.has(&puts[0].oid).unwrap());
     assert!(told(staged_before.commit().map(drop)));
     assert!(s.has(&oid_of(&op(2))).unwrap());
-    assert_eq!(s.read_entity_index("k").unwrap(), ["o"]);
+    assert_eq!(
+        s.read_entity_index("k").unwrap(),
+        std::slice::from_ref(&oid)
+    );
     assert_eq!(fs::read(object_file(&s, &oid)).unwrap(), [0xff]);
 
     // Somebody looked into it and wants the content back.

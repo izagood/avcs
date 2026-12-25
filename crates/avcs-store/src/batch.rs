@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use avcs_core::Value;
 
-use crate::logs::{OpLogReader, dedup, op_meta};
+use crate::logs::{OpLogReader, check_oids, dedup, op_meta};
 use crate::store::{Judge, Prepared, Standing, evictions};
 use crate::{ObjectStore, OpLogEntry, Put, StoreError};
 
@@ -62,7 +62,8 @@ impl Batch<'_> {
         Ok(oid)
     }
 
-    /// Stage an entity-index entry.
+    /// Stage an entity-index entry. If `oid` is not an oid, [`commit`](Self::commit) fails and
+    /// writes nothing.
     pub fn append_entity_index(&mut self, key: &str, oid: &str) {
         self.index.push((key.to_owned(), oid.to_owned()));
     }
@@ -117,6 +118,7 @@ impl Batch<'_> {
     /// Returns what came of the objects, in the order they were staged. One that had nothing to
     /// add when it was staged is not among them.
     pub fn commit(self) -> Result<Vec<Put>, StoreError> {
+        check_oids(self.index.iter().map(|(_, oid)| oid.as_str()))?;
         let puts = self.store.put_prepared(&self.objects, |_| ())?;
         self.store.append_entity_index_many(&self.index)?;
         match puts.iter().find(|p| p.unreadable) {

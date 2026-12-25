@@ -4,6 +4,7 @@ use avcs_core::{Value, base64};
 use avcs_objects::{AnyObject, Blob};
 
 use crate::membership::Admins;
+use crate::oid::{has_type, is_oid};
 use crate::{ObjectStore, StoreError};
 
 fn stub(text: String) -> Blob {
@@ -41,12 +42,6 @@ pub fn purged_stub(reason: &str, undo_oid: &str) -> Blob {
 /// `redacted` does not tell, because both kinds of stub set it.
 pub fn purge_tombstone_of(blob: &Blob) -> Option<&str> {
     blob.undo_oid.as_deref()
-}
-
-/// Whether `oid` has the form every blob oid has: `blob_` and 32 lowercase hex digits.
-fn is_blob_oid(oid: &str) -> bool {
-    oid.strip_prefix("blob_")
-        .is_some_and(|h| h.len() == 32 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 
 /// What [`apply_redactions`] did.
@@ -92,7 +87,7 @@ pub fn apply_redactions(store: &ObjectStore) -> Result<Redactions, StoreError> {
         }
         // The target is a peer's claim. One that is not a blob oid is skipped, so that it
         // cannot keep the other redactions from being applied.
-        if !is_blob_oid(blob_oid) {
+        if !(is_oid(blob_oid) && has_type(blob_oid, "blob")) {
             continue;
         }
         if store.has(blob_oid)? {

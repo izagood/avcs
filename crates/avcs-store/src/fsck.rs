@@ -3,13 +3,15 @@ use std::collections::{BTreeSet, HashSet};
 use avcs_core::{Value, compute_oid};
 use serde::Serialize;
 
+use crate::oid::has_type;
 use crate::store::decode_object;
 use crate::{ObjectStore, StoreError};
 
-/// An object whose content does not match its address.
+/// An object whose content does not match its address, or a file that does not belong here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Corrupt {
-    /// Where it is stored.
+    /// Where it is stored: the oid. For a file among the objects that is not one, its place in the
+    /// objects directory without the extension, and for the index of a pack its file name.
     pub oid: String,
     /// What is wrong.
     pub reason: String,
@@ -21,7 +23,8 @@ pub struct Corrupt {
 pub struct FsckReport {
     /// How many objects were read.
     pub objects_checked: usize,
-    /// Objects that do not match their address.
+    /// Objects that do not match their address, files among them that are not objects, and pack
+    /// indexes with lines that do not belong there. The latter two hide no other object.
     pub corrupt: Vec<Corrupt>,
     /// Operations absent from the op-log: real drift, a log reader would skip them.
     pub ops_missing_from_log: Vec<String>,
@@ -67,7 +70,6 @@ impl ObjectStore {
                     check(oid, obj)
                 }
                 Err(StoreError::Corrupt { reason, .. }) => Some(reason),
-                Err(StoreError::InvalidOid(_)) => Some("file name is not an oid".into()),
                 Err(e) => return Err(e),
             };
             corrupt.extend(reason.map(|reason| Corrupt {
@@ -75,9 +77,19 @@ impl ObjectStore {
                 reason,
             }));
         }
+        let strays = self.strays()?;
+        let objects_checked = oids.len() + strays.len();
+        corrupt.extend(strays.into_iter().map(|oid| Corrupt {
+            oid,
+            reason: "not named or placed like an object".into(),
+        }));
+        corrupt.extend(self.damaged_indexes()?.into_iter().map(|oid| Corrupt {
+            oid,
+            reason: "the index has lines that do not fit its pack".into(),
+        }));
         let ops: BTreeSet<String> = oids
             .iter()
-            .filter(|o| o.starts_with("operation_"))
+            .filter(|o| has_type(o, "operation"))
             .cloned()
             .collect();
         let logged: BTreeSet<String> = self.read_op_log()?.into_iter().map(|e| e.oid).collect();
@@ -93,7 +105,7 @@ impl ObjectStore {
             None => Vec::new(),
             Some(logged) => oids
                 .iter()
-                .filter(|o| !logged.contains(*o) && !marks.contains(o.as_str()) && is_oid(o))
+                .filter(|o| !logged.contains(*o) && !marks.contains(o.as_str()))
                 .cloned()
                 .collect(),
         };
@@ -105,7 +117,7 @@ impl ObjectStore {
             None
         };
         Ok(FsckReport {
-            objects_checked: oids.len(),
+            objects_checked,
             corrupt,
             log_entries_missing_object: logged.difference(&ops).cloned().collect(),
             ops_missing_from_log,
@@ -114,15 +126,6 @@ impl ObjectStore {
             completed,
         })
     }
-}
-
-/// Whether `oid` looks like one: a type and 32 lowercase hex digits. Anything may lie in the
-/// objects directory, but only this may enter a log.
-pub(crate) fn is_oid(oid: &str) -> bool {
-    oid.split_once('_').is_some_and(|(kind, hex)| {
-        let hex_digit = |b| matches!(b, b'0'..=b'9' | b'a'..=b'f');
-        !kind.is_empty() && hex.len() == 32 && hex.bytes().all(hex_digit)
-    })
 }
 
 /// Whether `obj` marks a blob whose content was evicted.

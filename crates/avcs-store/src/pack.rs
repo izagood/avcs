@@ -6,10 +6,13 @@ use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::{MutexGuard, PoisonError};
 
+use avcs_core::compute_oid;
+
 use crate::error::AtPath;
 use crate::fsio::{mkdir, names, random, read_opt, read_text};
 use crate::leftovers::{Settled, aside_path, needs_roots, remove};
-use crate::store::Judge;
+use crate::oid::{has_type, is_oid};
+use crate::store::{Judge, decode_object};
 use crate::{ObjectStore, StoreError};
 
 /// A point in packing, for tests to step in.
@@ -58,29 +61,157 @@ fn pack_number(file: &str) -> Option<u64> {
 }
 
 /// The index files that were read and what they contain.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct PackIndex {
     files: Vec<String>,
     locs: BTreeMap<String, Loc>,
+    /// Where objects that are not in `locs` may be, the newest pack first. What is there counts
+    /// only if it hashes to the oid.
+    doubtful: BTreeMap<String, Vec<Loc>>,
+    /// Those of `files` with lines that do not belong there.
+    damaged: Vec<String>,
 }
+
+impl PackIndex {
+    fn contains(&self, oid: &str) -> bool {
+        self.locs.contains_key(oid) || self.doubtful.contains_key(oid)
+    }
+}
+
+/// A line of an index: a name, an offset and a length. The name is an oid unless something is
+/// wrong.
+#[derive(Clone, Copy)]
+struct Line<'t> {
+    name: &'t str,
+    offset: u64,
+    length: u64,
+}
+
+impl<'t> Line<'t> {
+    fn parse(line: &'t str) -> Option<Self> {
+        let number = |s: &str| match s.bytes().all(|b| b.is_ascii_digit()) {
+            true => s.parse().ok(),
+            false => None,
+        };
+        let mut columns = line.rsplitn(3, ' ');
+        let (length, offset) = (number(columns.next()?)?, number(columns.next()?)?);
+        let name = columns.next()?;
+        Some(Self {
+            name,
+            offset,
+            length,
+        })
+    }
+
+    fn end(&self) -> Option<u64> {
+        self.offset.checked_add(self.length)
+    }
+}
+
+/// The lines of an index if all is well: each names an object, and these follow one another from
+/// the start of the pack without a gap.
+fn sound_lines(text: &str) -> Option<Vec<Line<'_>>> {
+    let mut next = 0;
+    let mut lines = Vec::new();
+    if text.is_empty() {
+        return Some(lines);
+    }
+    for line in text.strip_suffix('\n')?.split('\n') {
+        let line = Line::parse(line)?;
+        if !is_oid(line.name) || line.length == 0 || line.offset != next {
+            return None;
+        }
+        next = line.end()?;
+        lines.push(line);
+    }
+    Some(lines)
+}
+
+/// The oid that the content of `raw` has, if it is an object.
+fn oid_of(raw: &[u8]) -> Option<String> {
+    let value = decode_object(raw, "").ok()?;
+    compute_oid(value.str_field("type")?, value.as_obj()?).ok()
+}
+
+/// Read an index that is not sound along with its pack, `data`. Returns the lines that name what is
+/// there, and those that may name an object but do not fit, because something is damaged.
+///
+/// Packed objects follow one another from the start, and each has its oid in the index, followed by
+/// where it is. So what an entry must look like is known from the object alone, and whatever else is
+/// written in it does not count.
+fn sort_out<'t>(text: &'t str, data: &[u8]) -> (Vec<Line<'t>>, Vec<Line<'t>>) {
+    let (mut found, mut doubtful) = (Vec::new(), Vec::new());
+    let (mut rest, mut at) = (text, 0);
+    let content = |line: &Line| {
+        let range = usize::try_from(line.offset).ok()?..usize::try_from(line.end()?).ok()?;
+        data.get(range)
+    };
+    while !rest.is_empty() {
+        let ends = rest.match_indices('\n').map(|(end, _)| end).take(TRIES);
+        let entry = ends.filter_map(|end| Some((end, Line::parse(&rest[..end])?)));
+        let fitting = entry
+            .filter(|(_, line)| line.offset == at)
+            .find(|(_, line)| {
+                let oid = content(line).and_then(oid_of);
+                // A file name has only the end of what has a `/` in it.
+                let end = oid.as_deref().and_then(|oid| oid.strip_suffix(line.name));
+                end.is_some_and(|start| start.is_empty() || start.ends_with('/'))
+            });
+        if let Some((end, line)) = fitting {
+            if is_oid(line.name) && content(&line).and_then(oid_of).as_deref() == Some(line.name) {
+                found.push(line);
+            }
+            at += line.length;
+            rest = &rest[end + 1..];
+            continue;
+        }
+        // The object is damaged. Go on after it if its line tells where that is.
+        let (line, others) = rest.split_once('\n').unwrap_or((rest, ""));
+        let line = Line::parse(line);
+        doubtful.extend(line.filter(|line| is_oid(line.name)));
+        rest = others;
+        match line.filter(|line| line.offset == at && content(line).is_some()) {
+            Some(line) => at += line.length,
+            None => {
+                let lines = rest.split('\n').filter_map(Line::parse);
+                doubtful.extend(lines.filter(|line| is_oid(line.name)));
+                break;
+            }
+        }
+    }
+    (found, doubtful)
+}
+
+/// How many lines to try for one entry.
+const TRIES: usize = 64;
 
 impl ObjectStore {
     /// Run `f` over an up-to-date index. The directory is re-listed each time because another
     /// process may pack — and delete the loose copies — while this store is open. An index
     /// file never changes once written, so its name is enough to tell.
-    fn with_packs<T>(&self, f: impl FnOnce(&BTreeMap<String, Loc>) -> T) -> Result<T, StoreError> {
+    fn with_packs<T>(&self, f: impl FnOnce(&PackIndex) -> T) -> Result<T, StoreError> {
         // Oldest first, so that the newest copy of an oid wins below.
         let files = self.index_files()?;
         let mut cache: MutexGuard<'_, Option<PackIndex>> =
             self.packs.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(index) = cache.as_ref().filter(|c| c.files == files) {
-            return Ok(f(&index.locs));
+            return Ok(f(index));
         }
-        let mut locs = BTreeMap::new();
+        let mut index = PackIndex::default();
         for name in &files {
-            locs.extend(self.read_index(name)?);
+            let (locs, doubtful) = self.read_index(name)?;
+            index.locs.extend(locs);
+            if let Some(doubtful) = doubtful {
+                index.damaged.push(name.clone());
+                for (oid, loc) in doubtful {
+                    index.doubtful.entry(oid).or_default().insert(0, loc);
+                }
+            }
         }
-        Ok(f(&cache.insert(PackIndex { files, locs }).locs))
+        let PackIndex { locs, doubtful, .. } = &mut index;
+        doubtful.retain(|oid, _| !locs.contains_key(oid));
+        index.files = files;
+        Ok(f(cache.insert(index)))
     }
 
     /// The names of the index files, oldest first: pack-10 is after pack-9.
@@ -98,48 +229,85 @@ impl ObjectStore {
         Ok(files)
     }
 
-    /// What the pack with this index file contains, and where.
-    fn read_index(&self, name: &str) -> Result<Vec<(String, Loc)>, StoreError> {
+    /// What the pack with this index file contains, and where. If some lines do not belong there,
+    /// also where other objects may be; see [`PackIndex::doubtful`].
+    ///
+    /// Such an index is not an error, or one bad line would keep the whole store from being read.
+    /// [`fsck`](Self::fsck) reports it.
+    #[allow(clippy::type_complexity)]
+    fn read_index(
+        &self,
+        name: &str,
+    ) -> Result<(Vec<(String, Loc)>, Option<Vec<(String, Loc)>>), StoreError> {
         let path = self.root.join("packs").join(name);
         let file = path.with_extension("pack");
         let text = read_text(&path)?;
-        let entry = |line: &str| {
-            let mut it = line.split(' ');
-            let oid = it.next()?.to_owned();
-            let mut number = || it.next()?.parse::<u64>().ok();
-            let (offset, length) = (number()?, number()?);
-            let file = file.clone();
-            Some((
-                oid,
-                Loc {
-                    file,
-                    offset,
-                    length,
-                },
-            ))
+        let locs = |lines: Vec<Line>| {
+            let loc = |line: Line| {
+                let loc = Loc {
+                    file: file.clone(),
+                    offset: line.offset,
+                    length: line.length,
+                };
+                (line.name.to_owned(), loc)
+            };
+            lines.into_iter().map(loc).collect()
         };
-        Ok(text.lines().filter_map(entry).collect())
+        if let Some(lines) = sound_lines(&text) {
+            return Ok((locs(lines), None));
+        }
+        let data = read_opt(&file)?.unwrap_or_default();
+        let (found, doubtful) = sort_out(&text, &data);
+        Ok((locs(found), Some(locs(doubtful))))
+    }
+
+    /// The index files with lines that do not belong there.
+    pub(crate) fn damaged_indexes(&self) -> Result<Vec<String>, StoreError> {
+        self.with_packs(|index| index.damaged.clone())
     }
 
     pub(crate) fn is_packed(&self, oid: &str) -> Result<bool, StoreError> {
-        self.with_packs(|m| m.contains_key(oid))
+        self.with_packs(|index| index.contains(oid))
     }
 
     /// Those of `oids` that are in a pack.
     pub(crate) fn packed_among(&self, mut oids: Vec<String>) -> Result<Vec<String>, StoreError> {
         if !oids.is_empty() {
-            self.with_packs(|m| oids.retain(|oid| m.contains_key(oid)))?;
+            self.with_packs(|index| oids.retain(|oid| index.contains(oid)))?;
         }
         Ok(oids)
     }
 
     pub(crate) fn packed_oids(&self) -> Result<Vec<String>, StoreError> {
-        self.with_packs(|m| m.keys().cloned().collect())
+        self.with_packs(|index| {
+            let oids = index.locs.keys().chain(index.doubtful.keys());
+            oids.cloned().collect()
+        })
     }
 
     pub(crate) fn read_packed(&self, oid: &str) -> Result<Option<Vec<u8>>, StoreError> {
-        let loc = self.with_packs(|m| m.get(oid).cloned())?;
-        loc.map(|loc| loc.read(oid)).transpose()
+        let (loc, doubtful) = self.with_packs(|index| {
+            let doubtful = index.doubtful.get(oid).cloned().unwrap_or_default();
+            (index.locs.get(oid).cloned(), doubtful)
+        })?;
+        if let Some(loc) = loc {
+            return loc.read(oid).map(Some);
+        }
+        for loc in &doubtful {
+            match loc.read(oid) {
+                Ok(raw) if oid_of(&raw).as_deref() == Some(oid) => return Ok(Some(raw)),
+                Ok(_) | Err(StoreError::Corrupt { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        match doubtful.is_empty() {
+            true => Ok(None),
+            // Not `None`: it may have been a revocation.
+            false => Err(StoreError::Corrupt {
+                oid: oid.to_owned(),
+                reason: "the pack index is damaged".into(),
+            }),
+        }
     }
 
     /// Fold every loose non-blob object into a new packfile; returns how many. Blobs stay
@@ -163,7 +331,7 @@ impl ObjectStore {
             return Ok(0);
         }
         let mut oids = self.loose_oids()?;
-        oids.retain(|o| !o.starts_with("blob_"));
+        oids.retain(|o| !has_type(o, "blob"));
         oids.sort();
         if oids.is_empty() {
             return Ok(0);
@@ -238,7 +406,7 @@ impl ObjectStore {
                 Some((packed[at].0, &data[packed[at].1.clone()]))
             };
             for name in self.index_files_before(number)? {
-                for (oid, loc) in self.read_index(&name)? {
+                for (oid, loc) in self.read_index(&name)?.0 {
                     let Some((oid, new)) = ours(&oid).filter(|(oid, _)| needs_roots(oid)) else {
                         continue;
                     };
