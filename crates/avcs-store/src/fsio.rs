@@ -1,8 +1,10 @@
 //! Durable file primitives.
 
 use std::fs::{self, File, OpenOptions};
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::StoreError;
@@ -10,6 +12,15 @@ use crate::error::AtPath;
 
 /// Makes temp names unique across every store this process has open.
 static TMP: AtomicU64 = AtomicU64::new(0);
+
+/// Tells the temp names of this process from those of any other, also one in another container
+/// or on another machine, where process ids repeat.
+static PROCESS: LazyLock<u64> = LazyLock::new(random);
+
+/// A random number: the hash of nothing, under keys that the system picked at random.
+fn random() -> u64 {
+    RandomState::new().build_hasher().finish()
+}
 
 /// Whether writes wait for the disk. `AVCS_NO_FSYNC=1` trades durability for bulk speed.
 #[derive(Debug, Clone, Copy)]
@@ -98,12 +109,13 @@ impl Durability {
     }
 }
 
-/// The `n`th name for a file that is to become `path`. The reference store names its own
-/// `<path>.tmp-<pid>-<n>` and writes over what is there, so these must differ. A repository that
-/// keeps its store in git ignores `*.tmp*`.
-fn tmp_path(path: &Path, n: u64) -> PathBuf {
+/// The `n`th name that `process` has for a file that is to become `path`. No other process uses
+/// it, so a writer whose file was removed cannot put somebody else's in place. The reference
+/// store names its own `<path>.tmp-<pid>-<n>` and writes over what is there, so these must
+/// differ. A repository that keeps its store in git ignores `*.tmp*`.
+fn tmp_path(path: &Path, process: u64, n: u64) -> PathBuf {
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".tmp.new-{}-{n}", std::process::id()));
+    tmp.push(format!(".tmp.new-{process:016x}-{n}"));
     PathBuf::from(tmp)
 }
 
@@ -111,11 +123,14 @@ fn tmp_path(path: &Path, n: u64) -> PathBuf {
 /// not complete yet.
 pub(crate) fn is_temporary(name: &str) -> bool {
     let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    [".tmp-", ".tmp.new-"].iter().any(|mark| {
+    let random =
+        |s: &str| s.len() == 16 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let ends_with = |mark: &str, is_process: &dyn Fn(&str) -> bool| {
         name.rsplit_once(mark)
-            .and_then(|(_, numbers)| numbers.split_once('-'))
-            .is_some_and(|(pid, n)| number(pid) && number(n))
-    })
+            .and_then(|(_, end)| end.split_once('-'))
+            .is_some_and(|(process, n)| is_process(process) && number(n))
+    };
+    ends_with(".tmp-", &number) || ends_with(".tmp.new-", &random)
 }
 
 /// Create a file that is to become `path`, under the first free one of the names that `next`
@@ -125,11 +140,10 @@ fn create_beside(
     mut next: impl FnMut() -> u64,
 ) -> Result<(PathBuf, File), StoreError> {
     loop {
-        let tmp = tmp_path(path, next());
+        let tmp = tmp_path(path, *PROCESS, next());
         match OpenOptions::new().write(true).create_new(true).open(&tmp) {
             Ok(f) => return Ok((tmp, f)),
-            // Left by a process that had the same id, or in use by one that has it in another
-            // container. It may share its content with an object: leave it alone.
+            // Not made by this process. It may share its content with an object: leave it alone.
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e).at(tmp),
         }
@@ -245,7 +259,7 @@ mod tests {
         mkdir(&dir).unwrap();
         let path = dir.join("f");
         fs::write(&path, "stored").unwrap();
-        let left = [0, 1].map(|n| tmp_path(&path, n));
+        let left = [0, 1].map(|n| tmp_path(&path, *PROCESS, n));
         for tmp in &left {
             if fs::hard_link(&path, tmp).is_err() {
                 fs::copy(&path, tmp).unwrap();
@@ -254,7 +268,7 @@ mod tests {
         let mut numbers = 0..;
         let (tmp, mut f) = create_beside(&path, || numbers.next().unwrap()).unwrap();
         f.write_all(b"other").unwrap();
-        assert_eq!(tmp, tmp_path(&path, 2));
+        assert_eq!(tmp, tmp_path(&path, *PROCESS, 2));
         assert!(!tmp.to_string_lossy().contains(".tmp-"));
         for kept in left.iter().chain([&path]) {
             assert_eq!(fs::read(kept).unwrap(), b"stored");
@@ -264,9 +278,15 @@ mod tests {
 
     #[test]
     fn only_names_of_temporary_files_are_taken_for_one() {
-        let ours = tmp_path(Path::new("f"), 3);
+        let ours = [0, *PROCESS, u64::MAX].map(|process| tmp_path(Path::new("f"), process, 3));
+        for name in &ours {
+            let name = name.to_str().unwrap();
+            assert!(is_temporary(name), "{name}");
+            // Repositories that keep the store in git ignore `*.tmp*`.
+            assert!(name.contains(".tmp"), "{name}");
+        }
         for name in [
-            ours.to_str().unwrap(),
+            "f.tmp.new-0123456789abcdef-12",
             "f.tmp-12-3",
             "view:a.tmp-1-2.tmp-3-4",
         ] {
@@ -279,9 +299,37 @@ mod tests {
             "f.tmp-1-",
             "f.tmp-a-1",
             "f.tmp-1-2.json",
+            "f.tmp.new-0123456789abcdef",
+            "f.tmp.new-0123456789abcdef-",
+            "f.tmp.new-0123456789abcdeg-1",
+            "f.tmp.new-0123456789ABCDEF-1",
+            "f.tmp.new-0123456789abcde-1",
+            "f.tmp-0123456789abcdef-1",
         ] {
             assert!(!is_temporary(name), "{name}");
         }
+    }
+
+    #[test]
+    fn processes_name_their_temporary_files_differently() {
+        assert_ne!(random(), random());
+        let path = Path::new("f");
+        assert_ne!(tmp_path(path, 1, 7), tmp_path(path, 2, 7));
+        // Run this test in another process, which tells its number.
+        const ASKED: &str = "AVCS_TEST_TELL_PROCESS";
+        if std::env::var_os(ASKED).is_some() {
+            println!("process={:016x}", *PROCESS);
+            return;
+        }
+        let other = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg("fsio::tests::processes_name_their_temporary_files_differently")
+            .env(ASKED, "1")
+            .output()
+            .unwrap();
+        let told = String::from_utf8(other.stdout).unwrap();
+        assert!(told.contains("process="), "{told}");
+        assert!(!told.contains(&format!("process={:016x}", *PROCESS)));
     }
 
     #[test]

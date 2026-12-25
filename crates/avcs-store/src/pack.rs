@@ -8,7 +8,7 @@ use std::sync::{MutexGuard, PoisonError};
 
 use crate::error::AtPath;
 use crate::fsio::{mkdir, names, read_opt, read_text};
-use crate::leftovers::{aside_path, remove};
+use crate::leftovers::{Settled, aside_path, remove};
 use crate::{ObjectStore, StoreError};
 
 /// A point in packing, for tests to step in.
@@ -103,6 +103,9 @@ impl ObjectStore {
 
     /// Fold every loose non-blob object into a new packfile; returns how many. Blobs stay
     /// loose so that redaction can always overwrite their bytes in place.
+    ///
+    /// Like [`remove_leftovers`](Self::remove_leftovers), it first finishes what a pack that was
+    /// killed had begun.
     pub fn pack(&self) -> Result<usize, StoreError> {
         self.pack_at(|_| ())
     }
@@ -110,6 +113,10 @@ impl ObjectStore {
     /// [`pack`](Self::pack), calling `at` on the way.
     fn pack_at(&self, mut at: impl FnMut(Step)) -> Result<usize, StoreError> {
         let lock = self.lock_copies()?;
+        // What an earlier pack moved aside and did not get to decide about goes into this one.
+        if !self.asides()?.is_empty() && !self.settle_asides(&lock, &mut Settled::default())? {
+            return Ok(0);
+        }
         let mut oids = self.loose_oids()?;
         oids.retain(|o| !o.starts_with("blob_"));
         oids.sort();
@@ -265,6 +272,17 @@ mod tests {
                 Step::Moving | Step::Moved => {}
             })
         }
+    }
+
+    /// How many files are gone after cleaning up, with nothing left to do.
+    fn removed(store: &ObjectStore, older_than: Duration) -> usize {
+        let done = store.remove_leftovers(older_than).unwrap();
+        assert_eq!((done.again_in, done.undecided), (None, 0));
+        done.removed
+    }
+
+    fn stored_bytes(v: &Value) -> Vec<u8> {
+        avcs_core::encode_cbor(&ObjectStore::prepare(v).unwrap().value).unwrap()
     }
 
     fn lose_lock(store: &ObjectStore) {
@@ -697,7 +715,7 @@ mod tests {
             for _ in 0..2 {
                 assert_eq!(a.get(&oid).unwrap().get("sig"), signed.get("sig"));
                 assert!(a.get(&last).is_ok());
-                assert_eq!(a.remove_leftovers(Duration::ZERO).unwrap(), 0);
+                assert_eq!(removed(&a, Duration::ZERO), 0);
                 a.pack().unwrap();
             }
             assert!(a.loose_oids().unwrap().is_empty());
@@ -733,8 +751,11 @@ mod tests {
                     b.pack().unwrap();
                 }
                 // It does not matter how old it is.
-                assert_eq!(b.remove_leftovers(Duration::MAX).unwrap(), 1);
-                assert_eq!(b.remove_leftovers(Duration::ZERO).unwrap(), 0);
+                // The later pack has done it already.
+                let left = usize::from(later.is_none());
+                assert_eq!(b.asides().unwrap().len(), left);
+                assert_eq!(removed(&b, Duration::MAX), left);
+                assert_eq!(removed(&b, Duration::ZERO), 0);
                 let expect_signed = better || later == Some(&signed);
                 for _ in 0..2 {
                     let sig = a.get(&oid).unwrap().get("sig").cloned();
@@ -759,7 +780,7 @@ mod tests {
         for packed in [false, true] {
             for left in [raw(&plain), raw(&signed), vec![0xff]] {
                 fs::write(aside_path(&path, 7), left).unwrap();
-                assert_eq!(store.remove_leftovers(Duration::ZERO).unwrap(), 1);
+                assert_eq!(removed(&store, Duration::ZERO), 1);
                 assert_eq!(path.exists(), !packed);
                 assert_eq!(store.get(&oid).unwrap().get("sig"), signed.get("sig"));
             }
@@ -773,8 +794,172 @@ mod tests {
                 fs::write(&path, there).unwrap();
             }
             fs::write(aside_path(&path, 7), raw(&signed)).unwrap();
-            assert_eq!(store.remove_leftovers(Duration::ZERO).unwrap(), 1);
+            assert_eq!(removed(&store, Duration::ZERO), 1);
             assert_eq!(store.get(&oid).unwrap().get("sig"), signed.get("sig"));
+        }
+    }
+
+    #[test]
+    fn cleaning_up_waits_until_the_lock_of_a_killed_process_expires() {
+        let (dir, root) = (Scratch::new("expires"), generate_keypair().unwrap());
+        let mut store = open(&dir.0, &root);
+        store.copies.max_wait = Duration::from_millis(50);
+        store.copies.stale = Duration::from_secs(3);
+        let (plain, signed) = copies(&root);
+        let oid = store.put(&plain).unwrap();
+        let path = store.path_for(&oid).unwrap();
+        let aside = aside_path(&path, 7);
+        fs::write(&aside, stored_bytes(&signed)).unwrap();
+        let temporary = store.root().join("HEAD.tmp-1-2");
+        fs::write(&temporary, "x").unwrap();
+        // It was killed just now.
+        std::mem::forget(store.lock("pack", &LockOptions::default()).unwrap());
+        assert!(matches!(store.pack(), Err(StoreError::LockTimeout(_))));
+        thread::scope(|scope| {
+            let cleaning = scope.spawn(|| removed(&store, Duration::ZERO));
+            // The temporary files do not wait for that.
+            while temporary.exists() {
+                assert!(!cleaning.is_finished());
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(aside.exists());
+            assert_eq!(cleaning.join().unwrap(), 2);
+        });
+        assert_eq!(store.get(&oid).unwrap().get("sig"), signed.get("sig"));
+    }
+
+    #[test]
+    fn temporary_files_are_removed_even_if_the_lock_is_not_to_be_had() {
+        let (dir, root) = (Scratch::new("held"), generate_keypair().unwrap());
+        let mut store = open(&dir.0, &root);
+        store.copies.max_wait = Duration::from_millis(50);
+        store.copies.stale = Duration::from_millis(100);
+        let (plain, signed) = copies(&root);
+        let path = store.path_for(&store.put(&plain).unwrap()).unwrap();
+        fs::write(aside_path(&path, 7), stored_bytes(&signed)).unwrap();
+        let temporary = store.root().join("HEAD.tmp-1-2");
+        fs::write(&temporary, "x").unwrap();
+        // A lock that does not expire.
+        let lock = store.root().join("locks/pack.lock");
+        fs::create_dir_all(&lock).unwrap();
+        fs::write(lock.join("owner"), "1:9999999999999:0").unwrap();
+        let cleaned = store.remove_leftovers(Duration::ZERO);
+        assert!(matches!(cleaned, Err(StoreError::LockTimeout(_))));
+        assert!(!temporary.exists());
+        // If there is nothing to decide, it does not take the lock.
+        remove(&aside_path(&path, 7)).unwrap();
+        fs::write(&temporary, "x").unwrap();
+        assert_eq!(removed(&store, Duration::ZERO), 1);
+    }
+
+    #[test]
+    fn a_copy_that_was_put_back_is_compared_with_the_packs_again() {
+        let root = generate_keypair().unwrap();
+        let (plain, signed) = copies(&root);
+        // By whoever put it back, by cleaning up later, or by the next pack.
+        for by in 0..3 {
+            let dir = Scratch::new(&format!("put-back-{by}"));
+            let store = open(&dir.0, &root);
+            let oid = store.put(&signed).unwrap();
+            store.pack().unwrap();
+            leave(&store, &plain);
+            assert!(store.get(&oid).unwrap().get("sig").is_none());
+            match by {
+                0 => {
+                    let gone = aside_path(&store.path_for(&oid).unwrap(), 7);
+                    store.settle_aside(&oid, &gone).unwrap();
+                }
+                1 => assert_eq!(removed(&store, Duration::ZERO), 0),
+                _ => _ = store.pack().unwrap(),
+            }
+            assert_eq!(store.get(&oid).unwrap().get("sig"), signed.get("sig"));
+        }
+    }
+
+    #[test]
+    fn a_pack_takes_in_what_an_earlier_one_moved_aside() {
+        let (dir, root) = (Scratch::new("takes-in"), generate_keypair().unwrap());
+        let store = open(&dir.0, &root);
+        let (plain, signed) = copies(&root);
+        let oid = store.put(&plain).unwrap();
+        store.pack().unwrap();
+        // There is no other loose object.
+        let path = store.path_for(&oid).unwrap();
+        fs::write(aside_path(&path, 7), stored_bytes(&signed)).unwrap();
+        assert_eq!(store.pack().unwrap(), 1);
+        assert!(store.asides().unwrap().is_empty() && !path.exists());
+        assert_eq!(store.get(&oid).unwrap().get("sig"), signed.get("sig"));
+    }
+
+    #[test]
+    fn memberships_are_settled_before_the_redactions_they_decide_about() {
+        let admin = generate_keypair().unwrap();
+        let member = format!(
+            r#"{{"type":"membership","actorId":"a","role":"admin","publicKey":"{}"}}"#,
+            admin.public_key.replace('\n', "\\n")
+        );
+        let member = Value::from_json(&member).unwrap();
+        let red = sign(redaction(), &admin);
+        let other = sign(redaction(), &generate_keypair().unwrap());
+        // The signed membership was moved aside, or is in a pack and shadowed.
+        for shadowed in [false, true] {
+            let dir = Scratch::new(&format!("first-{shadowed}"));
+            let root = generate_keypair().unwrap();
+            let store = open(&dir.0, &root);
+            let signed = sign(member.clone(), &root);
+            if shadowed {
+                store.put(&signed).unwrap();
+                store.pack().unwrap();
+            }
+            let member_path = store.path_for(&leave(&store, &member)).unwrap();
+            if !shadowed {
+                fs::write(aside_path(&member_path, 7), stored_bytes(&signed)).unwrap();
+            }
+            let oid = leave(&store, &other);
+            let path = store.path_for(&oid).unwrap();
+            fs::write(aside_path(&path, 7), stored_bytes(&red)).unwrap();
+            assert_eq!(removed(&store, Duration::ZERO), 2 - usize::from(shadowed));
+            assert_eq!(store.get(&oid).unwrap().get("sig"), red.get("sig"));
+        }
+    }
+
+    #[test]
+    fn without_a_root_key_a_copy_that_may_be_better_is_kept() {
+        let root = generate_keypair().unwrap();
+        let (plain, signed) = copies(&root);
+        // What is there is loose or packed, and either of the two may be the signed one.
+        for (packed, aside_is_signed) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let dir = Scratch::new(&format!("rootless-{packed}-{aside_is_signed}"));
+            let rooted = open(&dir.0, &root);
+            let rootless = ObjectStore::new(&dir.0);
+            let (there, moved) = match aside_is_signed {
+                true => (&plain, &signed),
+                false => (&signed, &plain),
+            };
+            let oid = rooted.put(there).unwrap();
+            if packed {
+                rooted.pack().unwrap();
+            }
+            let path = rooted.path_for(&oid).unwrap();
+            let aside = aside_path(&path, 7);
+            fs::write(&aside, stored_bytes(moved)).unwrap();
+            let done = rootless.remove_leftovers(Duration::ZERO).unwrap();
+            assert_eq!((done.removed, done.undecided), (0, 1));
+            rootless.pack().unwrap();
+            assert!(aside.exists());
+            assert_eq!(rootless.get(&oid).unwrap().get("sig"), there.get("sig"));
+            assert_eq!(removed(&rooted, Duration::ZERO), 1);
+            assert_eq!(rooted.get(&oid).unwrap().get("sig"), signed.get("sig"));
+            // The same copy again is no question, and neither is the only one.
+            fs::write(&aside, rooted.read_raw(&oid).unwrap()).unwrap();
+            assert_eq!(removed(&rootless, Duration::ZERO), 1);
+            fs::remove_dir_all(rooted.root().join("packs")).unwrap_or_default();
+            remove(&path).unwrap();
+            fs::write(&aside, stored_bytes(&signed)).unwrap();
+            assert_eq!(removed(&rootless, Duration::ZERO), 1);
+            assert_eq!(rootless.get(&oid).unwrap().get("sig"), signed.get("sig"));
         }
     }
 

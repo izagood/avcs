@@ -4,7 +4,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use avcs_core::identity::{Keypair, PublicKey};
 use avcs_core::{Value, base64, compute_oid, identity};
@@ -13,7 +13,7 @@ use avcs_store::keystore::{KeyFile, Keystore};
 use avcs_store::lock::{LockOptions, acquire};
 use avcs_store::membership::Governance;
 use avcs_store::redaction::{Redactions, apply_redactions, redacted_stub};
-use avcs_store::{ObjectStore, StoreError, find_repo_root, resolve_store_dir};
+use avcs_store::{Leftovers, ObjectStore, StoreError, find_repo_root, resolve_store_dir};
 
 /// A scratch directory removed at the end of the test.
 struct Scratch(PathBuf);
@@ -1017,7 +1017,12 @@ fn files_that_a_killed_writer_left_are_removed() {
         s.root().join("pack-0.idx"),
     ]
     .iter()
-    .flat_map(|f| [beside(f, ".tmp-12-3"), beside(f, ".tmp.new-12-3")])
+    .flat_map(|f| {
+        [
+            beside(f, ".tmp-12-3"),
+            beside(f, ".tmp.new-00000000000000ab-3"),
+        ]
+    })
     .collect();
     for file in &left {
         fs::write(file, "left").unwrap();
@@ -1033,13 +1038,26 @@ fn files_that_a_killed_writer_left_are_removed() {
     }
     assert_eq!(s.list_refs().unwrap().len(), 1);
     let hour = Duration::from_secs(3600);
-    assert_eq!(s.remove_leftovers(hour).unwrap(), 0);
-    let old = std::time::SystemTime::now() - 2 * hour;
-    let file = fs::File::options().write(true).open(&left[0]).unwrap();
-    file.set_modified(old).unwrap();
-    assert_eq!(s.remove_leftovers(hour).unwrap(), 1);
+    // Until when to wait goes by the youngest.
+    let made = |file: &Path, ago: Duration| {
+        let file = fs::File::options().write(true).open(file).unwrap();
+        file.set_modified(SystemTime::now() - ago).unwrap();
+    };
+    let minute = Duration::from_secs(60);
+    for (n, file) in left.iter().enumerate() {
+        made(file, (10 + n as u32) * minute);
+    }
+    let some = s.remove_leftovers(hour).unwrap();
+    assert_eq!((some.removed, some.undecided), (0, 0));
+    let again_in = some.again_in.unwrap();
+    assert!(again_in <= 50 * minute && again_in > 49 * minute);
+    made(&left[0], 2 * hour);
+    let some = s.remove_leftovers(hour).unwrap();
+    assert!(some.removed == 1 && some.again_in.is_some());
     assert!(!left[0].exists());
-    assert_eq!(s.remove_leftovers(Duration::ZERO).unwrap(), left.len() - 1);
+    let rest = s.remove_leftovers(Duration::ZERO).unwrap();
+    assert_eq!((rest.removed, rest.again_in), (left.len() - 1, None));
+    assert_eq!(s.remove_leftovers(hour).unwrap(), Leftovers::default());
     assert!(left.iter().all(|f| !f.exists()));
     assert!(foreign.iter().all(|f| f.exists()));
     assert_eq!(s.get_head().unwrap(), "main");
@@ -1047,7 +1065,7 @@ fn files_that_a_killed_writer_left_are_removed() {
     assert!(s.get(&blob).is_ok() && s.fsck(false).unwrap().ok());
 
     // So nothing that is meant to stay may be named like that.
-    for name in ["x.tmp-1-2", "a/x.tmp.new-1-2"] {
+    for name in ["x.tmp-1-2", "a/x.tmp.new-00000000000000ab-2"] {
         assert!(matches!(
             s.set_ref(name, &blob),
             Err(StoreError::Invalid(_))
