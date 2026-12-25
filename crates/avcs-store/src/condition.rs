@@ -2,6 +2,7 @@
 //! object to this implementation.
 
 use avcs_core::value::Map;
+use avcs_core::weight::of_entry;
 use avcs_core::{
     CoreError, MAX_WEIGHT, Value, cbor_each_field, cbor_len, cbor_text, compute_oid, decode_cbor,
     looks_like_cbor,
@@ -59,7 +60,7 @@ impl Form {
 
     /// Decode a record that cannot be decoded as a whole because of `e`.
     fn decode_with_flat_sig(self, raw: &[u8], e: CoreError) -> Result<Value, CoreError> {
-        let mut object = Fields::default();
+        let mut object = Fields::with_room(MAX_WEIGHT)?;
         let mut sig = None;
         self.each_field(raw, |key, value| {
             match key {
@@ -74,8 +75,7 @@ impl Form {
             let whole = self.decode_inside(1, raw);
             match whole.and_then(|sig| object.insert("sig", sig)) {
                 Err(e) if is_unread(&e) => {
-                    let field = Value::Obj([("sig".into(), Value::Null)].into()).weight();
-                    let left = object.left.saturating_sub(field);
+                    let left = object.left_for_next()?;
                     object.insert("sig", self.decode_sig(raw, left)?)?;
                 }
                 done => done?,
@@ -84,31 +84,51 @@ impl Form {
         Ok(Value::Obj(object.map))
     }
 
-    /// What can be decoded of the signature `raw` and weighs no more than `most`. What it takes to
-    /// check it comes first.
+    /// What can be decoded of the signature `raw` and weighs no more than `most`. The signature
+    /// proper comes first, wherever it is stored: if it is a text and there is no room for it,
+    /// that is an error, because without it the object would pass for one that nobody signed. Then
+    /// comes what else belongs to it, and then the rest, for as long as there is room.
     fn decode_sig(self, raw: &[u8], most: usize) -> Result<Value, CoreError> {
-        const NEEDED: [&str; 3] = ["sig", "keyId", "alg"];
-        let mut sig = Fields {
-            left: most,
-            ..Fields::default()
-        };
-        for needed in [true, false] {
-            let mut full = false;
-            let read = self.each_field(raw, |key, value| {
-                if full || NEEDED.contains(&key) != needed {
-                    return Ok(());
-                }
-                let value = self.decode_inside(2, value);
-                match value.and_then(|value| sig.insert(key, value)) {
-                    Err(CoreError::TooLarge) => full = !needed,
-                    Err(CoreError::TooDeep) => {}
-                    done => done?,
-                }
-                Ok(())
-            });
+        const FIRST: [&str; 3] = ["sig", "keyId", "alg"];
+        let mut first = [None; FIRST.len()];
+        let read = self.each_field(raw, |key, value| {
+            if let Some(n) = FIRST.iter().position(|name| *name == key) {
+                first[n] = Some(value);
+            }
+            Ok(())
+        });
+        let mut sig = Fields::with_room(most)?;
+        if read.is_none() {
             // Not a map, so there is no signature in it.
-            read.unwrap_or(Ok(()))?;
+            return Ok(Value::Obj(sig.map));
         }
+        for (name, value) in FIRST.into_iter().zip(first) {
+            let Some(value) = value else { continue };
+            let value = match self.decode_inside(2, value) {
+                // Not a text, so it is no part of a signature.
+                Err(e) if is_unread(&e) => continue,
+                value => value?,
+            };
+            let is_signature = name == "sig" && value.as_str().is_some();
+            match sig.insert(name, value) {
+                Err(CoreError::TooLarge) if !is_signature => {}
+                done => done?,
+            }
+        }
+        let mut full = false;
+        let read = self.each_field(raw, |key, value| {
+            if full || FIRST.contains(&key) {
+                return Ok(());
+            }
+            let value = self.decode_inside(2, value);
+            match value.and_then(|value| sig.insert(key, value)) {
+                Err(CoreError::TooLarge) => full = true,
+                Err(CoreError::TooDeep) => {}
+                done => done?,
+            }
+            Ok(())
+        });
+        read.unwrap_or(Ok(()))?;
         Ok(Value::Obj(sig.map))
     }
 
@@ -158,29 +178,37 @@ fn is_unread(e: &CoreError) -> bool {
     matches!(e, CoreError::TooDeep | CoreError::TooLarge)
 }
 
-/// A map that is put together field by field, and what may still go in.
+/// A map that is put together field by field, and what may still go in. It is weighed like one that
+/// is decoded as a whole, so what fits there fits here.
+#[derive(Default)]
 struct Fields {
     map: Map,
+    /// How many fields went in.
+    count: usize,
     left: usize,
 }
 
-impl Default for Fields {
-    fn default() -> Self {
-        Self {
-            map: Map::new(),
-            left: MAX_WEIGHT - Value::Obj(Map::new()).weight(),
-        }
-    }
-}
-
 impl Fields {
+    /// For a map that may weigh `most`.
+    fn with_room(most: usize) -> Result<Self, CoreError> {
+        let empty = Value::Obj(Map::new()).weight();
+        Ok(Self {
+            left: most.checked_sub(empty).ok_or(CoreError::TooLarge)?,
+            ..Self::default()
+        })
+    }
+
+    /// How much the value of the next field may weigh.
+    fn left_for_next(&self) -> Result<usize, CoreError> {
+        let left = self.left.checked_sub(of_entry(self.count));
+        left.ok_or(CoreError::TooLarge)
+    }
+
     fn insert(&mut self, key: &str, value: Value) -> Result<(), CoreError> {
-        let one = Value::Obj([(key.to_owned(), value)].into());
-        let left = self.left.checked_sub(one.weight());
+        let left = self.left_for_next()?.checked_sub(value.weight());
         self.left = left.ok_or(CoreError::TooLarge)?;
-        if let Value::Obj(mut one) = one {
-            self.map.append(&mut one);
-        }
+        self.count += 1;
+        self.map.insert(key.to_owned(), value);
         Ok(())
     }
 }
@@ -695,6 +723,136 @@ mod tests {
                         assert_eq!(object_in(raw), Some(oid.clone()), "{case}");
                         assert_eq!(decode_cbor(&encode_cbor(&read).unwrap()), Ok(read));
                     }
+                }
+            }
+        }
+    }
+
+    /// Something that weighs `weight`, or up to 31 bytes less.
+    fn weighing(weight: usize) -> Value {
+        let maps = weight / 752 - 1;
+        let Value::Arr(mut items) = heavy(maps) else {
+            unreachable!()
+        };
+        items.resize(maps + (weight - 32 - maps * 752) / 32, Value::Null);
+        Value::Arr(items)
+    }
+
+    /// A map with these fields in this order, in either form.
+    fn in_order(fields: &[(&str, Value)]) -> [Vec<u8>; 2] {
+        let mut cbor = vec![0xa0 + fields.len() as u8];
+        let mut json = Vec::new();
+        for (name, value) in fields {
+            cbor.extend(encode_cbor(&Value::from(*name)).unwrap());
+            cbor.extend(encode_cbor(value).unwrap());
+            json.extend(if json.is_empty() { b"{" } else { b"," });
+            json.extend(format!("\"{name}\":").as_bytes());
+            json.extend(serde_json::to_vec(value).unwrap());
+        }
+        json.push(b'}');
+        [cbor, json]
+    }
+
+    /// A membership with this signature in the order of its parts, in either form, with its oid.
+    fn with_sig(sig: &[(&str, Value)]) -> (String, [Vec<u8>; 2]) {
+        let (oid, _) = stored(r#"{"type":"membership"}"#);
+        let body = [("type", "membership".into()), ("oid", oid.as_str().into())];
+        let mut forms = in_order(&body);
+        forms[0][0] += 1;
+        forms[1].pop();
+        let sigs = in_order(sig);
+        forms[0].extend([&b"\x63sig"[..], &sigs[0]].concat());
+        forms[1].extend([&b",\"sig\":"[..], &sigs[1], b"}"].concat());
+        (oid, forms)
+    }
+
+    #[test]
+    fn the_signature_is_read_before_the_other_parts_wherever_it_is() {
+        // How much room the heaviest part leaves. A text with its name takes 96, and more if it is
+        // the first one.
+        for spare in [0, 64, 160, 700, 1500] {
+            for name in ["alg", "keyId", "a"] {
+                let (_, forms) = with_sig(&[(name, Value::Null)]);
+                let rest = decode(&forms[0]).unwrap().weight() - 32;
+                let parts = [
+                    (name, weighing(MAX_WEIGHT - rest - spare)),
+                    ("sig", "s".into()),
+                    ("z", weighing(4000)),
+                ];
+                for order in [[0, 1, 2], [1, 2, 0], [2, 0, 1]] {
+                    let sig = order.map(|n: usize| parts[n].clone());
+                    let (oid, forms) = with_sig(&sig);
+                    for raw in &forms {
+                        let case = format!("{spare} {name} {order:?} {}", raw[0]);
+                        let read = decode(raw).unwrap();
+                        assert!(hashes_to(&oid, &read), "{case}");
+                        assert!(read.weight() <= MAX_WEIGHT, "{case}");
+                        let sig = read.get("sig").unwrap();
+                        assert_eq!(sig.str_field("sig"), Some("s"), "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_signature_without_room_is_an_error_and_other_parts_do_not_take_its_room() {
+        let keys = [(); 2].map(|()| identity::generate_keypair().unwrap());
+        let root = identity::PublicKey::from_pem(&keys[0].public_key).unwrap();
+        let store = ObjectStore::new("unused").with_roots([root]);
+        for kind in ["membership", "operation"] {
+            // What is left for a signature with its key and algorithm: just enough, or not.
+            let plain = |sig: Value, content: Value| {
+                let map = [("type", kind.into()), ("z", content), ("sig", sig)];
+                let mut map: Map = map.map(|(k, v)| (k.to_owned(), v)).into();
+                let oid = compute_oid(kind, &map).unwrap();
+                map.insert("oid".into(), oid.as_str().into());
+                (oid, map)
+            };
+            let sig = |s: &str| {
+                let sig = [("alg", "ed25519"), ("keyId", "k"), ("sig", s)];
+                Value::Obj(sig.map(|(k, v)| (k.to_owned(), v.into())).into())
+            };
+            let (_, rest) = plain(sig("s"), Value::Null);
+            let left = MAX_WEIGHT + 32 - Value::Obj(rest).weight();
+            for (more, fits) in [(0, true), (32, false), (900, false)] {
+                for (key, by_root) in keys.iter().zip([true, false]) {
+                    let content = weighing(left + more);
+                    let (oid, _) = plain(Value::Null, content.clone());
+                    let s = identity::sign_message(&key.private_key, &oid).unwrap();
+                    let (_, mut map) = plain(sig(&s), content);
+                    let mut check = |heavier: bool| {
+                        if let (true, Some(Value::Obj(sig))) = (heavier, map.get_mut("sig")) {
+                            sig.insert("a".into(), weighing(4000));
+                        }
+                        let value = Value::Obj(map.clone());
+                        for raw in [
+                            encode_cbor(&value).unwrap(),
+                            serde_json::to_vec(&value).unwrap(),
+                        ] {
+                            let case = format!("{kind} {more} {heavier} {}", raw[0]);
+                            let found = condition(&oid, &raw);
+                            let lost = store.is_lost(&oid, &raw);
+                            match decode(&raw) {
+                                Ok(read) => {
+                                    // Without its key it is still a signature.
+                                    let read = read.get("sig").unwrap().str_field("sig");
+                                    assert_eq!(read, Some(&s[..]), "{case}");
+                                    assert_eq!(found, Condition::Good, "{case}");
+                                    assert!(!lost, "{case}");
+                                    assert!(more < 900, "{case}");
+                                }
+                                Err(e) => {
+                                    assert!(!fits, "{case}");
+                                    assert_eq!(e, CoreError::TooLarge, "{case}");
+                                    assert!(matches!(found, Condition::Foreign(_)), "{case}");
+                                    assert_eq!(lost, by_root && kind == "membership", "{case}");
+                                }
+                            }
+                        }
+                    };
+                    check(false);
+                    check(true);
                 }
             }
         }

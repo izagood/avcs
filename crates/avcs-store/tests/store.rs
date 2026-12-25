@@ -432,6 +432,79 @@ fn what_is_too_heavy_to_read_is_told_and_stops_only_if_a_root_signed_it() {
     });
 }
 
+/// `v`, a signed object, as it is stored in either form, with more in its signature than is read.
+/// The part `name` leaves so much room, not counting the other parts.
+fn with_heavy_signature(v: &Value, name: &str, spare: usize) -> [Vec<u8>; 2] {
+    let Value::Obj(mut m) = v.clone() else {
+        panic!()
+    };
+    let kind = v.str_field("type").unwrap();
+    m.insert("oid".into(), compute_oid(kind, &m).unwrap().into());
+    let Some(Value::Obj(mut sig)) = m.insert("sig".into(), obj(&format!(r#"{{"{name}":0}}"#)))
+    else {
+        panic!()
+    };
+    // Each of these maps weighs 752 bytes, and each number 32.
+    let room = avcs_core::MAX_WEIGHT - Value::Obj(m.clone()).weight() - spare;
+    let mut heavy = vec![obj(r#"{"":0}"#); room / 752];
+    heavy.resize(heavy.len() + room % 752 / 32, Value::Num(0.0));
+    sig.insert(name.into(), Value::Arr(heavy));
+    sig.insert("z".into(), Value::Arr(vec![Value::Num(0.0); 100]));
+    m.insert("sig".into(), Value::Obj(sig));
+    let v = Value::Obj(m);
+    [
+        avcs_core::encode_cbor(&v).unwrap(),
+        serde_json::to_vec(&v).unwrap(),
+    ]
+}
+
+#[test]
+fn a_signature_counts_however_much_is_in_its_other_parts() {
+    let (admin, gone) = (keypair(), keypair());
+    let g = Governed::new();
+    let revoked = g.member("human:b", &gone, REVOKED, Some(&g.root));
+    let revocation = g.store.get(&revoked).unwrap();
+    let first = g.member("human:a", &admin, ADMIN, Some(&g.root));
+    let second = g.member("human:b", &gone, ADMIN, Some(&g.root));
+    let members = [first, second].map(|oid| g.store.get(&oid).unwrap());
+    let blob = obj(r#"{"type":"blob","data":""}"#);
+    let red = signed(
+        &format!(
+            r#"{{"type":"redaction","blobOid":"{}","reason":"r","by":"human:a"}}"#,
+            oid_of(&blob)
+        ),
+        Some(&admin),
+    );
+    // With little room next to it, a signature has to be read first.
+    for (name, spare) in [("alg", 0), ("keyId", 64), ("alg", 700), ("a", 0)] {
+        let records =
+            [&revocation, &red].map(|v| (oid_of(v), with_heavy_signature(v, name, spare)));
+        for (form, packed) in [(0, false), (0, true), (1, false), (1, true)] {
+            let case = format!("{name} {spare} {form} {packed}");
+            let t = Scratch::new();
+            let root = PublicKey::from_pem(&g.root.public_key).unwrap();
+            let s = t.store().with_roots([root]);
+            s.put_many(&members).unwrap();
+            s.put(&blob).unwrap();
+            for (oid, raws) in &records {
+                let file = object_file(&s, oid);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, &raws[form]).unwrap();
+            }
+            if packed {
+                s.pack().unwrap();
+            }
+            assert!(s.compare_copies().unwrap().lost.is_empty(), "{case}");
+            let r = s.fsck(true).unwrap();
+            assert!(!r.is_damaged() && r.foreign.count == 0, "{case}: {r:?}");
+            let weights = Admins::load(&s).unwrap().weights();
+            assert_eq!(weights.into_keys().collect::<Vec<_>>(), ["human:a"]);
+            let r = apply_redactions(&s).unwrap();
+            assert_eq!((r.applied, r.refused.len()), (1, 0), "{case}");
+        }
+    }
+}
+
 #[test]
 fn the_check_tells_what_is_foreign_from_what_is_damaged() {
     let g = Governed::new();
@@ -1087,7 +1160,7 @@ fn mixed_redactions(
 }
 
 #[test]
-fn a_redaction_that_is_too_heavy_to_read_is_listed_and_the_rest_apply() {
+fn a_redaction_that_is_too_heavy_to_read_applies_if_an_admin_signed_it() {
     let (admin, other) = (keypair(), keypair());
     let mut n = 0;
     // The body of a redaction and the blob it is for. No two are the same.
@@ -1111,7 +1184,7 @@ fn a_redaction_that_is_too_heavy_to_read_is_listed_and_the_rest_apply() {
     let mut blobs = Vec::new();
     let mut records = Vec::new();
     for (signer, in_sig, fate) in [
-        (Some(&admin), false, Fate::Foreign),
+        (Some(&admin), false, Fate::Applied),
         (Some(&other), false, Fate::Foreign),
         (None, false, Fate::Foreign),
         (Some(&admin), true, Fate::Applied),
@@ -1162,7 +1235,7 @@ fn a_redaction_that_is_too_heavy_to_read_is_listed_and_the_rest_apply() {
             );
         }
         // A store that is opened anew, and the same again.
-        for applied in [4, 0] {
+        for applied in [5, 0] {
             let root = PublicKey::from_pem(&g.root.public_key).unwrap();
             let s = g._dir.store().with_roots([root]);
             let r = apply_redactions(&s).unwrap();
