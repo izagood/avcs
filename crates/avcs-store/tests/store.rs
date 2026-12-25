@@ -3175,13 +3175,16 @@ fn waiters_that_reclaim_the_same_lock_all_get_it_in_the_end() {
 #[test]
 fn a_heartbeat_keeps_a_long_held_lock_alive() {
     let t = Scratch::new();
+    // A busy machine may delay the heartbeat, by far less than `stale`.
     let opts = LockOptions {
-        max_wait: Duration::from_millis(900),
-        stale: Duration::from_millis(400),
+        max_wait: Duration::from_secs(6),
+        stale: Duration::from_secs(4),
         heartbeat: Some(Duration::from_millis(50)),
     };
     let held = acquire(&t.0, "watch", &opts).unwrap();
+    // Without the heartbeat the lock would be reclaimed after 4 of these 6 seconds.
     assert!(acquire(&t.0, "watch", &opts).is_err());
+    assert!(held.is_held());
     drop(held);
     assert!(!t.0.join("watch.lock").exists());
 }

@@ -56,7 +56,8 @@ impl Drop for LockGuard {
             drop(stop);
             let _ = thread.join();
         }
-        // Nothing useful to do on failure; the stamp goes stale and the lock is reclaimed.
+        // Nothing useful to do on failure, or if the stamp cannot be read and may be somebody
+        // else's: it goes stale and the lock is reclaimed.
         if self.is_held() {
             let _ = fs::remove_dir_all(&self.owner.dir);
         } else {
@@ -68,7 +69,9 @@ impl Drop for LockGuard {
 
 impl LockGuard {
     /// Whether the lock is still this guard's. A process suspended for longer than `stale` may
-    /// have lost it to a waiter.
+    /// have lost it to a waiter. If that cannot be told because the stamp cannot be read, not even
+    /// after a few tries, this is `false`: nobody may rely on the lock then. It can be `true` again
+    /// later.
     pub fn is_held(&self) -> bool {
         self.owner.is_held()
     }
@@ -79,6 +82,22 @@ impl LockGuard {
         self.owner.renew(stamp)
     }
 }
+
+/// Whose lock it is, as far as a holder can tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Holder {
+    /// The stamp is the one it wrote.
+    Us,
+    /// The stamp is another one, or gone.
+    NotUs,
+    /// The stamp cannot be read right now.
+    Unknown,
+}
+
+/// How often to look at a stamp that cannot be read before giving up, and how long to wait in
+/// between. Together that is far less than any lock takes to expire.
+const LOOKS: u32 = 5;
+const BETWEEN_LOOKS: Duration = Duration::from_millis(5);
 
 /// The stamp a holder last wrote, by which it recognizes its own lock.
 #[derive(Debug)]
@@ -92,34 +111,77 @@ impl Owner {
         self.last.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn holds(&self, last: &str) -> bool {
-        fs::read_to_string(self.dir.join("owner")).is_ok_and(|now| now == last)
+    /// Look at the stamp once.
+    fn look(&self, last: &str) -> Holder {
+        match fs::read(self.dir.join("owner")) {
+            Ok(now) if now == last.as_bytes() => Holder::Us,
+            Ok(_) => Holder::NotUs,
+            Err(e) if e.kind() == ErrorKind::NotFound => Holder::NotUs,
+            Err(_) => Holder::Unknown,
+        }
+    }
+
+    /// Look at the stamp, a few times if it cannot be read.
+    fn holder(&self, last: &str) -> Holder {
+        for _ in 1..LOOKS {
+            match self.look(last) {
+                Holder::Unknown => thread::sleep(BETWEEN_LOOKS),
+                known => return known,
+            }
+        }
+        self.look(last)
     }
 
     fn is_held(&self) -> bool {
-        self.holds(&self.last())
+        self.holder(&self.last()) == Holder::Us
     }
 
-    /// Stamp the lock again unless somebody else has it by now, and tell whether that was done.
+    /// Stamp the lock again if it is certainly still ours, and tell whether that was done.
     fn renew(&self, stamp: impl FnOnce(&Path) -> io::Result<String>) -> bool {
+        self.keep(stamp) == Kept::Renewed
+    }
+
+    /// [`renew`](Self::renew), and tell whether to go on doing so.
+    fn keep(&self, stamp: impl FnOnce(&Path) -> io::Result<String>) -> Kept {
         let mut last = self.last();
-        if !self.holds(&last) {
-            return false;
+        match self.holder(&last) {
+            Holder::Us => {}
+            Holder::NotUs => return Kept::Lost,
+            Holder::Unknown => return Kept::NotRenewed,
         }
         match stamp(&self.dir) {
             Ok(new) => {
                 *last = new;
-                true
+                Kept::Renewed
             }
-            Err(_) => false,
+            Err(_) => Kept::NotRenewed,
         }
     }
 
-    /// [`renew`](Self::renew), and tell whether to go on doing so: if only the writing failed,
-    /// the old stamp stands and the next attempt may work.
-    fn keep(&self, stamp: impl FnOnce(&Path) -> io::Result<String>) -> bool {
-        self.renew(stamp) || self.is_held()
+    /// Stamp the lock again and again, waiting by `wait` in between, until that returns `false` or
+    /// the lock is somebody else's.
+    fn keep_until(&self, every: Duration, mut wait: impl FnMut(Duration) -> bool) {
+        let mut next = every;
+        while wait(next) {
+            next = match self.keep(stamp) {
+                Kept::Renewed => every,
+                // The stamp has aged by one turn already, so do not wait for a whole one.
+                Kept::NotRenewed => every / 4,
+                Kept::Lost => return,
+            }
+        }
     }
+}
+
+/// What came of refreshing a stamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kept {
+    Renewed,
+    /// Reading or writing the stamp failed. The old one stands, as far as anybody can tell, and
+    /// the next attempt may work.
+    NotRenewed,
+    /// It is not our lock any more.
+    Lost,
 }
 
 fn now_ms() -> u128 {
@@ -211,9 +273,9 @@ pub fn acquire(locks_dir: &Path, name: &str, opts: &LockOptions) -> Result<LockG
         let (stop, stopped) = mpsc::channel();
         let owner = Arc::clone(&owner);
         let thread = thread::spawn(move || {
-            while stopped.recv_timeout(every) == Err(RecvTimeoutError::Timeout) && owner.keep(stamp)
-            {
-            }
+            owner.keep_until(every, |next| {
+                stopped.recv_timeout(next) == Err(RecvTimeoutError::Timeout)
+            });
         });
         (stop, thread)
     });
@@ -272,10 +334,80 @@ mod tests {
         let guard = acquire(&dir, "l", &LockOptions::default()).unwrap();
         let refuse = |_: &Path| Err(io::Error::from(ErrorKind::PermissionDenied));
         assert!(!guard.owner.renew(refuse));
-        assert!(guard.is_held() && guard.owner.keep(refuse));
+        assert_eq!(guard.owner.keep(refuse), Kept::NotRenewed);
+        assert!(guard.is_held());
         assert!(guard.renew() && guard.is_held());
         fs::write(guard.owner.dir.join("owner"), "1:1000").unwrap();
-        assert!(!guard.renew() && !guard.owner.keep(stamp));
+        assert!(!guard.renew() && !guard.is_held());
+        assert_eq!(guard.owner.keep(stamp), Kept::Lost);
+        fs::remove_file(guard.owner.dir.join("owner")).unwrap();
+        assert_eq!(guard.owner.keep(stamp), Kept::Lost);
+        drop(guard);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Make the stamp of `owner` unreadable. Returns what makes it readable again.
+    fn hide_stamp(owner: &Owner) -> impl FnOnce() + use<> {
+        // Nobody refreshes the stamp meanwhile.
+        let _last = owner.last();
+        let (path, kept) = (owner.dir.join("owner"), owner.dir.join("kept"));
+        fs::rename(&path, &kept).unwrap();
+        // There is something, but reading it fails.
+        fs::create_dir(&path).unwrap();
+        move || {
+            fs::remove_dir(&path).unwrap();
+            fs::rename(&kept, &path).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_lock_whose_stamp_cannot_be_read_is_kept_but_not_relied_on() {
+        let dir = std::env::temp_dir().join(format!("avcs-rs-unknown-{}", std::process::id()));
+        let guard = acquire(&dir, "l", &LockOptions::default()).unwrap();
+        let show = hide_stamp(&guard.owner);
+        assert!(!guard.is_held() && !guard.renew());
+        assert_eq!(guard.owner.keep(stamp), Kept::NotRenewed);
+        show();
+        assert!(guard.is_held() && guard.renew());
+
+        // Dropping it leaves what may be somebody else's.
+        let _show = hide_stamp(&guard.owner);
+        let lock = guard.owner.dir.clone();
+        drop(guard);
+        assert!(lock.join("kept").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_heartbeat_goes_on_until_the_lock_is_lost() {
+        let dir = std::env::temp_dir().join(format!("avcs-rs-beats-{}", std::process::id()));
+        let guard = acquire(&dir, "l", &LockOptions::default()).unwrap();
+        let every = Duration::from_secs(4);
+        let owner = &guard.owner;
+        let first = owner.last().clone();
+        // No time passes here: what the heartbeat would wait for is what happens in between.
+        let (mut turn, mut show) = (0, None);
+        owner.keep_until(every, |next| {
+            turn += 1;
+            match turn {
+                1 => assert_eq!(next, every),
+                2 => {
+                    assert_eq!(next, every);
+                    assert_ne!(*owner.last(), first);
+                    show = Some(hide_stamp(owner));
+                }
+                3..=9 => assert_eq!(next, every / 4),
+                10 => show.take().unwrap()(),
+                11 => {
+                    assert_eq!(next, every);
+                    assert!(owner.is_held());
+                    fs::write(owner.dir.join("owner"), "1:1000").unwrap();
+                }
+                _ => panic!("it goes on without the lock"),
+            }
+            true
+        });
+        assert_eq!(turn, 11);
         drop(guard);
         fs::remove_dir_all(dir).unwrap();
     }
