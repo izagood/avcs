@@ -201,7 +201,7 @@ fn run(req: &Json) -> Res<Json> {
         "salvage" => {
             let done = rooted(req)?.salvage(&typed::<Vec<String>>(&req["giveUp"])?)?;
             json!({ "recovered": done.recovered, "setAside": done.set_aside.len(),
-                "missing": done.missing, "unconfirmed": done.unconfirmed, "unnamed": done.unnamed })
+                "memberships": done.memberships, "missing": done.missing, "unconfirmed": done.unconfirmed, "unnamed": done.unnamed })
         }
         // As whoever opens a store does; tells whether it may be used, and who is an admin then.
         "open" => {

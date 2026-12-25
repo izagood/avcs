@@ -351,13 +351,13 @@ test("TS 가 묶은 팩이 망가져도 Rust 가 읽을 수 있는 것을 옮기
     const before = await Promise.all(names.map((n) => readFile(join(packs, n))));
     assert.notDeepEqual(await rust("open", { dir, roots }), { usable: true, noAdmin: true });
 
-    type Done = { setAside: number; missing: string[]; unconfirmed: string[]; unnamed: string[] };
+    type Done = { setAside: number; memberships: string[]; missing: string[]; unconfirmed: string[]; unnamed: string[] };
     const first = await rust<Done>("salvage", { dir, roots, giveUp: [] });
-    if (first.missing.length + first.unnamed.length > 0) {
+    if (first.memberships.length + first.missing.length + first.unnamed.length > 0) {
       assert.equal(first.setAside, 0, "빠진 것이 있으면 그대로 둔다");
       await rust("putMany", { dir, roots, objects });
       const next = await rust<Done>("salvage", { dir, roots, giveUp: first.unnamed });
-      assert.deepEqual([next.setAside, next.missing, next.unconfirmed, next.unnamed], [2, [], [], []], cut);
+      assert.deepEqual([next.setAside, next.memberships, next.missing, next.unconfirmed, next.unnamed], [2, [], [], [], []], cut);
     }
     assert.deepEqual(await rust("open", { dir, roots }), { usable: true, noAdmin: true }, cut);
     const kept = join(dir, ".avcs", "damaged");

@@ -3727,6 +3727,7 @@ fn an_index_without_its_pack_is_damage_and_no_error() {
     let revoked = g.member("human:a", &key, REVOKED, Some(&g.root));
     let other = g.store.put(&op(1)).unwrap();
     g.store.pack().unwrap();
+    assert!(g.store.get(&revoked).is_ok());
     fs::remove_file(g.store.root().join("packs/pack-0.pack")).unwrap();
     // One that was open all along, and one that is opened now.
     for s in [&g.store, &opened(&g).0] {
