@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashSet};
 
+use avcs_core::Value;
 use serde::Serialize;
 
 use crate::condition::{Condition, condition, is_evicted, object_in};
@@ -20,6 +21,19 @@ pub struct Corrupt {
     pub oid: String,
     /// What is wrong.
     pub reason: String,
+}
+
+/// A membership without effect, as no copy of it has a signature that a root key confirms.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Unverified {
+    /// Its address.
+    pub oid: String,
+    /// Whether it says that a key is revoked, or may say so because it cannot be read. **If so,
+    /// the key may still be in use.**
+    pub revocation: bool,
+    /// Whether a copy has a signature, which then is not of any of the root keys: another root made
+    /// it, or it is not what it was. Without one, the membership may never have been signed.
+    pub signed: bool,
 }
 
 /// The result of an integrity check.
@@ -53,6 +67,14 @@ pub struct FsckReport {
     pub outranked: Vec<String>,
     /// Objects that may have lost their signature; see [`Comparison::lost`](crate::Comparison::lost).
     pub lost: Listed<String>,
+    /// Memberships that no root key confirms, the revocations with a signature first. This is no
+    /// damage that can be told, and older stores have such memberships, so it is no reason to
+    /// stop by itself. A person has to decide about each that is a [revocation](Unverified::revocation),
+    /// or get it from a peer again: storing a copy that a root signed takes it off this list.
+    ///
+    /// Always empty without root keys, as nothing can be confirmed and nobody is an admin; see
+    /// [`has_roots`](ObjectStore::has_roots).
+    pub unverified: Listed<Unverified>,
     /// Entries added, when the op-log was repaired.
     pub rebuilt: Option<usize>,
     /// Entries added, when the object log was completed.
@@ -67,7 +89,8 @@ impl FsckReport {
     }
 
     /// Nothing is [damaged](Self::is_damaged), no object has a better copy, and nothing is missing
-    /// from the logs. What is [`foreign`](Self::foreign) does not count.
+    /// from the logs. What is [`foreign`](Self::foreign) or [`unverified`](Self::unverified) does
+    /// not count.
     ///
     /// Without being damaged, a store that is not ok can be put right here: `rebuild` completes the
     /// logs, and [`compare_copies`](ObjectStore::compare_copies) chooses the better copies.
@@ -216,6 +239,7 @@ impl ObjectStore {
             None
         };
         let (outranked, lost) = self.outranked_and_lost()?;
+        let unverified = self.unverified_memberships(&judge, &oids)?;
         Ok(FsckReport {
             objects_checked,
             corrupt,
@@ -225,8 +249,42 @@ impl ObjectStore {
             objects_missing_from_log,
             outranked,
             lost,
+            unverified,
             rebuilt,
             completed,
         })
+    }
+    /// See [`FsckReport::unverified`].
+    fn unverified_memberships(
+        &self,
+        judge: &Judge,
+        oids: &[String],
+    ) -> Result<Listed<Unverified>, StoreError> {
+        let mut found = Vec::new();
+        if !self.has_roots() {
+            return Ok(Listed::default());
+        }
+        for oid in oids.iter().filter(|oid| has_type(oid, "membership")) {
+            match self.endorsed_copy(oid) {
+                Ok(None) => {}
+                // One that is damaged is told of as such.
+                Ok(Some(_)) | Err(StoreError::Corrupt { .. } | StoreError::NotFound(_)) => continue,
+                Err(e) => return Err(e),
+            }
+            let mut copies = self.packed_copies(judge, oid)?.0;
+            copies.extend(read_opt(&self.path_for(oid)?)?);
+            let copies: Vec<_> = copies.iter().map(|raw| decode_object(raw, oid)).collect();
+            let has = |field| {
+                let mut copies = copies.iter().flatten();
+                copies.any(|m| m.get(field).is_some_and(|v| *v != Value::Null))
+            };
+            found.push(Unverified {
+                oid: oid.clone(),
+                revocation: has("revokedAt") || copies.iter().all(Result::is_err),
+                signed: has("sig"),
+            });
+        }
+        found.sort_by_key(|m| (!m.revocation, !m.signed));
+        Ok(found.into_iter().collect())
     }
 }
