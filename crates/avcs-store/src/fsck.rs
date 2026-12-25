@@ -33,6 +33,10 @@ pub struct FsckReport {
     pub objects_missing_from_log: Vec<String>,
     /// Log entries without an object: garbage-collected or lost. Informational.
     pub log_entries_missing_object: Vec<String>,
+    /// Objects of which a pack has a better copy than the one that is read: call
+    /// [`compare_copies`](ObjectStore::compare_copies). Always empty without root keys, which this
+    /// cannot be told without.
+    pub outranked: Vec<String>,
     /// Entries added, when the op-log was repaired.
     pub rebuilt: Option<usize>,
     /// Entries added, when the object log was completed.
@@ -40,11 +44,12 @@ pub struct FsckReport {
 }
 
 impl FsckReport {
-    /// No corrupt object, and nothing missing from the logs.
+    /// No corrupt object, none with a better copy, and nothing missing from the logs.
     pub fn ok(&self) -> bool {
         self.corrupt.is_empty()
             && self.ops_missing_from_log.is_empty()
             && self.objects_missing_from_log.is_empty()
+            && self.outranked.is_empty()
     }
 }
 
@@ -122,6 +127,7 @@ impl ObjectStore {
             log_entries_missing_object: logged.difference(&ops).cloned().collect(),
             ops_missing_from_log,
             objects_missing_from_log,
+            outranked: self.outranked()?,
             rebuilt,
             completed,
         })

@@ -44,6 +44,8 @@ impl Admins {
     /// - An actor may hold several keys, each with its own membership; all of them count.
     /// - A new membership with a lower role does not end an older one. Revoke that one.
     ///
+    /// If the store has several copies of a membership, any of them may have the signature.
+    ///
     /// A peer can withhold a revocation. Signatures cannot show that something is missing.
     pub fn load(store: &ObjectStore) -> Result<Self, StoreError> {
         let mut governance = Governance::Ungoverned;
@@ -55,12 +57,19 @@ impl Admins {
                 [] => Governance::NoRoot,
                 _ => Governance::Rooted,
             };
-            // An unreadable record is an error, not a skip: it could be a revocation.
-            let m = store.get(&oid)?;
-            if endorsement(&store.roots, &oid, &m).is_none() {
-                unverified.push(oid);
-                continue;
-            }
+            let m = match store.get(&oid) {
+                Ok(m) if endorsement(&store.roots, &oid, &m).is_some() => m,
+                // Whichever copy a root signed counts, wherever it is.
+                seen => match store.endorsed_copy(&oid)? {
+                    Some(m) => m,
+                    None => {
+                        // An unreadable record is an error, not a skip: it could be a revocation.
+                        seen?;
+                        unverified.push(oid);
+                        continue;
+                    }
+                },
+            };
             let pem = m.str_field("publicKey").unwrap_or_default();
             if m.get("revokedAt").is_some_and(|t| *t != Value::Null) {
                 match PublicKey::from_peer_pem(pem) {

@@ -92,24 +92,34 @@ pub fn decode_cbor(buf: &[u8]) -> Result<Value, CoreError> {
 /// is checked.
 pub fn cbor_len(buf: &[u8]) -> Result<usize, CoreError> {
     let mut r = Reader { buf };
-    // How many values are still to come. Each takes up a byte or more.
-    let mut left = 1_u64;
-    while left > 0 {
-        if left > r.buf.len() as u64 {
-            return Err(CoreError::Cbor("unexpected end".into()));
-        }
-        left += r.skip()?;
-        left -= 1;
-    }
+    r.skip_all()?;
     Ok(buf.len() - r.buf.len())
+}
+
+/// The text that the CBOR map at the start of `buf` has under `key`, or `None` if it has none.
+/// Nothing else about it is checked.
+pub fn cbor_text<'a>(buf: &'a [u8], key: &str) -> Option<&'a str> {
+    let mut r = Reader { buf };
+    let ib = r.uint(1).ok()? as u8;
+    if ib >> 5 != MAP {
+        return None;
+    }
+    for _ in 0..r.arg(ib & 0x1f).ok()? {
+        let found = r.text()? == key.as_bytes();
+        if found {
+            return std::str::from_utf8(r.text()?).ok();
+        }
+        r.skip_all().ok()?;
+    }
+    None
 }
 
 struct Reader<'a> {
     buf: &'a [u8],
 }
 
-impl Reader<'_> {
-    fn take(&mut self, n: u64) -> Result<&[u8], CoreError> {
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: u64) -> Result<&'a [u8], CoreError> {
         let split = usize::try_from(n)
             .ok()
             .and_then(|n| self.buf.split_at_checked(n));
@@ -136,6 +146,30 @@ impl Reader<'_> {
             return Err(CoreError::Cbor("integer too large".into()));
         }
         Ok(n)
+    }
+
+    /// The bytes of a text, or `None` if something else comes next.
+    fn text(&mut self) -> Option<&'a [u8]> {
+        let ib = self.uint(1).ok()? as u8;
+        if ib >> 5 != TEXT {
+            return None;
+        }
+        let len = self.arg(ib & 0x1f).ok()?;
+        self.take(len).ok()
+    }
+
+    /// Pass over one value and all those in it.
+    fn skip_all(&mut self) -> Result<(), CoreError> {
+        // How many values are still to come. Each takes up a byte or more.
+        let mut left = 1_u64;
+        while left > 0 {
+            if left > self.buf.len() as u64 {
+                return Err(CoreError::Cbor("unexpected end".into()));
+            }
+            left += self.skip()?;
+            left -= 1;
+        }
+        Ok(())
     }
 
     /// Pass over one value, but not over those in it. Returns how many these are.
@@ -251,6 +285,29 @@ mod tests {
         assert_eq!(cbor_len(&[0xfa, 0, 0, 0, 0, 0]), Ok(5));
         for end in 0..bytes.len() {
             assert!(cbor_len(&bytes[..end]).is_err(), "{end}");
+        }
+    }
+
+    #[test]
+    fn a_text_in_a_map_is_found_without_decoding_the_rest() {
+        let json = r#"{"a":[{"oid":"in"}],"n":1,"oid":"x_1","z":{}}"#;
+        let bytes = encode_cbor(&Value::from_json(json).unwrap()).unwrap();
+        assert_eq!(cbor_text(&bytes, "oid"), Some("x_1"));
+        assert_eq!(
+            cbor_text(&[&bytes[..], &[0xff]].concat(), "oid"),
+            Some("x_1")
+        );
+        for key in ["n", "z", "in", ""] {
+            assert_eq!(cbor_text(&bytes, key), None, "{key}");
+        }
+        for bad in [
+            &[][..],
+            &[0x63, b'o', b'i', b'd'],
+            &[0xa1],
+            &[0xa1, 1, 1],
+            &bytes[..9],
+        ] {
+            assert_eq!(cbor_text(bad, "oid"), None, "{bad:?}");
         }
     }
 

@@ -476,13 +476,18 @@ fn what_is_damaged_in_a_pack_is_not_passed_over_in_silence() {
     let t = Scratch::new();
     let s = t.store();
     let objects: Vec<_> = ["a", "b", "c"].map(|n| raw_object("note", n)).to_vec();
-    let odd = raw_object("x y", "");
+    // An index with a line too many is not taken at its word.
+    let add_line = |n: usize| {
+        let index = s.root().join(format!("packs/pack-{n}.idx"));
+        let text = fs::read_to_string(&index).unwrap();
+        fs::write(index, text + "\n").unwrap();
+    };
     let damaged: [&[u8]; 3] = [b"", b"\xff\xff", br#"{"type":"note","n":2}"#];
     for (n, bytes) in damaged.into_iter().enumerate() {
         let mut packed = objects.clone();
         packed[1].1 = bytes.to_vec();
-        packed.insert(0, odd.clone());
         write_pack(&s, n as u32, &packed);
+        add_line(n);
         let s = ObjectStore::new(&t.0);
         assert!(s.get(&objects[0].0).is_ok() && s.get(&objects[2].0).is_ok());
         assert!(s.has(&objects[1].0).unwrap());
@@ -495,7 +500,8 @@ fn what_is_damaged_in_a_pack_is_not_passed_over_in_silence() {
     }
     // A good copy in any pack is the one to read.
     write_pack(&s, 3, &objects);
-    write_pack(&s, 4, &[odd, (objects[1].0.clone(), vec![0xff])]);
+    write_pack(&s, 4, &[(objects[1].0.clone(), vec![0xff])]);
+    add_line(4);
     assert!(ObjectStore::new(&t.0).get(&objects[1].0).is_ok());
 }
 

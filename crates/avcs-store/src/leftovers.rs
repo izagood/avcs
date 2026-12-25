@@ -192,7 +192,7 @@ impl ObjectStore {
     }
 
     /// The objects with a loose copy that may shadow a better one in a pack.
-    fn covering(&self) -> Result<Vec<String>, StoreError> {
+    pub(crate) fn covering(&self) -> Result<Vec<String>, StoreError> {
         let mut loose = self.loose_oids()?;
         loose.retain(|oid| needs_roots(oid));
         self.packed_among(loose)

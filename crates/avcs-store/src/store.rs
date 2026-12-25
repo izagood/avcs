@@ -20,7 +20,7 @@ use crate::oid::{has_type, is_file_name, is_oid, is_type, type_of};
 use crate::pack::PackIndex;
 
 /// Objects per group commit; bounds what a crash between body and log can leave behind.
-const CHUNK: usize = 128;
+pub(crate) const CHUNK: usize = 128;
 /// Bodies written at once: their fsyncs overlap in the device queue.
 const PARALLEL: usize = 8;
 
