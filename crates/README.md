@@ -253,7 +253,7 @@ AVCS_CROSS_SEED=<seed> npm run cross   # 차분 시험이 어긋났을 때 그 s
     `objects` 로 줄이고, 다시 부르기 전에 쉰다. 잠금을 거듭 잃으면 `more` 가 계속 참일 수 있으니 부르는 횟수에도 끝을 둔다.
 
     ```rust
-    let most = PackLimit { bytes: 64 << 20, objects: 2_000 };
+    let most = PackLimit { bytes: 64 << 20, objects: 1_000 };
     for _ in 0..1_000 {
         if !store.pack_up_to(most)?.more {
             break;
@@ -305,9 +305,14 @@ AVCS_CROSS_SEED=<seed> npm run cross   # 차분 시험이 어긋났을 때 그 s
     어느 단계든 오류가 나거나, `FsckReport::is_damaged` 가 참이거나, `Redactions::damaged` 가 비어 있지 않으면 요청을
     받지 않는다.
   - 이 순서를 통과하기 전에는 저장(`put`)도 `pack` 도 하지 않는다.
-  - 멤버십이 많으면 읽는 데 오래 걸린다. 다른 요청이 기다리는 잠금을 쥐기 전에 `Roster::load` 로 읽어 두고, 잠금을 쥔 뒤
-    `revocations`(이 목록이 따르는 폐기의 oid)를 견주고 `apply_redactions` 를 부르면 같은 목록으로 적용한다. 그 사이 효력 있는
-    멤버십이나 폐기가 새로 왔으면 아무것도 바꾸지 않고 `None` 을 준다. 그때는 목록을 다시 읽는다.
+  - 멤버십이 많으면 읽는 데 오래 걸린다. 다른 요청이 기다리는 잠금을 쥐기 전에 읽어 두고, 같은 목록으로 적용한다. 순서는
+    이렇다. 그대로 옮긴 예가 `Roster` 의 문서에 있다.
+    1. 잠금 밖에서 `Roster::load` 로 읽는다.
+    2. 잠금을 쥐고 `is_current` 를 부른다. 거짓이면 그 사이 효력 있는 멤버십이나 폐기가 새로 온 것이다. 잠금을 놓고 1부터 다시 한다.
+    3. 참일 때만 `revocations`(이 목록이 따르는 폐기의 oid)를 알던 것과 견준다. 알던 것이 없으면 잃은 것이니 멈춘다.
+    4. `apply_redactions` 를 부른다. `None` 이면 아무것도 바꾸지 않은 것이다. 잠금을 놓고 1부터 다시 한다.
+
+    잠금은 멤버십을 저장하는 모든 길을 막는 것이어야 하고, 4가 끝날 때까지 쥔다. 되풀이에는 끝을 두고, 그 뒤에는 잠금을 쥔 채로 읽는다.
   - 손상 때문에 멈췄으면 `ObjectStore::salvage` 로 살린다. 사람이, 아무도 저장소를 쓰지 않을 때, root 키를 준 뒤에 부른다.
     1. `salvage(&[])` 를 부른다. 빠진 것이 없는 망가진 팩은 읽을 수 있는 사본을 새 팩으로 옮기고, 제자리에 없는 오브젝트는
        제자리에 넣는다. 바꾼 원본은 지우지 않고 `.avcs/damaged/` 로 옮긴다.

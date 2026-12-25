@@ -731,8 +731,11 @@ export class ObjectStore {
     const m = new Map<string, PackLoc>();
     const dir = join(this.root, "packs");
     if (existsSync(dir)) {
-      for (const f of await readdir(dir)) {
-        if (!f.endsWith(".idx")) continue;
+      // By number, the newest last: of an object in several packs, that copy is read. Other names
+      // sort the way the Rust store sorts them: by length, then by their bytes.
+      const files = (await readdir(dir)).filter((f) => f.endsWith(".idx")).map((f) => Buffer.from(f));
+      files.sort((a, b) => a.length - b.length || Buffer.compare(a, b));
+      for (const f of files.map(String)) {
         const packFile = join(dir, `${f.slice(0, -".idx".length)}.pack`);
         for (const line of (await readFile(join(dir, f), "utf8")).split("\n")) {
           if (!line) continue;

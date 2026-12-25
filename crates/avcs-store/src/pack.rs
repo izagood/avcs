@@ -664,7 +664,7 @@ impl ObjectStore {
     /// # fn pack(store: &avcs_store::ObjectStore) -> Result<(), avcs_store::StoreError> {
     /// let most = avcs_store::PackLimit {
     ///     bytes: 64 << 20,
-    ///     objects: 2_000,
+    ///     objects: 1_000,
     /// };
     /// // What is left after so many calls waits for the next time.
     /// for _ in 0..1_000 {
