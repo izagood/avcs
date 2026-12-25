@@ -63,7 +63,10 @@ AVCS_CROSS_SEED=<seed> npm run cross   # 차분 시험이 어긋났을 때 그 s
   깨는 작업만 격리한다. 모두 `Fold::malformed` 에 수와 처음 1,000 개의 oid 가 실린다.
 - 정책·뷰·라인·보호된 head 의 형식이 틀리면 오류를 낸다. 빼면 규칙이 느슨해지거나 다른 뷰가 된다.
 - 효력이 없는 멤버십과 폐기는 `Fold::unverified_memberships` 에 실린다. 부르는 쪽이 사람에게 알린다.
-- 작업이 가리키는 내용을 읽을 수 없으면 그 작업과 blob 의 oid 를 담은 오류(`RepoError::Content`)를 낸다.
+- 형식이 틀린 내용을 가리키는 작업도 그것만 격리하고 `Fold::malformed` 에 그 작업의 oid 를 싣는다. blob 의 oid 가 아닌 것을
+  가리키거나 조각에 다시 조각이 있어도 같다. 저장된 blob 이 oid 와도 맞지 않으면 이 사본이 손상된 것이므로 오류다.
+- 앞 작업을 거슬러 올라갈 때는 작업만 따라간다. `causalDeps` 에 적힌 다른 종류는 보지 않는다.
+- 아직 오지 않은 것처럼 작업이 가리키는 내용을 읽을 수 없으면 그 작업과 blob 의 oid 를 담은 오류(`RepoError::Content`)를 낸다.
 - 접는 데 읽는 내용의 합이 `Limit::ReadBytes` 를, 들고 있는 기록의 합이 `Limit::ObjectBytes` 를 넘으면 그 상한의 오류를
   낸다. 어느 상한인지는 `RepoError::limit` 이 알려 준다. 작업 수도 읽으면서 세어, 넘는 즉시 멈춘다.
 - 나누어 저장한 내용의 조각은 한 단만 있다. 조각 하나는 작아도 16 KiB 로 센다.

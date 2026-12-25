@@ -43,7 +43,8 @@ pub struct Fold {
     pub governed: bool,
     /// Operations, evidence, decisions, promotions and intents that would count but do not have
     /// the form their type has. The operations among them are quarantined, and so is one that
-    /// breaks the public API for an intent among them. The others are left out. Tell the user.
+    /// breaks the public API for an intent among them. The others are left out. An operation is
+    /// also listed and quarantined if a content it names is malformed. Tell the user.
     pub malformed: Listed<String>,
     /// How many pieces of evidence and decisions do not count for lack of a signature.
     pub untrusted: usize,
@@ -61,7 +62,8 @@ pub struct Fold {
 ///   reviewer promoted them or they are part of a protected head. The latter keeps the files of
 ///   somebody whose key was revoked. As nobody has to have signed them, their content has to be
 ///   the one their oid stands for: otherwise this is [`RepoError::Mismatch`].
-/// - A record of these types that is malformed is left out and listed in [`Fold::malformed`]. A
+/// - A record of these types that is malformed is left out and listed in [`Fold::malformed`], and
+///   so is an operation that names a malformed content. One that has not arrived is an error. A
 ///   policy, view, line or protected head that is malformed is an error, because leaving it out
 ///   would loosen a rule or change the view.
 /// - Passing evidence says nothing about the standing of somebody who produced it for their own
@@ -88,10 +90,11 @@ pub fn fold_view(
         }
     }
     let intents = intents(&mut records, &mut ops, &mut quarantined)?;
+    let contents = contents(&mut records, &mut ops, &mut quarantined)?;
 
     let statuses = options.include_statuses.as_ref();
     let project = statuses.unwrap_or(&query.include_statuses);
-    let mut fold = reduce_ops(records, &ops, &intents, project)?;
+    let mut fold = reduce_ops(records, &ops, &intents, &contents, project)?;
     fold.pending = pending;
     let held = quarantined.into_iter();
     let held = held.map(|oid| (oid, OperationStatus::Quarantined));
@@ -307,11 +310,32 @@ fn intents(
     Ok(known.filter_map(|(oid, i)| Some((oid, i?))).collect())
 }
 
+/// The contents that `ops` name. Operations that name a malformed one are moved to `quarantined`.
+fn contents(
+    records: &mut Records,
+    ops: &mut Vec<Operation>,
+    quarantined: &mut Vec<String>,
+) -> Result<Contents, RepoError> {
+    let mut contents = Contents::default();
+    let mut kept = Vec::with_capacity(ops.len());
+    for op in ops.drain(..) {
+        if contents.add(records.store, &op)? {
+            kept.push(op);
+        } else if let Some(oid) = op.oid {
+            records.malformed.push(oid.clone());
+            quarantined.push(oid);
+        }
+    }
+    *ops = kept;
+    Ok(contents)
+}
+
 /// Reduce `ops` with everything the store has to say about them.
 fn reduce_ops(
     mut records: Records,
     ops: &[Operation],
     intents: &HashMap<String, Intent>,
+    contents: &Contents,
     project: &[OperationStatus],
 ) -> Result<Fold, RepoError> {
     let (store, trust) = (records.store, records.trust);
@@ -323,7 +347,6 @@ fn reduce_ops(
     let (decisions, no_decisions) =
         records.read::<Decision>("decision", &RoleName::Reviewer, signed)?;
 
-    let contents = Contents::of(store, ops)?;
     let reliability = compute_reliability(ops, &by_others(ops, &evidence), &decisions);
     let (reduction, file_conflicts) = materialize(ReduceInput {
         ops,
