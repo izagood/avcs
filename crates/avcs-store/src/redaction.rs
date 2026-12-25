@@ -9,6 +9,7 @@ use crate::condition::{Condition, condition};
 use crate::membership::Admins;
 use crate::oid::{has_type, is_oid};
 use crate::store::decode_object;
+use crate::unread::{Checked, Unread};
 use crate::{Corrupt, Listed, ObjectStore, StoreError};
 
 fn stub(text: String) -> Blob {
@@ -65,10 +66,13 @@ pub struct Redactions {
     pub refused: Vec<String>,
     /// Redactions left out because the stored copy is damaged. **Content that was to be evicted may
     /// still be there.** Get them from a peer again, then call [`apply_redactions`] again.
+    ///
+    /// Those that are not in their place are here only if an admin signed them, by where they are;
+    /// [`fsck`](ObjectStore::fsck) tells about the others.
     pub damaged: Listed<Corrupt>,
     /// Redactions left out because what is stored is not an object to this implementation, though
-    /// it is not damaged; the same as in [`FsckReport::foreign`](crate::FsckReport::foreign).
-    /// Getting them again does not help.
+    /// it is not damaged; the same as in [`FsckReport::foreign`](crate::FsckReport::foreign). No
+    /// admin signed them, so they are not known to count. Getting them again does not help.
     pub foreign: Listed<Corrupt>,
     /// Redactions that an admin signed but that do not say what to evict and why: `blobOid` is not
     /// the oid of a blob, or there is no `reason`. An admin has to make another one.
@@ -82,6 +86,9 @@ pub struct Redactions {
 /// Only redactions signed by an admin count, so in a store without memberships none does;
 /// [`Admins::load`] says who is an admin. If several count for one blob, the one with the greatest
 /// oid is applied, whatever order they came in.
+///
+/// Whether an admin signed a redaction and what it says can be told even if it is not an object
+/// to this implementation or is not in its place, so such a one is applied like any other.
 ///
 /// One that cannot be applied does not keep the others from it: [`Redactions`] tells which were
 /// left out and why. A failing disk is an error, and so is a damaged membership.
@@ -99,27 +106,34 @@ pub fn apply_redactions(store: &ObjectStore) -> Result<Redactions, StoreError> {
     };
     // By blob, the oid of the redaction and its reason.
     let mut evictions: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let admins = done.admins.clone();
+    let unread = Unread::new(store, &admins);
+    let mut found = Vec::new();
     let mut oids = store.list_oids(Some("redaction"))?;
     oids.sort();
     for oid in oids {
-        let red = match read(store, &oid)? {
-            Ok(red) => red,
-            Err(Unread::Damaged(reason)) => {
-                done.damaged.push(Corrupt { oid, reason });
-                continue;
-            }
-            Err(Unread::Foreign(reason)) => {
-                done.foreign.push(Corrupt { oid, reason });
-                continue;
-            }
-        };
-        let authorized = red
-            .str_field("by")
-            .is_some_and(|by| done.admins.signed(by, "redaction", &red));
-        if !authorized {
-            done.refused.push(oid);
-            continue;
+        match read(store, &unread, &oid)? {
+            Read::Redaction { red, authorized } => match authorized {
+                true => found.push((oid, red)),
+                false => done.refused.push(oid),
+            },
+            Read::Damaged(reason) => done.damaged.push(Corrupt { oid, reason }),
+            Read::Foreign(reason) => done.foreign.push(Corrupt { oid, reason }),
         }
+    }
+    for (place, oid, checked) in unread.strays()? {
+        match checked {
+            Checked::Signed { texts, by_named } if by_named => found.push((oid, texts)),
+            Checked::Changed => done.damaged.push(Corrupt {
+                oid: place,
+                reason: CHANGED.into(),
+            }),
+            _ => {}
+        }
+    }
+    found.sort_by(|(a, _), (b, _)| a.cmp(b));
+    found.dedup_by(|(a, _), (b, _)| a == b);
+    for (oid, red) in found {
         match eviction(&red) {
             Ok((blob, reason)) => {
                 // The last one is the greatest.
@@ -152,23 +166,45 @@ pub fn apply_redactions(store: &ObjectStore) -> Result<Redactions, StoreError> {
     Ok(done)
 }
 
-/// Why a stored redaction was not read.
-enum Unread {
+/// The reason given for a redaction whose content does not go with the signature of an admin.
+pub(crate) const CHANGED: &str = "its content is not what the admin signed";
+
+/// What is stored as a redaction.
+enum Read {
+    /// The redaction, or at least its fields that are texts, and whether the admin it names signed
+    /// it.
+    Redaction {
+        red: Value,
+        authorized: bool,
+    },
     Damaged(String),
     Foreign(String),
 }
 
-/// Read the redaction `oid`, if that is what is stored there. A failing disk is the outer error.
-fn read(store: &ObjectStore, oid: &str) -> Result<Result<Value, Unread>, StoreError> {
+/// Read the redaction `oid`.
+fn read(store: &ObjectStore, unread: &Unread, oid: &str) -> Result<Read, StoreError> {
     let raw = match store.read_raw(oid) {
         Ok(raw) => raw,
-        Err(StoreError::Corrupt { reason, .. }) => return Ok(Err(Unread::Damaged(reason))),
+        Err(StoreError::Corrupt { reason, .. }) => return Ok(Read::Damaged(reason)),
         Err(e) => return Err(e),
     };
     Ok(match condition(oid, &raw) {
-        Condition::Good => Ok(decode_object(&raw, oid)?),
-        Condition::Foreign(reason) => Err(Unread::Foreign(reason.into())),
-        Condition::Damaged(reason) => Err(Unread::Damaged(reason)),
+        Condition::Good => {
+            let red = decode_object(&raw, oid)?;
+            Read::Redaction {
+                authorized: unread.is_authorized(&red),
+                red,
+            }
+        }
+        Condition::Foreign(reason) => match unread.stored(oid, &raw)? {
+            Checked::Signed { texts, by_named } => Read::Redaction {
+                red: texts,
+                authorized: by_named,
+            },
+            Checked::Changed => Read::Damaged(CHANGED.into()),
+            Checked::Unsigned => Read::Foreign(reason.into()),
+        },
+        Condition::Damaged(reason) => Read::Damaged(reason),
     })
 }
 

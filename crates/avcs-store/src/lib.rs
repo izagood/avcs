@@ -28,6 +28,7 @@ mod pack;
 pub mod redaction;
 mod refs;
 mod store;
+mod unread;
 
 pub use batch::Batch;
 pub use compare::{Comparison, Listed};

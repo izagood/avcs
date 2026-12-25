@@ -182,7 +182,7 @@ impl ObjectStore {
     }
 
     /// The objects that need a signature and may be stored more than once.
-    fn with_several_copies(&self) -> Result<BTreeSet<String>, StoreError> {
+    pub(crate) fn with_several_copies(&self) -> Result<BTreeSet<String>, StoreError> {
         let mut oids = self.packed_repeatedly()?;
         oids.extend(self.covering()?);
         Ok(oids)

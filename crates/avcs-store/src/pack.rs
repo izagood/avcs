@@ -497,6 +497,23 @@ impl ObjectStore {
         Ok((copies, lost))
     }
 
+    /// What the packs have stored as `oid`, whatever it is. It counts only as far as it is checked.
+    pub(crate) fn packed_bytes(&self, oid: &str) -> Result<Vec<Vec<u8>>, StoreError> {
+        let locs = self.with_packs(|index| {
+            let all = [index.older.get(oid), index.doubtful.get(oid)];
+            let all = all.into_iter().flatten().flatten();
+            all.chain(index.locs.get(oid)).cloned().collect::<Vec<_>>()
+        })?;
+        let mut found = Vec::new();
+        for loc in locs {
+            match loc.read(oid) {
+                Err(StoreError::Corrupt { .. }) => {}
+                raw => found.push(raw?),
+            }
+        }
+        Ok(found)
+    }
+
     pub(crate) fn read_packed(&self, oid: &str) -> Result<Option<Vec<u8>>, StoreError> {
         let (loc, doubtful) = self.with_packs(|index| {
             let doubtful = index.doubtful.get(oid).cloned();

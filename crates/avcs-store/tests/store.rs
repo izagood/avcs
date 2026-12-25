@@ -13,7 +13,9 @@ use avcs_store::keystore::{KeyFile, Keystore};
 use avcs_store::lock::{LockOptions, acquire};
 use avcs_store::membership::{Admins, Governance};
 use avcs_store::redaction::{Redactions, apply_redactions, redacted_stub};
-use avcs_store::{Leftovers, ObjectStore, Put, StoreError, find_repo_root, resolve_store_dir};
+use avcs_store::{
+    Leftovers, Listed, ObjectStore, Put, StoreError, find_repo_root, resolve_store_dir,
+};
 
 /// A scratch directory removed at the end of the test.
 struct Scratch(PathBuf);
@@ -938,9 +940,28 @@ fn mixed_redactions(
             out.push((oid, write(&m), Fate::Invalid));
         }
         for levels in [130, 1000] {
+            // The oid was made with something else there.
             let rest = format!(r#"{why},"x":"deep""#);
-            let (oid, m) = by(Some(admin), &blob, &rest, first);
-            out.push((oid, nest(&write(&m), levels), Fate::Foreign));
+            for (signer, fate) in [(None, Fate::Foreign), (Some(admin), Fate::Damaged)] {
+                let (oid, m) = by(signer, &blob, &rest, first);
+                out.push((oid, nest(&write(&m), levels), fate));
+            }
+            // As it was signed.
+            for (signer, target, rest, fate) in [
+                (Some(admin), &blobs(), why, Fate::Applied),
+                (Some(admin), &blob, "", Fate::Invalid),
+                (Some(&other), &blob, why, Fate::Foreign),
+            ] {
+                let mut bodies = (0..).map(|n| {
+                    let body = format!(
+                        r#"{{"type":"redaction","blobOid":"{target}","by":"human:a","n":{n}{rest}}}"#
+                    );
+                    nested_redaction(&body, levels, signer)
+                });
+                let start = format!("redaction_{first}");
+                let (oid, v) = bodies.find(|(oid, _)| oid.starts_with(&start)).unwrap();
+                out.push((oid, form(&v), fate));
+            }
         }
         let (oid, mut m) = by(Some(admin), &blob, why, first);
         m.insert("reason".into(), "changed".into());
@@ -1000,10 +1021,14 @@ fn every_redaction_is_applied_or_listed_whatever_else_is_there() {
             for (oid, raw, fate) in &mut objects {
                 let file = object_file(s, oid);
                 fs::create_dir_all(file.parent().unwrap()).unwrap();
-                fs::write(file, raw).unwrap();
+                fs::write(file, &*raw).unwrap();
                 // Nobody is an admin, so whatever can be read is refused.
                 if !governed && matches!(fate, Fate::Applied | Fate::Invalid) {
                     *fate = Fate::Refused;
+                }
+                if !governed && (raw.ends_with(b"]}") || raw.ends_with(&[0x80])) {
+                    // Without an admin there is nothing to tell more by.
+                    *fate = Fate::Foreign;
                 }
             }
             if renamed && !rename_shards(s, objects.iter().map(|(oid, ..)| oid)) {
@@ -1024,7 +1049,7 @@ fn every_redaction_is_applied_or_listed_whatever_else_is_there() {
                 oids
             };
             let to_apply = of(Fate::Applied);
-            assert_eq!(to_apply.len(), if governed { 18 } else { 0 });
+            assert_eq!(to_apply.len(), if governed { 24 } else { 0 });
             // A store that is opened anew, and the same again.
             for applied in [to_apply.len(), 0] {
                 let root = PublicKey::from_pem(&g.root.public_key).unwrap();
@@ -1156,6 +1181,238 @@ fn of_several_redactions_of_a_blob_the_same_one_is_applied_every_time() {
         let blob = g.store.get(&g.blob).unwrap();
         assert_eq!(blob.str_field("redactionOid"), Some(&oids[3][..]));
         g.store.pack().unwrap();
+    }
+}
+
+/// A redaction with so many arrays, one in the other, next to what it says, and its oid.
+fn nested_redaction(body: &str, levels: usize, signer: Option<&Keypair>) -> (String, Value) {
+    let nested = (1..levels).fold(Value::Arr(Vec::new()), |v, _| Value::Arr(vec![v]));
+    let Value::Obj(mut m) = obj(body) else {
+        panic!("an object");
+    };
+    m.insert("x".into(), nested);
+    let oid = compute_oid("redaction", &m).unwrap();
+    if let Some(key) = signer {
+        let sig = identity::sign_message(&key.private_key, &oid).unwrap();
+        m.insert(
+            "sig".into(),
+            obj(&format!(r#"{{"keyId":"k","sig":"{sig}"}}"#)),
+        );
+    }
+    m.insert("oid".into(), oid.as_str().into());
+    (oid, Value::Obj(m))
+}
+
+/// What a redaction of `blob` says, by "human:a".
+fn redaction_of(blob: &str, reason: &str) -> String {
+    format!(r#"{{"type":"redaction","blobOid":"{blob}","reason":"{reason}","by":"human:a"}}"#)
+}
+
+/// Write `raw` as the file of `oid`.
+fn write_object(s: &ObjectStore, oid: &str, raw: &[u8]) {
+    let file = object_file(s, oid);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, raw).unwrap();
+}
+
+/// A store in which "human:a" is an admin, and the key.
+fn with_admin() -> (Governed, Keypair) {
+    let (g, admin) = (Governed::new(), keypair());
+    g.member("human:a", &admin, ADMIN, Some(&g.root));
+    (g, admin)
+}
+
+#[test]
+fn a_redaction_of_an_admin_applies_among_any_number_of_others() {
+    const OTHERS: usize = Listed::<String>::MAX + 101;
+    for packed in [false, true] {
+        let (g, admin) = with_admin();
+        let mut objects = Vec::new();
+        for n in 0..=OTHERS {
+            let signer = (n == OTHERS).then_some(&admin);
+            let reason = if n == OTHERS { "leak" } else { "other" };
+            let body = redaction_of(&g.blob, reason).replace('}', &format!(r#","n":{n}}}"#));
+            let (oid, v) = nested_redaction(&body, 200, signer);
+            objects.push((oid, FORMS[0](&v)));
+        }
+        match packed {
+            true => write_pack(&g.store, 0, &objects),
+            false => objects
+                .iter()
+                .for_each(|(oid, raw)| write_object(&g.store, oid, raw)),
+        }
+        for applied in [1, 0] {
+            let r = g.apply();
+            assert_eq!((r.applied, r.foreign.count), (applied, OTHERS));
+            assert!(r.refused.is_empty() && r.damaged.is_empty() && r.invalid.is_empty());
+            assert_eq!(g.content(), b"[REDACTED: leak]");
+        }
+        assert!(!g.store.fsck(false).unwrap().is_damaged());
+    }
+}
+
+/// Where a file of a redaction may be found other than in its place.
+fn other_places(s: &ObjectStore, oid: &str) -> Vec<PathBuf> {
+    let place = object_file(s, oid);
+    let file = place.file_name().unwrap();
+    vec![
+        place.with_file_name(format!("{}.json", oid.to_uppercase())),
+        s.root().join("objects/zz").join(file),
+        s.root().join("objects").join(file),
+        s.root().join("objects/a/b").join(file),
+        s.objects_file("zz/copy"),
+    ]
+}
+
+#[test]
+fn only_a_redaction_that_an_admin_signed_applies_wherever_it_is() {
+    for form in FORMS {
+        for place in 0..=5 {
+            let (g, admin) = with_admin();
+            let [reviewer, revoked, other] = [(); 3].map(|()| keypair());
+            g.member("human:a", &reviewer, r#""role":"reviewer""#, Some(&g.root));
+            g.member("human:a", &revoked, ADMIN, Some(&g.root));
+            g.member("human:a", &revoked, REVOKED, Some(&g.root));
+            let write = |signer, reason: &str| {
+                let (oid, v) = nested_redaction(&redaction_of(&g.blob, reason), 200, signer);
+                let file = match place {
+                    0 => object_file(&g.store, &oid),
+                    n => other_places(&g.store, &oid).remove(n - 1),
+                };
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, form(&v)).unwrap();
+            };
+            for signer in [None, Some(&other), Some(&reviewer), Some(&revoked)] {
+                write(signer, "no");
+                let r = g.apply();
+                assert_eq!(r.applied, 0);
+                assert_eq!(r.foreign.count, usize::from(place == 0));
+                assert!(r.refused.is_empty() && r.damaged.is_empty() && r.invalid.is_empty());
+                assert_eq!(g.content(), b"secret");
+                assert!(!g.store.fsck(false).unwrap().is_damaged());
+            }
+            write(Some(&admin), "leak");
+            for applied in [1, 0] {
+                let r = g.apply();
+                assert_eq!((r.applied, r.damaged.count), (applied, 0), "{place}");
+                assert_eq!(g.content(), b"[REDACTED: leak]");
+            }
+            assert!(!g.store.fsck(false).unwrap().is_damaged());
+        }
+    }
+}
+
+#[test]
+fn a_redaction_out_of_its_place_is_known_by_its_file_name_too() {
+    for place in 1..=4 {
+        let (g, admin) = with_admin();
+        let (oid, v) = nested_redaction(&redaction_of(&g.blob, "leak"), 200, Some(&admin));
+        let Value::Obj(mut m) = v else { panic!() };
+        m.remove("oid");
+        let file = other_places(&g.store, &oid).remove(place - 1);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, FORMS[0](&Value::Obj(m))).unwrap();
+        let r = g.apply();
+        assert_eq!((r.applied, r.damaged.count), (1, 0), "{place}");
+        assert_eq!(g.content(), b"[REDACTED: leak]");
+    }
+}
+
+#[test]
+fn an_admin_signs_for_nobody_else_wherever_the_redaction_is() {
+    for place in 0..=5 {
+        let (g, admin) = with_admin();
+        g.member("human:b", &keypair(), ADMIN, Some(&g.root));
+        let body = redaction_of(&g.blob, "no").replace("human:a", "human:b");
+        let (oid, v) = nested_redaction(&body, 200, Some(&admin));
+        let file = match place {
+            0 => object_file(&g.store, &oid),
+            n => other_places(&g.store, &oid).remove(n - 1),
+        };
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, FORMS[0](&v)).unwrap();
+        let r = g.apply();
+        assert_eq!((r.applied, r.refused.len()), (0, usize::from(place == 0)));
+        assert!(r.foreign.is_empty() && r.damaged.is_empty() && r.invalid.is_empty());
+        assert_eq!(g.content(), b"secret");
+    }
+}
+
+#[test]
+fn a_redaction_that_is_not_what_the_admin_signed_is_damage() {
+    for form in FORMS {
+        for place in 0..=5 {
+            let (g, admin) = with_admin();
+            let another = g.store.put(&obj(r#"{"type":"blob","data":""}"#)).unwrap();
+            let (oid, v) = nested_redaction(&redaction_of(&g.blob, "leak"), 200, Some(&admin));
+            let Value::Obj(mut m) = v else { panic!() };
+            m.insert("blobOid".into(), another.as_str().into());
+            let file = match place {
+                0 => object_file(&g.store, &oid),
+                n => other_places(&g.store, &oid).remove(n - 1),
+            };
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, form(&Value::Obj(m.clone()))).unwrap();
+            let r = g.apply();
+            assert_eq!((r.applied, r.damaged.count, r.foreign.count), (0, 1, 0));
+            let report = g.store.fsck(false).unwrap();
+            assert!(report.is_damaged() && report.corrupt.len() == 1, "{place}");
+            assert_eq!(report.corrupt[0].oid, r.damaged.first[0].oid);
+            assert!(g.store.get(&another).unwrap().get("redacted").is_none());
+
+            // Another one does what this one was to do, but this one stays until it is removed.
+            g.redaction("again", "human:a", Some(&admin));
+            let r = g.apply();
+            assert_eq!((r.applied, r.damaged.count), (1, 1));
+            assert_eq!(g.content(), b"[REDACTED: again]");
+            fs::remove_file(&file).unwrap();
+            assert!(g.apply().damaged.is_empty());
+            assert!(!g.store.fsck(false).unwrap().is_damaged());
+
+            // Without the signature nobody is known to have said anything.
+            m.remove("sig");
+            fs::write(&file, form(&Value::Obj(m))).unwrap();
+            assert!(g.apply().damaged.is_empty());
+            assert!(!g.store.fsck(false).unwrap().is_damaged());
+        }
+    }
+}
+
+#[test]
+fn any_copy_of_a_redaction_may_be_the_one_an_admin_signed() {
+    for signed_one in 0..3 {
+        let (g, admin) = with_admin();
+        let body = redaction_of(&g.blob, "leak");
+        for n in 0..3 {
+            let signer = (n == signed_one).then_some(&admin);
+            let (oid, v) = nested_redaction(&body, 200, signer);
+            let raw = FORMS[0](&v);
+            match n {
+                2 => write_object(&g.store, &oid, &raw),
+                _ => write_pack(&g.store, n, &[(oid, raw)]),
+            }
+        }
+        for applied in [1, 0] {
+            let r = g.apply();
+            assert_eq!((r.applied, r.foreign.count), (applied, 0), "{signed_one}");
+            assert_eq!(g.content(), b"[REDACTED: leak]");
+        }
+    }
+}
+
+#[test]
+fn a_redaction_made_anew_and_the_one_before_it_settle_on_the_same_mark() {
+    let (g, admin) = with_admin();
+    let (old, v) = nested_redaction(&redaction_of(&g.blob, "old"), 200, Some(&admin));
+    write_object(&g.store, &old, &FORMS[0](&v));
+    let new = g.redaction("new", "human:a", Some(&admin));
+    for applied in [1, 0] {
+        assert_eq!(g.apply().applied, applied);
+        let blob = g.store.get(&g.blob).unwrap();
+        assert_eq!(
+            blob.str_field("redactionOid"),
+            Some(&old.clone().max(new.clone())[..])
+        );
     }
 }
 

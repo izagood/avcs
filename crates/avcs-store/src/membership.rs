@@ -114,6 +114,17 @@ impl Admins {
             .is_some_and(|(oid, sig)| self.role_of(actor_id, &oid, sig) == Some(RoleName::Admin))
     }
 
+    /// Whether `sig` is a signature of `oid` made with a key of the admin `actor_id`.
+    pub(crate) fn signed_oid(&self, actor_id: &str, oid: &str, sig: &str) -> bool {
+        self.role_of(actor_id, oid, sig) == Some(RoleName::Admin)
+    }
+
+    /// Whether `sig` is a signature of `oid` made with a key of any admin.
+    pub(crate) fn any_signed_oid(&self, oid: &str, sig: &str) -> bool {
+        let mut keys = self.keys.values().flatten();
+        keys.any(|(key, role)| *role == RoleName::Admin && key.verify(oid, sig))
+    }
+
     /// Whether somebody that `obj`, stored as `oid`, names as its author signed it, with a key
     /// that goes with the role `min` or a higher one. Who that is depends on the type, e.g.
     /// `producedBy` for evidence. The content has to be that of `oid`.
