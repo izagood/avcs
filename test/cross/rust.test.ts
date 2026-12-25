@@ -117,6 +117,7 @@ const SAMPLES = [
   { type: "promotion", ops: ["operation_ab"], by: "human:h", createdAt: at },
   { type: "undo", view: "main", ops: [], viewOid: "view_ab", purged: ["blob_cd"], by: "human:h", createdAt: at },
   { type: "approval", checkpointOid: "checkpoint_ab", by: "human:h", verdict: "approve", createdAt: at },
+  { type: "approval", checkpointOid: "checkpoint_ab", by: "human:h", verdict: "approve", reason: "r", replaces: "checkpoint_cd", createdAt: at },
   { type: "override", view: "main", waiveChecks: ["lint"], reason: "r", by: "human:h", expiresAt: at, createdAt: at },
   { type: "membership", actorId: "human:h", publicKey: "k", role: "reader", scopes: [], issuedBy: "root", createdAt: at, revokedAt: at },
   { type: "redaction", blobOid: "blob_cd", sha256: T, length: 3, reason: "r", by: "human:h", createdAt: at, sig: { keyId: "k", alg: "ed25519", sig: "AA==" } },

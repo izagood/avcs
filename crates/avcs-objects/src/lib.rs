@@ -319,7 +319,8 @@ objects! {
         expires_at: String, created_at: String;
     }
     Approval = "approval" {
-        checkpoint_oid: String, by: String, verdict: String, created_at: String; reason: String
+        checkpoint_oid: String, by: String, verdict: String, created_at: String;
+        reason: String, replaces: String
     }
     Integration = "integration" {
         view: String, ticket_id: String, submitted_checkpoint: String, verdict: String, by: String,
@@ -352,6 +353,34 @@ mod tests {
         };
         assert_eq!(e.kind, EvidenceKind::Other("custom:deploy".into()));
         assert!(e.extra.contains_key("future") && e.produced_by.extra.contains_key("badge"));
+    }
+
+    #[test]
+    fn approvals_that_name_no_head_are_what_they_were() {
+        // Written by the reference implementation before there was `replaces`.
+        let was = r#"{"type":"approval","checkpointOid":"checkpoint_00000000000000000000000000000001",
+            "by":"human:r","verdict":"approve","createdAt":"2026-01-01T00:00:00.000Z","reason":"ok"}"#;
+        let key = "-----BEGIN PUBLIC KEY-----\n\
+            MCowBQYDK2VwAyEAqBln0oAymcjymABvkwrnSImFjtLKEtVkdYgvqyz5NQg=\n\
+            -----END PUBLIC KEY-----\n";
+        let sig = "zWFoLU6cr5/uZ8NRJ7zj9zVhqv7HdetKIKmfNBJx7UHXvxUdoSmKz3ZjvFvNSuTNuQM4h+Cf3IsMf2ayw6UqDg==";
+        let oid_of = |o: &AnyObject| {
+            let v = o.to_value().unwrap();
+            avcs_core::compute_oid("approval", v.as_obj().unwrap()).unwrap()
+        };
+        let AnyObject::Approval(mut approval) = round_trip(was) else {
+            panic!("wrong type")
+        };
+        assert_eq!(approval.replaces, None);
+        let oid = oid_of(&AnyObject::Approval(approval.clone()));
+        assert_eq!(oid, "approval_cd50754adc479b5c5526ee2c60e9ad32");
+        assert!(avcs_core::identity::verify_message(key, &oid, sig));
+
+        // It is part of what is signed.
+        approval.replaces = Some("checkpoint_00000000000000000000000000000002".into());
+        let oid = oid_of(&AnyObject::Approval(approval));
+        assert_eq!(oid, "approval_826e1632c8f863be30039f5777c5b1dd");
+        assert!(!avcs_core::identity::verify_message(key, &oid, sig));
     }
 
     #[test]

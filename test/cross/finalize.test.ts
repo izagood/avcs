@@ -116,7 +116,15 @@ test("같은 요청에 같은 답을 한다", async () => {
       const workspace = chance(0.08) ? "w" : undefined;
       const checkpoint = await (await Repo.open(dir)).createCheckpoint("main", `c${round}`, workspace ? { workspace } : undefined);
       checkpoints.push(checkpoint);
-      for (const by of some(REVIEWERS, 0.5)) await put({ type: "approval", checkpointOid: checkpoint, by: by.actor.id, verdict: chance(0.9) ? "approve" : "request_changes" }, by);
+      // 승인이 어느 head 를 바꾸는 것인지 적는다. TS 는 보지 않으므로, 적지 않은 것도 섞는다.
+      const replaces = await repo.protectedHead("main");
+      const unnamed: { approval: Record<string, unknown>; by: Person }[] = [];
+      for (const by of some(REVIEWERS, 0.5)) {
+        const approval = { type: "approval", checkpointOid: checkpoint, by: by.actor.id, verdict: chance(0.9) ? "approve" : "request_changes" };
+        const names = replaces !== null && chance(0.7);
+        await put(names ? { ...approval, replaces } : approval, by);
+        if (!names) unnamed.push({ approval, by });
+      }
       const late = chance(0.3); // 체크포인트 뒤에 온 작업
       const before = `${dir}-before`;
       if (late) {
@@ -134,9 +142,22 @@ test("같은 요청에 같은 답을 한다", async () => {
       const ask = (dir: string): Promise<Answer> => rust<Answer>("finalize", {
         dir, view: "main", checkpoint, parent, by: by.actor.id, signature: governed ? signMessage(by.key.privateKey, message) : undefined, roots: governed ? [root.publicKey] : [],
       });
-      const got = await ask(copy);
+      let got = await ask(copy);
       const want: Answer = await (await Repo.open(dir)).finalize({ view: "main", newCheckpoint: checkpoint, parentHead: parent, by: by.actor.id });
       const what = `seed ${seed} · ${round} · ${JSON.stringify({ got, want })} — 다시 돌리기: AVCS_CROSS_SEED=${seed} npm run cross`;
+      // head 의 작업이 빠지면 Rust 는 지금 head 를 적은 승인만 센다. 모두 적으면 답이 같다.
+      if (got.code === "replaces") {
+        assert.ok(head !== null && unnamed.length > 0, what);
+        const copied = await Repo.open(copy);
+        for (const { approval, by } of unnamed) {
+          const named: Record<string, unknown> = { ...approval, replaces: head, createdAt: at(clock) };
+          named.sig = { keyId: by.actor.id, alg: "ed25519", sig: signMessage(by.key.privateKey, computeOid("approval", named)) };
+          await copied.store.put(named as unknown as AnyObject);
+        }
+        seen.replaces = (seen.replaces ?? 0) + 1;
+        got = await ask(copy);
+        assert.notEqual(got.code, "replaces", what);
+      }
       // 결정을 기다리거나 충돌에서 진 작업이 있던 체크포인트는, 그 뒤에 작업이 더 오면 Rust 가 다시 만들라고 한다.
       if (got.code === "tree" && late) {
         // 까닭이 그것뿐인지: 뒤에 온 작업이 없으면 답이 같고, 이력 밖에 접기에 드는 작업이 있었다.
