@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use crate::error::AtPath;
-use crate::fsio::{Staged, Swapped, is_taken, is_temporary, names, put_new, random, read_opt};
+use crate::fsio::{
+    Staged, Swapped, is_taken, is_temporary, mkdir, names, put_new, random, read_opt,
+};
 use crate::lock::LockGuard;
 use crate::membership::is_signed;
 use crate::oid::{has_type, is_oid, type_of};
@@ -52,7 +54,7 @@ pub(crate) fn remove(path: &Path) -> Result<bool, StoreError> {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[must_use = "it tells whether to call again"]
 pub struct Leftovers {
-    /// How many files are gone.
+    /// How many files are gone, or empty in the case of packs that were never finished.
     pub removed: usize,
     /// Temporary files were left because they are not old enough. They may hold the original of
     /// a blob that was redacted since. After this long, the ones there are now will be old
@@ -100,7 +102,8 @@ pub(crate) fn needs_roots(oid: &str) -> bool {
 impl ObjectStore {
     /// Remove the temporary files of writers that were killed, if they are at least `older_than`
     /// old, and finish what a killed [`pack`](Self::pack) had begun. Nothing else removes the
-    /// files.
+    /// files. A pack of that age that never got an index is emptied if the store has all that is in
+    /// it; otherwise [`fsck`](Self::fsck) tells about it.
     ///
     /// Give the store its root keys first, by [`with_roots`](Self::with_roots). Without them, a
     /// copy that may be the better one is left where nobody reads it.
@@ -132,8 +135,9 @@ impl ObjectStore {
                 break;
             }
         }
+        let emptied = self.empty_orphans(older_than)?;
         Ok(Leftovers {
-            removed: removed + settled.gone,
+            removed: removed + settled.gone + emptied,
             again_in,
             undecided: settled.undecided,
         })
@@ -249,7 +253,10 @@ impl ObjectStore {
     /// Move the copy of `oid` at `from` to a name that only the caller uses; see [`aside_path`].
     /// `None` if it is gone.
     fn take(&self, oid: &str, from: &Path) -> Result<Option<PathBuf>, StoreError> {
-        let own = aside_path(&self.path_for(oid)?, random());
+        let path = self.path_for(oid)?;
+        // The copy may come from another directory, on a disk where that was the same.
+        path.parent().map_or(Ok(()), mkdir)?;
+        let own = aside_path(&path, random());
         match fs::rename(from, &own) {
             Ok(()) => Ok(Some(own)),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
@@ -503,7 +510,7 @@ pub(crate) mod step {
         HOOK.set(None);
     }
 
-    pub(super) fn reached() {
+    pub(crate) fn reached() {
         if let Some(mut hook) = HOOK.take() {
             hook();
             HOOK.set(Some(hook));

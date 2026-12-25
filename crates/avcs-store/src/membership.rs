@@ -54,6 +54,15 @@ impl Admins {
     ///
     /// A peer can withhold a revocation. Signatures cannot show that something is missing.
     pub fn load(store: &ObjectStore) -> Result<Self, StoreError> {
+        Self::load_without(store, &HashSet::new())
+    }
+
+    /// [`load`](Self::load), with no error for those of the memberships `given_up`, which a person
+    /// decided to do without.
+    pub(crate) fn load_without(
+        store: &ObjectStore,
+        given_up: &HashSet<&str>,
+    ) -> Result<Self, StoreError> {
         let mut governance = Governance::Ungoverned;
         let mut unverified = Vec::new();
         let mut granted: Vec<(String, PublicKey, RoleName)> = Vec::new();
@@ -63,7 +72,11 @@ impl Admins {
                 [] => Governance::NoRoot,
                 _ => Governance::Rooted,
             };
-            let Some(m) = store.endorsed_copy(&oid)? else {
+            let endorsed = match store.endorsed_copy(&oid) {
+                Err(StoreError::Corrupt { .. }) if given_up.contains(oid.as_str()) => None,
+                endorsed => endorsed?,
+            };
+            let Some(m) = endorsed else {
                 unverified.push(oid);
                 continue;
             };

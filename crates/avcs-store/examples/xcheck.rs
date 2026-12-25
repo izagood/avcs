@@ -17,6 +17,7 @@ use avcs_reducer::{ReduceInput, Reduction, materialize, reduce};
 use avcs_repo::{Finalize, FoldOptions, Verdict, finalize, fold_view};
 use avcs_store::keystore::{KeyFile, Keystore};
 use avcs_store::lock::LockOptions;
+use avcs_store::membership::Admins;
 use avcs_store::redaction::apply_redactions;
 use avcs_store::{ObjectStore, find_repo_root};
 use serde_json::{Value as Json, json};
@@ -164,7 +165,11 @@ fn run(req: &Json) -> Res<Json> {
         "put" => json!(store()?.put(&req["object"].clone().into())?),
         "putMany" => {
             let objs: Vec<Value> = list("objects").into_iter().map(Into::into).collect();
-            let puts = store()?.put_many(&objs)?;
+            let puts = match req["roots"].is_null() {
+                true => store()?,
+                false => rooted(req)?,
+            }
+            .put_many(&objs)?;
             json!(
                 puts.iter()
                     .map(|p| json!([p.oid, p.existed]))
@@ -193,6 +198,19 @@ fn run(req: &Json) -> Res<Json> {
             Json::Null
         }
         "pack" => json!(store()?.pack()?),
+        "salvage" => {
+            let done = rooted(req)?.salvage(&typed::<Vec<String>>(&req["giveUp"])?)?;
+            json!({ "recovered": done.recovered, "setAside": done.set_aside.len(),
+                "memberships": done.memberships, "missing": done.missing, "unconfirmed": done.unconfirmed, "unnamed": done.unnamed })
+        }
+        // As whoever opens a store does; tells whether it may be used, and who is an admin then.
+        "open" => {
+            let s = rooted(req)?;
+            _ = s.remove_leftovers(Duration::ZERO)?;
+            let lost = s.compare_copies()?.lost.count;
+            let usable = !s.fsck(true)?.is_damaged() && lost == 0;
+            json!({ "usable": usable, "noAdmin": Admins::load(&s).ok().map(|a| a.is_empty()) })
+        }
         "redact" => json!(apply_redactions(&rooted(req)?)?.applied),
         "view" => {
             let options = FoldOptions {

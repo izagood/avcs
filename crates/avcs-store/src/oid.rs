@@ -32,6 +32,17 @@ pub(crate) fn has_type(oid: &str, kind: &str) -> bool {
     type_of(oid) == Some(kind)
 }
 
+/// `name` without what a file system that does not tell upper from lower case takes for the same.
+/// There are letters with one upper case that have two lower ones.
+pub(crate) fn folded(name: &str) -> String {
+    name.to_lowercase().to_uppercase()
+}
+
+/// The oid that a file called `name` may have been stored as, on such a file system.
+pub(crate) fn oid_like(name: &str) -> String {
+    folded(name).to_lowercase()
+}
+
 /// The type of the object `oid`.
 pub(crate) fn type_of(oid: &str) -> Option<&str> {
     oid.rsplit_once('_').map(|(kind, _)| kind)

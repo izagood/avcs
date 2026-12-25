@@ -15,7 +15,8 @@ use crate::condition::{Condition, condition, is_copy};
 use crate::error::AtPath;
 use crate::fsio::{mkdir, names, random, read_opt, read_text};
 use crate::leftovers::{Settled, aside_path, needs_roots, remove};
-use crate::oid::{has_type, is_oid};
+use crate::oid::{folded, has_type, is_oid};
+use crate::orphan::size_of;
 use crate::store::{Judge, decode_object};
 use crate::{ObjectStore, StoreError};
 
@@ -35,15 +36,15 @@ enum Step {
 }
 
 #[derive(Debug, Clone)]
-struct Loc {
-    file: PathBuf,
+pub(crate) struct Loc {
+    pub(crate) file: PathBuf,
     offset: u64,
     length: u64,
 }
 
 impl Loc {
     /// The bytes there, which are a copy of `oid`.
-    fn read(&self, oid: &str) -> Result<Vec<u8>, StoreError> {
+    pub(crate) fn read(&self, oid: &str) -> Result<Vec<u8>, StoreError> {
         let mut f = File::open(&self.file).at(&self.file)?;
         f.seek(SeekFrom::Start(self.offset)).at(&self.file)?;
         let mut buf = Vec::new();
@@ -59,7 +60,7 @@ impl Loc {
 }
 
 /// The number of the pack that a file of this name belongs to.
-fn pack_number(file: &str) -> Option<u64> {
+pub(crate) fn pack_number(file: &str) -> Option<u64> {
     let stem = file.strip_prefix("pack-")?.split('.').next()?;
     stem.parse().ok()
 }
@@ -90,14 +91,14 @@ impl PackIndex {
 /// A line of an index: a name, an offset and a length. The name is an oid unless something is
 /// wrong.
 #[derive(Clone, Copy)]
-struct Line<'t> {
-    name: &'t str,
-    offset: u64,
-    length: u64,
+pub(crate) struct Line<'t> {
+    pub(crate) name: &'t str,
+    pub(crate) offset: u64,
+    pub(crate) length: u64,
 }
 
 impl<'t> Line<'t> {
-    fn parse(line: &'t str) -> Option<Self> {
+    pub(crate) fn parse(line: &'t str) -> Option<Self> {
         let number = |s: &str| match s.bytes().all(|b| b.is_ascii_digit()) {
             true => s.parse().ok(),
             false => None,
@@ -112,14 +113,14 @@ impl<'t> Line<'t> {
         })
     }
 
-    fn end(&self) -> Option<u64> {
+    pub(crate) fn end(&self) -> Option<u64> {
         self.offset.checked_add(self.length)
     }
 }
 
 /// The lines of an index if all is well: each names an object, and these follow one another from
 /// the start of the pack to its end, `size`, without a gap.
-fn sound_lines(text: &str, size: Option<u64>) -> Option<Vec<Line<'_>>> {
+pub(crate) fn sound_lines(text: &str, size: Option<u64>) -> Option<Vec<Line<'_>>> {
     let mut next = 0;
     let mut lines = Vec::new();
     let all = match text {
@@ -175,15 +176,15 @@ pub(crate) fn oid_written_in(raw: &[u8]) -> Option<String> {
 }
 
 /// An object in a pack.
-struct Record {
+pub(crate) struct Record {
     offset: u64,
     length: u64,
     /// The oid that its content has, if it can be decoded.
     oid: Option<String>,
     /// Whether that is also written in it, so that it is certainly not damaged.
-    intact: bool,
+    pub(crate) intact: bool,
     /// What an index calls it: the oid it was stored as, or the last part if that looks like a path.
-    name: Option<String>,
+    pub(crate) name: Option<String>,
 }
 
 impl Record {
@@ -200,13 +201,13 @@ impl Record {
     }
 
     /// Its bytes in the pack `data`.
-    fn raw<'d>(&self, data: &'d [u8]) -> &'d [u8] {
+    pub(crate) fn raw<'d>(&self, data: &'d [u8]) -> &'d [u8] {
         &data[self.offset as usize..(self.offset + self.length) as usize]
     }
 }
 
 /// The objects in a pack, up to the first bytes that are none, and where that is.
-fn records(data: &[u8]) -> (Vec<Record>, usize) {
+pub(crate) fn records(data: &[u8]) -> (Vec<Record>, usize) {
     let (mut out, mut at) = (Vec::new(), 0);
     while let Some(length) = object_len(&data[at..]) {
         out.push(Record::new(&data[at..at + length], at));
@@ -226,10 +227,14 @@ fn agreeing<'t>(text: &'t str, records: &[Record], data: &[u8]) -> (Vec<&'t str>
         let after = rest.strip_prefix(written.as_str());
         let name = match after.is_some_and(|after| after.starts_with(&place)) {
             true => written.len(),
-            false => match rest.find(&place) {
-                Some(end) if is_alias(&rest[..end], written, r.raw(data)) => end,
-                _ => break,
-            },
+            false => {
+                let is_name = |end: &usize| is_alias(&rest[..*end], written, r.raw(data));
+                let mut ends = places(rest, &place, written).into_iter().flatten();
+                match ends.find(is_name) {
+                    Some(end) => end,
+                    None => break,
+                }
+            }
         };
         names.push(&rest[..name]);
         rest = &rest[name + place.len()..];
@@ -237,10 +242,19 @@ fn agreeing<'t>(text: &'t str, records: &[Record], data: &[u8]) -> (Vec<&'t str>
     (names, rest)
 }
 
+/// Where in `rest`, which starts with a name for `written`, that name may end and `place` follow.
+/// A name can have text like `place` in it. It has as many lines as `written`, so there is one place
+/// to look; the other one is for a name that has fewer.
+fn places(rest: &str, place: &str, written: &str) -> [Option<usize>; 2] {
+    let lines = written.matches('\n').count();
+    let after = rest.match_indices('\n').nth(lines).map(|(at, _)| at + 1);
+    let end = after.and_then(|after| rest[..after].strip_suffix(place));
+    [end.map(str::len), rest.find(place)]
+}
+
 /// Whether the record `raw`, in which `written` is written, can have been in a file called `name`:
 /// a file system that takes both for the same keeps the name that was there first.
 fn is_alias(name: &str, written: &str, raw: &[u8]) -> bool {
-    let folded = |name: &str| name.to_lowercase().to_uppercase();
     // There can be more to other letters than their case.
     let same = folded(name) == folded(written) || !name.is_ascii() && !written.is_ascii();
     same && name.contains('\n') <= written.contains('\n')
@@ -252,14 +266,14 @@ fn is_alias(name: &str, written: &str, raw: &[u8]) -> bool {
 
 /// What an index that is not sound comes to.
 #[derive(Default)]
-struct Sorted {
+pub(crate) struct Sorted {
     /// The objects that are in the pack, and where.
-    found: Vec<(String, u64, u64)>,
+    pub(crate) found: Vec<(String, u64, u64)>,
     /// Those that may be or have been in it, with where to look if there is something to see. It
     /// counts only if it is confirmed; see [`ObjectStore::read_doubtful`].
-    doubtful: Vec<(String, Option<(u64, u64)>)>,
+    pub(crate) doubtful: Vec<(String, Option<(u64, u64)>)>,
     /// Whether the index still fits the pack, so that only names in it are not sound.
-    fits: bool,
+    pub(crate) fits: bool,
 }
 
 /// Read an index that is not sound along with its pack, `data`.
@@ -268,7 +282,7 @@ struct Sorted {
 /// objects that may be damaged, what else there should be, and whether the pack is still what it
 /// was: as long as the two agree, or if every object in it is intact, it is. After that an object
 /// that needs a signature may not be what was packed there.
-fn sort_out(text: &str, data: &[u8]) -> Sorted {
+pub(crate) fn sort_out(text: &str, data: &[u8]) -> Sorted {
     let (records, end) = records(data);
     let complete = end == data.len();
     let (names, rest) = agreeing(text, &records, data);
@@ -380,7 +394,7 @@ impl ObjectStore {
     }
 
     /// The names of the index files, oldest first: pack-10 is after pack-9.
-    fn index_files(&self) -> Result<Vec<String>, StoreError> {
+    pub(crate) fn index_files(&self) -> Result<Vec<String>, StoreError> {
         let mut files = names(&self.root.join("packs"), false)?;
         files.retain(|n| n.ends_with(".idx"));
         files.sort_by_key(|n| (n.len(), n.clone()));
@@ -408,13 +422,8 @@ impl ObjectStore {
             offset,
             length,
         };
-        let size = match fs::metadata(&file) {
-            Ok(meta) => Some(meta.len()),
-            // Reading from it tells.
-            Err(e) if e.kind() == ErrorKind::NotFound => None,
-            Err(e) => return Err(e).at(&file),
-        };
-        if let Some(lines) = sound_lines(&text, size) {
+        // Without the pack, all that the index names may be gone, which is no error but damage.
+        if let Some(lines) = sound_lines(&text, Some(size_of(&file)?)) {
             let lines = lines.into_iter();
             let locs = lines.map(|l| (l.name.to_owned(), loc(l.offset, l.length)));
             return Ok((locs.collect(), None));
@@ -497,15 +506,19 @@ impl ObjectStore {
         Ok((copies, lost))
     }
 
+    /// Where the packs have or may have something stored as `oid`, the best place to look last.
+    pub(crate) fn packed_places(&self, oid: &str) -> Result<Vec<Loc>, StoreError> {
+        self.with_packs(|index| {
+            let all = [index.doubtful.get(oid), index.older.get(oid)];
+            let all = all.into_iter().flatten().flatten();
+            all.chain(index.locs.get(oid)).cloned().collect()
+        })
+    }
+
     /// What the packs have stored as `oid`, whatever it is. It counts only as far as it is checked.
     pub(crate) fn packed_bytes(&self, oid: &str) -> Result<Vec<Vec<u8>>, StoreError> {
-        let locs = self.with_packs(|index| {
-            let all = [index.older.get(oid), index.doubtful.get(oid)];
-            let all = all.into_iter().flatten().flatten();
-            all.chain(index.locs.get(oid)).cloned().collect::<Vec<_>>()
-        })?;
         let mut found = Vec::new();
-        for loc in locs {
+        for loc in self.packed_places(oid)? {
             match loc.read(oid) {
                 Err(StoreError::Corrupt { .. }) => {}
                 raw => found.push(raw?),
@@ -582,6 +595,8 @@ impl ObjectStore {
     /// Fold every loose non-blob object into a new packfile; returns how many. Blobs stay
     /// loose so that redaction can always overwrite their bytes in place.
     ///
+    /// A damaged object stays loose, where it is replaced when it is stored again.
+    ///
     /// Give the store its root keys first, by [`with_roots`](Self::with_roots). Without them, a
     /// membership or an object that a member signs stays loose if a pack holds another copy of it, because nobody
     /// can tell which of the two is the better one.
@@ -625,6 +640,10 @@ impl ObjectStore {
         let mut packed = Vec::with_capacity(oids.len());
         for oid in &oids {
             let raw = self.read_raw(oid)?;
+            // Where it is, it can be replaced; a pack does not change any more.
+            if matches!(condition(oid, &raw), Condition::Damaged(_)) {
+                continue;
+            }
             // What is packed last wins, so only a better copy may follow another. A writer that
             // was suspended may have put a worse one in place just now. Without root keys nobody
             // can tell.
@@ -735,8 +754,8 @@ impl ObjectStore {
 
     /// Create the next `.pack` file, empty, and return its number and its path without the
     /// extension. A pack counts only once it has an index, so one that is never finished does no
-    /// harm.
-    fn reserve_pack(&self) -> Result<(u64, PathBuf), StoreError> {
+    /// harm; [`remove_leftovers`](Self::remove_leftovers) empties it.
+    pub(crate) fn reserve_pack(&self) -> Result<(u64, PathBuf), StoreError> {
         let dir = self.root.join("packs");
         mkdir(&dir)?;
         let next = |f: &String| pack_number(f)?.checked_add(1);
