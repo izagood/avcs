@@ -62,9 +62,9 @@ impl Limit {
             Limit::ConcurrentEdits => 200,
             Limit::TotalLines => 100_000_000,
             Limit::LinesTimesEdits => 500_000,
-            Limit::ComparedLines => 100_000_000,
+            Limit::ComparedLines => 75_000_000,
             Limit::MergedBytes => 256 << 20,
-            Limit::ReadBytes => 3 << 30,
+            Limit::ReadBytes => 5 << 28,
             Limit::ConflictBytes => 256 << 20,
             Limit::SettledEdits => 100_000_000,
         }
@@ -80,12 +80,49 @@ pub(crate) struct Meter<'a> {
     settled: Cell<u64>,
 }
 
+/// What it takes to read a content as text, where whatever is not UTF-8 is replaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TextShape {
+    /// The bytes of the text.
+    pub bytes: u64,
+    /// Nothing has to be replaced. The size does not tell: a replacement can be as long as what
+    /// it stands for.
+    pub utf8: bool,
+}
+
+impl TextShape {
+    pub const EMPTY: Self = Self::utf8(0);
+
+    /// The shape of `bytes` bytes of UTF-8.
+    pub const fn utf8(bytes: u64) -> Self {
+        Self { bytes, utf8: true }
+    }
+
+    pub fn of(content: &[u8]) -> Self {
+        if std::str::from_utf8(content).is_ok() {
+            return Self::utf8(content.len() as u64);
+        }
+        let replacement = char::REPLACEMENT_CHARACTER.len_utf8();
+        let len = |c: std::str::Utf8Chunk| {
+            let replaced = if c.invalid().is_empty() {
+                0
+            } else {
+                replacement
+            };
+            c.valid().len() + replaced
+        };
+        Self {
+            bytes: content.utf8_chunks().map(|c| len(c) as u64).sum(),
+            utf8: false,
+        }
+    }
+}
+
 /// What the limits need to know about a content.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Shape {
     pub lines: usize,
-    /// Its bytes as text, see [`text_len`].
-    pub text: u64,
+    pub text: TextShape,
     /// It can be merged by line: it is text, and not too long.
     pub mergeable: bool,
 }
@@ -95,7 +132,7 @@ impl Shape {
         let lines = 1 + content.iter().filter(|b| **b == b'\n').count();
         Self {
             lines,
-            text: text_len(content),
+            text: TextShape::of(content),
             mergeable: lines <= MAX_LINES && !content.contains(&0),
         }
     }
@@ -127,23 +164,6 @@ impl<'a> Shapes<'a> {
         let known = oid.and_then(|o| self.0.get(o));
         known.copied().unwrap_or_else(|| Shape::of(&[]))
     }
-}
-
-/// How many bytes `content` has as text, where whatever is not UTF-8 is replaced.
-fn text_len(content: &[u8]) -> u64 {
-    if std::str::from_utf8(content).is_ok() {
-        return content.len() as u64;
-    }
-    let replacement = char::REPLACEMENT_CHARACTER.len_utf8();
-    let len = |c: std::str::Utf8Chunk| {
-        let replaced = if c.invalid().is_empty() {
-            0
-        } else {
-            replacement
-        };
-        c.valid().len() + replaced
-    };
-    content.utf8_chunks().map(|c| len(c) as u64).sum()
 }
 
 impl<'a> Meter<'a> {
