@@ -132,11 +132,68 @@ pub fn cbor_fields(buf: &[u8]) -> Option<Vec<(&str, &[u8])>> {
     r.buf.is_empty().then_some(fields)
 }
 
-struct Reader<'a> {
+/// A value, or the start of one that has others in it.
+pub(crate) enum Token<'a> {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Text(&'a str),
+    /// With so many values in it, if that is known.
+    Array(Option<u64>),
+    /// With so many entries, if that is known.
+    Map(Option<u64>),
+}
+
+pub(crate) struct Reader<'a> {
     buf: &'a [u8],
 }
 
 impl<'a> Reader<'a> {
+    pub fn new(buf: &'a [u8]) -> Self {
+        Self { buf }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    /// The next value. Those in an array or a map come one by one after it.
+    pub fn token(&mut self) -> Result<Token<'a>, CoreError> {
+        let ib = self.uint(1)? as u8;
+        let (major, info) = (ib >> 5, ib & 0x1f);
+        Ok(match (major, info) {
+            (ARRAY, _) => Token::Array(Some(self.arg(info)?)),
+            (MAP, _) => Token::Map(Some(self.arg(info)?)),
+            (TEXT, _) => {
+                let len = self.arg(info)?;
+                let text = std::str::from_utf8(self.take(len)?);
+                Token::Text(text.map_err(|e| CoreError::Cbor(e.to_string()))?)
+            }
+            _ => match self.scalar(major, info)? {
+                Value::Bool(b) => Token::Bool(b),
+                Value::Num(n) => Token::Num(n),
+                _ => Token::Null,
+            },
+        })
+    }
+
+    /// A value that is neither a text nor has others in it.
+    fn scalar(&mut self, major: u8, info: u8) -> Result<Value, CoreError> {
+        match major {
+            UINT => Ok(Value::Num(self.arg(info)? as f64)),
+            NEGINT => Ok(Value::Num(-1.0 - self.arg(info)? as f64)),
+            7 => match info {
+                20 => Ok(Value::Bool(false)),
+                21 => Ok(Value::Bool(true)),
+                22 | 23 => Ok(Value::Null),
+                26 => Ok(Value::Num(f64::from(f32::from_bits(self.uint(4)? as u32)))),
+                27 => Ok(Value::Num(f64::from_bits(self.uint(8)?))),
+                _ => Err(CoreError::Cbor(format!("unsupported simple value {info}"))),
+            },
+            _ => Err(CoreError::Cbor(format!("unsupported major type {major}"))),
+        }
+    }
+
     fn take(&mut self, n: u64) -> Result<&'a [u8], CoreError> {
         let split = usize::try_from(n)
             .ok()
@@ -218,8 +275,6 @@ impl<'a> Reader<'a> {
         let ib = self.uint(1)? as u8;
         let (major, info) = (ib >> 5, ib & 0x1f);
         match major {
-            UINT => Ok(Value::Num(self.arg(info)? as f64)),
-            NEGINT => Ok(Value::Num(-1.0 - self.arg(info)? as f64)),
             TEXT => {
                 let len = self.arg(info)?;
                 // Lossy like Node's `toString("utf8")`: corrupt text then fails the address
@@ -249,15 +304,7 @@ impl<'a> Reader<'a> {
                 }
                 Ok(Value::Obj(out))
             }
-            7 => match info {
-                20 => Ok(Value::Bool(false)),
-                21 => Ok(Value::Bool(true)),
-                22 | 23 => Ok(Value::Null),
-                26 => Ok(Value::Num(f64::from(f32::from_bits(self.uint(4)? as u32)))),
-                27 => Ok(Value::Num(f64::from_bits(self.uint(8)?))),
-                _ => Err(CoreError::Cbor(format!("unsupported simple value {info}"))),
-            },
-            _ => Err(CoreError::Cbor(format!("unsupported major type {major}"))),
+            _ => self.scalar(major, info),
         }
     }
 }
