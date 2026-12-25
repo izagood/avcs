@@ -12,7 +12,8 @@ use avcs_store::membership::{Admins, Governance, Voucher, role_weight};
 use serde::de::DeserializeOwned;
 
 use crate::read::{Meter, Source, check_oid, footprint, if_present, protected, read, typed};
-use crate::{Listed, RepoError, Share};
+use crate::view::HELD_BACK_BYTES;
+use crate::{Absent, Listed, RepoError, Share};
 
 /// Who may say what in a repository.
 ///
@@ -87,6 +88,13 @@ impl Trust {
         self.members.as_ref().and_then(|m| m.voucher(oid, obj))
     }
 
+    /// Who would vouch for `obj`, stored as `oid`, if their key had not been revoked.
+    pub(crate) fn revoked_voucher(&self, oid: &str, obj: &Value) -> Option<Voucher<'_>> {
+        self.members
+            .as_ref()
+            .and_then(|m| m.revoked_voucher(oid, obj))
+    }
+
     /// Whether what `voucher` signed counts, or what nobody did, if it takes the role `min` or a
     /// higher one.
     pub(crate) fn suffices(&self, voucher: Option<Voucher>, min: &RoleName) -> bool {
@@ -142,12 +150,23 @@ pub(crate) struct Records<'a> {
     pub head: Option<&'a HashSet<String>>,
     /// The bytes of everything that is kept.
     pub held: Meter,
-    /// How many of them each member signed with each key.
+    /// The bytes of what is kept of operations that are held back: what they were built on.
+    /// Also how many there may be.
+    pub held_back: (u64, u64),
+    /// How many of those in `held` each member signed with each key.
     signed: HashMap<(&'a str, &'a PublicKey), u64>,
+    /// The members who signed something with a key that was revoked, with that key.
+    revoked: HashSet<(&'a str, &'a PublicKey)>,
+    /// Who signed the first operation that names an intent, by the intent.
+    intents: HashMap<String, Voucher<'a>>,
     /// The operations that count.
     pub operations: Meter,
     /// What would count if it had the form its type has.
     pub malformed: Listed<String>,
+    /// Go on if something below the protected head of another view cannot be read, and list it in
+    /// `unusable`. Then nobody can tell what that was built on.
+    pub lenient: bool,
+    pub unusable: Vec<Absent>,
     /// See [`accepted_by_others`](Self::accepted_by_others).
     accepted: Option<Accepted>,
     /// The operations among those read so far that count although no member vouches for them.
@@ -172,9 +191,14 @@ impl<'a> Records<'a> {
             view,
             head: None,
             held: Meter::new(Limit::ObjectBytes),
+            held_back: (0, HELD_BACK_BYTES),
             signed: HashMap::new(),
+            revoked: HashSet::new(),
+            intents: HashMap::new(),
             operations: Meter::new(Limit::Operations),
             malformed: Listed::default(),
+            lenient: false,
+            unusable: Vec::new(),
             accepted: None,
             unsigned: HashSet::new(),
         }
@@ -199,6 +223,7 @@ impl<'a> Records<'a> {
         let shares = self.signed.iter().map(|((actor, key), bytes)| Share {
             actor: (*actor).to_owned(),
             public_key: key.to_pem(),
+            revoked: self.revoked.contains(&(*actor, *key)),
             bytes: *bytes,
         });
         let mut shares: Vec<Share> = shares.collect();
@@ -280,20 +305,45 @@ impl<'a> Records<'a> {
     /// `obj`, the operation stored as `oid`, unless it is to be held back: somebody has to vouch
     /// for it, and it has to have the form of one.
     pub fn operation(&mut self, oid: &str, obj: &Value) -> Result<Option<Operation>, RepoError> {
+        Ok(self.operation_by(oid, obj)?.0)
+    }
+
+    /// [`operation`](Self::operation), and who signed it, be it with a key that was revoked.
+    pub fn operation_by(
+        &mut self,
+        oid: &str,
+        obj: &Value,
+    ) -> Result<(Option<Operation>, Option<Voucher<'a>>), RepoError> {
         let by = self.trust.voucher(oid, obj);
         if !self.trust.suffices(by, &RoleName::Proposer) {
             if !self.is_accepted(oid)? {
-                return Ok(None);
+                let by = by.or_else(|| {
+                    let by = self.trust.revoked_voucher(oid, obj)?;
+                    self.revoked.insert((by.actor, by.key));
+                    Some(by)
+                });
+                return Ok((None, by));
             }
             check_oid(oid, obj)?;
             self.unsigned.insert(oid.to_owned());
         }
         self.operations.add(1)?;
         let op: Option<Operation> = self.keep(oid, obj, by)?;
-        Ok(op.map(|op| Operation {
+        if let (Some(op), Some(by)) = (&op, by)
+            && !self.intents.contains_key(&op.intent_oid)
+        {
+            self.intents.insert(op.intent_oid.clone(), by);
+        }
+        let op = op.map(|op| Operation {
             oid: Some(oid.to_owned()),
             ..op
-        }))
+        });
+        Ok((op, by))
+    }
+
+    /// Who to count the intent `oid` for.
+    pub fn user_of(&self, oid: &str) -> Option<Voucher<'a>> {
+        self.intents.get(oid).copied()
     }
 
     /// The operations that count although no member vouches for them: a reviewer promoted them, or
@@ -314,7 +364,8 @@ impl<'a> Records<'a> {
                         }
                     }
                 }
-                let [head, elsewhere] = protected(self.store, self.view, self.head)?;
+                let unusable = self.lenient.then_some(&mut self.unusable);
+                let [head, elsewhere] = protected(self.store, self.view, self.head, unusable)?;
                 Accepted {
                     head,
                     elsewhere,

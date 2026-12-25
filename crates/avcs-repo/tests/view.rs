@@ -1106,6 +1106,14 @@ fn what_the_head_of_another_view_was_built_on_matters_as_far_as_it_is_here() {
 
 #[test]
 fn what_the_heads_of_other_views_lack_is_listed() {
+    for waits in 0..4 {
+        lacks(waits);
+    }
+}
+
+/// If `waits`, something in the view waits for its content, for another operation or for somebody to
+/// vouch for it, which has nothing to do with the head of the other one.
+fn lacks(waits: usize) {
     let r = Repo::new();
     let ai = r.member("ai:a", "proposer");
     let blob = r.blob("a");
@@ -1123,9 +1131,23 @@ fn what_the_heads_of_other_views_lack_is_listed() {
     );
     let checkpoint = r.checkpoint(&[&head, &on_line], "h");
     r.store.set_ref("head:other", &checkpoint).unwrap();
+    match waits {
+        1 => {
+            let gone = r.blob("gone");
+            r.write_blob("w", &gone, &[], &ai);
+            r.take(&gone);
+        }
+        2 => {
+            let gone = r.write_blob("gone", &blob, &[], &ai);
+            r.write_blob("w", &blob, &[&gone], &ai);
+            r.take(&gone);
+        }
+        3 => _ = r.write("w", "human:out", None, json!({})),
+        _ => (),
+    }
     let listed = || {
         let fold = r.fold();
-        assert!(fold.pending.is_empty());
+        assert_eq!(fold.pending.len(), usize::from(waits == 1 || waits == 2));
         let absent = fold.absent_elsewhere;
         assert_eq!(absent.count, absent.first.len());
         let pairs = absent.first.into_iter().map(|a| (a.named_by, a.oid));
@@ -1157,6 +1179,15 @@ fn what_the_heads_of_other_views_lack_is_listed() {
     std::fs::write(&file, "{").unwrap();
     assert_eq!(listed().1, [(checkpoint.clone(), on_line.clone())]);
     std::fs::write(&file, whole).unwrap();
+    // One that is not what it was is noticed if it matters who settled something.
+    let kept = r.store.get(&on_line).unwrap();
+    r.alter(&on_line, "declaredPurpose", json!("q"));
+    let expected = match waits {
+        1 | 3 => vec![(checkpoint.clone(), on_line.clone())],
+        _ => vec![],
+    };
+    assert_eq!(listed(), (3, expected));
+    r.store.overwrite_at(&on_line, &kept).unwrap();
     r.take(&checkpoint);
     assert_eq!(listed(), (3, vec![("head:other".into(), checkpoint)]));
 }

@@ -15,8 +15,11 @@ pub struct Absent {
 pub struct Share {
     /// The member.
     pub actor: String,
-    /// The key it is signed with, as a membership holds it. Revoking it takes this away.
+    /// The key it is signed with, as a membership holds it. Revoking it takes this away, or most of
+    /// it.
     pub public_key: String,
+    /// Whether the key was revoked already. What is left of it is a trace of each operation.
+    pub revoked: bool,
     /// About how many bytes of memory it takes up.
     pub bytes: u64,
 }
@@ -75,7 +78,8 @@ pub enum RepoError {
         /// The limit.
         source: ReduceError,
         /// Who signed most of what was read until then, at most [`MAX_SHARES`](Self::MAX_SHARES)
-        /// keys, the largest share first. Intents belong to nobody.
+        /// keys, the largest share first. An
+        /// intent belongs to whoever signed the first operation that names it.
         shares: Vec<Share>,
     },
     /// The operations could not be reduced, or whoever asked for it did not want to wait any
