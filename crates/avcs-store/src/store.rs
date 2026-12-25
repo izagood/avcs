@@ -6,11 +6,10 @@ use std::sync::Mutex;
 
 use avcs_core::identity::PublicKey;
 use avcs_core::value::Map;
-use avcs_core::{
-    Value, assert_interop_safe, compute_oid, decode_cbor, encode_cbor, looks_like_cbor,
-};
+use avcs_core::{Value, assert_interop_safe, compute_oid, encode_cbor};
 
 use crate::StoreError;
+use crate::condition::decode;
 use crate::fsio::{Durability, Swaps, is_taken, is_temporary, mkdir, names, read_opt};
 use crate::leftovers::{Supplanted, needs_roots, remove};
 use crate::lock::{COPIES, LockGuard, LockOptions};
@@ -973,12 +972,7 @@ fn with_oid(mut payload: Map, oid: &str) -> Value {
 
 /// Decode stored bytes: CBOR, or the JSON that older stores hold.
 pub(crate) fn decode_object(raw: &[u8], oid: &str) -> Result<Value, StoreError> {
-    let decoded = if looks_like_cbor(raw) {
-        decode_cbor(raw)
-    } else {
-        Value::from_json(&String::from_utf8_lossy(raw))
-    };
-    decoded.map_err(|e| StoreError::Corrupt {
+    decode(raw).map_err(|e| StoreError::Corrupt {
         oid: oid.to_owned(),
         reason: e.to_string(),
     })

@@ -11,7 +11,7 @@ use avcs_core::{Value, base64, compute_oid, identity};
 use avcs_objects::AnyObject;
 use avcs_store::keystore::{KeyFile, Keystore};
 use avcs_store::lock::{LockOptions, acquire};
-use avcs_store::membership::Governance;
+use avcs_store::membership::{Admins, Governance};
 use avcs_store::redaction::{Redactions, apply_redactions, redacted_stub};
 use avcs_store::{Leftovers, ObjectStore, Put, StoreError, find_repo_root, resolve_store_dir};
 
@@ -273,7 +273,8 @@ fn files_that_are_not_objects_do_not_get_in_the_way() {
     fs::remove_file(s.root().join("objlog")).unwrap();
     for packed in [false, true] {
         let r = s.fsck(true).unwrap();
-        let mut found: Vec<String> = r.corrupt.into_iter().map(|c| c.oid).collect();
+        assert!(r.corrupt.is_empty() && r.foreign.count == strays.len());
+        let mut found: Vec<String> = r.foreign.first.into_iter().map(|c| c.oid).collect();
         found.sort();
         let mut expected = strays.to_vec();
         expected.sort();
@@ -295,6 +296,101 @@ fn files_that_are_not_objects_do_not_get_in_the_way() {
             assert_eq!(s.pack().unwrap(), oids.len() - 1, "all but the blob");
         }
     }
+}
+
+/// Records that another implementation may store and this one does not, with what they are stored as.
+fn foreign_records() -> Vec<(String, Vec<u8>)> {
+    let encoded = |kind: &str, mut m: avcs_core::value::Map| {
+        let oid = compute_oid(kind, &m).unwrap();
+        m.insert("oid".into(), oid.as_str().into());
+        (oid, avcs_core::encode_cbor(&Value::Obj(m)).unwrap())
+    };
+    let map = |json: &str| obj(json).as_obj().unwrap().clone();
+    let mut records = vec![encoded("A", map(r#"{"type":"A"}"#))];
+    for kind in ["membership", "operation"] {
+        records.push(encoded(kind, map(&format!(r#"{{"type":["{kind}"]}}"#))));
+        // One field more than was hashed, which nests deeper than anything can that is decoded.
+        let (oid, mut raw) = encoded(kind, map(&format!(r#"{{"type":"{kind}"}}"#)));
+        assert_eq!(raw[0], 0xa2);
+        raw[0] += 1;
+        raw.extend([0x61, b'z']);
+        raw.extend([0x81; 300]);
+        raw.push(1);
+        records.push((oid, raw));
+    }
+    records
+}
+
+#[test]
+fn the_check_tells_what_is_foreign_from_what_is_damaged() {
+    let g = Governed::new();
+    let key = keypair();
+    g.member("human:a", &key, ADMIN, Some(&g.root));
+    let records = foreign_records();
+    let trusted = || [PublicKey::from_pem(&g.root.public_key).unwrap()];
+    for (oid, raw) in &records {
+        let file = object_file(&g.store, oid);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, raw).unwrap();
+    }
+    // Loose, in one pack, in several, and in one without the name that is not an oid.
+    for packs in [&records[..0], &records, &records, &records[1..]] {
+        if !packs.is_empty() {
+            let n = names_in(&g.store, "packs");
+            write_pack(&g.store, n as u32, packs);
+        }
+        for s in [
+            ObjectStore::new(&g._dir.0),
+            ObjectStore::new(&g._dir.0).with_roots(trusted()),
+        ] {
+            _ = s.fsck(true).unwrap();
+            assert!(Admins::load(&s).is_ok());
+            let done = s.compare_copies().unwrap();
+            assert!(done.lost.is_empty() && done.replaced == 0);
+            let r = s.fsck(false).unwrap();
+            assert!(r.ok() && !r.is_damaged(), "{r:?}");
+            assert!(r.foreign.count >= records.len(), "{r:?}");
+            assert_eq!(r.foreign.count, r.foreign.first.len());
+        }
+        let s = ObjectStore::new(&g._dir.0).with_roots(trusted());
+        let admins = Admins::load(&s).unwrap();
+        assert!(!admins.is_empty());
+        assert_eq!(admins.unverified.len(), 2);
+    }
+
+    // Next to them damage is still damage.
+    let t = Scratch::new();
+    let s = t.store();
+    let (oid, _) = raw_object("note", "a");
+    let mut changed = raw_object("note", "b").1;
+    changed.truncate(changed.len() - 1);
+    changed.push(2);
+    let mut m = avcs_core::decode_cbor(&changed)
+        .unwrap()
+        .as_obj()
+        .unwrap()
+        .clone();
+    m.insert("oid".into(), oid.as_str().into());
+    let changed = avcs_core::encode_cbor(&Value::Obj(m)).unwrap();
+    write_pack(&s, 0, &[records[0].clone(), (oid.clone(), changed)]);
+    assert!(matches!(s.get(&oid), Err(StoreError::Corrupt { .. })));
+    let r = s.fsck(false).unwrap();
+    assert!(r.corrupt.len() == 1 && r.corrupt[0].oid == oid && r.foreign.count == 1);
+
+    // An object in the wrong place counts for nothing there.
+    let oid = g.store.put(&op(7)).unwrap();
+    assert!(g.store.fsck(false).unwrap().ok());
+    let file = object_file(&g.store, &oid);
+    let elsewhere = g.store.root().join(format!("objects/{oid}.json"));
+    fs::copy(&file, &elsewhere).unwrap();
+    assert!(!g.store.fsck(false).unwrap().is_damaged());
+    fs::remove_file(&file).unwrap();
+    let r = g.store.fsck(false).unwrap();
+    assert!(r.is_damaged() && r.corrupt[0].oid == oid);
+}
+
+fn names_in(s: &ObjectStore, dir: &str) -> usize {
+    fs::read_dir(s.root().join(dir)).map_or(0, |files| files.count() / 2)
 }
 
 /// Paths into the objects directory.
@@ -457,7 +553,8 @@ fn a_signature_is_confirmed_before_a_damaged_pack_is_trusted() {
     assert!(unconfirmed.iter().all(|oid| damaged(s.get(oid))));
     assert!(damaged(s.get(&oids[1])));
     fs::write(&loose[2].0, &loose[2].1).unwrap();
-    assert!(s.get(&oids[1]).is_ok() && damaged(s.get(&unconfirmed[1])));
+    // The one in the pack may have been another copy.
+    assert!(s.get(&unconfirmed[0]).is_ok() && damaged(s.get(&oids[1])));
     let without_roots = ObjectStore::new(&g._dir.0);
     assert!(oids.iter().all(|oid| damaged(without_roots.get(oid))));
 
@@ -702,8 +799,9 @@ fn a_membership_changed_after_signing_makes_no_admin() {
     m.insert("role".into(), "admin".into());
     g.store.overwrite_at(&oid, &Value::Obj(m)).unwrap();
     g.redaction("leak", "human:a", Some(&member));
-    let r = g.apply();
-    assert_eq!((r.applied, r.admins.unverified), (0, vec![oid]));
+    // It may have been a revocation, so nobody can tell who is an admin.
+    let r = apply_redactions(&g.store);
+    assert!(matches!(r, Err(StoreError::Corrupt { oid: at, .. }) if at == oid));
 }
 
 #[test]
@@ -1653,7 +1751,7 @@ fn fsck_completes_the_object_log_at_its_end() {
     fs::create_dir_all(&stray).unwrap();
     fs::write(stray.join("note_1.json"), "{}").unwrap();
     let r = s.fsck(true).unwrap();
-    assert!(r.corrupt.len() == 1 && r.objects_missing_from_log.is_empty());
+    assert!(r.foreign.count == 1 && r.ok());
     fs::remove_dir_all(&stray).unwrap();
 
     // Without a log there is nothing to complete: it is written whole when it is first read.

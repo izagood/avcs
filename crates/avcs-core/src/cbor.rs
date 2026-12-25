@@ -114,6 +114,24 @@ pub fn cbor_text<'a>(buf: &'a [u8], key: &str) -> Option<&'a str> {
     None
 }
 
+/// The keys of the CBOR map that `buf` is, each with the encoded value, which is not checked further.
+/// `None` if `buf` is anything else, or has something after the map.
+pub fn cbor_fields(buf: &[u8]) -> Option<Vec<(&str, &[u8])>> {
+    let mut r = Reader { buf };
+    let ib = r.uint(1).ok()? as u8;
+    if ib >> 5 != MAP {
+        return None;
+    }
+    let mut fields = Vec::new();
+    for _ in 0..r.arg(ib & 0x1f).ok()? {
+        let key = std::str::from_utf8(r.text()?).ok()?;
+        let value = r.buf;
+        r.skip_all().ok()?;
+        fields.push((key, &value[..value.len() - r.buf.len()]));
+    }
+    r.buf.is_empty().then_some(fields)
+}
+
 struct Reader<'a> {
     buf: &'a [u8],
 }
@@ -195,9 +213,7 @@ impl<'a> Reader<'a> {
 
     fn value(&mut self, depth: usize) -> Result<Value, CoreError> {
         if depth > MAX_DEPTH {
-            return Err(CoreError::Cbor(format!(
-                "nested deeper than {MAX_DEPTH} levels"
-            )));
+            return Err(CoreError::TooDeep);
         }
         let ib = self.uint(1)? as u8;
         let (major, info) = (ib >> 5, ib & 0x1f);
@@ -308,6 +324,23 @@ mod tests {
             &bytes[..9],
         ] {
             assert_eq!(cbor_text(bad, "oid"), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_map_is_taken_apart_without_decoding_the_values() {
+        let deep = [&[0x81; 1000][..], &[1]].concat();
+        let bytes = [&[0xa2, 0x61, b'a'][..], &deep, &[0x61, b'b', 0xf5]].concat();
+        assert_eq!(decode_cbor(&bytes), Err(CoreError::TooDeep));
+        let fields = cbor_fields(&bytes).unwrap();
+        assert_eq!(fields, [("a", &deep[..]), ("b", &[0xf5][..])]);
+        assert_eq!(cbor_fields(&[0xa0]), Some(Vec::new()));
+        assert_eq!(cbor_fields(&[&bytes[..], &[0]].concat()), None);
+        for end in 0..bytes.len() {
+            assert_eq!(cbor_fields(&bytes[..end]), None, "{end}");
+        }
+        for bad in [&[0x81, 1][..], &[0xa1, 1, 1], &[0xa1, 0x61, 0xff, 1]] {
+            assert_eq!(cbor_fields(bad), None, "{bad:?}");
         }
     }
 
