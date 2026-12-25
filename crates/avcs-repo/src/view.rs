@@ -1,12 +1,13 @@
 //! Picking the operations of a view and reducing them.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::rc::Rc;
 
 use avcs_core::Value;
 use avcs_objects::{
-    Actor, Checkpoint, Decision, Evidence, EvidenceResult, Intent, Line, Operation, OperationKind,
-    OperationStatus, Policy, RoleName, ViewQuery,
+    Actor, Checkpoint, Decision, Evidence, EvidenceResult, Intent, Line, Oids, Operation,
+    OperationKind, OperationStatus, Policy, RoleName, ViewQuery,
 };
 use avcs_reducer::policy::compute_reliability_with;
 use avcs_reducer::{FileConflict, ReduceError, ReduceInput, Reduction, materialize_until};
@@ -15,7 +16,7 @@ use avcs_store::{ObjectStore, StoreError};
 use crate::head;
 use crate::read::{
     Contents, Reading, Source, active_policy, checkpoint, closure, deps, get_view, if_present,
-    is_oid_of, is_unusable, landed, read, read_typed,
+    is_oid_of, is_unusable, landed, read, read_typed, size_of_names,
 };
 use crate::trust::{Records, Said};
 use crate::{Absent, Listed, RepoError, Share, Trust};
@@ -271,7 +272,7 @@ pub(crate) fn gather<'a>(
         true => Vec::new(),
         false => check_settled(store, name, &found, &waiting)?,
     };
-    hold_back(&mut found, &waiting, &mut pending);
+    hold_back(store, &mut found, &waiting, &mut pending)?;
     let intents = intents(&mut records, found.iter().filter_map(|f| f.op.as_ref()))?;
     for f in &mut found {
         f.op.take_if(|op| is_unclear(op, &intents));
@@ -279,7 +280,7 @@ pub(crate) fn gather<'a>(
     let intents = intents.into_iter();
     let intents = intents.filter_map(|(oid, i)| Some((oid, i?))).collect();
     let (contents, waiting, missing, unknown) = contents(&mut records, &mut found)?;
-    hold_back(&mut found, &waiting, &mut pending);
+    hold_back(store, &mut found, &waiting, &mut pending)?;
     pending.sort();
     let (mut ops, mut quarantined) = (Vec::new(), Vec::new());
     for found in found {
@@ -311,22 +312,58 @@ pub(crate) fn gather<'a>(
 /// An operation of a view.
 struct Found {
     oid: String,
-    /// What it was built on, unless it is `overlong`.
-    deps: Vec<String>,
+    /// What it was built on, unless it is `overlong`. Those with the same share it, see
+    /// [`place_of`].
+    deps: Oids,
     /// It is held back and names too many others to keep them.
     overlong: bool,
     /// `None` if it is held back.
     op: Option<Operation>,
 }
 
-/// How many bytes may be kept of what operations that are held back were built on. Whoever wrote
-/// them does not count, so they must not take anything away from the others, nor stop them.
-pub(crate) const HELD_BACK_BYTES: u64 = if cfg!(test) { 8 << 10 } else { 64 << 20 };
+/// Tells lists apart by where they are.
+fn place_of(list: &Oids) -> (*const String, usize) {
+    (list.as_ptr(), list.len())
+}
 
-/// About how many bytes `deps` take up.
-fn size_of_deps(deps: &[String]) -> u64 {
-    let each = deps.iter().map(|d| size_of::<String>() + d.len());
-    each.sum::<usize>() as u64
+/// How many bytes may be kept of what operations that are held back were built on. Whoever wrote
+/// them does not count, so they must not take anything away from the others, nor stop them. That is
+/// also why these lists are shared only among themselves.
+const HELD_BACK_BYTES: u64 = if cfg!(test) { 8 << 10 } else { 64 << 20 };
+
+/// What operations that are held back were built on.
+#[derive(Default)]
+struct HeldBack {
+    bytes: u64,
+    /// By their size, then by what they say, with the places of the operations that name them.
+    lists: BTreeMap<(u64, Oids), Vec<usize>>,
+}
+
+impl HeldBack {
+    /// The one copy there is of `list`, for the operation at `place`.
+    fn add(&mut self, list: Oids, place: usize) -> Oids {
+        let list = (size_of_names(&list), list);
+        if let Some(((_, known), _)) = self.lists.get_key_value(&list) {
+            let known = known.clone();
+            self.lists.entry(list).or_default().push(place);
+            return known;
+        }
+        self.bytes += list.0;
+        let own = list.1.clone();
+        self.lists.insert(list, vec![place]);
+        own
+    }
+
+    /// Take out the longest list if there is too much. Which are left in the end does not depend on
+    /// the order they came in.
+    fn drop_longest(&mut self) -> Option<Vec<usize>> {
+        if self.bytes <= HELD_BACK_BYTES {
+            return None;
+        }
+        let ((size, _), places) = self.lists.pop_last()?;
+        self.bytes -= size;
+        Some(places)
+    }
 }
 
 /// The operations that `query` asks for. They are looked at one by one, so that no more than what
@@ -359,9 +396,8 @@ fn select(
     let logged = store.read_op_log()?.into_iter();
     let logged: HashMap<String, _> = logged.filter_map(|e| Some((e.oid, e.meta?))).collect();
     let mut found: Vec<Found> = Vec::new();
-    // Those that are held back, by how much they name.
-    let mut lists: BTreeSet<(u64, usize)> = BTreeSet::new();
-    for oid in store.list_oids(Some("operation"))? {
+    let mut held_back = HeldBack::default();
+    for oid in store.oids("operation")? {
         let skip = logged
             .get(&oid)
             .is_some_and(|m| !visible(&oid, &m.line, m.workspace.as_deref()));
@@ -389,28 +425,25 @@ fn select(
             && asked(&intents, &op, "intentOid")
             && asked(&sessions, &op, "sessionOid")
         {
-            let deps: Vec<String> = deps(&op).map(str::to_owned).collect();
-            let (op, by) = records.operation_by(&oid, &op)?;
-            let size = size_of_deps(&deps);
-            if op.is_some() {
-                records.hold(size + 128, by)?;
-            } else {
-                records.hold(128, by)?;
-                records.held_back.0 += size;
-                lists.insert((size, found.len()));
-            }
+            let (kept, by) = records.operation_by(&oid, &op)?;
+            records.hold(128, by)?;
+            let deps = match &kept {
+                Some(op) => op.causal_deps.clone(),
+                None => {
+                    let deps: Vec<String> = deps(&op).map(str::to_owned).collect();
+                    held_back.add(deps.into(), found.len())
+                }
+            };
             found.push(Found {
                 oid,
                 deps,
                 overlong: false,
-                op,
+                op: kept,
             });
-            // The longest go first, so that it does not matter which was read before.
-            while records.held_back.0 > records.held_back.1
-                && let Some((size, i)) = lists.pop_last()
-            {
-                records.held_back.0 -= size;
-                (found[i].deps, found[i].overlong) = (Vec::new(), true);
+            while let Some(places) = held_back.drop_longest() {
+                for i in places {
+                    (found[i].deps, found[i].overlong) = (Oids::default(), true);
+                }
             }
         }
     }
@@ -436,10 +469,18 @@ fn inherited(store: Source, name: &str) -> Result<HashSet<String>, RepoError> {
 fn not_arrived(store: Source, found: &[Found]) -> Result<Vec<usize>, RepoError> {
     let mut arrived: HashMap<&str, bool> = found.iter().map(|f| (f.oid.as_str(), true)).collect();
     let mut waiting = Vec::new();
+    // Whether something in a list has not arrived.
+    let mut lacking: HashMap<_, bool> = HashMap::new();
     for (i, f) in found.iter().enumerate() {
         if f.overlong {
             waiting.push(i);
         }
+        if let Some(&lacks) = lacking.get(&place_of(&f.deps)) {
+            waiting.extend(lacks.then_some(i));
+            continue;
+        }
+        store.go_on()?;
+        lacking.insert(place_of(&f.deps), false);
         for dep in f.deps.iter().map(String::as_str) {
             let here = match arrived.get(dep) {
                 Some(here) => *here,
@@ -451,6 +492,7 @@ fn not_arrived(store: Source, found: &[Found]) -> Result<Vec<usize>, RepoError> 
             };
             if !here {
                 waiting.push(i);
+                lacking.insert(place_of(&f.deps), true);
                 break;
             }
         }
@@ -493,19 +535,43 @@ fn check_settled(
         }
         let (below, settled) = absent_below(store, others, &known, true)?;
         elsewhere.extend(below);
-        // Whether anything else that is absent belongs to this view cannot be told.
+        // Whether anything else that is absent belongs to this view cannot be told. Many can name
+        // the same, so only as many are kept as are listed.
+        let mut lists: HashMap<_, Vec<&str>> = HashMap::new();
+        let (mut count, mut first) = (0, BinaryHeap::new());
         for f in waiting.iter().map(|&i| &found[i]) {
             if !settled.contains(&f.oid) {
                 continue;
             }
-            for dep in &f.deps {
-                if !known.contains_key(dep.as_str()) && !store.has(dep)? {
-                    absent.push(Absent {
-                        named_by: f.oid.clone(),
-                        oid: dep.clone(),
-                    });
+            let lacking = match lists.entry(place_of(&f.deps)) {
+                Entry::Occupied(known) => known.into_mut(),
+                Entry::Vacant(new) => {
+                    let mut lacking = Vec::new();
+                    for dep in f.deps.iter().map(String::as_str) {
+                        if !known.contains_key(dep) && !store.has(dep)? {
+                            lacking.push(dep);
+                        }
+                    }
+                    lacking.sort_unstable();
+                    new.insert(lacking)
+                }
+            };
+            count += lacking.len();
+            for dep in lacking.iter().take(Listed::<Absent>::MAX) {
+                first.push((f.oid.as_str(), *dep));
+                if first.len() > Listed::<Absent>::MAX {
+                    first.pop();
                 }
             }
+        }
+        if count > 0 {
+            let first = first.into_sorted_vec().into_iter();
+            let first = first.map(|(named_by, oid)| Absent {
+                named_by: named_by.to_owned(),
+                oid: oid.to_owned(),
+            });
+            let first = first.collect();
+            return Err(RepoError::Incomplete(Listed { count, first }));
         }
     }
     if absent.is_empty() {
@@ -550,10 +616,12 @@ fn absent_below(
         look(&head, &ops, &mut todo)?;
     }
     let mut unread = Vec::new();
+    let mut lists = HashSet::new();
     while let Some((by, oid)) = todo.pop() {
         store.go_on()?;
         match known.get(oid.as_str()) {
-            Some(f) => look(&oid, &f.deps, &mut todo)?,
+            Some(f) if lists.insert(place_of(&f.deps)) => look(&oid, &f.deps, &mut todo)?,
+            Some(_) => {}
             None => {
                 let op = match read(store, &oid) {
                     Err(e) if lenient && is_unusable(&e) => {
@@ -574,25 +642,42 @@ fn absent_below(
 
 /// Move `waiting`, which are places in `found`, to `pending`, and with them everything that was
 /// built on them, however indirectly. Applied without them, it would give a tree that never was.
-fn hold_back(found: &mut Vec<Found>, waiting: &[usize], pending: &mut Vec<String>) {
+/// The lists of `found` are gone through once each.
+fn hold_back(
+    store: Source,
+    found: &mut Vec<Found>,
+    waiting: &[usize],
+    pending: &mut Vec<String>,
+) -> Result<(), RepoError> {
     if waiting.is_empty() {
-        return;
+        return Ok(());
     }
     let places = found.iter().enumerate();
     let index: HashMap<&str, usize> = places.map(|(i, f)| (f.oid.as_str(), i)).collect();
-    let mut built_on: Vec<Vec<usize>> = vec![Vec::new(); found.len()];
+    // Each list with the operations that were built on it, and the lists that name each operation.
+    let mut lists: Vec<Vec<usize>> = Vec::new();
+    let mut numbers: HashMap<_, usize> = HashMap::new();
+    let mut named_in: Vec<Vec<usize>> = vec![Vec::new(); found.len()];
     for (i, f) in found.iter().enumerate() {
-        for dep in &f.deps {
-            if let Some(&d) = index.get(dep.as_str()) {
-                built_on[d].push(i);
+        let number = *numbers.entry(place_of(&f.deps)).or_insert(lists.len());
+        if number == lists.len() {
+            store.go_on()?;
+            lists.push(Vec::new());
+            for dep in f.deps.iter() {
+                if let Some(&d) = index.get(dep.as_str()) {
+                    named_in[d].push(number);
+                }
             }
         }
+        lists[number].push(i);
     }
     let mut waits = vec![false; found.len()];
     let mut todo = waiting.to_vec();
     while let Some(i) = todo.pop() {
         if !std::mem::replace(&mut waits[i], true) {
-            todo.append(&mut built_on[i]);
+            for list in std::mem::take(&mut named_in[i]) {
+                todo.append(&mut lists[list]);
+            }
         }
     }
     let mut waits = waits.into_iter();
@@ -603,6 +688,7 @@ fn hold_back(found: &mut Vec<Found>, waiting: &[usize], pending: &mut Vec<String
         }
         !waits
     });
+    Ok(())
 }
 
 /// The intents of `ops`, as far as they are stored, with `None` in place of a malformed one.
@@ -905,20 +991,23 @@ mod tests {
             let op = json!({ "type": "operation", "sessionOid": "s", "intentOid": "i",
                 "actor": { "kind": "ai_agent", "id": "a" },
                 "target": { "entityKind": "file", "entityId": "f" }, "body": { "kind": "note" },
-                "causalDeps": [], "declaredPurpose": "p", "lamport": n, "createdAt": "t" });
+                "causalDeps": ["a", "b"], "declaredPurpose": "p", "lamport": n, "createdAt": "t" });
             store.put(&op.into()).unwrap();
         }
         let trust = Trust::load(&store).unwrap();
         let query = get_view(&store, "main").unwrap().query;
-        let run = |operations, bytes| {
+        let run = |operations, deps, bytes| {
             let mut records = Records::new(Source::new(&store), &trust, "main");
             (records.operations.max, records.held.max) = (operations, bytes);
+            records.deps.max = deps;
             let found = select(&mut records, &query, None, None);
             found.map(|f| f.len()).map_err(|e| e.limit())
         };
-        assert_eq!(run(2, 1 << 20), Ok(2));
-        assert_eq!(run(1, 1 << 20), Err(Some(Limit::Operations)));
-        assert_eq!(run(2, 1 << 10), Err(Some(Limit::ObjectBytes)));
+        assert_eq!(run(2, 4, 1 << 20), Ok(2));
+        assert_eq!(run(1, 4, 1 << 20), Err(Some(Limit::Operations)));
+        // Both name the same, and it counts each time.
+        assert_eq!(run(2, 3, 1 << 20), Err(Some(Limit::CausalDeps)));
+        assert_eq!(run(2, 4, 1 << 10), Err(Some(Limit::ObjectBytes)));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1005,10 +1094,10 @@ mod tests {
         let (ai, gone) = (r.member("ai:a", "proposer"), r.member("ai:a", "proposer"));
         let base = built_on(&r, "base", &[], &ai);
         // Lists of operations that are here, so that nothing waits for them.
-        let long = vec![base.clone(); 100];
+        let long = |i: usize| vec![base.clone(); 60 + i];
         let short = built_on(&r, "short", std::slice::from_ref(&base), &gone);
         let longs: Vec<String> = (0..3)
-            .map(|i| built_on(&r, &format!("long{i}"), &long, &gone))
+            .map(|i| built_on(&r, &format!("long{i}"), &long(i), &gone))
             .collect();
         let on_short = built_on(&r, "on short", std::slice::from_ref(&short), &ai);
         let on_long: Vec<String> = longs
@@ -1021,12 +1110,9 @@ mod tests {
 
         r.revoke("ai:a", "proposer", &gone);
         let fold = folded(&r);
-        // One fits next to the short one.
-        let left: Vec<&String> = longs
-            .iter()
-            .filter(|l| fold.reduction.statuses.contains_key(*l))
-            .collect();
-        assert_eq!(left.len(), 1);
+        // One fits next to the short one: the shortest of them.
+        let left = [&longs[0]];
+        assert!(fold.reduction.statuses.contains_key(left[0]));
         assert_eq!(fold.overlong.count, 2);
         assert!(
             fold.overlong
@@ -1116,8 +1202,13 @@ mod tests {
         let before = shares(&r);
         assert!(before["ai:a"].bytes > 50_000);
         // What it was built on, both as read and to follow it.
-        assert!(before["ai:b"].bytes > 1000 * (74 + 66));
-        assert!(before["ai:gone"].bytes > 5 * 300 * (74 + 66));
+        assert!((1000 * 96..1100 * 96).contains(&before["ai:b"].bytes));
+        // All of theirs were built on the same, which is kept once.
+        assert!((300 * 96..3 * 300 * 96).contains(&before["ai:gone"].bytes));
+        let counts = |s: &Share| (s.operations, s.deps);
+        assert_eq!(counts(&before["ai:a"]), (1, 0));
+        assert_eq!(counts(&before["ai:b"]), (1, 1000));
+        assert_eq!(counts(&before["ai:gone"]), (5, 5 * 300));
         assert!(before.values().all(|s| !s.revoked));
         r.revoke("ai:gone", "proposer", &gone);
         let after = shares(&r);
@@ -1126,6 +1217,177 @@ mod tests {
         assert!(after["ai:gone"].revoked);
         assert_eq!(after["ai:gone"].public_key, gone.public_key);
         assert_eq!(after["ai:gone"].bytes, 5 * 128);
+        assert_eq!(counts(&after["ai:gone"]), (0, 0));
+    }
+
+    /// What there is to say about the operations of `r`, within the limits that `set` sets.
+    fn selected(r: &Repo, set: impl Fn(&mut Records)) -> Result<(u64, Vec<Share>), RepoError> {
+        let trust = Trust::load(&r.store).unwrap();
+        let mut records = Records::new(Source::new(&r.store), &trust, "main");
+        set(&mut records);
+        let query = get_view(&r.store, "main").unwrap().query;
+        select(&mut records, &query, None, None)?;
+        let held = records.held.sum();
+        records.held.max = 0;
+        match records.hold(0, None) {
+            Err(RepoError::TooMuch { shares, .. }) => Ok((held, shares)),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_list_counts_once_and_once_for_each_who_uses_it() {
+        let list = some_oids(1000);
+        let size = 1000 * 96 + 128;
+        let held = |by: &[&str]| {
+            let r = Repo::new();
+            let keys = ["ai:a", "ai:b"].map(|m| (m, r.member(m, "proposer")));
+            for (i, who) in by.iter().enumerate() {
+                let key = &keys.iter().find(|k| k.0 == *who).unwrap().1;
+                r.put(
+                    json!({ "type": "operation", "sessionOid": "s", "intentOid": "i",
+                        "actor": { "kind": "ai_agent", "id": who },
+                        "target": { "entityKind": "file", "entityId": "f" },
+                        "body": { "kind": "note" }, "causalDeps": list, "declaredPurpose": "p",
+                        "lamport": i, "createdAt": "t" }),
+                    Some(key),
+                );
+            }
+            let (held, shares) = selected(&r, |_| {}).unwrap();
+            let shares = shares.into_iter().map(|s| (s.actor, s.bytes));
+            (held, shares.collect::<HashMap<_, _>>())
+        };
+        let (one, of_one) = held(&["ai:a"]);
+        let (two, of_two) = held(&["ai:a", "ai:a"]);
+        let (both, of_both) = held(&["ai:a", "ai:b"]);
+        let own = one - size;
+        assert!(own < 10_000);
+        assert_eq!((two, both), (size + 2 * own, size + 2 * own));
+        assert_eq!(of_one["ai:a"], size + own);
+        assert_eq!(of_two["ai:a"], size + 2 * own);
+        // Nobody has less for what somebody else did before, nor more.
+        assert_eq!(of_both["ai:a"], size + own);
+        assert_eq!(of_both["ai:b"], size + own);
+    }
+
+    #[test]
+    fn too_many_operations_or_names_show_whose_they_are() {
+        let r = Repo::new();
+        let (a, b) = (r.member("ai:a", "proposer"), r.member("ai:b", "proposer"));
+        let note = |by: &str, key: &Keypair, n: usize, deps: usize| {
+            r.put(
+                json!({ "type": "operation", "sessionOid": "s", "intentOid": "i",
+                    "actor": { "kind": "ai_agent", "id": by },
+                    "target": { "entityKind": "file", "entityId": "f" },
+                    "body": { "kind": "note" }, "causalDeps": some_oids(deps),
+                    "declaredPurpose": "p", "lamport": n, "createdAt": "t" }),
+                Some(key),
+            );
+        };
+        (0..6).for_each(|n| note("ai:a", &a, n, 1));
+        (0..3).for_each(|n| note("ai:b", &b, n, 40));
+        let largest = |set: &dyn Fn(&mut Records)| {
+            let e = selected(&r, set).unwrap_err();
+            let RepoError::TooMuch { shares, .. } = &e else {
+                panic!("{e}")
+            };
+            (e.to_string(), shares[0].actor.clone())
+        };
+        let (all, deps) = (9, 6 + 3 * 40);
+        assert!(selected(&r, |s| (s.operations.max, s.deps.max) = (all, deps)).is_ok());
+        // Which one is read last depends on their oids, but not on how they are stored.
+        let few = || largest(&|s| s.operations.max = all - 1);
+        let names = || largest(&|s| s.deps.max = deps - 1);
+        let (before, named) = (few(), names());
+        assert_eq!(
+            before.0,
+            "too many operations: 9, at most 8, 6 of them signed by ai:a"
+        );
+        assert_eq!(before.1, "ai:a");
+        assert_eq!(
+            named.0,
+            "too many causal_deps: 126, at most 125, 120 of them signed by ai:b"
+        );
+        let part = || largest(&|s| s.operations.max = 4);
+        let part_before = part();
+        r.store.pack().unwrap();
+        assert_eq!((few(), names(), part()), (before, named, part_before));
+        // Some in the pack, some not.
+        note("ai:a", &a, 10, 2);
+        let some = part();
+        r.store.pack().unwrap();
+        assert_eq!(part(), some);
+    }
+
+    #[test]
+    fn which_lists_are_left_does_not_depend_on_the_order() {
+        let list = |name: &str, n: usize| Oids::from(vec![name.to_owned(); n]);
+        // Two of the same size, one that several name, one that does not fit at all.
+        let lists = [
+            list("a", 40),
+            list("b", 40),
+            list("c", 10),
+            list("c", 10),
+            list("d", 200),
+            list("e", 60),
+            list("d", 200),
+            list("", 0),
+        ];
+        let left = |order: &[usize]| {
+            let mut held = HeldBack::default();
+            let mut left = vec![true; lists.len()];
+            for &i in order {
+                // A copy of its own, as if it was read.
+                let own: Oids = lists[i].to_vec().into();
+                let kept = held.add(own, i);
+                assert_eq!(kept, lists[i]);
+                while let Some(places) = held.drop_longest() {
+                    places.into_iter().for_each(|i| left[i] = false);
+                }
+                assert!(held.bytes <= HELD_BACK_BYTES);
+            }
+            (left, held.bytes)
+        };
+        let mut order: Vec<usize> = (0..lists.len()).collect();
+        let first = left(&order);
+        // 55 bytes a name: 40, 40 and 10 of them, and no room for 60 more.
+        assert_eq!(first.1, 90 * 55);
+        let expected = [true, true, true, true, false, false, false, true];
+        assert_eq!(first.0, expected);
+        let mut seed = 1u64;
+        for _ in 0..200 {
+            for i in (1..order.len()).rev() {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                order.swap(i, (seed >> 33) as usize % (i + 1));
+            }
+            assert_eq!(left(&order), first, "{order:?}");
+        }
+    }
+
+    #[test]
+    fn what_many_that_are_settled_lack_is_listed_once_for_each() {
+        let r = Repo::new();
+        let ai = r.member("ai:a", "proposer");
+        let gone = some_oids(700);
+        let ops = ["a", "b", "c"].map(|path| built_on(&r, path, &gone, &ai));
+        let head = r.checkpoint(&ops.each_ref().map(String::as_str), "h");
+        r.store.set_ref("head:other", &head).unwrap();
+        let err = fold_view(&r.store, "main", &FoldOptions::default()).unwrap_err();
+        let RepoError::Incomplete(absent) = err else {
+            panic!("{err}")
+        };
+        assert_eq!(absent.count, 3 * 700);
+        let mut all: Vec<Absent> = Vec::new();
+        for op in &ops {
+            all.extend(gone.iter().map(|oid| Absent {
+                named_by: op.clone(),
+                oid: oid.clone(),
+            }));
+        }
+        all.sort();
+        assert_eq!(absent.first, all[..Listed::<Absent>::MAX]);
     }
 
     #[test]
@@ -1161,7 +1423,7 @@ mod tests {
         assert_eq!((whole.pending.len(), whole.missing.len()), (2, 1));
         let all = asked.get();
         // For every object that it reads or looks for, and in every step.
-        assert_eq!(all, 39);
+        assert_eq!(all, 49);
         for times in 0..all {
             let e = fold(times).unwrap_err();
             assert!(e.is_stopped(), "{times}: {e}");

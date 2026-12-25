@@ -21,8 +21,35 @@ pub struct Share {
     /// Whether the key was revoked already. What is left of it is a trace of each operation, and
     /// what it passed of a protected head.
     pub revoked: bool,
-    /// About how many bytes of memory it takes up.
+    /// About how many bytes of memory it takes up. What operations were built on counts once for
+    /// each key, however many of its operations name the same. Others may share it, so that all
+    /// shares together can be more than there is.
     pub bytes: u64,
+    /// How many operations it is.
+    pub operations: u64,
+    /// How many others these name as what they were built on, counted each time.
+    pub deps: u64,
+}
+
+impl Share {
+    /// How much it is of what `limit` is about.
+    pub(crate) fn of(&self, limit: Limit) -> u64 {
+        match limit {
+            Limit::Operations => self.operations,
+            Limit::CausalDeps => self.deps,
+            _ => self.bytes,
+        }
+    }
+}
+
+/// Whose the largest of `shares` is, to go with `source`.
+fn most(source: &ReduceError, shares: &[Share]) -> String {
+    match (source, shares.first()) {
+        (ReduceError::LimitExceeded { limit, .. }, Some(s)) => {
+            format!(", {} of them signed by {}", s.of(*limit), s.actor)
+        }
+        _ => String::new(),
+    }
 }
 
 /// Why a question about a repository has no answer.
@@ -72,14 +99,14 @@ pub enum RepoError {
     /// changed; try again.
     #[error("lost the lock {0}")]
     LockLost(String),
-    /// The records of a view, without contents, take up too much memory:
-    /// [`Limit::ObjectBytes`].
-    #[error("{source}{}", .shares.first().map_or(String::new(), |s| format!(", {} of them signed by {}", s.bytes, s.actor)))]
+    /// There are too many records of a view: [`Limit::Operations`], [`Limit::CausalDeps`], or
+    /// [`Limit::ObjectBytes`] if they take up too much memory, without contents.
+    #[error("{source}{}", most(source, shares))]
     TooMuch {
         /// The limit.
         source: ReduceError,
         /// Who signed most of what was read until then, at most [`MAX_SHARES`](Self::MAX_SHARES)
-        /// keys, the largest share first. An
+        /// keys, the largest share of what there is too much of first. An
         /// intent belongs to whoever signed the first operation that names it.
         shares: Vec<Share>,
     },

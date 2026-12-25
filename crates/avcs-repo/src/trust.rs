@@ -5,14 +5,15 @@ use std::rc::Rc;
 
 use avcs_core::identity::PublicKey;
 use avcs_core::{Outline, Value, Wanted};
-use avcs_objects::{Operation, Promotion, RoleName};
+use avcs_objects::{Oids, Operation, Promotion, RoleName};
 use avcs_reducer::{Limit, ReduceError};
 use avcs_store::ObjectStore;
 use avcs_store::membership::{Admins, Governance, Voucher, role_weight};
 use serde::de::DeserializeOwned;
 
-use crate::read::{Meter, Source, check_oid, footprint, if_present, protected, read, typed};
-use crate::view::HELD_BACK_BYTES;
+use crate::read::{
+    Meter, Source, check_oid, deps, footprint, if_present, protected, read, size_of_names, typed,
+};
 use crate::{Absent, Listed, RepoError, Share};
 
 /// Who may say what in a repository.
@@ -155,6 +156,16 @@ pub(crate) struct Said<T> {
     pub weight: i64,
 }
 
+/// What somebody signed with one key.
+#[derive(Default)]
+struct Signed {
+    bytes: u64,
+    operations: u64,
+    deps: u64,
+    /// The lists of [`Records::lists`] that are in `bytes`.
+    lists: HashSet<usize>,
+}
+
 /// Reads what a store has to say about the operations of a view.
 pub(crate) struct Records<'a> {
     pub store: Source<'a>,
@@ -165,17 +176,18 @@ pub(crate) struct Records<'a> {
     pub head: Option<&'a HashSet<String>>,
     /// The bytes of everything that is kept.
     pub held: Meter,
-    /// The bytes of what is kept of operations that are held back: what they were built on.
-    /// Also how many there may be.
-    pub held_back: (u64, u64),
-    /// How many of those in `held` each member signed with each key.
-    signed: HashMap<(&'a str, &'a PublicKey), u64>,
+    /// What the operations that count were built on: each list once, with its number.
+    lists: HashMap<Oids, usize>,
+    /// How much of what is counted here each member signed with each key.
+    signed: HashMap<(&'a str, &'a PublicKey), Signed>,
     /// The members who signed something with a key that was revoked, with that key.
     revoked: HashSet<(&'a str, &'a PublicKey)>,
     /// Who signed the first operation that names an intent, by the intent.
     intents: HashMap<String, Voucher<'a>>,
     /// The operations that count.
     pub operations: Meter,
+    /// The names in what they were built on.
+    pub deps: Meter,
     /// What would count if it had the form its type has.
     pub malformed: Listed<String>,
     /// Those of them that [`read`](Self::read) found to be in a form that is not read here.
@@ -208,11 +220,12 @@ impl<'a> Records<'a> {
             view,
             head: None,
             held: Meter::new(Limit::ObjectBytes),
-            held_back: (0, HELD_BACK_BYTES),
+            lists: HashMap::new(),
             signed: HashMap::new(),
             revoked: HashSet::new(),
             intents: HashMap::new(),
             operations: Meter::new(Limit::Operations),
+            deps: Meter::new(Limit::CausalDeps),
             malformed: Listed::default(),
             unread: Vec::new(),
             lenient: false,
@@ -224,16 +237,59 @@ impl<'a> Records<'a> {
 
     /// Count `bytes` that are kept of what `by` signed.
     pub fn hold(&mut self, bytes: u64, by: Option<Voucher<'a>>) -> Result<(), RepoError> {
-        if let Some(by) = by {
-            *self.signed.entry((by.actor, by.key)).or_default() += bytes;
+        if let Some(signed) = self.signed_by(by) {
+            signed.bytes += bytes;
         }
-        self.held.add(bytes).map_err(|e| match e {
-            RepoError::Reduce(source @ ReduceError::LimitExceeded { .. }) => RepoError::TooMuch {
-                source,
-                shares: self.shares(),
-            },
+        let held = self.held.add(bytes);
+        held.map_err(|e| self.too_much(e))
+    }
+
+    fn signed_by(&mut self, by: Option<Voucher<'a>>) -> Option<&mut Signed> {
+        by.map(|by| self.signed.entry((by.actor, by.key)).or_default())
+    }
+
+    /// Count an operation of `by` that names `deps` others.
+    fn count(&mut self, deps: u64, by: Option<Voucher<'a>>) -> Result<(), RepoError> {
+        if let Some(signed) = self.signed_by(by) {
+            signed.operations += 1;
+            signed.deps += deps;
+        }
+        let counted = self.operations.add(1).and_then(|()| self.deps.add(deps));
+        counted.map_err(|e| self.too_much(e))
+    }
+
+    /// The one copy there is of `list`, which an operation of `by` was built on. It counts once
+    /// for everybody together, and once for each key.
+    fn share(&mut self, list: Oids, by: Option<Voucher<'a>>) -> Result<Oids, RepoError> {
+        let size = size_of_names(&list) + 128;
+        let next = self.lists.len();
+        let (list, number) = match self.lists.get_key_value(&list) {
+            Some((known, number)) => (known.clone(), *number),
+            None => {
+                self.lists.insert(list.clone(), next);
+                (list, next)
+            }
+        };
+        if let Some(signed) = self.signed_by(by)
+            && signed.lists.insert(number)
+        {
+            signed.bytes += size;
+        }
+        self.hold(if number == next { size } else { 0 }, None)?;
+        Ok(list)
+    }
+
+    /// `e`, with who signed most of what there is too much of.
+    fn too_much(&self, e: RepoError) -> RepoError {
+        match e {
+            RepoError::Reduce(source @ ReduceError::LimitExceeded { limit, .. }) => {
+                RepoError::TooMuch {
+                    source,
+                    shares: self.shares(limit),
+                }
+            }
             e => e,
-        })
+        }
     }
 
     /// Count `bytes` that are kept of `obj`, stored as `oid`, which was signed with a key that was
@@ -246,25 +302,34 @@ impl<'a> Records<'a> {
 
     /// Count what `other` holds, too: all of it is kept at the same time.
     pub fn hold_with(&mut self, other: Records<'a>) -> Result<(), RepoError> {
-        for (by, bytes) in other.signed {
-            *self.signed.entry(by).or_default() += bytes;
+        for (by, more) in other.signed {
+            let signed = self.signed.entry(by).or_default();
+            signed.bytes += more.bytes;
+            signed.operations += more.operations;
+            signed.deps += more.deps;
         }
         self.revoked.extend(other.revoked);
+        let counted = self.operations.add(other.operations.sum());
+        let counted = counted.and_then(|()| self.deps.add(other.deps.sum()));
+        counted.map_err(|e| self.too_much(e))?;
         self.hold(other.held.sum(), None)
     }
 
-    /// Who signed most of what is kept.
-    fn shares(&self) -> Vec<Share> {
-        let shares = self.signed.iter().map(|((actor, key), bytes)| Share {
+    /// Who signed most of what `limit` is about.
+    fn shares(&self, limit: Limit) -> Vec<Share> {
+        let shares = self.signed.iter().map(|((actor, key), signed)| Share {
             actor: (*actor).to_owned(),
             public_key: key.to_pem(),
             revoked: self.revoked.contains(&(*actor, *key)),
-            bytes: *bytes,
+            bytes: signed.bytes,
+            operations: signed.operations,
+            deps: signed.deps,
         });
         let mut shares: Vec<Share> = shares.collect();
         shares.sort_by(|a, b| {
             let names = |s: &Share| (s.actor.clone(), s.public_key.clone());
-            b.bytes.cmp(&a.bytes).then_with(|| names(a).cmp(&names(b)))
+            let most = b.of(limit).cmp(&a.of(limit));
+            most.then_with(|| names(a).cmp(&names(b)))
         });
         shares.truncate(RepoError::MAX_SHARES);
         shares
@@ -278,7 +343,18 @@ impl<'a> Records<'a> {
         obj: &Value,
         by: Option<Voucher<'a>>,
     ) -> Result<Option<T>, RepoError> {
-        self.hold(footprint(obj), by)?;
+        self.keep_as(footprint(obj), oid, obj, by)
+    }
+
+    /// [`keep`](Self::keep), where `obj` takes up `bytes`.
+    fn keep_as<T: DeserializeOwned>(
+        &mut self,
+        bytes: u64,
+        oid: &str,
+        obj: &Value,
+        by: Option<Voucher<'a>>,
+    ) -> Result<Option<T>, RepoError> {
+        self.hold(bytes, by)?;
         let kept = typed(oid, obj).ok();
         if kept.is_none() {
             self.malformed.push(oid.to_owned());
@@ -307,7 +383,7 @@ impl<'a> Records<'a> {
         cut: impl Fn(&Value, &mut T) -> Option<u64>,
     ) -> Result<(Vec<Said<T>>, usize), RepoError> {
         let (mut kept, mut dropped) = (Vec::new(), 0);
-        for oid in self.store.list_oids(Some(kind))? {
+        for oid in self.store.oids(kind)? {
             let obj = match if_present(read(self.store, &oid)) {
                 // Nobody can tell whose it is.
                 Err(RepoError::Malformed { .. }) => {
@@ -363,8 +439,13 @@ impl<'a> Records<'a> {
             check_oid(oid, obj)?;
             self.unsigned.insert(oid.to_owned());
         }
-        self.operations.add(1)?;
-        let op: Option<Operation> = self.keep(oid, obj, by)?;
+        self.count(deps(obj).count() as u64, by)?;
+        // What it was built on is shared, so it counts by itself.
+        let list = obj.get("causalDeps").map_or(0, footprint);
+        let mut op: Option<Operation> = self.keep_as(footprint(obj) - list, oid, obj, by)?;
+        if let Some(op) = &mut op {
+            op.causal_deps = self.share(std::mem::take(&mut op.causal_deps), by)?;
+        }
         if let (Some(op), Some(by)) = (&op, by)
             && !self.intents.contains_key(&op.intent_oid)
         {
