@@ -40,6 +40,13 @@ pub enum Limit {
     ObjectBytes,
     /// Edits looked at to settle lines that a later one changes too, counted for each place.
     SettledEdits,
+    /// Names of operations that others were built on, counted for each that names them.
+    CausalDeps,
+    /// Bytes of the table that tells what each operation was built on, however indirectly.
+    /// Operations that name the same others share a row.
+    AncestorBytes,
+    /// Bytes of that table read to fill it in.
+    MergedAncestorBytes,
 }
 
 impl Limit {
@@ -56,6 +63,9 @@ impl Limit {
             Limit::ConflictBytes => "conflict_bytes",
             Limit::ObjectBytes => "object_bytes",
             Limit::SettledEdits => "settled_edits",
+            Limit::CausalDeps => "causal_deps",
+            Limit::AncestorBytes => "ancestor_bytes",
+            Limit::MergedAncestorBytes => "merged_ancestor_bytes",
         }
     }
 
@@ -72,6 +82,9 @@ impl Limit {
             Limit::ConflictBytes => 256 << 20,
             Limit::ObjectBytes => 3 << 29,
             Limit::SettledEdits => 100_000_000,
+            Limit::CausalDeps => 40_000_000,
+            Limit::AncestorBytes => 512 << 20,
+            Limit::MergedAncestorBytes => 64 << 30,
         }
     }
 }
@@ -537,11 +550,57 @@ mod tests {
         assert_limit(&ops, &blobs, Limit::ConflictBytes, 5 + 3 + 11 + listed);
     }
 
+    /// `n` notes, each built on what `deps` says of its number.
+    fn notes(n: usize, deps: impl Fn(usize) -> Vec<usize>) -> Vec<Operation> {
+        let mut ops = edits(&vec!["a"; n]);
+        for (i, op) in ops.iter_mut().enumerate() {
+            op.body.kind = OperationKind::Note;
+            let deps: Vec<String> = deps(i).iter().map(|d| format!("o{d}")).collect();
+            op.causal_deps = deps.into();
+        }
+        ops
+    }
+
+    #[test]
+    fn what_operations_were_built_on_is_limited() {
+        let blobs = contents(&[]);
+        // The first 100 have nothing before them. Then 50 name all of these, and 50 only one.
+        let first: Vec<usize> = (0..100).collect();
+        let ops = notes(200, |i| match i {
+            0..100 => vec![],
+            100..150 => first.clone(),
+            _ => vec![7],
+        });
+        // Every name counts, also one that is not here.
+        assert_limit(&ops, &blobs, Limit::CausalDeps, 50 * 100 + 50);
+        let mut more = ops.clone();
+        more[0].causal_deps = vec!["gone".to_owned()].into();
+        assert_limit(&more, &blobs, Limit::CausalDeps, 50 * 100 + 51);
+        // One row for each list: nothing, all, one. 200 operations take 4 words.
+        assert_limit(&ops, &blobs, Limit::AncestorBytes, 3 * 4 * 8);
+        assert_limit(&more, &blobs, Limit::AncestorBytes, 4 * 4 * 8);
+        // Each list is gone through once, and neighbours that were built on the same are one.
+        assert_limit(&ops, &blobs, Limit::MergedAncestorBytes, 2 * 4 * 8);
+        // Here the first was built on something else than the rest.
+        assert_limit(&more, &blobs, Limit::MergedAncestorBytes, 3 * 4 * 8);
+        let mut mixed = more.clone();
+        let turns: Vec<String> = (1..100)
+            .flat_map(|i| [format!("o{i}"), "o0".into()])
+            .collect();
+        mixed[199].causal_deps = turns.into();
+        assert_limit(
+            &mixed,
+            &blobs,
+            Limit::MergedAncestorBytes,
+            (3 + 198) * 4 * 8,
+        );
+    }
+
     #[test]
     fn edits_that_were_built_on_are_not_concurrent() {
         let blobs = contents(&[("base", "1"), ("a", "2"), ("b", "3")]);
         let mut ops = edits(&["a", "b"]);
-        ops[1].causal_deps = vec!["o0".into()];
+        ops[1].causal_deps = vec!["o0".to_owned()].into();
         assert_limit(&ops, &blobs, Limit::ConcurrentEdits, 1);
     }
 
@@ -559,7 +618,7 @@ mod tests {
             let mut op = ops[0].clone();
             op.oid = Some(format!("m{i}"));
             op.lamport = 10 + i;
-            op.causal_deps = deps;
+            op.causal_deps = deps.into();
             op.body.kind = OperationKind::RenameFile;
             op.body.from_path = Some(format!("f{i}"));
             op.body.path = Some("f".into());
@@ -669,16 +728,16 @@ mod tests {
             ops
         };
         // How often it asks tells whether it does so in every step, for each operation, file,
-        // comparison and contended place, and now and then in a long list of dependencies.
+        // comparison, contended place and list of dependencies, and now and then in a long one.
         let count = |ops: &[Operation]| asked(ops, &blobs);
-        assert_eq!(count(&of_kind(OperationKind::PutFile)), 100);
-        assert_eq!(count(&of_kind(OperationKind::EditFile)), 180);
-        assert_eq!(count(&edits(&["a", "c"])), 21);
-        assert_eq!(count(&edits(&["a", "b"])), 27);
+        assert_eq!(count(&of_kind(OperationKind::PutFile)), 120);
+        assert_eq!(count(&of_kind(OperationKind::EditFile)), 200);
+        assert_eq!(count(&edits(&["a", "c"])), 23);
+        assert_eq!(count(&edits(&["a", "b"])), 29);
         let mut long = edits(&["a", "b"]);
-        long[1].causal_deps = vec!["o0".into()];
-        assert_eq!(count(&long), 12);
-        long[1].causal_deps = vec!["o0".into(); 10 * 256];
-        assert_eq!(count(&long), 22);
+        long[1].causal_deps = vec!["o0".to_owned()].into();
+        assert_eq!(count(&long), 14);
+        long[1].causal_deps = vec!["o0".to_owned(); 10 * 256].into();
+        assert_eq!(count(&long), 24);
     }
 }
