@@ -5,7 +5,8 @@ mod common;
 use avcs_core::identity::{Keypair, PublicKey};
 use avcs_core::{Value, base64};
 use avcs_objects::OperationStatus::{self, Accepted, Quarantined, Rejected};
-use avcs_repo::{Absent, Fold, FoldOptions, Missing, RepoError, fold_view, get_view};
+use avcs_reducer::ReduceError;
+use avcs_repo::{Absent, Fold, FoldOptions, Missing, RepoError, Unknown, fold_view, get_view};
 use avcs_store::redaction::redacted_stub;
 use avcs_store::{ObjectStore, StoreError};
 use common::{Dir, Repo, keypair};
@@ -876,6 +877,62 @@ fn what_names_a_content_that_has_not_arrived_waits_with_all_that_was_built_on_it
 }
 
 #[test]
+fn an_operation_of_an_unknown_kind_waits_with_all_that_was_built_on_it() {
+    let r = Repo::new();
+    let ai = r.member("ai:a", "proposer");
+    let reviewer = r.member("human:r", "reviewer");
+    let blob = r.blob("a");
+    let odd = |path: &str, key: &Keypair| {
+        r.put(
+            json!({ "type": "operation", "sessionOid": "s", "intentOid": r.intent(),
+                "actor": { "kind": "ai_agent", "id": "ai:a" },
+                "target": { "entityKind": "file", "entityId": path },
+                "body": { "kind": "teleport_file", "path": path, "blobOid": "x" },
+                "causalDeps": [], "declaredPurpose": "p", "lamport": 1, "createdAt": "t" }),
+            Some(key),
+        )
+    };
+    let good = r.write_blob("good", &blob, &[], &ai);
+    let signed = odd("signed", &ai);
+    let above = r.write_blob("above", &blob, &[&good, &signed], &ai);
+    // Nobody vouches for this one, so it is held back like any other.
+    let outside = odd("outside", &keypair());
+    let fold = r.fold();
+    assert_eq!(fold.reduction.tree.keys().collect::<Vec<_>>(), ["good"]);
+    assert_eq!(fold.reduction.statuses[&outside], Quarantined);
+    let mut pending = [signed.clone(), above.clone()];
+    pending.sort();
+    assert_eq!(fold.pending, pending);
+    let unknown = Unknown {
+        operation: signed.clone(),
+        kind: "teleport_file".into(),
+    };
+    assert_eq!(fold.unknown, [unknown]);
+    assert!(fold.missing.is_empty() && fold.malformed.is_empty());
+
+    // Once it counts by the word of others, it is not left out.
+    let is_error = |op: &str| {
+        let err = r.try_fold().unwrap_err();
+        matches!(err, RepoError::Reduce(ReduceError::UnknownKind { oid, .. }) if oid == op)
+    };
+    let heads = [("head:main", &signed), ("head:other", &above)];
+    for (name, op) in heads {
+        let before = r.store.get_ref(name).unwrap();
+        assert_eq!(before, None);
+        let head = r.checkpoint(&[op], "h");
+        r.store.set_ref(name, &head).unwrap();
+        assert!(is_error(&signed), "{name}");
+        let head = r.checkpoint(&[&good], "h");
+        r.store.set_ref(name, &head).unwrap();
+        assert_eq!(r.fold().unknown.len(), 1);
+    }
+    r.promote(&above, "human:r", &reviewer);
+    assert_eq!(r.fold().unknown.len(), 1);
+    r.promote(&signed, "human:r", &reviewer);
+    assert!(is_error(&signed));
+}
+
+#[test]
 fn the_base_of_an_edit_is_waited_for_as_well() {
     let r = Repo::new();
     let ai = r.member("ai:a", "proposer");
@@ -1045,6 +1102,63 @@ fn what_the_head_of_another_view_was_built_on_matters_as_far_as_it_is_here() {
     // Whether this one belongs to the view cannot be told.
     r.take(&head);
     assert_eq!(r.fold().reduction.tree.len(), 2);
+}
+
+#[test]
+fn what_the_heads_of_other_views_lack_is_listed() {
+    let r = Repo::new();
+    let ai = r.member("ai:a", "proposer");
+    let blob = r.blob("a");
+    let below = r.write_blob("below", &blob, &[], &ai);
+    let between = r.write_blob("between", &blob, &[&below], &ai);
+    let head = r.write_blob("head", &blob, &[&between], &ai);
+    // Not in this view, so it is only followed.
+    let on_line = r.put(
+        json!({ "type": "operation", "sessionOid": "s", "intentOid": "i", "line": "x",
+            "actor": { "kind": "ai_agent", "id": "ai:a" },
+            "target": { "entityKind": "file", "entityId": "l" },
+            "body": { "kind": "put_file", "path": "l", "blobOid": blob },
+            "causalDeps": [between], "declaredPurpose": "p", "lamport": 1, "createdAt": "t" }),
+        Some(&ai),
+    );
+    let checkpoint = r.checkpoint(&[&head, &on_line], "h");
+    r.store.set_ref("head:other", &checkpoint).unwrap();
+    let listed = || {
+        let fold = r.fold();
+        assert!(fold.pending.is_empty());
+        let absent = fold.absent_elsewhere;
+        assert_eq!(absent.count, absent.first.len());
+        let pairs = absent.first.into_iter().map(|a| (a.named_by, a.oid));
+        (fold.reduction.tree.len(), pairs.collect::<Vec<_>>())
+    };
+    assert_eq!(listed(), (3, vec![]));
+    let gone = r.take(&head);
+    assert_eq!(listed(), (2, vec![(checkpoint.clone(), head.clone())]));
+    r.store.put(&gone).unwrap();
+    let gone = r.take(&on_line);
+    assert_eq!(listed(), (3, vec![(checkpoint.clone(), on_line.clone())]));
+    r.store.put(&gone).unwrap();
+    // One below them, which only one that is not in this view names.
+    let kept = [r.take(&head), r.take(&between)];
+    let mut expected = vec![
+        (checkpoint.clone(), head.clone()),
+        (on_line.clone(), between.clone()),
+    ];
+    expected.sort();
+    assert_eq!(listed(), (1, expected));
+    for obj in kept {
+        r.store.put(&obj).unwrap();
+    }
+
+    // One that cannot be read here, and the checkpoint.
+    let file = r.store.root().join("objects").join(&on_line[10..12]);
+    let file = file.join(format!("{on_line}.json"));
+    let whole = std::fs::read(&file).unwrap();
+    std::fs::write(&file, "{").unwrap();
+    assert_eq!(listed().1, [(checkpoint.clone(), on_line.clone())]);
+    std::fs::write(&file, whole).unwrap();
+    r.take(&checkpoint);
+    assert_eq!(listed(), (3, vec![("head:other".into(), checkpoint)]));
 }
 
 #[test]
