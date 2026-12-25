@@ -3490,6 +3490,23 @@ fn an_object_that_may_have_lost_its_signature_is_given_up_by_name() {
 }
 
 #[test]
+fn an_object_of_a_damaged_pack_does_not_make_up_for_itself() {
+    let g = Governed::new();
+    let [first, second] = [1, 2].map(|n| as_stored(&op(n)));
+    write_pack(&g.store, 0, &[first.clone(), second.clone()]);
+    let base = g.store.root().join("packs/pack-0");
+    let mut data = fs::read(base.with_extension("pack")).unwrap();
+    data.extend([0xff; 9]);
+    fs::write(base.with_extension("pack"), data).unwrap();
+    let mut index = fs::read_to_string(base.with_extension("idx")).unwrap();
+    index.truncate(index.find('\n').unwrap() + 1);
+    fs::write(base.with_extension("idx"), index).unwrap();
+    let done = g.store.salvage(&[]).unwrap();
+    assert_eq!(done.missing, [second.0], "{done:?}");
+    assert!(!done.unconfirmed.contains(&done.missing[0]));
+}
+
+#[test]
 fn an_index_with_a_wrong_name_loses_nothing() {
     let g = Governed::new();
     let key = keypair();
@@ -3597,6 +3614,17 @@ fn an_object_out_of_place_is_put_in_its_place_and_its_file_set_aside() {
         assert_eq!(&done.memberships, std::slice::from_ref(&revoked));
         assert!(file.exists() && opened(&g).1.is_damaged());
     }
+    // So does another one that nobody can vouch for.
+    let another = signed(
+        &membership("human:a", &key.public_key, REVOKED),
+        Some(&keypair()),
+    );
+    let another = as_stored(&another).1;
+    write_object(&g.store, &revoked, &lesser);
+    let file = put(&another);
+    let done = g.store.salvage(&[]).unwrap();
+    assert_eq!(&done.memberships, std::slice::from_ref(&revoked));
+    assert!(file.exists() && done.set_aside.is_empty(), "{done:?}");
     write_object(&g.store, &revoked, &good);
     assert!(g.store.salvage(&[]).unwrap().is_complete());
     assert!(!opened(&g).1.is_damaged() && Admins::load(&g.store).unwrap().is_empty());
