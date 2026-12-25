@@ -631,6 +631,25 @@ impl Words {
         words
     }
 
+    /// The operations it is about.
+    fn ops(&self) -> impl Iterator<Item = usize> + '_ {
+        let decided = self.rejected.iter().chain(&self.chosen);
+        let reported = self.reported.iter().map(|(op, _)| op);
+        decided.chain(&self.reported_any).chain(reported).copied()
+    }
+
+    /// What of it is said against `op` and for others.
+    fn against(&self, op: usize) -> Self {
+        let others = |ops: &HashSet<usize>| ops.iter().copied().filter(|o| *o != op).collect();
+        let reported = self.reported.iter().copied();
+        Self {
+            rejected: self.rejected.get(&op).copied().into_iter().collect(),
+            chosen: others(&self.chosen),
+            reported: reported.filter(|(o, _)| *o != op).collect(),
+            reported_any: others(&self.reported_any),
+        }
+    }
+
     fn is_empty(&self) -> bool {
         let said = [&self.chosen, &self.rejected, &self.reported_any];
         self.reported.is_empty() && said.iter().all(|ops| ops.is_empty())
@@ -848,6 +867,7 @@ impl<'a> Trials<'a> {
         let decided = heard.decisions.iter().map(|d| named_in(d).count());
         let reported = heard.evidence.iter().map(|e| e.for_ops.len());
         let looking = (found.ops.len() + decided.chain(reported).sum::<usize>()) as u64;
+        let deps: usize = found.ops.iter().map(|op| op.causal_deps.len()).sum();
         let bytes: u64 = found.content_bytes();
         Self {
             found,
@@ -859,7 +879,7 @@ impl<'a> Trials<'a> {
             room,
             left: work,
             looking,
-            reducing: looking + bytes / BYTES_PER_OP,
+            reducing: looking + deps as u64 + bytes / BYTES_PER_OP,
         }
     }
 
@@ -910,7 +930,8 @@ impl<'a> Trials<'a> {
 }
 
 /// How many selections of what somebody said about operations that contend are looked at, at most.
-/// Beyond that it is each word by itself, all of them, and all but one.
+/// Beyond that it is each word by itself, all of them, all but one, and for each operation what is
+/// against it.
 const SELECTIONS: usize = 27;
 
 /// How many selections of what one person said are looked at, and again without what others said
@@ -1065,6 +1086,14 @@ fn selections(who: usize, heard: &Heard, index: &Index, alike: bool) -> Vec<Sele
                 if choices.len() <= TRIALS {
                     of_part.extend((0..choices.len()).map(|i| whole(Some(i))));
                 }
+                // An operation gains most without all that is said against it and for others.
+                let all = || choices.iter().flatten();
+                let ops: BTreeSet<usize> = all().flat_map(Words::ops).collect();
+                of_part.extend(ops.into_iter().take(TRIALS + 1).map(|op| {
+                    let mut words = Words::default();
+                    all().for_each(|one| words.add(&one.against(op)));
+                    words
+                }));
                 of_part.extend(choices.into_iter().flatten().take(TRIALS + 1));
             }
         }
@@ -1743,6 +1772,83 @@ mod tests {
         assert_ne!(tree(vec![rejects_b.clone(), rejects_b, rejects_a]), now);
         let mut heard = Heard::of(Vec::new(), whole);
         let told = told(&found, &mut heard, &["human:p"]);
+        assert!(told.decided.contains("human:p"), "{told:?}");
+    }
+
+    /// What somebody said for an operation is looked at apart from what they said for all others, also
+    /// where they said more about a file than can be left out in every way.
+    #[test]
+    fn whoever_spoke_for_the_others_answers_for_it() {
+        let r = Repo::new();
+        let trust = Trust::load(&r.store).unwrap();
+        let written = [
+            (
+                "x",
+                json!({ "kind": "put_file", "path": "f", "blobOid": "blob_x" }),
+                false,
+            ),
+            (
+                "w",
+                json!({ "kind": "put_file", "path": "f", "blobOid": "blob_x" }),
+                false,
+            ),
+            (
+                "v",
+                json!({ "kind": "put_file", "path": "f", "blobOid": "blob_v" }),
+                true,
+            ),
+            (
+                "u",
+                json!({ "kind": "put_file", "path": "f", "blobOid": "blob_u" }),
+                true,
+            ),
+        ];
+        let ops = written.map(|(oid, body, risky)| {
+            let op = json!({ "type": "operation", "sessionOid": "s", "intentOid": "i",
+                "actor": { "kind": "ai_agent", "id": "ai:a" },
+                "target": { "entityKind": "file", "entityId": oid }, "body": body,
+                "causalDeps": [], "declaredPurpose": "p", "lamport": 1, "createdAt": "t",
+                "effects": { "changesBehavior": risky } });
+            let mut op: Operation = serde_json::from_value(op).unwrap();
+            op.oid = Some(oid.into());
+            op
+        });
+        let blobs = ["x", "v", "u"].map(|n| (format!("blob_{n}"), n.as_bytes().to_vec()));
+        let passes = |op: &str, kind: &str| -> Evidence {
+            let e = json!({ "forOps": [op], "result": "pass", "kind": kind,
+                "producedBy": { "kind": "human", "id": "human:p" }, "createdAt": "t" });
+            serde_json::from_value(e).unwrap()
+        };
+        let chooses = |op: &str| -> Decision {
+            let d = json!({ "conflictId": "c", "chosenOps": [op], "rejectedOps": [],
+                "decidedBy": { "kind": "human", "id": "human:p" }, "reason": "r",
+                "createdAt": "t" });
+            serde_json::from_value(d).unwrap()
+        };
+        let mut policy = avcs_reducer::policy::default_policy("t");
+        let mut lint = policy.rules[0].clone();
+        lint.effect = avcs_objects::PolicyEffect::RequireEvidence {
+            evidence: avcs_objects::EvidenceKind::Lint,
+            result: EvidenceResult::Pass,
+        };
+        policy.rules.push(lint);
+        let records = Records::new(Source::new(&r.store), &trust, "main");
+        let found = Gathered::of(records, ops.to_vec(), blobs.into());
+        let heard = |decisions: Vec<Decision>| {
+            let evidence = [("v", "unit_test"), ("v", "lint"), ("u", "lint")];
+            let evidence = evidence.map(|(op, kind)| passes(op, kind)).to_vec();
+            let mut heard = Heard::of(evidence, decisions);
+            heard.policy = policy.clone();
+            heard
+        };
+        let tree = |heard: &Heard| found.reduce(heard).unwrap().0.tree_hash;
+        let mut whole = heard(vec![chooses("x"), chooses("w")]);
+        let now = tree(&whole);
+        // Both choices give the same file, so neither matters by itself, but both do.
+        assert_eq!(tree(&heard(vec![chooses("x")])), now);
+        assert_eq!(tree(&heard(vec![chooses("w")])), now);
+        assert_ne!(tree(&heard(vec![])), now);
+        let told = told(&found, &mut whole, &["human:p"]);
         assert!(told.decided.contains("human:p"), "{told:?}");
     }
 
