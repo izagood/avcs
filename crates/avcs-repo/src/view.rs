@@ -830,7 +830,15 @@ impl Heard {
 impl Gathered<'_> {
     /// Reduce the operations by what was `heard` about them.
     pub fn reduce(&self, heard: &Heard) -> Result<(Reduction, Vec<FileConflict>), RepoError> {
-        let reliability = heard.standing(&self.ops);
+        self.reduce_with(heard, &heard.standing(&self.ops))
+    }
+
+    /// [`reduce`](Self::reduce) where the authors stand as `reliability` says.
+    pub fn reduce_with(
+        &self,
+        heard: &Heard,
+        reliability: &HashMap<String, i64>,
+    ) -> Result<(Reduction, Vec<FileConflict>), RepoError> {
         let input = ReduceInput {
             ops: &self.ops,
             evidence: &heard.evidence,
@@ -839,7 +847,7 @@ impl Gathered<'_> {
             policy: &heard.policy,
             project: &self.project,
             blobs: &self.contents.blobs,
-            reliability: &reliability,
+            reliability,
             authority: &heard.authority,
             lifting: &heard.lifting,
         };
