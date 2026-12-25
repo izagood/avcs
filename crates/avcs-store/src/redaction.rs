@@ -6,7 +6,7 @@ use avcs_core::{Value, base64};
 use avcs_objects::{AnyObject, Blob};
 
 use crate::condition::{Condition, condition};
-use crate::membership::Admins;
+use crate::membership::{Admins, Roster};
 use crate::oid::{has_type, is_oid};
 use crate::store::decode_object;
 use crate::unread::{Checked, Unread};
@@ -95,19 +95,43 @@ pub struct Redactions {
 ///
 /// A writer that was killed may have left the original in a temporary file. Call
 /// [`ObjectStore::remove_leftovers`] afterwards, and again for as long as it says so.
+///
+/// The memberships are read again if one that has an effect comes meanwhile. To do more by the same
+/// list, or to read it before taking a lock, use [`Roster::apply_redactions`].
 pub fn apply_redactions(store: &ObjectStore) -> Result<Redactions, StoreError> {
+    loop {
+        if let Some(done) = apply(&Roster::load(store)?)? {
+            return Ok(done);
+        }
+    }
+}
+
+impl Roster<'_> {
+    /// [`apply_redactions`], going by this list. The memberships it goes by are not read again.
+    ///
+    /// `None` if the store has another membership with an effect by now, see
+    /// [`is_current`](Self::is_current). Nothing was changed then: load the list again. That is
+    /// looked at last thing before the first blob changes; one that comes while blobs are being
+    /// changed only counts the next time. To rule that out, let nobody store memberships meanwhile.
+    pub fn apply_redactions(&self) -> Result<Option<Redactions>, StoreError> {
+        apply(self)
+    }
+}
+
+/// See [`Roster::apply_redactions`].
+fn apply(roster: &Roster) -> Result<Option<Redactions>, StoreError> {
+    let store = roster.store;
     let mut done = Redactions {
         applied: 0,
         refused: Vec::new(),
         damaged: Listed::default(),
         foreign: Listed::default(),
         invalid: Listed::default(),
-        admins: Admins::load(store)?,
+        admins: roster.admins().clone(),
     };
     // By blob, the oid of the redaction and its reason.
     let mut evictions: BTreeMap<String, (String, String)> = BTreeMap::new();
-    let admins = done.admins.clone();
-    let unread = Unread::new(store, &admins);
+    let unread = Unread::new(store, roster.admins());
     let mut found = Vec::new();
     let mut oids = store.list_oids(Some("redaction"))?;
     oids.sort();
@@ -145,6 +169,10 @@ pub fn apply_redactions(store: &ObjectStore) -> Result<Redactions, StoreError> {
             }),
         }
     }
+    // What is evicted does not come back, so the list has to hold until right before.
+    if !roster.is_current()? {
+        return Ok(None);
+    }
     for (blob, (oid, reason)) in evictions {
         if store.has(&blob)? {
             let current = match store.get(&blob) {
@@ -163,7 +191,7 @@ pub fn apply_redactions(store: &ObjectStore) -> Result<Redactions, StoreError> {
         store.overwrite_at(&blob, &stub)?;
         done.applied += 1;
     }
-    Ok(done)
+    Ok(Some(done))
 }
 
 /// The reason given for a redaction whose content does not go with the signature of an admin.
