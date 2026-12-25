@@ -1693,6 +1693,27 @@ fn lines_of_the_head_do_not_change_because_a_key_is_revoked() {
 }
 
 #[test]
+fn another_pass_settles_lines_only_if_they_stay() {
+    let t = Team::new(json!({}));
+    let gone = t.r.member("ci:g", "proposer");
+    let [theirs, ours] = overlap(&t, &json!({}));
+    for op in [&theirs, &ours] {
+        t.result(op, "ci:x", Some(&t.ci), json!({}));
+    }
+    t.result(&theirs, "ci:g", Some(&gone), json!({}));
+    assert_eq!(content(&t, "a"), "theirs\n");
+    assert_eq!(t.refusal(&t.now()), None);
+    t.r.revoke("ci:g", "proposer", &gone);
+    assert_eq!(content(&t, "a"), "ours\n");
+    assert_eq!(weakened(&t), std::slice::from_ref(&theirs));
+    assert_eq!(t.code(&t.now()), "weakened");
+    t.result(&theirs, "ci:x", Some(&t.ci), json!({ "createdAt": "2" }));
+    assert_eq!(content(&t, "a"), "theirs\n");
+    assert!(weakened(&t).is_empty());
+    assert_eq!(t.refusal(&t.now()), None);
+}
+
+#[test]
 fn a_decision_settles_lines_that_a_revoked_key_had_passed() {
     let t = Team::new(json!({}));
     let gone = t.r.member("ci:g", "proposer");

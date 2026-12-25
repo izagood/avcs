@@ -2,8 +2,9 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use avcs_objects::{Decision, Evidence, EvidenceKind, EvidenceResult, RoleName};
+use avcs_objects::{Decision, Evidence, EvidenceKind, EvidenceResult, Operation, RoleName};
 use avcs_reducer::keys_of;
+use avcs_reducer::policy::compute_reliability;
 
 use crate::read::{Source, if_present, read, typed};
 use crate::view::{FoldOptions, Heard, Lifting, Scope, by_others, gather, hear};
@@ -83,7 +84,7 @@ pub(crate) fn review(
     }
 
     let (passes, lifting) = by_others(&found.records, &found.ops, passes)?;
-    let extra = not_replaced(&heard, passes, lifting);
+    let extra = not_replaced(&found.ops, &heard, passes, lifting);
     if review.changed_by.is_empty() && extra.is_none() {
         return Ok(review);
     }
@@ -130,14 +131,20 @@ pub(crate) fn review(
     Ok(review)
 }
 
-/// What `passes` and `lifting`, as [`by_others`] returns them, still say that nobody else does: that
-/// an operation passed for which there is neither another pass of the same kind nor a decision.
+/// What `passes` and `lifting`, as [`by_others`] returns them, still say about `ops`: about those
+/// that no decision names. Nothing if for each there is another pass of the same kind and their
+/// authors stand as they did, for then nothing depends on these.
 fn not_replaced(
+    ops: &[Operation],
     heard: &Heard,
     mut passes: Vec<Evidence>,
     mut lifting: Lifting,
 ) -> Option<(Vec<Evidence>, Lifting)> {
     let decided: HashSet<&String> = heard.decisions.iter().flat_map(named_in).collect();
+    lifting.retain(|(_, op)| !decided.contains(op));
+    for pass in &mut passes {
+        pass.for_ops.retain(|op| !decided.contains(op));
+    }
     let counts =
         |e: &&Evidence| e.result == EvidenceResult::Pass && e.from_untrusted_runner != Some(true);
     let again: HashSet<(&EvidenceKind, &String)> = heard
@@ -146,15 +153,18 @@ fn not_replaced(
         .filter(counts)
         .flat_map(|e| e.for_ops.iter().map(move |op| (&e.kind, op)))
         .collect();
-    let left =
-        |kind: &EvidenceKind, op: &String| !decided.contains(op) && !again.contains(&(kind, op));
-    lifting.retain(|(i, op)| left(&passes[*i].kind, op));
-    for pass in &mut passes {
-        let kind = &pass.kind;
-        pass.for_ops.retain(|op| left(kind, op));
+    let named = passes
+        .iter()
+        .flat_map(|e| e.for_ops.iter().map(move |op| (&e.kind, op)));
+    let lifted = lifting.iter().map(|(i, op)| (&passes[*i].kind, op));
+    if named.chain(lifted).all(|pass| again.contains(&pass)) {
+        let all: Vec<Evidence> = heard.evidence.iter().chain(&passes).cloned().collect();
+        let standing = |evidence| compute_reliability(ops, evidence, &heard.decisions);
+        if standing(&all) == standing(&heard.evidence) {
+            return None;
+        }
     }
-    let any = !lifting.is_empty() || passes.iter().any(|e| !e.for_ops.is_empty());
-    any.then_some((passes, lifting))
+    Some((passes, lifting))
 }
 
 /// The operations that a decision is about.
