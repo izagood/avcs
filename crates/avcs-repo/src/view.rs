@@ -8,7 +8,7 @@ use avcs_objects::{
     Actor, Checkpoint, Decision, Evidence, EvidenceResult, Intent, Line, Operation, OperationKind,
     OperationStatus, Policy, RoleName, ViewQuery,
 };
-use avcs_reducer::policy::compute_reliability;
+use avcs_reducer::policy::compute_reliability_with;
 use avcs_reducer::{FileConflict, ReduceError, ReduceInput, Reduction, materialize_until};
 use avcs_store::{ObjectStore, StoreError};
 
@@ -696,12 +696,15 @@ fn contents(
 
 /// What counts of everything that was said about the operations of a view.
 pub(crate) struct Heard {
-    policy: Policy,
+    pub policy: Policy,
     pub evidence: Vec<Evidence>,
     pub decisions: Vec<Decision>,
     /// See [`ReduceInput::authority`].
     pub authority: Vec<i64>,
     pub lifting: Lifting,
+    /// How often operations passed besides what `evidence` says. It only adds to the standing of
+    /// their authors.
+    pub more: HashMap<String, i64>,
     /// How much does not count for lack of a signature.
     untrusted: usize,
 }
@@ -726,14 +729,22 @@ pub(crate) fn hear(found: &mut Gathered) -> Result<Heard, RepoError> {
         decisions,
         authority,
         lifting,
+        more: HashMap::new(),
         untrusted: no_evidence + no_decisions,
     })
+}
+
+impl Heard {
+    /// The standing of the authors of `ops`.
+    pub fn standing(&self, ops: &[Operation]) -> HashMap<String, i64> {
+        compute_reliability_with(ops, &self.evidence, &self.decisions, &self.more)
+    }
 }
 
 impl Gathered<'_> {
     /// Reduce the operations by what was `heard` about them.
     pub fn reduce(&self, heard: &Heard) -> Result<(Reduction, Vec<FileConflict>), RepoError> {
-        let reliability = compute_reliability(&self.ops, &heard.evidence, &heard.decisions);
+        let reliability = heard.standing(&self.ops);
         let input = ReduceInput {
             ops: &self.ops,
             evidence: &heard.evidence,
@@ -782,6 +793,7 @@ impl Heard {
             authority: vec![0; decisions.len()],
             decisions,
             lifting: Vec::new(),
+            more: HashMap::new(),
             untrusted: 0,
         }
     }
