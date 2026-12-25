@@ -194,6 +194,7 @@ AVCS_CROSS_SEED=<seed> npm run cross   # 차분 시험이 어긋났을 때 그 s
 - `owner` 가 없는 잠금은 폴더의 수정 시각으로 버려졌는지 판단한다.
 - 잠금을 쥔 쪽은 `owner` 가 자기가 쓴 것일 때만 갱신하고 지운다. 그래서 `owner` 끝에 잠금마다 다른 번호를 붙인다
   (`<pid>:<ms>:<n>`). TS 는 앞의 두 칸만 읽는다.
+  - `owner` 를 읽을 수 없는 동안에는 쥐고 있다고 답하지도, 갱신하거나 지우지도 않는다. 갱신은 더 자주 다시 시도한다.
 - `pack` 은 팩 번호를 먼저 잡고 나서 읽는다. 번호가 큰 팩일수록 나중에 읽은 것이다.
 - `pack` 은 팩에 담은 사본을 바로 지우지 않고 `<oid>.json.tmp.old-<번호>` 로 옮긴 뒤 한 번 더 견주고 지운다.
   번호는 팩 번호이거나 무작위 값이다. 이런 이름의 파일은 그 이름을 지은 쪽만 지우거나 맞바꾸고, 다른 쪽은 자기 이름으로 옮긴 뒤에 다룬다.
@@ -231,7 +232,8 @@ AVCS_CROSS_SEED=<seed> npm run cross   # 차분 시험이 어긋났을 때 그 s
 
     `FsckReport::is_damaged` 가 참이거나 `Comparison::lost` 가 비어 있지 않으면 멈춘다. `ok` 는 `foreign` 을 세지 않는다. `lost`·`undecided`·`foreign` 은 개수(`count`)와 앞의 1,000 개(`first`)만 준다.
   - 요청을 받는 쪽은 `fsck` 가 통과한 뒤 `apply_redactions` → `remove_leftovers` 를 다시 → 요청 받기 순서로 마저 한다.
-    어느 단계든 오류가 나거나 `FsckReport::is_damaged` 가 참이면 요청을 받지 않는다.
+    어느 단계든 오류가 나거나, `FsckReport::is_damaged` 가 참이거나, `Redactions::damaged` 가 비어 있지 않으면 요청을
+    받지 않는다.
   - 이 순서를 통과하기 전에는 저장(`put`)도 `pack` 도 하지 않는다.
   - root 키가 바뀌었거나, 다른 서명을 확인하는 데 쓰이는 멤버십이 새로 왔을 때도 다시 부른다.
   - 도중에 강제 종료되면 `remove_leftovers` 부터 다시 부른다. 남은 것만 이어서 한다. 바꿀 것이 없으면 아무것도 쓰지 않고 잠그지도 않는다.
