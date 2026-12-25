@@ -9,7 +9,7 @@ use avcs_core::value::Map;
 use avcs_core::{CoreError, MAX_WEIGHT, Value, assert_interop_safe, compute_oid, encode_cbor};
 
 use crate::StoreError;
-use crate::condition::{decode, object_in};
+use crate::condition::{Condition, condition, decode, object_in};
 use crate::fsio::{Durability, Swaps, is_taken, is_temporary, mkdir, names, read_opt};
 use crate::leftovers::{Supplanted, needs_roots, remove};
 use crate::lock::{COPIES, LockGuard, LockOptions};
@@ -260,6 +260,21 @@ impl<'a> Judge<'a> {
         }
     }
 
+    /// One for a store without the memberships `given_up`; see [`Admins::load_without`].
+    pub(crate) fn without(
+        store: &'a ObjectStore,
+        given_up: &HashSet<&str>,
+    ) -> Result<Self, StoreError> {
+        let admins = match Admins::load_without(store, given_up) {
+            Err(StoreError::Corrupt { .. }) => None,
+            admins => Some(admins?),
+        };
+        Ok(Self {
+            store,
+            admins: OnceCell::from(admins),
+        })
+    }
+
     /// `None` if a membership cannot be read: it could be a revocation.
     pub(crate) fn admins(&self) -> Result<Option<&Admins>, StoreError> {
         if self.admins.get().is_none() {
@@ -486,7 +501,20 @@ impl ObjectStore {
         if !self.has(&p.oid)? {
             return Ok(Standing::Wanted);
         }
-        match self.get(&p.oid) {
+        let old = self
+            .read_raw(&p.oid)
+            .and_then(|raw| match decode_object(&raw, &p.oid)? {
+                // Only what is not the object has other content.
+                old if !same_content(&p.value, &old) => match condition(&p.oid, &raw) {
+                    Condition::Damaged(reason) => Err(StoreError::Corrupt {
+                        oid: p.oid.clone(),
+                        reason,
+                    }),
+                    _ => Ok(old),
+                },
+                old => Ok(old),
+            });
+        match old {
             Ok(old) => Ok(wanted_if(judge.supersedes(p, &old)?, Standing::Settled)),
             Err(StoreError::Corrupt { .. }) => {
                 let replace = match p.value.str_field("type") {
@@ -1020,6 +1048,24 @@ impl ObjectStore {
         p.parent().map_or(Ok(()), mkdir)?;
         self.disk.append(&p, line)
     }
+}
+
+/// Whether two objects are the same but for what the oid does not cover.
+fn same_content(a: &Value, b: &Value) -> bool {
+    let (Some(a), Some(b)) = (a.as_obj(), b.as_obj()) else {
+        return false;
+    };
+    let content = |map: &'_ Map| {
+        map.len()
+            - ["oid", "sig"]
+                .map(|k| map.contains_key(k))
+                .iter()
+                .filter(|x| **x)
+                .count()
+    };
+    content(a) == content(b)
+        && a.iter()
+            .all(|(k, v)| matches!(k.as_str(), "oid" | "sig") || b.get(k) == Some(v))
 }
 
 fn with_oid(mut payload: Map, oid: &str) -> Value {

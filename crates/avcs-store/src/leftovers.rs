@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use crate::error::AtPath;
-use crate::fsio::{Staged, Swapped, is_taken, is_temporary, names, put_new, random, read_opt};
+use crate::fsio::{
+    Staged, Swapped, is_taken, is_temporary, mkdir, names, put_new, random, read_opt,
+};
 use crate::lock::LockGuard;
 use crate::membership::is_signed;
 use crate::oid::{has_type, is_oid, type_of};
@@ -249,7 +251,10 @@ impl ObjectStore {
     /// Move the copy of `oid` at `from` to a name that only the caller uses; see [`aside_path`].
     /// `None` if it is gone.
     fn take(&self, oid: &str, from: &Path) -> Result<Option<PathBuf>, StoreError> {
-        let own = aside_path(&self.path_for(oid)?, random());
+        let path = self.path_for(oid)?;
+        // The copy may come from another directory, on a disk where that was the same.
+        path.parent().map_or(Ok(()), mkdir)?;
+        let own = aside_path(&path, random());
         match fs::rename(from, &own) {
             Ok(()) => Ok(Some(own)),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
@@ -503,7 +508,7 @@ pub(crate) mod step {
         HOOK.set(None);
     }
 
-    pub(super) fn reached() {
+    pub(crate) fn reached() {
         if let Some(mut hook) = HOOK.take() {
             hook();
             HOOK.set(Some(hook));

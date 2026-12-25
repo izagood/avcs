@@ -323,6 +323,51 @@ test("redaction 을 적용한 결과가 같다 — 멤버십이 없으면 Rust �
   }
 });
 
+test("TS 가 묶은 팩이 망가져도 Rust 가 읽을 수 있는 것을 옮기고, 다시 받은 뒤에는 두 구현이 모두 읽는다", async () => {
+  const [root, admin] = [generateKeypair(), generateKeypair()];
+  const roots = [root.publicKey];
+  const m = { type: "membership", actorId: "human:a", publicKey: admin.publicKey, role: "admin", issuedBy: "root", createdAt: at } as const;
+  const signed = (body: Json): Json => ({
+    ...body, sig: { keyId: "root", alg: "ed25519", sig: signMessage(root.privateKey, computeOid("membership", body)) },
+  });
+  const objects = [
+    signed(m as unknown as Json), signed({ ...m, revokedAt: at }),
+    ...[1, 2, 3].map((n) => ({ type: "note", n })),
+  ] as unknown as AnyObject[];
+  for (const cut of ["끝", "가운데", "색인"]) {
+    const dir = await newDir();
+    const s = new ObjectStore(dir);
+    await s.init();
+    const oids: string[] = [];
+    for (const o of objects) oids.push(await s.put(o));
+    await s.pack();
+    const packs = join(dir, ".avcs", "packs");
+    const names = (await readdir(packs)).sort();
+    const file = join(packs, names.find((n) => n.endsWith(cut === "색인" ? ".idx" : ".pack"))!);
+    const whole = await readFile(file);
+    const broken = Buffer.from(whole);
+    if (cut === "가운데") broken.fill(0xff, whole.length >> 1, (whole.length >> 1) + 20);
+    await writeFile(file, cut === "가운데" ? broken : broken.subarray(0, whole.length - 20));
+    const before = await Promise.all(names.map((n) => readFile(join(packs, n))));
+    assert.notDeepEqual(await rust("open", { dir, roots }), { usable: true, noAdmin: true });
+
+    type Done = { setAside: number; missing: string[]; unconfirmed: string[]; unnamed: string[] };
+    const first = await rust<Done>("salvage", { dir, roots, giveUp: [] });
+    if (first.missing.length + first.unnamed.length > 0) {
+      assert.equal(first.setAside, 0, "빠진 것이 있으면 그대로 둔다");
+      await rust("putMany", { dir, roots, objects });
+      const next = await rust<Done>("salvage", { dir, roots, giveUp: first.unnamed });
+      assert.deepEqual([next.setAside, next.missing, next.unconfirmed, next.unnamed], [2, [], [], []], cut);
+    }
+    assert.deepEqual(await rust("open", { dir, roots }), { usable: true, noAdmin: true }, cut);
+    const kept = join(dir, ".avcs", "damaged");
+    assert.deepEqual(await Promise.all(names.map((n) => readFile(join(kept, n)))), before, "원본은 그대로 남는다");
+    const again = new ObjectStore(dir);
+    for (const [n, oid] of oids.entries()) assert.deepEqual((await again.get(oid) as unknown as Json).sig, (objects[n] as unknown as Json).sig);
+    assert.equal((await again.fsck()).ok, true);
+  }
+});
+
 test("잠금은 두 구현 사이에서도 서로를 막는다", async () => {
   const dir = await newDir();
   const s = new ObjectStore(dir);

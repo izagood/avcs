@@ -10,6 +10,7 @@
 //! refs/<name>, HEAD         mutable pointers
 //! indexes/entity/           entity key -> operation oids
 //! locks/                    cross-process locks
+//! damaged/                  files that `ObjectStore::salvage` replaced
 //! ```
 
 mod batch;
@@ -27,6 +28,7 @@ mod oid;
 mod pack;
 pub mod redaction;
 mod refs;
+mod salvage;
 mod store;
 mod unread;
 
@@ -36,4 +38,5 @@ pub use error::StoreError;
 pub use fsck::{Corrupt, FsckReport};
 pub use leftovers::Leftovers;
 pub use logs::{OpLogEntry, OpMeta};
+pub use salvage::Salvage;
 pub use store::{ObjectStore, Put, find_repo_root, is_repo, resolve_store_dir};

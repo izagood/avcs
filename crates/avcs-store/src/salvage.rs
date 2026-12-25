@@ -1,0 +1,559 @@
+//! Getting a store to pass [`fsck`](ObjectStore::fsck) again after files in it were damaged or
+//! moved around.
+
+use std::collections::{BTreeSet, HashSet};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use crate::condition::{Condition, condition, object_in};
+use crate::error::AtPath;
+use crate::fsck::misplaced;
+use crate::fsio::{is_taken, mkdir, names, random, read_opt, read_text};
+use crate::leftovers::needs_roots;
+use crate::lock::LockGuard;
+use crate::oid::{has_type, is_oid};
+use crate::pack::{Line, Sorted, pack_number, records, sort_out, sound_lines};
+use crate::store::{Judge, Prepared, decode_object};
+use crate::unread::Unread;
+use crate::{ObjectStore, StoreError};
+
+/// Where the files go that were replaced, under the store root. Nothing reads them there.
+const DAMAGED: &str = "damaged";
+
+/// What [`ObjectStore::salvage`] did, and what it had to leave.
+///
+/// A file stays as it is, and so does what [`fsck`](ObjectStore::fsck) says about it, as long as
+/// anything of it is in one of the three lists.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[must_use = "it tells what is still missing"]
+pub struct Salvage {
+    /// How many copies of objects were in damaged packs or out of place and are where they are
+    /// found now.
+    pub recovered: usize,
+    /// Where the files are that were replaced. They are for a person to look into and to delete.
+    /// **Content that was evicted since may still be in them.**
+    pub set_aside: Vec<PathBuf>,
+    /// Objects of which there is no copy. Get them from a peer again, the memberships first. If an
+    /// index does not tell all that was in its pack, this has every object that the object log
+    /// names and that is not there, except blobs. Some may have been deleted on purpose.
+    pub missing: Vec<String>,
+    /// Objects of which there is a copy, but none with a signature that is confirmed, so the
+    /// damaged one may have had it. Get them from a peer again, the memberships first. Those that
+    /// never had a signature stay here, until a person gives them up.
+    pub unconfirmed: Vec<String>,
+    /// The index files of packs with objects that nobody can tell the oids of.
+    pub unnamed: Vec<String>,
+}
+
+impl Salvage {
+    /// Whether nothing had to be left.
+    pub fn is_complete(&self) -> bool {
+        self.missing.is_empty() && self.unconfirmed.is_empty() && self.unnamed.is_empty()
+    }
+}
+
+/// What is left of a damaged pack.
+#[derive(Default)]
+struct Remains {
+    /// The copies that count, as they are stored.
+    good: Vec<(String, Vec<u8>)>,
+    /// The objects that were there, or may have been, and of which no copy there counts.
+    lost: BTreeSet<String>,
+    /// Whether there were more.
+    unnamed: bool,
+    /// Whether the index does not tell all that was there, so that only the pack does.
+    untold: bool,
+}
+
+/// What a person decided, and who vouches for what.
+struct Terms<'a> {
+    judge: Judge<'a>,
+    given_up: &'a HashSet<&'a str>,
+}
+
+impl ObjectStore {
+    /// Replace damaged packs by new ones with what can be read of them, and put objects that are
+    /// not in their place there. The files that were replaced are not deleted, but moved to
+    /// `damaged/` in the store root.
+    ///
+    /// For a person to call if [`fsck`](Self::fsck) finds damage, while nobody else uses the store.
+    /// Give the store its root keys first, by [`with_roots`](Self::with_roots); without them, no
+    /// signature is confirmed. Then
+    ///
+    /// 1. call this with nothing in `give_up`;
+    /// 2. store the objects that [`Salvage`] lists again, from a peer, and call this again;
+    /// 3. if nobody has them, decide about each one that is left, and call this with those in
+    ///    `give_up`: oids, and names of index files for [`Salvage::unnamed`];
+    /// 4. open the store from the start: [`remove_leftovers`](Self::remove_leftovers),
+    ///    [`compare_copies`](Self::compare_copies), [`fsck`](Self::fsck).
+    ///
+    /// **Giving up a membership can bring a revoked key back**, as it may have been the revocation.
+    ///
+    /// Only files that nothing is missing of are replaced, so this never hides that something is.
+    /// It can be repeated at any time, also after it failed or was killed on the way.
+    ///
+    /// A damaged object in its place is left there: storing it again replaces it, and
+    /// [`Put::unreadable`](crate::Put::unreadable) tells about those where that is not so.
+    pub fn salvage(&self, give_up: &[String]) -> Result<Salvage, StoreError> {
+        let given_up: HashSet<&str> = give_up.iter().map(String::as_str).collect();
+        let mut done = Salvage::default();
+        self.finish_setting_aside(&mut done)?;
+        for name in self.index_files()? {
+            // Losing the lock on the way takes a suspended process, so this ends.
+            while !self.salvage_pack(&self.lock_copies()?, &name, &given_up, &mut done)? {}
+        }
+        for stray in self.strays()? {
+            self.salvage_stray(&stray, &given_up, &mut done)?;
+        }
+        for oids in [&mut done.missing, &mut done.unconfirmed] {
+            oids.sort();
+            oids.dedup();
+        }
+        Ok(done)
+    }
+
+    /// Replace the pack with the index file `name` if it is damaged and nothing is missing of it.
+    /// Returns `false` if the lock was lost before that was done.
+    fn salvage_pack(
+        &self,
+        lock: &LockGuard,
+        name: &str,
+        given_up: &HashSet<&str>,
+        done: &mut Salvage,
+    ) -> Result<bool, StoreError> {
+        // What was set aside before may have had a membership.
+        let terms = Terms {
+            judge: Judge::without(self, given_up)?,
+            given_up,
+        };
+        let index = self.root.join("packs").join(name);
+        let pack = index.with_extension("pack");
+        let Some(remains) = self.examine(&terms.judge, &index, &pack)? else {
+            return Ok(true);
+        };
+        let mut complete = true;
+        for oid in &remains.lost {
+            complete &= self.is_there(&terms, oid, Some(&pack), done)?;
+        }
+        if remains.unnamed && !given_up.contains(name) {
+            done.unnamed.push(name.to_owned());
+            complete = false;
+        }
+        if remains.untold {
+            for oid in self.logged_objects()?.into_iter().flatten() {
+                if is_oid(&oid) && !has_type(&oid, "blob") && !self.has(&oid)? {
+                    complete &= self.is_there(&terms, &oid, Some(&pack), done)?;
+                }
+            }
+        }
+        if !complete {
+            return Ok(true);
+        }
+        // The new pack comes after all others. What hid a copy of this one has to go on doing so,
+        // so it comes once more after that.
+        let number = pack_number(name).unwrap_or_default();
+        let (mut copies, mut hiding) = (Vec::new(), Vec::new());
+        for (oid, raw) in remains.good {
+            match self.newer_copy(&oid, number)? {
+                Some(newer) if newer == raw => {}
+                newer => {
+                    hiding.extend(newer.map(|newer| (oid.clone(), newer)));
+                    copies.push((oid, raw));
+                }
+            }
+        }
+        // This takes the next number also if there is nothing to write: no other pack may ever get
+        // the name of this one.
+        let (_, base) = self.reserve_pack()?;
+        let above = match hiding.is_empty() {
+            true => None,
+            false => Some((self.reserve_pack()?.1, &hiding)),
+        };
+        // The last one first: until then it only repeats what is there.
+        for (base, copies) in above.into_iter().chain([(base, &copies)]) {
+            if copies.is_empty() {
+                continue;
+            }
+            let (mut data, mut lines) = (Vec::new(), String::new());
+            for (oid, raw) in copies {
+                lines.push_str(&format!("{oid} {} {}\n", data.len(), raw.len()));
+                data.extend(raw);
+            }
+            self.disk
+                .write_atomic(&base.with_extension("pack"), &data)?;
+            step::reached();
+            // Another pack may have come since, with better copies.
+            if !lock.is_held() {
+                return Ok(false);
+            }
+            self.disk
+                .write_atomic(&base.with_extension("idx"), lines.as_bytes())?;
+            step::reached();
+        }
+        done.recovered += copies.len();
+        // Without its index a pack does not count.
+        for file in [&index, &pack] {
+            let place = file.file_name().unwrap_or_default().to_string_lossy();
+            self.set_aside(file, &place, done)?;
+            step::reached();
+        }
+        Ok(true)
+    }
+
+    /// Look at everything in a pack. `None` if there is nothing wrong with it.
+    fn examine(
+        &self,
+        judge: &Judge,
+        index: &Path,
+        pack: &Path,
+    ) -> Result<Option<Remains>, StoreError> {
+        let text = read_text(index)?;
+        // Without the pack, all that the index names is lost.
+        let data = read_opt(pack)?.unwrap_or_default();
+        let at = |offset: u64, length: u64| {
+            let end = offset.checked_add(length)?;
+            data.get(usize::try_from(offset).ok()?..usize::try_from(end).ok()?)
+        };
+        let mut remains = Remains::default();
+        let size = data.len() as u64;
+        let sound = sound_lines(&text, Some(size));
+        let is_sound = sound.is_some();
+        let Sorted {
+            found,
+            doubtful,
+            fits,
+        } = match sound {
+            Some(lines) => Sorted {
+                found: lines
+                    .iter()
+                    .map(|l| (l.name.to_owned(), l.offset, l.length))
+                    .collect(),
+                ..Sorted::default()
+            },
+            None => sort_out(&text, &data),
+        };
+        for (oid, offset, length) in found {
+            match at(offset, length) {
+                Some(raw) if !matches!(condition(&oid, raw), Condition::Damaged(_)) => {
+                    remains.good.push((oid, raw.to_owned()));
+                }
+                raw => {
+                    // Either the name is wrong or something else was stored under it, which is not
+                    // to be told. So both count.
+                    let other = raw.and_then(|raw| Some((object_in(raw)?, raw.to_owned())));
+                    remains.good.extend(other);
+                    remains.lost.insert(oid);
+                }
+            }
+        }
+        for (oid, place) in doubtful {
+            let raw = place.and_then(|(offset, length)| at(offset, length));
+            if let Some(raw) = raw.filter(|raw| condition(&oid, raw) == Condition::Good)
+                && (!needs_roots(&oid) || judge.confirms(&oid, &decode_object(raw, &oid)?)?)
+            {
+                remains.good.push((oid, raw.to_owned()));
+                continue;
+            }
+            remains.lost.insert(oid);
+        }
+        if !is_sound {
+            // What the index does not name the pack may, and the other way round.
+            let (records, end) = records(&data);
+            let good: HashSet<&str> = remains.good.iter().map(|(oid, _)| oid.as_str()).collect();
+            let mut all_named = end == data.len();
+            for r in records.iter().filter(|r| !r.intact) {
+                match &r.name {
+                    Some(name) if is_oid(name) && !good.contains(name.as_str()) => {
+                        remains.lost.insert(name.clone());
+                    }
+                    Some(_) => {}
+                    None => all_named = false,
+                }
+            }
+            let lines: Vec<&str> = text.split_terminator('\n').collect();
+            let ends = lines.iter().filter_map(|line| Line::parse(line)?.end());
+            let end = ends.max().unwrap_or_default();
+            // An index that has a place for everything names everything, even if it is not there.
+            remains.untold = sound_lines(&text, None).is_none() || end < size;
+            let by_pack = all_named && end <= size && lines.len() <= records.len();
+            remains.unnamed = remains.untold && !by_pack;
+        }
+        let healthy = (is_sound || fits) && remains.lost.is_empty() && !remains.unnamed;
+        Ok((!healthy).then_some(remains))
+    }
+
+    /// Whether the store can do without a damaged copy of `oid`: there is another one that is as
+    /// good for sure, or a person gave it up. If not, `done` gets it. Nothing in the pack `except`
+    /// counts.
+    fn is_there(
+        &self,
+        terms: &Terms,
+        oid: &str,
+        except: Option<&Path>,
+        done: &mut Salvage,
+    ) -> Result<bool, StoreError> {
+        if terms.given_up.contains(oid) {
+            return Ok(true);
+        }
+        let mut copies: Vec<Vec<u8>> = read_opt(&self.path_for(oid)?)?.into_iter().collect();
+        for loc in self.packed_places(oid)? {
+            if Some(loc.file.as_path()) != except {
+                copies.extend(read_place(loc.read(oid))?);
+            }
+        }
+        copies.retain(|raw| !matches!(condition(oid, raw), Condition::Damaged(_)));
+        if copies.is_empty() {
+            done.missing.push(oid.to_owned());
+            return Ok(false);
+        }
+        if !needs_roots(oid) {
+            return Ok(true);
+        }
+        for raw in &copies {
+            if let Ok(value) = decode_object(raw, oid)
+                && terms.judge.confirms(oid, &value)?
+            {
+                return Ok(true);
+            }
+        }
+        done.unconfirmed.push(oid.to_owned());
+        Ok(false)
+    }
+
+    /// The copy of `oid` that is read from the packs after the one with this number, if any.
+    fn newer_copy(&self, oid: &str, number: u64) -> Result<Option<Vec<u8>>, StoreError> {
+        for loc in self.packed_places(oid)?.iter().rev() {
+            let file = loc.file.file_name().unwrap_or_default().to_string_lossy();
+            if pack_number(&file).is_none_or(|n| n <= number) {
+                continue;
+            }
+            let copy = read_place(loc.read(oid))?;
+            let copy = copy.filter(|raw| !matches!(condition(oid, raw), Condition::Damaged(_)));
+            if copy.is_some() {
+                return Ok(copy);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Put the object in the file `stray`, one of [`strays`](Self::strays), in its place if there is
+    /// no better copy, and set the file aside. What was never an object stays.
+    fn salvage_stray(
+        &self,
+        stray: &str,
+        given_up: &HashSet<&str>,
+        done: &mut Salvage,
+    ) -> Result<(), StoreError> {
+        let file = self.objects_dir().join(format!("{stray}.json"));
+        let Some(raw) = read_opt(&file)? else {
+            return Ok(());
+        };
+        let judge = Judge::without(self, given_up)?;
+        let unread = judge.admins()?.map(|admins| Unread::new(self, admins));
+        let Some((oid, _)) = misplaced(stray, &raw, unread.as_ref()) else {
+            return Ok(());
+        };
+        if object_in(&raw).is_some() {
+            let object = Prepared {
+                oid: oid.clone(),
+                value: decode_object(&raw, &oid)?,
+            };
+            let put = self.put_prepared(std::slice::from_ref(&object), |_| ())?;
+            done.recovered += put.iter().filter(|p| !p.existed || p.replaced).count();
+            step::reached();
+            // It may have taken a copy like this one to know who is an admin.
+            if self.get(&oid).is_ok_and(|there| there == object.value) {
+                return self.set_aside(&file, &format!("{stray}.json"), done);
+            }
+        }
+        let terms = Terms {
+            judge: Judge::without(self, given_up)?,
+            given_up,
+        };
+        match self.is_there(&terms, &oid, None, done)? {
+            true => self.set_aside(&file, &format!("{stray}.json"), done),
+            false => Ok(()),
+        }
+    }
+
+    /// Move `file` to where nothing reads it, under a name like `name`.
+    fn set_aside(&self, file: &Path, name: &str, done: &mut Salvage) -> Result<(), StoreError> {
+        let dir = self.root.join(DAMAGED);
+        mkdir(&dir)?;
+        self.disk.sync_dir(&self.root)?;
+        let mut to = dir.join(name.replace(['/', '\\'], "-"));
+        while is_taken(&to) {
+            to = dir.join(format!("{}-{}", random(), name.replace(['/', '\\'], "-")));
+        }
+        match fs::rename(file, &to) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            moved => moved.at(file)?,
+        }
+        self.disk.sync_dir(&dir)?;
+        file.parent()
+            .map_or(Ok(()), |dir| self.disk.sync_dir(dir))?;
+        done.set_aside.push(to);
+        Ok(())
+    }
+
+    /// Set the packs aside of which the index was when this was killed.
+    fn finish_setting_aside(&self, done: &mut Salvage) -> Result<(), StoreError> {
+        let packs = self.root.join("packs");
+        for index in names(&self.root.join(DAMAGED), false)? {
+            if !index.starts_with("pack-") || !index.ends_with(".idx") {
+                continue;
+            }
+            let pack = Path::new(&index).with_extension("pack");
+            if !is_taken(&packs.join(&index)) && is_taken(&packs.join(&pack)) {
+                self.set_aside(&packs.join(&pack), &pack.to_string_lossy(), done)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What was read from a pack, or `None` if it is not there.
+fn read_place(read: Result<Vec<u8>, StoreError>) -> Result<Option<Vec<u8>>, StoreError> {
+    match read {
+        Err(StoreError::Corrupt { .. }) => Ok(None),
+        Err(StoreError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => Ok(None),
+        raw => raw.map(Some),
+    }
+}
+
+#[cfg(not(test))]
+mod step {
+    pub(super) fn reached() {}
+}
+
+#[cfg(test)]
+use crate::leftovers::step;
+
+#[cfg(test)]
+mod tests {
+    use avcs_core::identity::{Keypair, PublicKey, generate_keypair, sign_message};
+    use avcs_core::{Value, encode_cbor};
+
+    use super::*;
+    use crate::membership::Admins;
+
+    fn copy_all(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        for entry in fs::read_dir(from).unwrap() {
+            let path = entry.unwrap().path();
+            let to = to.join(path.file_name().unwrap());
+            match path.is_dir() {
+                true => copy_all(&path, &to),
+                false => _ = fs::copy(&path, to).unwrap(),
+            }
+        }
+    }
+
+    /// The oid and the stored bytes of `json`, signed by `key` if there is one.
+    fn stored(json: &str, key: Option<&Keypair>) -> (String, Vec<u8>) {
+        let mut object = ObjectStore::prepare(&Value::from_json(json).unwrap()).unwrap();
+        if let (Some(key), Value::Obj(map)) = (key, &mut object.value) {
+            let sig = sign_message(&key.private_key, &object.oid).unwrap();
+            let sig = format!(r#"{{"keyId":"k","sig":"{sig}"}}"#);
+            map.insert("sig".into(), Value::from_json(&sig).unwrap());
+        }
+        (object.oid, encode_cbor(&object.value).unwrap())
+    }
+
+    #[test]
+    fn salvaging_goes_on_after_it_was_stopped_anywhere() {
+        let dir = std::env::temp_dir().join(format!("avcs-rs-salvage-{}", std::process::id()));
+        let root = generate_keypair().unwrap();
+        let key = generate_keypair().unwrap().public_key.replace('\n', "\\n");
+        let open = |dir: &Path| {
+            ObjectStore::new(dir).with_roots([PublicKey::from_pem(&root.public_key).unwrap()])
+        };
+        let store = open(&dir.join("live"));
+        store.init().unwrap();
+        let member = |rest: &str, signer| {
+            let json = format!(
+                r#"{{"type":"membership","actorId":"a","role":"admin","publicKey":"{key}"{rest}}}"#
+            );
+            stored(&json, signer)
+        };
+        let granted = member("", Some(&root));
+        let (revoked, bare) = (
+            member(r#","revokedAt":"t""#, Some(&root)),
+            member(r#","revokedAt":"t""#, None),
+        );
+        let note = stored(r#"{"type":"note"}"#, None);
+        // Nothing but the pack it is in tells that it never had a signature.
+        let plain = stored(r#"{"type":"operation","n":1}"#, None);
+        let gone = (stored(r#"{"type":"note","n":1}"#, None).0, vec![0xff; 9]);
+        // Two damaged packs, of which the later one has the better copy, and a file out of place.
+        for (n, objects) in [
+            vec![&granted, &bare, &gone],
+            vec![&revoked, &note, &plain, &gone],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (mut data, mut index) = (Vec::new(), String::new());
+            for (oid, raw) in objects {
+                index += &format!("{oid} {} {}\n", data.len(), raw.len());
+                data.extend(raw);
+            }
+            let base = store.root().join(format!("packs/pack-{n}"));
+            mkdir(base.parent().unwrap()).unwrap();
+            fs::write(base.with_extension("pack"), data).unwrap();
+            fs::write(base.with_extension("idx"), index).unwrap();
+        }
+        let stray = stored(r#"{"type":"note","n":2}"#, None);
+        fs::write(
+            store.objects_dir().join(format!("{}.json", stray.0)),
+            &stray.1,
+        )
+        .unwrap();
+        let originals = [&granted, &bare, &revoked, &note, &plain, &gone, &stray];
+
+        let give_up = [gone.0.clone()];
+        let (live, stops) = (dir.join("live"), dir.join("stops"));
+        copy_all(&live, &stops.join("0"));
+        let (mut point, to, from) = (0, stops.clone(), live.clone());
+        step::on(move || {
+            point += 1;
+            copy_all(&from, &to.join(point.to_string()));
+        });
+        let done = store.salvage(&give_up);
+        step::off();
+        assert!(done.unwrap().is_complete());
+        let stops: Vec<PathBuf> = fs::read_dir(stops)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert!(stops.len() >= 12, "{}", stops.len());
+
+        for stop in stops.iter().chain([&live]) {
+            let _ = fs::remove_dir_all(stop.join(".avcs/locks"));
+            let store = open(stop);
+            // At no point does the revocation go out of sight.
+            assert!(Admins::load(&store).is_ok_and(|a| a.is_empty()), "{stop:?}");
+            assert_eq!(store.read_raw(&revoked.0).unwrap(), revoked.1, "{stop:?}");
+            assert!(store.salvage(&give_up).unwrap().is_complete());
+            _ = store.remove_leftovers(std::time::Duration::ZERO).unwrap();
+            assert!(store.compare_copies().unwrap().lost.is_empty());
+            let report = store.fsck(true).unwrap();
+            assert!(!report.is_damaged(), "{stop:?} {report:?}");
+            assert!(Admins::load(&store).unwrap().is_empty());
+            for (oid, raw) in [&granted, &revoked, &note, &plain, &stray] {
+                assert_eq!(&store.read_raw(oid).unwrap(), raw, "{stop:?}");
+            }
+            // The files that were there are kept as they were.
+            let mut kept = Vec::new();
+            for file in names(&store.root().join(DAMAGED), false).unwrap() {
+                kept.push(fs::read(store.root().join(DAMAGED).join(file)).unwrap());
+            }
+            for (_, raw) in originals {
+                let has = |data: &Vec<u8>| data.windows(raw.len()).any(|w| w == raw);
+                assert!(kept.iter().any(has), "{stop:?}");
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

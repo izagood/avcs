@@ -4,7 +4,7 @@ use serde::Serialize;
 
 use crate::condition::{Condition, condition, is_evicted, object_in};
 use crate::fsio::read_opt;
-use crate::oid::{has_type, is_oid};
+use crate::oid::{has_type, is_oid, oid_like};
 use crate::redaction::CHANGED;
 use crate::store::{Judge, decode_object};
 use crate::unread::{Checked, Unread};
@@ -77,6 +77,33 @@ impl FsckReport {
     }
 }
 
+/// The object that `raw`, which is stored as `stray`, is or was, and what is wrong with it. `None` if
+/// it is not known to have been one.
+///
+/// Only something else than storing a record puts an object, or what is left of one, where it is
+/// not found. It may be a better copy than the one that is.
+pub(crate) fn misplaced(
+    stray: &str,
+    raw: &[u8],
+    unread: Option<&Unread>,
+) -> Option<(String, String)> {
+    if let Some(oid) = object_in(raw) {
+        let reason = format!("{oid} is here instead of in its place");
+        return Some((oid, reason));
+    }
+    let name = stray.rsplit('/').next().unwrap_or(stray);
+    let oid = oid_like(name);
+    if is_oid(&oid)
+        // The record may have been stored under either name.
+        && let (Condition::Damaged(reason), Condition::Damaged(_)) =
+            (condition(name, raw), condition(&oid, raw))
+    {
+        return Some((oid, reason));
+    }
+    let (oid, checked) = unread?.stray(stray, raw)?;
+    (checked == Checked::Changed).then(|| (oid, CHANGED.into()))
+}
+
 impl ObjectStore {
     /// Re-derive every object's address and reconcile the logs. Read-only unless `rebuild` is
     /// set, which adds what is missing to the end of each log. Positions in the object log stay
@@ -135,25 +162,8 @@ impl ObjectStore {
             let Some(raw) = raw else {
                 continue; // deleted meanwhile
             };
-            let name = stray.rsplit('/').next().unwrap_or(&stray);
-            // Only something else than storing a record puts an object, or what is left of one,
-            // where it is not found. It may be a better copy than the one that is.
-            let oid = name.to_lowercase();
-            let reason = match object_in(&raw) {
-                Some(oid) => Some(format!("{oid} is here instead of in its place")),
-                None if !is_oid(&oid) => None,
-                // The record may have been stored under either name.
-                None => match (condition(name, &raw), condition(&oid, &raw)) {
-                    (Condition::Damaged(reason), Condition::Damaged(_)) => Some(reason),
-                    _ => None,
-                },
-            };
-            let reason = reason.or_else(|| {
-                let (_, checked) = unread.as_ref()?.stray(&stray, &raw)?;
-                (checked == Checked::Changed).then(|| CHANGED.into())
-            });
-            match reason {
-                Some(reason) => corrupt.push(Corrupt { oid: stray, reason }),
+            match misplaced(&stray, &raw, unread.as_ref()) {
+                Some((_, reason)) => corrupt.push(Corrupt { oid: stray, reason }),
                 None => foreign.push(Corrupt {
                     oid: stray,
                     reason: "not named or placed like an object".into(),
