@@ -117,9 +117,9 @@ test("같은 요청에 같은 답을 한다", async () => {
       const got = await ask(copy);
       const want: Answer = await (await Repo.open(dir)).finalize({ view: "main", newCheckpoint: checkpoint, parentHead: parent, by: by.actor.id });
       const what = `seed ${seed} · ${round} · ${JSON.stringify({ got, want })} — 다시 돌리기: AVCS_CROSS_SEED=${seed} npm run cross`;
-      // 결정을 기다리는 작업이 있던 체크포인트는, 그 뒤에 작업이 더 오면 Rust 가 다시 만들라고 한다.
+      // 결정을 기다리거나 충돌에서 진 작업이 있던 체크포인트는, 그 뒤에 작업이 더 오면 Rust 가 다시 만들라고 한다.
       if (got.code === "tree" && late) {
-        // 까닭이 그것뿐인지: 뒤에 온 작업이 없으면 답이 같고, 이력 밖에 결정되지 않은 작업이 있었다.
+        // 까닭이 그것뿐인지: 뒤에 온 작업이 없으면 답이 같고, 이력 밖에 접기에 드는 작업이 있었다.
         const then = await ask(before);
         assert.equal(then.finalized, want.finalized, `${what} · 뒤에 온 작업이 없을 때 ${JSON.stringify(then)}`);
         assert.notEqual(then.code, "tree", what);
@@ -133,9 +133,10 @@ test("같은 요청에 같은 답을 한다", async () => {
           todo.push(...(await old.store.get<Operation>(oid)).causalDeps);
         }
         const outside = [...(await old.materialize("main")).statuses].filter(([oid]) => !history.has(oid)).map(([, status]) => status);
-        const undecided = outside.filter((s) => s !== "accepted" && s !== "rejected" && s !== "quarantined");
-        assert.ok(undecided.length > 0, `${what} · 이력 밖의 작업 ${JSON.stringify(outside)}`);
-        causes[undecided.sort().join("+")] = (causes[undecided.sort().join("+")] ?? 0) + 1;
+        const folded = outside.filter((s) => s !== "quarantined");
+        assert.ok(folded.length > 0 && !folded.includes("accepted"), `${what} · 이력 밖의 작업 ${JSON.stringify(outside)}`);
+        const cause = `${folded.includes("needs_decision") ? "결정을 기다림" : [...new Set(folded)].sort().join("+")} · TS 는 ${want.finalized ? "통과" : "거절"}`;
+        causes[cause] = (causes[cause] ?? 0) + 1;
         seen.tree = (seen.tree ?? 0) + 1;
         for (const d of [copy, before]) await rm(d, { recursive: true, force: true });
         break;

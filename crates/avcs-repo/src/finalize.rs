@@ -418,8 +418,9 @@ fn tree(
     if own.reduction.tree_hash == proposed.tree_hash {
         return Ok(Ok(own));
     }
-    // An operation that is still contended is not part of the history, but holds back others that
-    // are. So the checkpoint is also fine if it is how the view looks now.
+    // An operation that is still contended, or lost to another one, is not part of the history, but
+    // can hold back or replace others that are. So the checkpoint is also fine if it is how the
+    // view looks now.
     let whole = fold(store, trust, view, &options, None)?;
     if whole.reduction.tree_hash == proposed.tree_hash {
         return Ok(Ok(whole));
