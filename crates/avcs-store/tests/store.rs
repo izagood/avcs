@@ -4020,3 +4020,66 @@ fn a_blob_that_may_have_been_evicted_is_not_put_in_its_place() {
         assert_eq!(g.content(), b"secret");
     }
 }
+
+/// The packs of a store, by the oids in each.
+fn packed_oids(s: &ObjectStore) -> Vec<Vec<String>> {
+    let mut files = pack_files(s, "packs");
+    files.retain(|(name, _)| name.ends_with(".idx"));
+    files.sort_by_key(|(name, _)| (name.len(), name.clone()));
+    let lines = |text: &[u8]| String::from_utf8(text.to_vec()).unwrap();
+    let oid = |line: &str| line.split(' ').next().unwrap().to_owned();
+    files
+        .iter()
+        .map(|(_, text)| lines(text).lines().map(oid).collect())
+        .collect()
+}
+
+#[test]
+fn packing_in_parts_ends_and_leaves_nothing_out() {
+    // The third is larger than a whole part, and one cannot be read.
+    for most in [0, 1, 300, 100_000, usize::MAX] {
+        let g = Governed::new();
+        let mut oids = Vec::new();
+        for n in 0..12 {
+            let long = "x".repeat(if n == 2 { 5000 } else { 60 });
+            oids.push(g.put(&format!(r#"{{"type":"note","n":{n},"x":"{long}"}}"#), None));
+        }
+        let admin = g.member("human:a", &keypair(), ADMIN, Some(&g.root));
+        let damaged = g.put(r#"{"type":"note","damaged":true}"#, None);
+        fs::write(object_file(&g.store, &damaged), [0xff; 90]).unwrap();
+        oids.push(admin);
+        oids.sort();
+        let (mut calls, mut count) = (0, 0);
+        loop {
+            let done = g.store.pack_up_to(most).unwrap();
+            (calls, count) = (calls + 1, count + done.packed);
+            // Each part is complete by itself.
+            for oid in &oids {
+                assert!(opened(&g).0.get(oid).is_ok(), "{most} {oid}");
+            }
+            if !done.more {
+                break;
+            }
+            assert!(done.packed > 0 && calls < 20, "{most} {done:?}");
+        }
+        assert_eq!(count, oids.len(), "{most}");
+        let packs = packed_oids(&g.store);
+        assert_eq!(packs.concat(), oids, "{most}");
+        match most {
+            0 | 1 => assert_eq!(packs.len(), oids.len()),
+            300 => assert!((4..13).contains(&packs.len()), "{}", packs.len()),
+            _ => assert_eq!(packs.len(), 1),
+        }
+        for (name, data) in pack_files(&g.store, "packs") {
+            let n: usize = name.split(['-', '.']).nth(1).unwrap().parse().unwrap();
+            if name.ends_with(".pack") && packs[n].len() > 1 {
+                assert!(data.len() <= most, "{most} {name} {}", data.len());
+            }
+        }
+        // What cannot be read stays where it can be replaced.
+        assert!(object_file(&g.store, &damaged).exists());
+        assert_eq!(g.store.pack().unwrap(), 0);
+        let again = g.store.pack_up_to(most).unwrap();
+        assert_eq!((again.packed, again.more), (0, false));
+    }
+}

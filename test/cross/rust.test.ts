@@ -369,6 +369,38 @@ test("TS 가 묶은 팩이 망가져도 Rust 가 읽을 수 있는 것을 옮기
   }
 });
 
+test("Rust 가 나눠 묶은 저장소를 TS 가 읽고 이어서 묶는다", async () => {
+  const [dir, roots] = [await newDir(), [generateKeypair().publicKey]];
+  const s = new ObjectStore(dir);
+  await s.init();
+  const oids: string[] = [];
+  let parts = 0;
+  const put = async (from: number): Promise<void> => {
+    for (let n = from; n < from + 20; n++) oids.push(await s.put({ type: "note", n, text: "x".repeat(n % 7 === 0 ? 3000 : 50) } as unknown as AnyObject));
+  };
+  const check = async (): Promise<void> => {
+    const again = new ObjectStore(dir);
+    for (const oid of oids) assert.ok(await again.get(oid));
+    assert.equal((await again.fsck()).ok, true);
+    assert.deepEqual(await rust("open", { dir, roots }), { usable: true, noAdmin: true });
+  };
+  for (let round = 0; round < 3; round++) {
+    await put(round * 40);
+    for (let more = true; more; parts++) {
+      ({ more } = await rust<{ more: boolean }>("packUpTo", { dir, roots, most: 1000 }));
+      await check();
+      if (round === 1 && parts % 3 === 0) break; // the reference goes on in the middle
+    }
+    const before = await files(join(dir, ".avcs", "packs"));
+    await put(round * 40 + 20);
+    assert.ok((await s.pack()).packed >= 20);
+    const after = await files(join(dir, ".avcs", "packs"));
+    for (const [name, bytes] of before) assert.equal(after.get(name), bytes, name);
+    await check();
+  }
+  assert.ok(parts > 10, String(parts));
+});
+
 test("Rust 가 치워 둔 팩을 되돌리면 두 구현이 모두 읽는다", async () => {
   const [dir, roots] = [await newDir(), [generateKeypair().publicKey]];
   const s = new ObjectStore(dir);

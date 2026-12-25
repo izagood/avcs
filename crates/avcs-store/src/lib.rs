@@ -39,5 +39,6 @@ pub use error::StoreError;
 pub use fsck::{Corrupt, FsckReport};
 pub use leftovers::Leftovers;
 pub use logs::{OpLogEntry, OpMeta};
+pub use pack::Packed;
 pub use salvage::Salvage;
 pub use store::{ObjectStore, Put, find_repo_root, is_repo, resolve_store_dir};
