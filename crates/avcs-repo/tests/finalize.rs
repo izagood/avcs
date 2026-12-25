@@ -2942,6 +2942,7 @@ fn an_approval_says_which_head_it_replaces() {
         let none = Leaving {
             head: Some(head.clone()),
             operations: Listed::default(),
+            needs_replaces: false,
         };
         assert_eq!(leaving(&t.r.store, "main", &head).unwrap(), Ok(none));
         let lost = [old.clone()].into_iter().collect();
@@ -2991,6 +2992,7 @@ fn an_approval_says_which_head_it_replaces() {
         let gone = Leaving {
             head: Some(head.clone()),
             operations: [old.clone()].into_iter().collect(),
+            needs_replaces: true,
         };
         assert_eq!(
             leaving(&t.r.store, "main", &without).unwrap(),
@@ -3033,6 +3035,7 @@ fn an_approval_says_so_too_if_the_history_stays() {
     let next = t.r.checkpoint(&[&c], &t.r.tree_hash());
     let gone = leaving(&t.r.store, "main", &next).unwrap().unwrap();
     assert_eq!(gone.operations, Listed::default());
+    assert!(!gone.needs_replaces);
     let unnamed = approval(&next, "human:m", "approve", "1");
     t.r.put(unnamed, Some(&t.maintainer));
     assert_eq!(t.refusal(&next), None);
@@ -3189,5 +3192,126 @@ fn an_approval_that_names_the_head_counts_if_any_copy_is_signed() {
         fields.remove("sig").unwrap();
         t.r.put_raw(&oid, &avcs_core::encode_cbor(&copy).unwrap());
         assert_eq!(t.code(&cp), if named { "finalized" } else { "replaces" });
+    }
+}
+
+#[test]
+fn an_approval_says_so_too_if_only_the_files_change() {
+    let (t, risky, second) = without_a();
+    let say = |by: &str, key: &Keypair, chosen: &[&String], rejected: &[&String], at: &str| {
+        let mut said = decision(by, chosen, rejected);
+        said["createdAt"] = json!(at);
+        t.r.put(said, Some(key));
+    };
+    say("human:w", &second, &[&risky], &[], "1");
+    let cp = t.now();
+    let unnamed = t.r.put(
+        approval(&cp, "human:m", "approve", "1"),
+        Some(&t.maintainer),
+    );
+    say("human:r", &t.reviewer, &[], &[&risky], "2");
+    assert_eq!(paths(&t), ["b"]);
+    let head = advance(&t);
+    let needs = |cp: &str| {
+        let leaving = leaving(&t.r.store, "main", cp).unwrap().unwrap();
+        assert_eq!(leaving.operations, Listed::default());
+        assert_eq!(leaving.head.as_ref(), t.head().as_ref());
+        leaving.needs_replaces
+    };
+    assert!(!needs(&head));
+    let owner = t.r.member("human:o", "maintainer");
+    say("human:o", &owner, &[&risky], &[], "4");
+    assert_eq!(paths(&t), ["a", "b"]);
+    assert!(needs(&cp));
+    let refused = Refusal::Replaces {
+        head: head.clone(),
+        needs: 1,
+        approvals: Listed::default(),
+        others: [unnamed].into_iter().collect(),
+    };
+    let ask = || t.try_as("human:o", &owner, &cp).unwrap();
+    assert_eq!(ask(), Verdict::Refused(refused.clone()));
+    // Whoever brought it about does not approve it by naming the head.
+    t.approve(&cp, "human:o", Some(&owner), "approve", "2");
+    assert_eq!(ask(), Verdict::Refused(refused));
+    // It is no matter if the view allows to force, or has no protection.
+    let rules = |force: bool| {
+        t.r.protection(json!({ "requiredApprovals": 1, "allowForcePush": force }));
+    };
+    rules(true);
+    assert!(!needs(&cp));
+    t.unprotect();
+    assert!(!needs(&cp));
+    rules(false);
+    assert!(needs(&cp));
+    t.approve(&cp, "human:m", Some(&t.maintainer), "approve", "3");
+    assert_eq!(ask(), Verdict::Finalized);
+    assert!(!needs(&cp));
+}
+
+#[test]
+fn an_approval_says_so_too_if_a_decision_about_the_head_no_longer_counts() {
+    let t = Team::new(json!({ "requiredApprovals": 1 }));
+    let second = t.r.member("human:w", "reviewer");
+    let old = t.write("a");
+    t.after("b", &[&old], Some(&t.ai));
+    let cp = t.now();
+    t.r.put(
+        approval(&cp, "human:m", "approve", "1"),
+        Some(&t.maintainer),
+    );
+    t.r.put(decision("human:w", &[], &[&old]), Some(&second));
+    assert_eq!(paths(&t), ["b"]);
+    advance(&t);
+    t.r.revoke("human:w", "reviewer", &second);
+    assert_eq!(paths(&t), ["a", "b"]);
+    assert_eq!(t.code(&cp), "replaces");
+    assert!(
+        leaving(&t.r.store, "main", &cp)
+            .unwrap()
+            .unwrap()
+            .needs_replaces
+    );
+    t.approve(&cp, "human:m", Some(&t.maintainer), "approve", "2");
+    assert_eq!(t.refusal(&cp), None);
+}
+
+/// Finalize with everything in the history, what loses included, if only `by` approves it.
+fn all_approved_by(t: &Team, ops: &[&str], by: &str, key: &Keypair) -> &'static str {
+    let cp = t.r.checkpoint(ops, &t.r.tree_hash());
+    t.approve(&cp, by, Some(key), "approve", "1");
+    t.code(&cp)
+}
+
+#[test]
+fn whoever_decides_against_the_head_does_not_approve_that_if_its_history_stays() {
+    for n in 0..4 {
+        let t = Team::new(json!({ "requiredApprovals": 1 }));
+        let second = t.r.member("human:w", "reviewer");
+        let b = t.write("b");
+        let old = t.write("a");
+        advance(&t);
+        let new = t.r.write_blob("a", &t.r.blob("other"), &[], &t.ai);
+        // Decisions about other files keep nobody from approving.
+        let [one, other] = ["one", "two"].map(|c| t.r.write_blob("c", &t.r.blob(c), &[], &t.ai));
+        t.r.put(decision("human:w", &[&one], &[&other]), Some(&second));
+        let said = match n {
+            0 => decision("human:r", &[&new], &[]),
+            1 => decision("human:r", &[&new], &[&old]),
+            2 => decision("human:r", &[], &[&old]),
+            _ => {
+                t.r.put(decision("human:m", &[&new], &[]), Some(&t.maintainer));
+                decision("human:r", &[&new], &[])
+            }
+        };
+        t.r.put(said, Some(&t.reviewer));
+        assert_eq!(content(&t, "a"), "other", "{n}");
+        let ops = [&b, &old, &new, &one].map(String::as_str);
+        let by = |by, key| all_approved_by(&t, &ops, by, key);
+        assert_eq!(by("human:r", &t.reviewer), "approvals", "{n}");
+        if n == 3 {
+            assert_eq!(by("human:m", &t.maintainer), "approvals", "{n}");
+        }
+        assert_eq!(by("human:w", &second), "finalized", "{n}");
     }
 }

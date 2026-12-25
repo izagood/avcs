@@ -16,6 +16,8 @@ use crate::{Listed, RepoError, Trust};
 /// What there is to say about a protected head.
 #[derive(Default)]
 pub(crate) struct Review {
+    /// Whether its operations no longer give the tree it was finalized with.
+    pub differs: bool,
     /// See [`Fold::weakened`](crate::Fold::weakened).
     pub weakened: Listed<String>,
     /// If its operations no longer give the tree it was finalized with, everybody who may have
@@ -209,17 +211,14 @@ pub(crate) fn review(
 
     let (results, lifting) = by_others(&found.records, &found.ops, results)?;
     let extra = not_replaced(&found.ops, &mut heard, &kinds, (results, times), lifting);
-    let decided = |d: &Decision| named_in(d).any(|op| head.contains(op));
-    let may_differ = !review.changed_by.is_empty()
-        || heard.decisions.iter().any(decided)
-        || heard.evidence.iter().any(|e| !e.for_ops.is_empty());
-    if !(tree.is_some() && may_differ) && extra.is_none() {
+    if tree.is_none() && extra.is_none() {
         return Ok(review);
     }
     let (now, overlaps) = found.reduce(&heard)?;
     match tree {
         Some((tree, _)) if tree == now.tree_hash => review.changed_by.clear(),
         Some((_, asked)) => {
+            review.differs = true;
             let found = answerable(&found, &mut heard, &now, &overlaps, asked)?;
             review.changed_by.extend(found.decided);
             review.passed_by = found.passed;
