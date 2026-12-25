@@ -382,7 +382,7 @@ fn judge(store: Source, request: &Finalize, basis: &Basis) -> Result<Option<Refu
     }
     if let Some(head) = &head {
         let tree = protection.is_some().then_some(head.tree_hash.as_str());
-        let review = head::review(store, trust, request.view, &replaced, tree)?;
+        let review = head::review(store, trust, request.view, &replaced, tree, false)?;
         if !review.weakened.is_empty() {
             return Ok(Some(Refusal::Weakened(review.weakened)));
         }
@@ -606,6 +606,7 @@ impl Folds<'_> {
             head,
             // See `history` and `lost`.
             gaps: true,
+            lenient: false,
         };
         let options = FoldOptions::default();
         fold(self.store, self.trust, self.view, &options, scope)

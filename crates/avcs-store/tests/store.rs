@@ -3812,7 +3812,7 @@ fn a_pack_without_an_index_is_told_if_it_has_something_of_its_own() {
 }
 
 #[test]
-fn a_pack_that_was_never_finished_is_no_damage_and_gets_emptied() {
+fn a_pack_that_was_never_finished_is_no_damage_and_is_set_aside() {
     let g = Governed::new();
     let key = keypair();
     g.member("human:a", &key, ADMIN, Some(&g.root));
@@ -3834,6 +3834,7 @@ fn a_pack_that_was_never_finished_is_no_damage_and_gets_emptied() {
     assert_eq!(done.removed, 1);
     let empty = [("pack-0.pack".to_owned(), Vec::new())];
     assert_eq!(pack_files(&g.store, "packs"), empty);
+    assert_eq!(pack_files(&g.store, "damaged"), files);
     assert_eq!(g.store.remove_leftovers(Duration::ZERO).unwrap().removed, 0);
 
     // Without root keys nobody can tell which copy is the better one.
@@ -3872,6 +3873,121 @@ fn the_names_of_packs_that_were_replaced_stay_taken() {
         fs::remove_file(&name).unwrap();
         _ = g.store.salvage(&[]).unwrap();
         assert!(name.exists());
+        fs::remove_file(&name).unwrap();
+        _ = g.store.remove_leftovers(Duration::ZERO).unwrap();
+        assert_eq!(fs::read(&name).unwrap(), b"");
+        // Another pack that has it by now stays as it is.
+        fs::write(&name, "x").unwrap();
+        _ = g.store.remove_leftovers(Duration::ZERO).unwrap();
+        assert_eq!(fs::read(&name).unwrap(), b"x");
+        fs::write(&name, "").unwrap();
+    }
+}
+
+#[test]
+fn copies_that_a_damaged_pack_still_has_count() {
+    let g = Governed::new();
+    let key = keypair();
+    g.member("human:a", &key, ADMIN, Some(&g.root));
+    let revoked = g.member("human:a", &key, REVOKED, Some(&g.root));
+    g.store.pack().unwrap();
+    let index = g.store.root().join("packs/pack-0.idx");
+    let text = fs::read_to_string(&index).unwrap();
+    let lines: Vec<_> = text.lines().map(|l| l.split_once(' ').unwrap()).collect();
+    let [(a, at_a), (b, at_b)] = lines[..] else {
+        panic!("{text}")
+    };
+    fs::write(&index, format!("{b} {at_a}\n{a} {at_b}\n")).unwrap();
+    assert!(opened(&g).1.is_damaged());
+    let done = g.store.salvage(&[]).unwrap();
+    assert_eq!((done.is_complete(), done.recovered), (true, 2), "{done:?}");
+    let (s, r) = opened(&g);
+    assert!(!r.is_damaged(), "{r:?}");
+    assert!(Admins::load(&s).unwrap().is_empty() && s.get(&revoked).is_ok());
+}
+
+#[test]
+fn a_pack_that_was_put_back_without_its_index_is_looked_at() {
+    let g = Governed::new();
+    let key = keypair();
+    g.member("human:a", &key, ADMIN, Some(&g.root));
+    let revoked = g.member("human:a", &key, REVOKED, Some(&g.root));
+    g.store.pack().unwrap();
+    let pack = g.store.root().join("packs/pack-0.pack");
+    let whole = fs::read(&pack).unwrap();
+    fs::remove_file(&pack).unwrap();
+    g.member("human:a", &key, ADMIN, Some(&g.root));
+    let give_up = std::slice::from_ref(&revoked);
+    assert!(g.store.salvage(give_up).unwrap().is_complete());
+    assert!(!opened(&g).1.is_damaged());
+
+    fs::write(&pack, &whole).unwrap();
+    let (s, r) = opened(&g);
+    let told: Vec<_> = r.corrupt.iter().map(|c| c.oid.as_str()).collect();
+    assert_eq!(told, ["pack-0.pack"]);
+    assert_eq!(fs::read(&pack).unwrap(), whole);
+    let done = s.salvage(&[]).unwrap();
+    assert!(done.is_complete() && done.set_aside.len() == 1, "{done:?}");
+    let (s, r) = opened(&g);
+    assert!(!r.is_damaged(), "{r:?}");
+    assert!(Admins::load(&s).unwrap().is_empty() && s.get(&revoked).is_ok());
+}
+
+#[test]
+fn what_was_given_up_of_a_pack_need_not_be_named_otherwise_later() {
+    for (n, damage) in DAMAGE.iter().enumerate() {
+        let g = Governed::new();
+        let objects = [1, 2, 3].map(|n| as_stored(&obj(&format!(r#"{{"type":"note","n":{n}}}"#))));
+        write_pack(&g.store, 0, &objects);
+        _ = g.store.fsck(true).unwrap();
+        let base = g.store.root().join("packs/pack-0");
+        let mut data = fs::read(base.with_extension("pack")).unwrap();
+        let mut index = fs::read_to_string(base.with_extension("idx")).unwrap();
+        let start = objects[0].1.len();
+        damage(&mut data, &mut index, [start, start + objects[1].1.len()]);
+        fs::write(base.with_extension("pack"), &data).unwrap();
+        fs::write(base.with_extension("idx"), index).unwrap();
+        let done = g.store.salvage(&[]).unwrap();
+        let give_up = [
+            done.memberships,
+            done.missing,
+            done.unconfirmed,
+            done.unnamed,
+        ]
+        .concat();
+        assert!(!give_up.is_empty(), "{n}");
+        assert!(g.store.salvage(&give_up).unwrap().is_complete(), "{n}");
+        // As if it was stopped halfway, or a person put the pack back.
+        fs::write(base.with_extension("pack"), &data).unwrap();
+        let (s, _) = opened(&g);
+        let done = s.salvage(&give_up).unwrap();
+        assert!(done.is_complete(), "{n}: {give_up:?} {done:?}");
+        let (_, r) = opened(&g);
+        assert!(!r.is_damaged(), "{n}: {r:?}");
+        assert_eq!(fs::read(base.with_extension("pack")).unwrap(), b"");
+    }
+}
+
+#[test]
+fn a_blob_in_a_pack_that_may_have_been_evicted_is_only_set_aside() {
+    for (record, withheld) in [("undo", true), ("note", false)] {
+        for together in [false, true] {
+            let g = Governed::new();
+            let blob = as_stored(&obj(r#"{"type":"blob","data":"eA==","encoding":"base64"}"#));
+            let json = format!(r#"{{"type":"{record}","purged":["{}"]}}"#, blob.0);
+            let mut objects = vec![blob.clone()];
+            match together {
+                true => objects.push(as_stored(&obj(&json))),
+                false => _ = g.put(&json, None),
+            }
+            write_pack(&g.store, 0, &objects);
+            fs::remove_file(g.store.root().join("packs/pack-0.idx")).unwrap();
+            let done = g.store.salvage(&[]).unwrap();
+            assert!(done.is_complete(), "{done:?}");
+            assert_eq!(done.withheld.contains(&blob.0), withheld, "{done:?}");
+            assert_eq!(g.store.get(&blob.0).is_ok(), !withheld);
+            assert!(!opened(&g).1.is_damaged());
+        }
     }
 }
 

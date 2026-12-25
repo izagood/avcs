@@ -170,12 +170,13 @@ impl Admins {
 
     /// The key that [`voucher_role`](Self::voucher_role) is about, and whose it is.
     pub fn voucher(&self, oid: &str, obj: &Value) -> Option<Voucher<'_>> {
-        let kind = obj.str_field("type").unwrap_or_default();
-        let (_, sig) = signature(obj, kind).filter(|(signed, _)| signed == oid)?;
-        signers(kind, obj)
-            .into_iter()
-            .filter_map(|actor| self.key_of(actor, oid, sig))
-            .max_by_key(|v| (role_weight(v.role), v.actor))
+        voucher_in(&self.keys, oid, obj)
+    }
+
+    /// The same among the keys that a root revoked. Nothing counts for that; it tells whose an
+    /// object is.
+    pub fn revoked_voucher(&self, oid: &str, obj: &Value) -> Option<Voucher<'_>> {
+        voucher_in(&self.revoked, oid, obj)
     }
 
     /// Whether there are keys that a root revoked.
@@ -205,18 +206,38 @@ impl Admins {
     /// The highest role of `actor_id` that goes with a key which made `sig`, a signature of
     /// `message`. What is signed of an object is its oid.
     pub fn role_of(&self, actor_id: &str, message: &str, sig: &str) -> Option<RoleName> {
-        self.key_of(actor_id, message, sig).map(|v| v.role.clone())
+        key_in(&self.keys, actor_id, message, sig).map(|v| v.role.clone())
     }
+}
 
-    /// The key of `actor_id` which made `sig`, a signature of `message`, and goes with the highest
-    /// role.
-    fn key_of(&self, actor_id: &str, message: &str, sig: &str) -> Option<Voucher<'_>> {
-        let (actor, keys) = self.keys.get_key_value(actor_id)?;
-        keys.iter()
-            .filter(|(key, _)| key.verify(message, sig))
-            .map(|(key, role)| Voucher { actor, key, role })
-            .max_by_key(|v| role_weight(v.role))
-    }
+/// The key among `keys` with the highest role that signed `obj`, stored as `oid`, for somebody that
+/// it names as its author.
+fn voucher_in<'a>(
+    keys: &'a HashMap<String, Vec<(PublicKey, RoleName)>>,
+    oid: &str,
+    obj: &Value,
+) -> Option<Voucher<'a>> {
+    let kind = obj.str_field("type").unwrap_or_default();
+    let (_, sig) = signature(obj, kind).filter(|(signed, _)| signed == oid)?;
+    signers(kind, obj)
+        .into_iter()
+        .filter_map(|actor| key_in(keys, actor, oid, sig))
+        .max_by_key(|v| (role_weight(v.role), v.actor))
+}
+
+/// The key of `actor_id` among `keys` which made `sig`, a signature of `message`, and goes with the
+/// highest role.
+fn key_in<'a>(
+    keys: &'a HashMap<String, Vec<(PublicKey, RoleName)>>,
+    actor_id: &str,
+    message: &str,
+    sig: &str,
+) -> Option<Voucher<'a>> {
+    let (actor, keys) = keys.get_key_value(actor_id)?;
+    keys.iter()
+        .filter(|(key, _)| key.verify(message, sig))
+        .map(|(key, role)| Voucher { actor, key, role })
+        .max_by_key(|v| role_weight(v.role))
 }
 
 /// Who vouches for an object.

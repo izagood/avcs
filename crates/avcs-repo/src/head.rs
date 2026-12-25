@@ -54,13 +54,14 @@ fn revoked_passes(
 
 /// Look at the protected head of `view`, which was built on `head`, its own operations included, by
 /// itself: whatever is not part of it makes no difference. With `tree`, the one it was finalized
-/// with, also tells who changed it.
+/// with, also tells who changed it. For `lenient` see [`Records::lenient`](crate::trust::Records).
 pub(crate) fn review(
     store: Source,
     trust: &Trust,
     view: &str,
     head: &HashSet<String>,
     tree: Option<&str>,
+    lenient: bool,
 ) -> Result<Review, RepoError> {
     let mut held = Meter::new(Limit::ObjectBytes);
     let passes = revoked_passes(store, trust, head, &mut held)?;
@@ -73,6 +74,7 @@ pub(crate) fn review(
         head: Some(head),
         // Whoever asks looks at that.
         gaps: true,
+        lenient,
     };
     let mut found = gather(store, trust, view, &FoldOptions::default(), scope)?;
     // All of it is held at the same time.

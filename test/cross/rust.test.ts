@@ -7,7 +7,8 @@
 //   npm run cross        (cargo 가 있어야 한다)
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
-import { cp, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import fsp, { cp, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { Buffer } from "node:buffer";
@@ -366,6 +367,63 @@ test("TS 가 묶은 팩이 망가져도 Rust 가 읽을 수 있는 것을 옮기
     for (const [n, oid] of oids.entries()) assert.deepEqual((await again.get(oid) as unknown as Json).sig, (objects[n] as unknown as Json).sig);
     assert.equal((await again.fsck()).ok, true);
   }
+});
+
+test("Rust 가 치워 둔 팩을 되돌리면 두 구현이 모두 읽는다", async () => {
+  const [dir, roots] = [await newDir(), [generateKeypair().publicKey]];
+  const s = new ObjectStore(dir);
+  await s.init();
+  const oids = await s.putMany([1, 2, 3].map((n) => ({ type: "note", n })) as unknown as AnyObject[]);
+  const at = (...p: string[]): string => join(dir, ".avcs", ...p);
+  const { rename } = fsp;
+  let cleaned = 0;
+  fsp.rename = async (from, to) => {
+    await rename(from, to);
+    if (String(to) !== at("packs", "pack-0.pack")) return;
+    await rm(at("locks", "pack.lock"), { recursive: true });
+    assert.deepEqual(await rust("open", { dir, roots }), { usable: true, noAdmin: true });
+    cleaned++;
+  };
+  syncBuiltinESMExports();
+  try {
+    assert.equal((await s.pack()).packed, 3);
+  } finally {
+    fsp.rename = rename;
+    syncBuiltinESMExports();
+  }
+  assert.equal(cleaned, 1);
+  assert.equal((await rust<{ usable: boolean }>("open", { dir, roots })).usable, false);
+  await cp(at("damaged", "pack-0.pack"), at("packs", "pack-0.pack"));
+  assert.deepEqual(await rust("open", { dir, roots }), { usable: true, noAdmin: true });
+  const again = new ObjectStore(dir);
+  for (const { oid } of oids) assert.ok(await again.get(oid));
+  assert.equal((await again.fsck()).ok, true);
+});
+
+test("Rust 가 팩을 치운 저장소를 TS 가 묶어도 다른 팩은 그대로다", async () => {
+  const [dir, roots] = [await newDir(), [generateKeypair().publicKey]];
+  const s = new ObjectStore(dir);
+  await s.init();
+  const oids: string[] = [];
+  const add = async (n: number): Promise<void> => {
+    oids.push(await s.put({ type: "note", n } as unknown as AnyObject));
+    assert.ok((await s.pack()).packed > 0);
+  };
+  for (const n of [1, 2, 3]) await add(n);
+  const packs = join(dir, ".avcs", "packs");
+  await writeFile(join(packs, "pack-0.pack"), Buffer.alloc(9, 0xff));
+  await rust("putMany", { dir, objects: [{ type: "note", n: 1 }] });
+  const first = await rust<{ unnamed: string[]; missing: string[]; unconfirmed: string[] }>("salvage", { dir, roots, giveUp: [] });
+  await rust("salvage", { dir, roots, giveUp: [...first.unnamed, ...first.missing, ...first.unconfirmed] });
+  await rm(join(packs, "pack-0.pack"));
+  assert.deepEqual(await rust("open", { dir, roots }), { usable: true, noAdmin: true });
+  const before = await files(packs);
+  await add(4);
+  const after = await files(packs);
+  for (const [name, bytes] of before) assert.equal(after.get(name), bytes, name);
+  const again = new ObjectStore(dir);
+  for (const oid of oids) assert.ok(await again.get(oid));
+  assert.deepEqual(await rust("open", { dir, roots }), { usable: true, noAdmin: true });
 });
 
 test("잠금은 두 구현 사이에서도 서로를 막는다", async () => {

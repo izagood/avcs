@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Deref;
+use std::rc::Rc;
 
 use avcs_core::base64::decode_lenient;
 use avcs_core::weight::MIN_ITEMS;
@@ -15,7 +16,7 @@ use avcs_store::redaction::redacted_stub;
 use avcs_store::{ObjectStore, StoreError};
 use serde::de::DeserializeOwned;
 
-use crate::RepoError;
+use crate::{Absent, RepoError};
 
 /// Where to read from, and whether to go on.
 #[derive(Clone, Copy)]
@@ -217,29 +218,97 @@ pub(crate) fn closure(
 }
 
 /// Every operation that is part of the protected head of `view`, and every other one that is part
-/// of the head of another view. If `head` is given, it is taken for the former.
+/// of the head of another view. If `head` is given, it is taken for the former. With `unusable`,
+/// what cannot be read of the latter is added there instead of being an error.
 pub(crate) fn protected(
     store: Source,
     view: &str,
     head: Option<&HashSet<String>>,
+    mut unusable: Option<&mut Vec<Absent>>,
 ) -> Result<[HashSet<String>; 2], RepoError> {
     let (mut own, mut others) = (Vec::new(), Vec::new());
     for (name, oid) in store.list_refs()? {
         if let Some(of) = name.strip_prefix("head:") {
-            let heads = match of == view {
-                true if head.is_some() => continue,
-                true => &mut own,
-                false => &mut others,
-            };
-            heads.extend(checkpoint(store, &oid)?.head_ops);
+            if of == view {
+                if head.is_none() {
+                    own.extend(checkpoint(store, &oid)?.head_ops);
+                }
+                continue;
+            }
+            match (checkpoint(store, &oid), &mut unusable) {
+                (Err(e), Some(unusable)) if is_unusable(&e) => {
+                    unusable.push(Absent {
+                        named_by: name,
+                        oid,
+                    });
+                }
+                (head, _) => others.push((oid, head?.head_ops)),
+            }
         }
     }
     let own = match head {
         Some(head) => head.clone(),
         None => closure(store, own, true, &HashSet::new())?,
     };
-    let others = closure(store, others, true, &own)?;
+    let others = match unusable {
+        Some(unusable) => usable_closure(store, others, &own, unusable)?,
+        None => {
+            let ops = others.into_iter().flat_map(|(_, ops)| ops);
+            closure(store, ops, true, &own)?
+        }
+    };
     Ok([own, others])
+}
+
+/// [`closure`] of `heads`, checkpoints with their operations, where each operation has to be what its
+/// oid stands for. One that is not, or that cannot be read, is added to `unusable` and not
+/// followed.
+fn usable_closure(
+    store: Source,
+    heads: Vec<(String, Vec<String>)>,
+    known: &HashSet<String>,
+    unusable: &mut Vec<Absent>,
+) -> Result<HashSet<String>, RepoError> {
+    let mut seen = HashSet::new();
+    // Each with what names it.
+    let mut todo: Vec<(Rc<str>, String)> = Vec::new();
+    for (head, ops) in heads {
+        let by: Rc<str> = head.into();
+        todo.extend(ops.into_iter().map(|op| (by.clone(), op)));
+    }
+    while let Some((by, oid)) = todo.pop() {
+        if !is_oid_of("operation", &oid) || seen.contains(&oid) || known.contains(&oid) {
+            continue;
+        }
+        let op = if_present(read(store, &oid)).and_then(|op| {
+            op.iter().try_for_each(|op| check_oid(&oid, op))?;
+            Ok(op)
+        });
+        match op {
+            Err(e) if is_unusable(&e) => unusable.push(Absent {
+                named_by: by.to_string(),
+                oid: oid.clone(),
+            }),
+            op => {
+                if let Some(op) = op? {
+                    let by: Rc<str> = oid.as_str().into();
+                    todo.extend(deps(&op).map(|dep| (by.clone(), dep.to_owned())));
+                }
+            }
+        }
+        seen.insert(oid);
+    }
+    Ok(seen)
+}
+
+/// Whether `e` says that an object is not here, or that nothing can be done with this copy of it.
+pub(crate) fn is_unusable(e: &RepoError) -> bool {
+    use StoreError::{Corrupt, InvalidOid, NotFound};
+    match e {
+        RepoError::Malformed { .. } | RepoError::Mismatch(_) => true,
+        RepoError::Store(e) => matches!(e, NotFound(_) | InvalidOid(_) | Corrupt { .. }),
+        _ => false,
+    }
 }
 
 /// The checkpoint `oid`, which has to be what its oid stands for.
