@@ -4,6 +4,7 @@
 //! still deterministic: definite lengths, shortest headers, map keys in UTF-8 byte order.
 
 use crate::value::{Map, Value, is_safe_integer};
+use crate::weight::Room;
 use crate::{CoreError, MAX_DEPTH};
 
 const UINT: u8 = 0;
@@ -77,10 +78,11 @@ fn encode(out: &mut Vec<u8>, value: &Value) -> Result<(), CoreError> {
     Ok(())
 }
 
-/// Decode CBOR bytes. Trailing bytes are an error.
+/// Decode CBOR bytes. Trailing bytes are an error, and so is what nests deeper than [`MAX_DEPTH`]
+/// or weighs more than [`MAX_WEIGHT`](crate::MAX_WEIGHT).
 pub fn decode_cbor(buf: &[u8]) -> Result<Value, CoreError> {
     let mut r = Reader { buf };
-    let v = r.value(0)?;
+    let v = r.value(0, &mut Room::full())?;
     if r.buf.is_empty() {
         Ok(v)
     } else {
@@ -114,22 +116,25 @@ pub fn cbor_text<'a>(buf: &'a [u8], key: &str) -> Option<&'a str> {
     None
 }
 
-/// The keys of the CBOR map that `buf` is, each with the encoded value, which is not checked further.
-/// `None` if `buf` is anything else, or has something after the map.
-pub fn cbor_fields(buf: &[u8]) -> Option<Vec<(&str, &[u8])>> {
+/// Call `each` with every key of the CBOR map that `buf` is and the encoded value, which is not
+/// checked further, for as long as it succeeds. `None` if it did not, or if `buf` is anything else or
+/// has something after the map.
+pub fn cbor_each_field<'a>(
+    buf: &'a [u8],
+    mut each: impl FnMut(&'a str, &'a [u8]) -> Option<()>,
+) -> Option<()> {
     let mut r = Reader { buf };
     let ib = r.uint(1).ok()? as u8;
     if ib >> 5 != MAP {
         return None;
     }
-    let mut fields = Vec::new();
     for _ in 0..r.arg(ib & 0x1f).ok()? {
         let key = std::str::from_utf8(r.text()?).ok()?;
         let value = r.buf;
         r.skip_all().ok()?;
-        fields.push((key, &value[..value.len() - r.buf.len()]));
+        each(key, &value[..value.len() - r.buf.len()])?;
     }
-    r.buf.is_empty().then_some(fields)
+    r.buf.is_empty().then_some(())
 }
 
 /// A value, or the start of one that has others in it.
@@ -268,14 +273,16 @@ impl<'a> Reader<'a> {
         Ok(0)
     }
 
-    fn value(&mut self, depth: usize) -> Result<Value, CoreError> {
+    fn value(&mut self, depth: usize, room: &mut Room) -> Result<Value, CoreError> {
         if depth > MAX_DEPTH {
             return Err(CoreError::TooDeep);
         }
+        room.value()?;
         let ib = self.uint(1)? as u8;
         let (major, info) = (ib >> 5, ib & 0x1f);
         match major {
             TEXT => {
+                room.text()?;
                 let len = self.arg(info)?;
                 // Lossy like Node's `toString("utf8")`: corrupt text then fails the address
                 // check instead of being reported as a different kind of damage.
@@ -287,19 +294,21 @@ impl<'a> Reader<'a> {
                 // Never pre-allocate from `len`: it is unverified input.
                 let len = self.arg(info)?;
                 let mut out = Vec::new();
-                for _ in 0..len {
-                    out.push(self.value(depth + 1)?);
+                for n in 0..len {
+                    room.item(n)?;
+                    out.push(self.value(depth + 1, room)?);
                 }
                 Ok(Value::Arr(out))
             }
             MAP => {
                 let len = self.arg(info)?;
                 let mut out = Map::new();
-                for _ in 0..len {
-                    let Value::Str(k) = self.value(depth + 1)? else {
+                for n in 0..len {
+                    room.entry(n)?;
+                    let Value::Str(k) = self.value(depth + 1, room)? else {
                         return Err(CoreError::Cbor("non-string map key".into()));
                     };
-                    let v = self.value(depth + 1)?;
+                    let v = self.value(depth + 1, room)?;
                     out.insert(k, v);
                 }
                 Ok(Value::Obj(out))
@@ -379,15 +388,27 @@ mod tests {
         let deep = [&[0x81; 1000][..], &[1]].concat();
         let bytes = [&[0xa2, 0x61, b'a'][..], &deep, &[0x61, b'b', 0xf5]].concat();
         assert_eq!(decode_cbor(&bytes), Err(CoreError::TooDeep));
-        let fields = cbor_fields(&bytes).unwrap();
-        assert_eq!(fields, [("a", &deep[..]), ("b", &[0xf5][..])]);
-        assert_eq!(cbor_fields(&[0xa0]), Some(Vec::new()));
-        assert_eq!(cbor_fields(&[&bytes[..], &[0]].concat()), None);
+        let fields = |buf| {
+            let mut fields = Vec::new();
+            let each = |k, v| {
+                fields.push((k, v));
+                Some(())
+            };
+            cbor_each_field(buf, each).map(|()| fields)
+        };
+        let expected = vec![("a", &deep[..]), ("b", &[0xf5][..])];
+        assert_eq!(fields(&bytes[..]), Some(expected));
+        assert_eq!(cbor_each_field(&bytes, |_, _| None), None);
+        assert_eq!(fields(&[0xa0]), Some(Vec::new()));
+        assert_eq!(
+            cbor_each_field(&[&bytes[..], &[0]].concat(), |_, _| Some(())),
+            None
+        );
         for end in 0..bytes.len() {
-            assert_eq!(cbor_fields(&bytes[..end]), None, "{end}");
+            assert_eq!(fields(&bytes[..end]), None, "{end}");
         }
         for bad in [&[0x81, 1][..], &[0xa1, 1, 1], &[0xa1, 0x61, 0xff, 1]] {
-            assert_eq!(cbor_fields(bad), None, "{bad:?}");
+            assert_eq!(fields(bad), None, "{bad:?}");
         }
     }
 

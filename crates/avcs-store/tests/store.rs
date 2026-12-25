@@ -326,6 +326,186 @@ fn foreign_records() -> Vec<(String, Vec<u8>)> {
 }
 
 #[test]
+fn an_object_can_be_stored_if_it_can_be_read() {
+    let t = Scratch::new();
+    let s = t.store();
+    // Each of these maps weighs 752 bytes, and the rest of the object less than 2000.
+    let most = (avcs_core::MAX_WEIGHT - 2000) / 752;
+    let of = |n: usize| {
+        let mut v = op(1);
+        let Value::Obj(m) = &mut v else { panic!() };
+        m.insert("n".into(), Value::Arr(vec![obj(r#"{"":0}"#); n]));
+        v
+    };
+    let oid = s.put(&of(most)).unwrap();
+    assert!(s.get(&oid).is_ok());
+    s.pack().unwrap();
+    assert!(s.get(&oid).is_ok() && s.fsck(false).unwrap().ok());
+    let refused = s.put(&of(most + 3));
+    let too_large = StoreError::Core(avcs_core::CoreError::TooLarge);
+    assert_eq!(refused.unwrap_err().to_string(), too_large.to_string());
+    assert_eq!(s.list_oids(None).unwrap(), [oid]);
+    // However long, a text is no reason to refuse.
+    let mut long = op(2);
+    let Value::Obj(m) = &mut long else { panic!() };
+    m.insert("s".into(), "x".repeat(avcs_core::MAX_WEIGHT + 1).into());
+    assert!(s.get(&s.put(&long).unwrap()).is_ok());
+}
+
+/// The object `body` as it is stored, with more in it than is read, in either form. `signer` signs
+/// it, and `in_sig` tells whether the rest is next to that.
+fn heavy_records(body: &str, signer: Option<&Keypair>, in_sig: bool) -> [(String, Vec<u8>); 2] {
+    // Each of these maps weighs 752 bytes.
+    let heavy = Value::Arr(vec![obj(r#"{"":0}"#); avcs_core::MAX_WEIGHT / 752]);
+    let mut v = obj(body);
+    let kind = v.str_field("type").unwrap().to_owned();
+    let Value::Obj(m) = &mut v else { panic!() };
+    if !in_sig {
+        m.insert("n".into(), heavy.clone());
+    }
+    let oid = compute_oid(&kind, m).unwrap();
+    m.insert("oid".into(), oid.as_str().into());
+    if let Some(key) = signer {
+        let sig = identity::sign_message(&key.private_key, &oid).unwrap();
+        let mut sig = obj(&format!(r#"{{"keyId":"k","alg":"ed25519","sig":"{sig}"}}"#));
+        if let (Value::Obj(sig), true) = (&mut sig, in_sig) {
+            sig.insert("a".into(), heavy);
+        }
+        m.insert("sig".into(), sig);
+    }
+    let cbor = avcs_core::encode_cbor(&v).unwrap();
+    [(oid.clone(), cbor), (oid, serde_json::to_vec(&v).unwrap())]
+}
+
+#[test]
+fn what_is_too_heavy_to_read_is_told_and_stops_only_if_a_root_signed_it() {
+    let other = keypair();
+    // By whom, whether that is next to the signature, whether the store may be used.
+    let cases = [
+        (None, false, true),
+        (Some(false), false, true),
+        (Some(false), true, true),
+        (Some(true), true, true),
+        (Some(true), false, false),
+    ];
+    let other = &other;
+    let check =
+        &|(by_root, in_sig, usable): (Option<bool>, bool, bool), form: usize, packed: bool| {
+            let case = format!("{by_root:?} {in_sig} {form} {packed}");
+            let g = Governed::new();
+            g.member("human:a", &keypair(), ADMIN, Some(&g.root));
+            let signer = by_root.map(|by_root| if by_root { &g.root } else { other });
+            let records = ["membership", "operation"].map(|kind| {
+                let body = format!(r#"{{"type":"{kind}","actorId":"human:x","role":"admin"}}"#);
+                heavy_records(&body, signer, in_sig)[form].clone()
+            });
+            for (oid, raw) in &records {
+                let file = object_file(&g.store, oid);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, raw).unwrap();
+            }
+            if packed {
+                g.store.pack().unwrap();
+            }
+            let trusted = PublicKey::from_pem(&g.root.public_key).unwrap();
+            let s = ObjectStore::new(&g._dir.0).with_roots([trusted]);
+            assert!(s.compare_copies().unwrap().lost.is_empty(), "{case}");
+            assert_eq!(Admins::load(&s).is_ok(), usable, "{case}");
+            let r = s.fsck(true).unwrap();
+            assert_eq!(r.is_damaged(), !usable, "{case}: {r:?}");
+            let told: Vec<_> = r.corrupt.iter().chain(&r.foreign.first).collect();
+            for (oid, _) in &records {
+                let told = told.iter().find(|c| c.oid == *oid);
+                assert_eq!(s.get(oid).is_ok(), in_sig, "{case}");
+                assert_eq!(told.is_none(), in_sig, "{case}");
+                assert_eq!(s.unread(oid).unwrap().is_none(), in_sig, "{case}");
+                let reason = told.map(|c| c.reason.as_str());
+                assert!(reason.is_none_or(|r| r == "takes too much memory to read"));
+            }
+        };
+    std::thread::scope(|scope| {
+        for case in cases {
+            for (form, packed) in [(0, false), (0, true), (1, false), (1, true)] {
+                scope.spawn(move || check(case, form, packed));
+            }
+        }
+    });
+}
+
+/// `v`, a signed object, as it is stored in either form, with more in its signature than is read.
+/// The part `name` leaves so much room, not counting the other parts.
+fn with_heavy_signature(v: &Value, name: &str, spare: usize) -> [Vec<u8>; 2] {
+    let Value::Obj(mut m) = v.clone() else {
+        panic!()
+    };
+    let kind = v.str_field("type").unwrap();
+    m.insert("oid".into(), compute_oid(kind, &m).unwrap().into());
+    let Some(Value::Obj(mut sig)) = m.insert("sig".into(), obj(&format!(r#"{{"{name}":0}}"#)))
+    else {
+        panic!()
+    };
+    // Each of these maps weighs 752 bytes, and each number 32.
+    let room = avcs_core::MAX_WEIGHT - Value::Obj(m.clone()).weight() - spare;
+    let mut heavy = vec![obj(r#"{"":0}"#); room / 752];
+    heavy.resize(heavy.len() + room % 752 / 32, Value::Num(0.0));
+    sig.insert(name.into(), Value::Arr(heavy));
+    sig.insert("z".into(), Value::Arr(vec![Value::Num(0.0); 100]));
+    m.insert("sig".into(), Value::Obj(sig));
+    let v = Value::Obj(m);
+    [
+        avcs_core::encode_cbor(&v).unwrap(),
+        serde_json::to_vec(&v).unwrap(),
+    ]
+}
+
+#[test]
+fn a_signature_counts_however_much_is_in_its_other_parts() {
+    let (admin, gone) = (keypair(), keypair());
+    let g = Governed::new();
+    let revoked = g.member("human:b", &gone, REVOKED, Some(&g.root));
+    let revocation = g.store.get(&revoked).unwrap();
+    let first = g.member("human:a", &admin, ADMIN, Some(&g.root));
+    let second = g.member("human:b", &gone, ADMIN, Some(&g.root));
+    let members = [first, second].map(|oid| g.store.get(&oid).unwrap());
+    let blob = obj(r#"{"type":"blob","data":""}"#);
+    let red = signed(
+        &format!(
+            r#"{{"type":"redaction","blobOid":"{}","reason":"r","by":"human:a"}}"#,
+            oid_of(&blob)
+        ),
+        Some(&admin),
+    );
+    // With little room next to it, a signature has to be read first.
+    for (name, spare) in [("alg", 0), ("keyId", 64), ("alg", 700), ("a", 0)] {
+        let records =
+            [&revocation, &red].map(|v| (oid_of(v), with_heavy_signature(v, name, spare)));
+        for (form, packed) in [(0, false), (0, true), (1, false), (1, true)] {
+            let case = format!("{name} {spare} {form} {packed}");
+            let t = Scratch::new();
+            let root = PublicKey::from_pem(&g.root.public_key).unwrap();
+            let s = t.store().with_roots([root]);
+            s.put_many(&members).unwrap();
+            s.put(&blob).unwrap();
+            for (oid, raws) in &records {
+                let file = object_file(&s, oid);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, &raws[form]).unwrap();
+            }
+            if packed {
+                s.pack().unwrap();
+            }
+            assert!(s.compare_copies().unwrap().lost.is_empty(), "{case}");
+            let r = s.fsck(true).unwrap();
+            assert!(!r.is_damaged() && r.foreign.count == 0, "{case}: {r:?}");
+            let weights = Admins::load(&s).unwrap().weights();
+            assert_eq!(weights.into_keys().collect::<Vec<_>>(), ["human:a"]);
+            let r = apply_redactions(&s).unwrap();
+            assert_eq!((r.applied, r.refused.len()), (1, 0), "{case}");
+        }
+    }
+}
+
+#[test]
 fn the_check_tells_what_is_foreign_from_what_is_damaged() {
     let g = Governed::new();
     let key = keypair();
@@ -977,6 +1157,104 @@ fn mixed_redactions(
         out.push((oid, vec![0xff], Fate::Damaged));
     }
     out
+}
+
+#[test]
+fn a_redaction_that_is_too_heavy_to_read_applies_if_an_admin_signed_it() {
+    let (admin, other) = (keypair(), keypair());
+    let mut n = 0;
+    // The body of a redaction and the blob it is for. No two are the same.
+    let mut next = || {
+        n += 1;
+        let blob = obj(&format!(r#"{{"type":"blob","data":"","n":{n}}}"#));
+        let red = format!(
+            r#"{{"type":"redaction","blobOid":"{}","reason":"r","by":"human:a"}}"#,
+            oid_of(&blob)
+        );
+        (red, blob)
+    };
+    let usual = |body: &str| {
+        let mut v = signed(body, Some(&admin));
+        let oid = oid_of(&v);
+        let Value::Obj(m) = &mut v else { panic!() };
+        m.insert("oid".into(), oid.as_str().into());
+        (oid, FORMS.map(|form| form(&v)))
+    };
+    // Each in either form. The blob of the last one cannot be read either.
+    let mut blobs = Vec::new();
+    let mut records = Vec::new();
+    for (signer, in_sig, fate) in [
+        (Some(&admin), false, Fate::Applied),
+        (Some(&other), false, Fate::Foreign),
+        (None, false, Fate::Foreign),
+        (Some(&admin), true, Fate::Applied),
+        (Some(&other), true, Fate::Refused),
+    ] {
+        let (body, blob) = next();
+        let [(oid, cbor), (_, json)] = heavy_records(&body, signer, in_sig);
+        records.push((oid, [cbor, json], oid_of(&blob), fate));
+        blobs.push(blob);
+    }
+    // By oid, one that is as usual comes before all of them and one after.
+    let oids = || records.iter().map(|(oid, ..)| oid.clone());
+    let (first, last) = (oids().min().unwrap(), oids().max().unwrap());
+    for before in [true, false] {
+        let (oid, raws, blob) = std::iter::repeat_with(&mut next)
+            .find_map(|(body, blob)| {
+                let (oid, raws) = usual(&body);
+                let there = if before { oid < first } else { oid > last };
+                there.then_some((oid, raws, blob))
+            })
+            .unwrap();
+        records.push((oid, raws, oid_of(&blob), Fate::Applied));
+        blobs.push(blob);
+    }
+    let [(blob, cbor), (_, json)] = heavy_records(r#"{"type":"blob","data":""}"#, None, false);
+    let red = format!(r#"{{"type":"redaction","blobOid":"{blob}","reason":"r","by":"human:a"}}"#);
+    let (oid, raws) = usual(&red);
+    records.push((oid, raws, blob.clone(), Fate::Applied));
+    let heavy_blob = (blob, [cbor, json]);
+
+    for (form, packed) in [(0, false), (0, true), (1, false), (1, true)] {
+        let g = Governed::new();
+        let s = &g.store;
+        g.member("human:a", &admin, ADMIN, Some(&g.root));
+        s.put_many(&blobs).unwrap();
+        let files = records.iter().map(|(oid, raws, ..)| (oid, raws));
+        for (oid, raws) in files.chain([(&heavy_blob.0, &heavy_blob.1)]) {
+            let file = object_file(s, oid);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, &raws[form]).unwrap();
+        }
+        if packed {
+            s.pack().unwrap();
+            assert!(
+                records
+                    .iter()
+                    .all(|(oid, ..)| !object_file(s, oid).exists())
+            );
+        }
+        // A store that is opened anew, and the same again.
+        for applied in [5, 0] {
+            let root = PublicKey::from_pem(&g.root.public_key).unwrap();
+            let s = g._dir.store().with_roots([root]);
+            let r = apply_redactions(&s).unwrap();
+            assert_eq!(r.applied, applied, "{form} {packed}");
+            for fate in [Fate::Refused, Fate::Damaged, Fate::Foreign, Fate::Invalid] {
+                let of = records.iter().filter(|(.., f)| *f == fate);
+                let mut oids: Vec<_> = of.map(|(oid, ..)| oid.clone()).collect();
+                oids.sort();
+                assert_eq!(left_out(&r, fate), oids, "{fate:?} {form} {packed}");
+            }
+            let mut reasons = r.foreign.first.iter().map(|c| c.reason.as_str());
+            assert!(reasons.all(|r| r == "takes too much memory to read"));
+            for (oid, _, blob, fate) in &records {
+                let blob = s.get(blob).unwrap();
+                let by = (*fate == Fate::Applied).then_some(oid.as_str());
+                assert_eq!(blob.str_field("redactionOid"), by, "{fate:?}");
+            }
+        }
+    }
 }
 
 /// The redactions that `r` says were left out for this reason.
