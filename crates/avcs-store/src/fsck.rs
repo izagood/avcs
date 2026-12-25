@@ -93,6 +93,12 @@ impl ObjectStore {
         // Without admins, no redaction is known to be one that counts. If a membership is damaged,
         // the report has that.
         let unread = judge.admins()?.map(|admins| Unread::new(self, admins));
+        let is_changed = |oid: &str, raw: &[u8]| match &unread {
+            Some(unread) if has_type(oid, "redaction") => {
+                Ok::<_, StoreError>(unread.stored(oid, raw)? == Checked::Changed)
+            }
+            _ => Ok(false),
+        };
         for oid in &oids {
             // A bad object is a finding; a failing disk is an error.
             let reason = match self.read_raw(oid) {
@@ -102,13 +108,7 @@ impl ObjectStore {
                     }
                     match condition(oid, &raw) {
                         Condition::Good => None,
-                        Condition::Foreign(_)
-                            if has_type(oid, "redaction")
-                                && let Some(unread) = &unread
-                                && unread.stored(oid, &raw)? == Checked::Changed =>
-                        {
-                            Some(CHANGED.into())
-                        }
+                        Condition::Foreign(_) if is_changed(oid, &raw)? => Some(CHANGED.into()),
                         Condition::Foreign(reason) if !self.is_lost(oid, &raw) => {
                             foreign.push(Corrupt {
                                 oid: oid.clone(),

@@ -1303,6 +1303,42 @@ fn only_a_redaction_that_an_admin_signed_applies_wherever_it_is() {
 }
 
 #[test]
+fn a_redaction_out_of_its_place_is_known_by_its_file_name_too() {
+    for place in 1..=4 {
+        let (g, admin) = with_admin();
+        let (oid, v) = nested_redaction(&redaction_of(&g.blob, "leak"), 200, Some(&admin));
+        let Value::Obj(mut m) = v else { panic!() };
+        m.remove("oid");
+        let file = other_places(&g.store, &oid).remove(place - 1);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, FORMS[0](&Value::Obj(m))).unwrap();
+        let r = g.apply();
+        assert_eq!((r.applied, r.damaged.count), (1, 0), "{place}");
+        assert_eq!(g.content(), b"[REDACTED: leak]");
+    }
+}
+
+#[test]
+fn an_admin_signs_for_nobody_else_wherever_the_redaction_is() {
+    for place in 0..=5 {
+        let (g, admin) = with_admin();
+        g.member("human:b", &keypair(), ADMIN, Some(&g.root));
+        let body = redaction_of(&g.blob, "no").replace("human:a", "human:b");
+        let (oid, v) = nested_redaction(&body, 200, Some(&admin));
+        let file = match place {
+            0 => object_file(&g.store, &oid),
+            n => other_places(&g.store, &oid).remove(n - 1),
+        };
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, FORMS[0](&v)).unwrap();
+        let r = g.apply();
+        assert_eq!((r.applied, r.refused.len()), (0, usize::from(place == 0)));
+        assert!(r.foreign.is_empty() && r.damaged.is_empty() && r.invalid.is_empty());
+        assert_eq!(g.content(), b"secret");
+    }
+}
+
+#[test]
 fn a_redaction_that_is_not_what_the_admin_signed_is_damage() {
     for form in FORMS {
         for place in 0..=5 {
