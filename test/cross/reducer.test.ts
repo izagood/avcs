@@ -139,8 +139,10 @@ function history(r: Rng): History {
     if (r.chance(0.03)) delete body.path; // target 으로 떨어지는 길
     if (r.chance(0.02)) body.path = "";
     const twin = ops.length && r.chance(0.08) ? r.pick(ops) : null; // 같은 효과를 두 번
-    const deps = r.some(ops, linked).map((o) => o.oid as string);
-    if (r.chance(0.05)) deps.push("operation_missing");
+    // 앞 작업의 목록이 똑같은 작업이 흔하다 — Rust 는 그런 작업들의 조상을 한 번만 구한다.
+    const same = ops.length > 0 && r.chance(0.4);
+    const deps = same ? [...r.pick(ops).causalDeps] : r.some(ops, linked).map((o) => o.oid as string);
+    if (!same && r.chance(0.05)) deps.push("operation_missing");
     const op: Operation = {
       type: "operation", sessionOid: "session_s", intentOid: `intent_${r.int(5)}`, actor: r.pick(ACTORS),
       target: { entityKind: "file", entityId: path }, body: twin ? twin.body : body, causalDeps: deps, declaredPurpose: `p${i}`,
@@ -241,6 +243,8 @@ test("무작위 이력을 접은 결과가 같다 — 트리·상태·충돌·�
     assert.deepEqual(got.fileConflicts, full.files);
 
     for (const s of new Set(reduced.statuses.values())) count(s, 1);
+    const lists = input.ops.filter((o) => o.causalDeps.length).map((o) => o.causalDeps.join());
+    count("같은 목록", lists.length - new Set(lists).size);
     count("합친 파일", reduced.synthBlobs.size);
     count("합친 결과를 가리킴", Number(namesMerged));
     count("충돌", reduced.conflicts.length);
@@ -253,7 +257,7 @@ test("무작위 이력을 접은 결과가 같다 — 트리·상태·충돌·�
   });
   // 생성기가 약해져 아무것도 안 재는 시험이 되지 않게, 갈래마다 실제로 나왔는지 본다.
   if (ONE === undefined)
-    for (const what of ["accepted", "rejected", "superseded", "needs_decision", "합친 파일", "합친 결과를 가리킴", "충돌", "자동 결정", "막힘", "겹친 편집", "구간 결정", "소유자", "이름 변경"])
+    for (const what of ["accepted", "rejected", "superseded", "needs_decision", "같은 목록", "합친 파일", "합친 결과를 가리킴", "충돌", "자동 결정", "막힘", "겹친 편집", "구간 결정", "소유자", "이름 변경"])
       assert.ok((seen[what] ?? 0) >= SEEDS.length / 100, `「${what}」 이 거의 나오지 않았다: ${JSON.stringify(seen)}`);
 });
 

@@ -390,6 +390,8 @@ pub(crate) struct Run<'a> {
 impl<'a> Run<'a> {
     pub fn new(input: ReduceInput<'a>, meter: Meter<'a>) -> Result<Self, ReduceError> {
         meter.check(Limit::Operations, input.ops.len() as u64)?;
+        let named = input.ops.iter().map(|op| op.causal_deps.len() as u64);
+        meter.check(Limit::CausalDeps, named.sum())?;
         let shapes = Shapes::new(&input, &meter)?;
         meter.check_contents(&shapes)?;
         let g = Graph::new(input.ops, &meter)?;

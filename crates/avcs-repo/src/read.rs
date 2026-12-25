@@ -47,6 +47,14 @@ impl<'a> Source<'a> {
         }
     }
 
+    /// The oids of type `kind` in an order that does not depend on how they are stored. Where
+    /// reading them exceeds a limit, the error is the same everywhere.
+    pub fn oids(self, kind: &str) -> Result<Vec<String>, RepoError> {
+        let mut oids = self.store.list_oids(Some(kind))?;
+        oids.sort_unstable();
+        Ok(oids)
+    }
+
     /// Whether the object `oid` is stored. What is no oid is not.
     pub fn has(self, oid: &str) -> Result<bool, RepoError> {
         self.go_on()?;
@@ -201,18 +209,22 @@ pub(crate) fn closure(
     known: &HashSet<String>,
 ) -> Result<HashSet<String>, RepoError> {
     let mut seen = HashSet::new();
-    let mut todo: Vec<String> = heads.into_iter().collect();
-    while let Some(oid) = todo.pop() {
-        if !is_oid_of("operation", &oid) || seen.contains(&oid) || known.contains(&oid) {
-            continue;
+    let mut todo: Vec<String> = Vec::new();
+    // Most operations name what others do, so what is known is not even copied.
+    let mut look = |oid: &str, todo: &mut Vec<String>| {
+        if is_oid_of("operation", oid) && !seen.contains(oid) && !known.contains(oid) {
+            seen.insert(oid.to_owned());
+            todo.push(oid.to_owned());
         }
+    };
+    heads.into_iter().for_each(|oid| look(&oid, &mut todo));
+    while let Some(oid) = todo.pop() {
         if let Some(op) = if_present(read(store, &oid))? {
             if checked {
                 check_oid(&oid, &op)?;
             }
-            todo.extend(deps(&op).map(str::to_owned));
+            deps(&op).for_each(|dep| look(dep, &mut todo));
         }
-        seen.insert(oid);
     }
     Ok(seen)
 }
@@ -272,14 +284,17 @@ fn usable_closure(
     let mut seen = HashSet::new();
     // Each with what names it.
     let mut todo: Vec<(Rc<str>, String)> = Vec::new();
+    let mut look = |by: &Rc<str>, oid: &str, todo: &mut Vec<_>| {
+        if is_oid_of("operation", oid) && !seen.contains(oid) && !known.contains(oid) {
+            seen.insert(oid.to_owned());
+            todo.push((by.clone(), oid.to_owned()));
+        }
+    };
     for (head, ops) in heads {
         let by: Rc<str> = head.into();
-        todo.extend(ops.into_iter().map(|op| (by.clone(), op)));
+        ops.iter().for_each(|op| look(&by, op, &mut todo));
     }
     while let Some((by, oid)) = todo.pop() {
-        if !is_oid_of("operation", &oid) || seen.contains(&oid) || known.contains(&oid) {
-            continue;
-        }
         let op = if_present(read(store, &oid)).and_then(|op| {
             op.iter().try_for_each(|op| check_oid(&oid, op))?;
             Ok(op)
@@ -287,16 +302,15 @@ fn usable_closure(
         match op {
             Err(e) if is_unusable(&e) => unusable.push(Absent {
                 named_by: by.to_string(),
-                oid: oid.clone(),
+                oid,
             }),
             op => {
                 if let Some(op) = op? {
-                    let by: Rc<str> = oid.as_str().into();
-                    todo.extend(deps(&op).map(|dep| (by.clone(), dep.to_owned())));
+                    let by: Rc<str> = oid.into();
+                    deps(&op).for_each(|dep| look(&by, dep, &mut todo));
                 }
             }
         }
-        seen.insert(oid);
     }
     Ok(seen)
 }
@@ -325,6 +339,13 @@ pub(crate) fn deps(op: &Value) -> impl Iterator<Item = &str> {
         _ => &[],
     };
     deps.iter().filter_map(Value::as_str)
+}
+
+/// About how many bytes the list `names` takes up, with what it takes to work with it: 96 for the oid
+/// of an operation.
+pub(crate) fn size_of_names(names: &[String]) -> u64 {
+    const EACH: usize = size_of::<String>() + 30;
+    names.iter().map(|n| (EACH + n.len()) as u64).sum()
 }
 
 /// About how many bytes `v` takes up in memory. Encoded it can be hundreds of times smaller.

@@ -9,7 +9,10 @@
 //! from a newer version does not silently drop them.
 #![allow(missing_docs)] // see above: one description per field, not two that can drift
 
+use std::borrow::Borrow;
 use std::collections::BTreeMap;
+use std::ops::Deref;
+use std::sync::Arc;
 
 pub use avcs_core::identity::Signature;
 use avcs_core::{CoreError, Value};
@@ -19,6 +22,43 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 pub type Extra = BTreeMap<String, Value>;
 /// A file or glob scope, e.g. `file:src/cache/*`.
 pub type ScopeRef = String;
+
+/// A list of oids that does not change. Copies of it share the memory: many operations were built
+/// on the same others.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Oids(Arc<[String]>);
+
+impl Default for Oids {
+    fn default() -> Self {
+        Vec::new().into()
+    }
+}
+impl From<Vec<String>> for Oids {
+    fn from(oids: Vec<String>) -> Self {
+        Self(oids.into())
+    }
+}
+impl Deref for Oids {
+    type Target = [String];
+    fn deref(&self) -> &[String] {
+        &self.0
+    }
+}
+impl Borrow<[String]> for Oids {
+    fn borrow(&self) -> &[String] {
+        &self.0
+    }
+}
+impl Serialize for Oids {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(s)
+    }
+}
+impl<'de> Deserialize<'de> for Oids {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Vec::deserialize(d).map(Self::from)
+    }
+}
 
 /// A string enum that keeps names it does not know instead of failing to read the object.
 macro_rules! open_enum {
@@ -212,7 +252,7 @@ objects! {
     }
     Operation = "operation" {
         session_oid: String, intent_oid: String, actor: Actor, target: OperationTarget,
-        body: OperationBody, causal_deps: Vec<String>, declared_purpose: String, lamport: i64,
+        body: OperationBody, causal_deps: Oids, declared_purpose: String, lamport: i64,
         created_at: String;
         effects: Effects, confidence: f64, line: String, workspace: String, derived_from: String,
         revert_of: String, co_authors: Vec<Actor>, private: bool

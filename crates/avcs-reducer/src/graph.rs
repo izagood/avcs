@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap};
 use avcs_objects::Operation;
 
 use crate::cmp_utf16;
-use crate::limits::Meter;
+use crate::limits::{Limit, Meter};
 use crate::reducer::ReduceError;
 
 /// The oid, or `""` for an operation that was never stored.
@@ -26,12 +26,15 @@ const WORDS: usize = 4;
 type Row = [u64; WORDS];
 
 /// Operations in canonical (lamport, oid) order, and who descends from whom. Operations are
-/// referred to by their index in that order.
+/// referred to by their index in that order. Those that name the same others, in the same order,
+/// have one row between them: what they were built on is the same.
 pub(crate) struct Graph<'a> {
     pub ops: Vec<&'a Operation>,
-    /// The dependencies present in this set.
+    /// The row of each operation.
+    row: Vec<usize>,
+    /// The dependencies present in this set, by row.
     deps: Vec<Vec<usize>>,
-    /// How many operations and dependencies there are.
+    /// How many operations there are, and dependencies in all rows.
     edges: usize,
     /// One bit per operation, `stride` words per row: the transitive ancestors.
     ancestors: Vec<u64>,
@@ -52,21 +55,38 @@ impl<'a> Graph<'a> {
         });
         let by_oid: HashMap<&str, usize> =
             ops.iter().enumerate().map(|(i, o)| (oid(o), i)).collect();
-        let deps: Vec<Vec<usize>> = ops
-            .iter()
-            .map(|o| {
-                let present = o.causal_deps.iter().filter_map(|d| by_oid.get(d.as_str()));
-                present.copied().collect()
-            })
-            .collect();
+        let mut deps: Vec<Vec<usize>> = Vec::new();
+        let mut rows: HashMap<&[String], usize> = HashMap::new();
+        // Looked up by where they are first, which is less work than by what they say.
+        let mut places: HashMap<(*const String, usize), usize> = HashMap::new();
+        let mut row = Vec::with_capacity(ops.len());
+        for op in &ops {
+            let names: &[String] = &op.causal_deps;
+            let place = (names.as_ptr(), names.len());
+            if let Some(&known) = places.get(&place) {
+                row.push(known);
+                continue;
+            }
+            meter.go_on()?;
+            let known = *rows.entry(names).or_insert_with(|| {
+                let present = names.iter().filter_map(|d| by_oid.get(d.as_str()));
+                deps.push(present.copied().collect());
+                deps.len() - 1
+            });
+            places.insert(place, known);
+            row.push(known);
+        }
         let stride = ops.len().div_ceil(64);
+        let size = (stride * deps.len()).saturating_mul(size_of::<u64>());
+        meter.check(Limit::AncestorBytes, size as u64)?;
         let mut g = Graph {
-            ancestors: vec![0; stride * ops.len()],
+            ancestors: vec![0; stride * deps.len()],
             stride,
             rank: vec![0; ops.len()],
             ranked: Vec::with_capacity(ops.len()),
             edges: ops.len() + deps.iter().map(Vec::len).sum::<usize>(),
             ops,
+            row,
             deps,
         };
         g.close(meter)?;
@@ -77,18 +97,25 @@ impl<'a> Graph<'a> {
     /// a peer's claim: a long chain numbered backwards must not exhaust the real one.
     fn close(&mut self, meter: &Meter) -> Result<(), ReduceError> {
         let mut visited = vec![false; self.ops.len()];
+        // The rows that are filled in.
+        let mut done = vec![false; self.deps.len()];
+        let mut merged = 0;
         for start in 0..self.ops.len() {
             if visited[start] {
                 continue;
             }
             visited[start] = true;
-            let mut stack = vec![(start, 0)];
-            while let Some((op, next)) = stack.last_mut() {
+            // Each with how many of its dependencies are done, and the row of the last of them.
+            let mut stack = vec![(start, 0, None)];
+            while let Some((op, next, last)) = stack.last_mut() {
                 let op = *op;
+                let row = self.row[op];
                 if *next % OFTEN == 0 {
                     meter.go_on()?;
                 }
-                let Some(&dep) = self.deps[op].get(*next) else {
+                let rest = self.deps[row].get(*next).filter(|_| !done[row]);
+                let Some(&dep) = rest else {
+                    done[row] = true;
                     self.rank[op] = self.ranked.len();
                     self.ranked.push(op);
                     stack.pop();
@@ -96,14 +123,20 @@ impl<'a> Graph<'a> {
                 };
                 if !visited[dep] {
                     visited[dep] = true;
-                    stack.push((dep, 0));
+                    stack.push((dep, 0, None));
                     continue; // come back to this dependency once it is complete
                 }
                 *next += 1;
-                for w in 0..self.stride {
-                    self.ancestors[op * self.stride + w] |= self.ancestors[dep * self.stride + w];
+                let (to, from) = (row * self.stride, self.row[dep] * self.stride);
+                // Neighbours in a list mostly were built on the same.
+                if last.replace(from) != Some(from) {
+                    merged += (self.stride * size_of::<u64>()) as u64;
+                    meter.check(Limit::MergedAncestorBytes, merged)?;
+                    for w in 0..self.stride {
+                        self.ancestors[to + w] |= self.ancestors[from + w];
+                    }
                 }
-                self.ancestors[op * self.stride + dep / 64] |= 1 << (dep % 64);
+                self.ancestors[to + dep / 64] |= 1 << (dep % 64);
             }
         }
         Ok(())
@@ -111,7 +144,7 @@ impl<'a> Graph<'a> {
 
     /// The ancestors of `op`, one bit per operation.
     pub fn ancestors(&self, op: usize) -> &[u64] {
-        &self.ancestors[op * self.stride..][..self.stride]
+        &self.ancestors[self.row[op] * self.stride..][..self.stride]
     }
 
     /// `set` with every operation after its ancestors.
@@ -132,7 +165,11 @@ impl<'a> Graph<'a> {
     /// Everything that some member of `set` was built on, one bit per operation.
     pub fn covered(&self, set: impl IntoIterator<Item = usize>) -> Vec<u64> {
         let mut covered = vec![0; self.stride];
+        let mut last = None;
         for op in set {
+            if last.replace(self.row[op]) == Some(self.row[op]) {
+                continue;
+            }
             for (c, a) in covered.iter_mut().zip(self.ancestors(op)) {
                 *c |= a;
             }
@@ -242,9 +279,16 @@ impl<'a> Graph<'a> {
         );
         // Which of `from` each operation was built on, and which of those by way of `between`.
         let mut on: Vec<[Row; 2]> = vec![[[0; WORDS]; 2]; own.len()];
+        // Where the first operation of each row is.
+        let mut same: HashMap<usize, usize> = HashMap::new();
         for (at, &op) in self.ranked[first..=last].iter().enumerate() {
             let [mut any, mut indirect] = [[0; WORDS]; 2];
-            for &dep in &self.deps[op] {
+            let row = self.row[op];
+            let known = *same.entry(row).or_insert(at);
+            if known < at {
+                [any, indirect] = on[known];
+            }
+            for &dep in self.deps[row].iter().filter(|_| known == at) {
                 let Some(dep_at) = self.rank[dep].checked_sub(first).filter(|d| *d < at) else {
                     continue;
                 };
@@ -274,32 +318,39 @@ impl<'a> Graph<'a> {
 
     /// `set` (ascending) with every operation after its dependencies, otherwise canonical.
     pub fn topological(&self, set: &[usize]) -> Vec<usize> {
-        let mut waiting = vec![0usize; self.ops.len()];
+        // By row: how many of its dependencies are not in `order` yet, and the members with it.
+        let mut waiting = vec![0usize; self.deps.len()];
+        let mut with: Vec<Vec<usize>> = vec![Vec::new(); self.deps.len()];
         let mut dependents: HashMap<usize, Vec<usize>> = HashMap::new();
         let members: BTreeSet<usize> = set.iter().copied().collect();
-        for &op in set {
-            for &dep in self.deps[op].iter().filter(|d| members.contains(d)) {
-                waiting[op] += 1;
-                dependents.entry(dep).or_default().push(op);
+        for &op in &members {
+            let row = self.row[op];
+            with[row].push(op);
+            if with[row].len() > 1 {
+                continue;
+            }
+            for &dep in self.deps[row].iter().filter(|d| members.contains(d)) {
+                waiting[row] += 1;
+                dependents.entry(dep).or_default().push(row);
             }
         }
         let mut ready: BTreeSet<usize> = members
             .iter()
             .copied()
-            .filter(|o| waiting[*o] == 0)
+            .filter(|o| waiting[self.row[*o]] == 0)
             .collect();
         let mut order = Vec::with_capacity(set.len());
         while let Some(op) = ready.pop_first() {
             order.push(op);
-            for &d in dependents.get(&op).into_iter().flatten() {
-                waiting[d] -= 1;
-                if waiting[d] == 0 {
-                    ready.insert(d);
+            for &row in dependents.get(&op).into_iter().flatten() {
+                waiting[row] -= 1;
+                if waiting[row] == 0 {
+                    ready.extend(&with[row]);
                 }
             }
         }
         // Content addressing rules out cycles; if one is passed in anyway, keep its members.
-        order.extend(members.into_iter().filter(|o| waiting[*o] > 0));
+        order.extend(members.into_iter().filter(|o| waiting[self.row[*o]] > 0));
         order
     }
 }
@@ -324,6 +375,72 @@ mod tests {
     }
 
     #[test]
+    fn operations_with_the_same_list_have_the_same_ancestors() {
+        let mut seed = 7u64;
+        let mut random = move |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize % below
+        };
+        let meter = Meter::new(&|_| u64::MAX, &|| false);
+        for round in 0..300 {
+            let n = 1 + random(90);
+            let mut lists: Vec<Vec<usize>> = Vec::new();
+            for i in 0..n {
+                let list = match random(3) {
+                    0 if i > 0 => lists[random(i)].clone(),
+                    // Neighbours that were built on the same, and some twice.
+                    1 if i > 0 => (0..i).filter(|_| random(3) > 0).collect(),
+                    _ => (0..random(4).min(i)).map(|_| random(i)).collect(),
+                };
+                lists.push(list);
+            }
+            let number = |i: usize| if round % 2 == 0 { i } else { n - i };
+            let mut ops: Vec<Operation> = (0..n).map(|i| note(i, number(i), &lists[i])).collect();
+            // Some copies are in the same place, others only say the same.
+            for i in 0..n {
+                if let Some(j) = (0..i).find(|&j| lists[j] == lists[i] && (i + j) % 2 == 0) {
+                    ops[i].causal_deps = ops[j].causal_deps.clone();
+                }
+            }
+            let g = Graph::new(&ops, &meter).unwrap();
+            let different: std::collections::HashSet<_> = lists.iter().collect();
+            assert_eq!(g.deps.len(), different.len());
+            // The long way round.
+            let mut above: Vec<BTreeSet<usize>> = Vec::new();
+            for list in &lists {
+                let all = list
+                    .iter()
+                    .flat_map(|&d| above[d].iter().copied().chain([d]));
+                above.push(all.collect());
+            }
+            let place: HashMap<&str, usize> =
+                g.ops.iter().enumerate().map(|(p, o)| (oid(o), p)).collect();
+            let place = |i: usize| place[format!("o{i:04}").as_str()];
+            for (i, above) in above.iter().enumerate() {
+                for j in 0..n {
+                    assert_eq!(g.descends(place(i), place(j)), above.contains(&j));
+                }
+            }
+            let set: Vec<usize> = (0..n).filter(|_| random(4) > 0).collect();
+            // Always the first of those whose dependencies in the set are all there.
+            let members: BTreeSet<usize> = set.iter().copied().collect();
+            let of: HashMap<usize, usize> = (0..n).map(|i| (place(i), i)).collect();
+            let mut order: Vec<usize> = Vec::new();
+            while order.len() < set.len() {
+                let is_next = |p: &&usize| {
+                    let mut deps = lists[of[*p]].iter().map(|&d| place(d));
+                    !order.contains(p) && deps.all(|d| !members.contains(&d) || order.contains(&d))
+                };
+                let next = *members.iter().find(is_next).unwrap();
+                order.push(next);
+            }
+            assert_eq!(g.topological(&set), order);
+        }
+    }
+
+    #[test]
     fn what_is_reached_directly_follows_from_who_was_built_on_whom() {
         let mut seed = 1u64;
         let mut random = move |below: usize| {
@@ -338,11 +455,16 @@ mod tests {
             // Some with more than one row of `from`.
             let n = if round % 10 == 0 { 700 } else { 60 };
             let near = 1 + random(12);
+            let mut lists: Vec<Vec<usize>> = Vec::new();
             let ops: Vec<Operation> = (0..n)
                 .map(|i| {
-                    let deps: Vec<usize> = (0..random(4).min(i))
-                        .map(|_| i - 1 - random(near.min(i)))
-                        .collect();
+                    let deps: Vec<usize> = match random(3) {
+                        0 if i > 0 => lists[i - 1 - random(near.min(i))].clone(),
+                        _ => (0..random(4).min(i))
+                            .map(|_| i - 1 - random(near.min(i)))
+                            .collect(),
+                    };
+                    lists.push(deps.clone());
                     // Half of the time numbered against the order of the dependencies.
                     note(i, if round % 2 == 0 { i } else { n - i }, &deps)
                 })

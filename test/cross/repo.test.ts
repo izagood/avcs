@@ -81,6 +81,7 @@ async function build(seed: number, dir: string): Promise<{ repo: Repo; governed:
   const ops: string[] = [];
   const lineOf = new Map<string, string>();
   const author = new Map<string, string>();
+  const lists: string[][] = [];
   const linked = pick([0.05, 0.4]);
   const operate = async (n: number): Promise<void> => {
     for (; n > 0; n--) {
@@ -91,8 +92,10 @@ async function build(seed: number, dir: string): Promise<{ repo: Repo; governed:
       if (kind === "edit_file") body = { kind, path, baseBlobOid: baseBlob, blobOid: await repo.putBlob(edited()) };
       if (kind === "rename_file") body = { kind, fromPath: path, path: "c.ts" };
       const by = pick(PEOPLE);
-      const deps = some(ops, linked);
-      if (chance(0.08)) deps.push(`operation_${"0".repeat(31)}${int(10)}`); // 아직 오지 않은 작업
+      const same = lists.length > 0 && chance(0.4); // 앞 작업의 목록이 다른 작업과 똑같다
+      const deps = same ? pick(lists) : some(ops, linked);
+      if (!same && chance(0.08)) deps.push(`operation_${"0".repeat(31)}${int(10)}`); // 아직 오지 않은 작업
+      lists.push(deps);
       const line = pick(["main", "main", ...lines]);
       const oid = await put({
         type: "operation", sessionOid: pick(["session_1", "session_2"]), intentOid: pick(intents), actor: by.actor,
