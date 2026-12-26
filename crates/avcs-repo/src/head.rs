@@ -2270,6 +2270,156 @@ mod tests {
         assert!(told.passed.contains("human:p"), "{told:?}");
     }
 
+    /// Operations of one author that contend with each other are looked at one by one.
+    #[test]
+    fn whoever_spoke_about_rivals_of_one_author_answers_for_it() {
+        type Written<'a> = (&'a str, &'a str, &'a str, Option<&'a str>, bool);
+        let r = Repo::new();
+        let trust = Trust::load(&r.store).unwrap();
+        let more = |name: &'static str, by| (name, name, by, Some("1"), true);
+        let ways: [(Vec<Written>, Vec<&str>); 3] = [
+            (
+                vec![
+                    ("v", "f", "ai:b", None, false),
+                    ("w", "f", "ai:a", None, true),
+                    ("x", "f", "ai:a", Some("1"), false),
+                    more("a", "ai:a"),
+                    more("b", "ai:b"),
+                ],
+                vec!["q lint x", "p - w", "p + w", "p - a", "p lint b"],
+            ),
+            (
+                vec![
+                    ("v", "f", "ai:b", None, false),
+                    ("w", "f", "ai:a", Some("2"), false),
+                    ("x", "f", "ai:a", Some("1"), false),
+                    more("a", "ai:a"),
+                    more("c", "ai:a"),
+                ],
+                vec!["q lint a", "q lint c", "p - w", "p - x", "p - a", "p - c"],
+            ),
+            (
+                vec![
+                    ("v", "f", "ai:b", Some("2"), false),
+                    ("w", "f", "ai:a", Some("2"), true),
+                    ("x", "f", "ai:a", Some("1"), false),
+                    more("a", "ai:a"),
+                    more("b", "ai:b"),
+                    more("c", "ai:a"),
+                ],
+                vec![
+                    "q lint b",
+                    "p unit_test w",
+                    "p lint w",
+                    "p lint w",
+                    "p - a",
+                    "p - c",
+                ],
+            ),
+        ];
+        for (n, (written, said)) in ways.into_iter().enumerate() {
+            let ops = written.iter().map(|(oid, path, by, content, risky)| {
+                let body = match content {
+                    Some(blob) => json!({ "kind": "put_file", "path": path, "blobOid": blob }),
+                    None => json!({ "kind": "delete_file", "path": path }),
+                };
+                let op = json!({ "type": "operation", "sessionOid": "s", "intentOid": "i",
+                    "actor": { "kind": "ai_agent", "id": by },
+                    "target": { "entityKind": "file", "entityId": path }, "body": body,
+                    "causalDeps": [], "declaredPurpose": "p", "lamport": 1, "createdAt": "t",
+                    "effects": { "changesBehavior": risky } });
+                let mut op: Operation = serde_json::from_value(op).unwrap();
+                op.oid = Some(oid.to_string());
+                op
+            });
+            let blobs = ["1", "2"].map(|b| (b.to_owned(), b.as_bytes().to_vec()));
+            let (mut evidence, mut decisions) = (Vec::new(), Vec::new());
+            for (at, said) in said.iter().enumerate() {
+                let words: Vec<&str> = said.split(' ').collect();
+                let (by, op) = (format!("human:{}", words[0]), [words[2]]);
+                let by = json!({ "kind": "human", "id": by });
+                let (mut chosen, mut rejected) = (vec![], vec![]);
+                match words[1] {
+                    "+" => chosen.extend(op),
+                    "-" => rejected.extend(op),
+                    kind => {
+                        let e = json!({ "forOps": op, "result": "pass", "kind": kind,
+                            "producedBy": by, "createdAt": "t" });
+                        evidence.push(serde_json::from_value::<Evidence>(e).unwrap());
+                        continue;
+                    }
+                }
+                let d = json!({ "conflictId": "c", "chosenOps": chosen, "rejectedOps": rejected,
+                    "decidedBy": by, "reason": "r", "createdAt": at.to_string() });
+                decisions.push(serde_json::from_value::<Decision>(d).unwrap());
+            }
+            let records = Records::new(Source::new(&r.store), &trust, "main");
+            let found = Gathered::of(records, ops.collect(), blobs.into());
+            let mut heard = Heard::of(evidence, decisions);
+            let told = told(&found, &mut heard, &["human:p"]);
+            let who = told.decided.contains("human:p");
+            assert!(who, "{n}: {told:?}");
+        }
+    }
+
+    /// Nothing is put together for whom there is no work left, and it stops where it is told to.
+    #[test]
+    fn what_somebody_said_is_put_together_only_to_look_at_it() {
+        let r = Repo::new();
+        let trust = Trust::load(&r.store).unwrap();
+        let (mut ops, _) = passed_once(60);
+        for op in &mut ops {
+            let body = json!({ "kind": "put_file", "path": "f", "blobOid": "blob" });
+            op.body = serde_json::from_value(body).unwrap();
+        }
+        let evidence = ops.iter().map(|op| {
+            let e = json!({ "forOps": [op.oid], "result": "pass", "kind": "unit_test",
+                "producedBy": { "kind": "human", "id": "human:p" }, "createdAt": "t" });
+            serde_json::from_value::<Evidence>(e).unwrap()
+        });
+        let evidence: Vec<Evidence> = evidence.collect();
+        let asked_for = std::cell::Cell::new(0);
+        // What comes of it if it is told to stop when it asks for that many times.
+        let within = |work: u64, times: usize| {
+            asked_for.set(usize::MAX);
+            let stop = || match asked_for.get() {
+                usize::MAX => false,
+                n => {
+                    asked_for.set(n + 1);
+                    n >= times
+                }
+            };
+            let records = Records::new(Source::until(&r.store, &stop), &trust, "main");
+            let blobs = HashMap::from([("blob".to_owned(), b"1".to_vec())]);
+            let found = Gathered::of(records, ops.clone(), blobs);
+            let mut heard = Heard::of(evidence.clone(), Vec::new());
+            let (now, open) = found.reduce(&heard).unwrap();
+            let people = BTreeSet::from(["human:p".to_owned()]);
+            PUT_TOGETHER.set(0);
+            asked_for.set(0);
+            let told = answerable_within(
+                &found,
+                &mut heard,
+                &now,
+                &open,
+                asked(&people),
+                (KNOWN_BYTES, work),
+            );
+            (told, PUT_TOGETHER.get())
+        };
+        let (told, count) = within(0, usize::MAX - 1);
+        assert!(told.unwrap().unknown.contains_key("human:p"));
+        assert_eq!(count, 0);
+        let (told, count) = within(WORK, usize::MAX - 1);
+        assert!(told.is_ok() && count > 60, "{count}");
+        let all = asked_for.get();
+        for times in (0..all).step_by(1 + all / 40) {
+            let (told, count) = within(WORK, times);
+            assert!(told.unwrap_err().is_stopped(), "{times}");
+            assert!(count <= times + 1, "{count} {times}");
+        }
+    }
+
     /// To reduce is more work the more operations others are built on.
     #[test]
     fn what_operations_are_built_on_is_work() {
