@@ -209,7 +209,8 @@ pub struct Reduction {
     pub head_ops: Vec<String>,
     /// Why each blocked operation was rejected.
     pub blocked_reasons: BTreeMap<String, String>,
-    /// The blobs in the tree that edits left there. Their oids are made from the content alone.
+    /// The blobs in the tree that edits left there. Their oids are made from the content alone, and
+    /// are never those of stored blobs.
     pub synth_blobs: BTreeMap<String, SynthBlob>,
 }
 
