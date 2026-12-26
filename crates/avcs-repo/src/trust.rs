@@ -268,7 +268,7 @@ impl<'a> Records<'a> {
             trust,
             view,
             head: None,
-            held: Meter::new(Limit::ObjectBytes),
+            held: store.held(),
             lists: HashMap::new(),
             contents: HashMap::new(),
             signed: HashMap::new(),

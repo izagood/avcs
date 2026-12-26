@@ -9,6 +9,7 @@
 extern crate self as avcs_repo;
 
 mod error;
+mod file;
 mod finalize;
 mod head;
 mod integrate;
@@ -23,6 +24,7 @@ mod write;
 
 pub use avcs_store::Listed;
 pub use error::{Absent, RepoError, SettledShare, Share};
+pub use file::{FileLimits, checkpoint_file, checkpoint_file_until};
 pub use finalize::{
     FileChange, Files, Finalize, Leaving, Named, Refusal, Verdict, finalize, finalize_message,
     finalize_until, leaving, leaving_until, proposal,
