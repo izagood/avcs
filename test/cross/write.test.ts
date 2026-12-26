@@ -10,7 +10,7 @@ import { randomInt } from "node:crypto";
 import { cp, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { generateKeypair } from "../../src/core/identity.ts";
+import { generateKeypair, signMessage } from "../../src/core/identity.ts";
 import { Repo } from "../../src/api/repo.ts";
 import { defaultPolicy } from "../../src/reducer/policy.ts";
 import type { Actor, OperationBody, RoleName, ScopeRef } from "../../src/objects/types.ts";
@@ -41,6 +41,60 @@ test("같은 때에 같은 것을 쓰면 저장소가 같다", async () => {
   mock.timers.enable({ apis: ["Date"] });
   after(() => mock.timers.reset());
   for (const seed of SEEDS) await run(seed);
+});
+
+/** 멤버가 없는 저장소와 거기에 쓰는 길. */
+async function open(name: string) {
+  const dir = join(scratch, name), repo = await Repo.init(dir);
+  const [h, k, ci] = [PEOPLE[2]!.actor, PEOPLE[3]!.actor, PEOPLE[4]!.actor];
+  const intentOid = await repo.createIntent({ title: "t", owner: h.id, kind: "feature", priority: "normal", constraints: [], successCriteria: [], allowedScopes: [] });
+  const put = async (actor: Actor, text: string, causalDeps: string[] = []): Promise<string> => repo.proposeOperation({
+    sessionOid: await repo.startSession({ intentOid, actor, summary: "" }), intentOid, actor, target: { entityKind: "file", entityId: "a.ts" },
+    body: { kind: "put_file", path: "a.ts", blobOid: await repo.putBlob(Buffer.from(text)) }, declaredPurpose: "", causalDeps,
+  });
+  return { dir, repo, h, k, ci, put };
+}
+
+test("자기 작업에 스스로 낸 pass 는 Rust 에서만 신뢰도에 들지 않는다", async () => {
+  for (const own of [true, false]) {
+    const { dir, repo, h, k, ci, put } = await open(`own-${own}`);
+    const first = await put(h, "1");
+    const [one, two] = [await put(h, "2", [first]), await put(k, "3", [first])];
+    await repo.attachEvidence({ forOps: [two], kind: "lint", result: "pass", producedBy: own ? k : ci });
+    const ts = Object.fromEntries((await repo.materialize("main")).statuses);
+    const { result } = await rust<{ result: { statuses: Json; conflicts: unknown[] } }>("view", { dir, roots: [], view: "main" });
+    assert.deepEqual([ts[one], ts[two]], ["rejected", "accepted"]);
+    if (own) {
+      assert.deepEqual([result.statuses[one], result.statuses[two], result.conflicts.length], ["needs_decision", "needs_decision", 1]);
+    } else assert.deepEqual(result.statuses, ts);
+    const written = await rust<string>("write", { dir, roots: [], at: Date.now(), what: "checkpoint", object: { view: "main", summary: "s" } });
+    const status = async (oid: string): Promise<unknown> => ((await repo.store.get(oid)) as unknown as Json).status;
+    assert.deepEqual([await status(await repo.createCheckpoint("main", "s")), await status(written)], ["verified", own ? "draft" : "verified"]);
+  }
+});
+
+test("같은 결정을 다시 서명해 쓰면 Rust 에서는 서명 있는 것이 남는다", async () => {
+  const { dir, repo, h, put } = await open("signed");
+  const signer = { keyId: h.id, privateKey: PEOPLE[2]!.key.privateKey };
+  const op = await put(h, "1");
+  const at = Date.UTC(2026, 0, 1);
+  const decide = (reason: string, key?: Key): Promise<string> => rust("write", {
+    dir, roots: [], at, what: "decision", signer: key,
+    object: { conflictId: "c", chosenOps: [op], rejectedOps: [], reason, decidedBy: h, createdAt: "" },
+  });
+  const signed = async (oid: string): Promise<boolean> => ((await (await Repo.open(dir)).store.get(oid)) as unknown as Json).sig !== undefined;
+  for (const keys of [[undefined, signer], [signer, undefined]]) {
+    const name = `r${keys.indexOf(signer)}`;
+    const oid = await decide(name, keys[0]);
+    assert.equal(await signed(oid), keys[0] !== undefined);
+    assert.equal(await decide(name, keys[1]), oid);
+    assert.equal(await signed(oid), true);
+  }
+  // TS 는 먼저 쓴 것을 남긴다.
+  const object = { type: "decision", conflictId: "c", chosenOps: [op], rejectedOps: [], reason: "ts", decidedBy: h, createdAt: "t" };
+  const oid = await repo.store.put(object as never);
+  await repo.store.put({ ...object, sig: { keyId: h.id, alg: "ed25519", sig: signMessage(signer.privateKey, oid) } } as never);
+  assert.equal(await signed(oid), false);
 });
 
 async function run(seed: number): Promise<void> {
@@ -80,7 +134,7 @@ async function run(seed: number): Promise<void> {
   const keyOf = (p: (typeof PEOPLE)[number]): Key | undefined => (governed || chance(0.5) ? { keyId: p.actor.id, privateKey: p.key.privateKey } : undefined);
 
   const intents: string[] = [], sessions: string[] = [], ops: string[] = [], blobs: string[] = [], checkpoints: string[] = [];
-  const lines = ["main"], keys = new Set<string>();
+  const lines = ["main"], authors = new Map<string, string>(), keys = new Set<string>();
   const intent = async (): Promise<void> => {
     const a = {
       title: pick(["one", "둘 \u{1F600}", "a\nb"]), owner: "human:h", kind: pick(["feature", "bugfix"] as const), priority: pick(["normal", "high"] as const),
@@ -114,7 +168,9 @@ async function run(seed: number): Promise<void> {
       coAuthors: maybe(0.2, some([PEOPLE[2]!.actor], 0.5)), private: maybe(0.1, chance(0.5)),
     };
     for (const p of [body.path, body.fromPath]) if (p !== undefined) keys.add(`file:${p}`);
-    ops.push(await all("operation", (r) => r.proposeOperation({ ...a, signWith }), { ...a, lamport: 0, createdAt: "" }, signWith));
+    const oid = await all("operation", (r) => r.proposeOperation({ ...a, signWith }), { ...a, lamport: 0, createdAt: "" }, signWith);
+    ops.push(oid);
+    authors.set(oid, by.actor.id);
   };
   const evidence = async (): Promise<void> => {
     const by = pick(PEOPLE), signWith = keyOf(by);
@@ -122,12 +178,15 @@ async function run(seed: number): Promise<void> {
       forOps: some(ops, 0.4), kind: pick(["unit_test", "lint", "custom:x"] as const), result: pick(["pass", "fail"] as const), producedBy: by.actor,
       command: maybe(0.5, "npm test"), detail: maybe(0.5, "d"), treeHash: maybe(0.3, pick(["", "0".repeat(64)])), fromUntrustedRunner: maybe(0.2, chance(0.5)),
     };
+    // 자기 작업에 스스로 낸 pass 만 뺀다. 신뢰도에 넣는지가 다르다(위의 시험). AI 의 것은 둘 다 넣지 않는다.
+    if (a.result === "pass" && by.actor.kind !== "ai_agent") a.forOps = a.forOps.filter((o) => authors.get(o) !== by.actor.id);
     await all("evidence", (r) => r.attachEvidence({ ...a, signWith }), { ...a, createdAt: "" }, signWith);
   };
   const decision = async (): Promise<void> => {
     const by = pick(PEOPLE.slice(2, 4)), signWith = keyOf(by);
     const rejectedOps = some(ops, 0.1);
-    const a = { conflictId: "c", chosenOps: some(ops, 0.1).filter((o) => !rejectedOps.includes(o)), rejectedOps, reason: "r", decidedBy: by.actor, futurePolicy: maybe(0.3, "f") };
+    // 까닭을 매번 다르게 적는다. 같은 결정을 서명 없이 쓰고 다시 서명해 쓰면 남는 사본이 다르다(위의 시험).
+    const a = { conflictId: "c", chosenOps: some(ops, 0.1).filter((o) => !rejectedOps.includes(o)), rejectedOps, reason: `r${step}`, decidedBy: by.actor, futurePolicy: maybe(0.3, "f") };
     await all("decision", (r) => r.recordDecision({ ...a, signWith }), { ...a, createdAt: "" }, signWith);
   };
   const checkpoint = async (): Promise<void> => {
