@@ -12,7 +12,7 @@ use avcs_objects::{
 };
 
 /// Identity of the whole materialization algorithm, stamped into checkpoints.
-pub const MATERIALIZER_VERSION: &str = "avcs-text3/0.4.1";
+pub const MATERIALIZER_VERSION: &str = "avcs-text3/0.4.0";
 
 /// The policy of a repository that has not written its own.
 pub fn default_policy(created_at: &str) -> Policy {

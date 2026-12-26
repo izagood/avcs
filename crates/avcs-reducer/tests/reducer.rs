@@ -373,3 +373,58 @@ fn large_files_merge_within_bounded_memory() {
     let split = |s: &'static str| s.split(' ').collect::<Vec<_>>();
     assert_eq!(lcs_line_length(&split("a b c d"), &split("b x d")), 2);
 }
+
+#[test]
+fn content_is_told_apart_from_its_own_kind_too() {
+    // Each is the text that an oid of the one before could be made from.
+    let [(_, first), _] = stored_lines();
+    let second = format!("blob {{{}", sha256_hex(&first));
+    let third = format!("blob {{{}", sha256_hex(&second));
+    let texts = [first, second, third];
+    let named = |i: usize| format!("t{i}");
+    let blobs = texts.iter().enumerate();
+    let blobs: HashMap<String, Vec<u8>> = blobs
+        .map(|(i, text)| (named(i), text.clone().into_bytes()))
+        .collect();
+    let ops: Vec<Operation> = (0..texts.len())
+        .map(|i| edit_of(&format!("o{i}"), i, &format!("f{i}"), &named(i), ""))
+        .collect();
+    let r = run(&ops, &blobs);
+    assert_eq!(r.synth_blobs.len(), texts.len());
+    for (i, text) in texts.iter().enumerate() {
+        assert_eq!(content(&r, &format!("f{i}"), &blobs), text.as_bytes());
+    }
+}
+
+#[test]
+fn an_edit_based_on_what_a_merge_left_still_merges_next_to_other_files() {
+    let [(top, top_text), (end, end_text)] = stored_lines();
+    // The merge leaves a text that has an oid of its own.
+    let base = "q\nr";
+    let blobs: HashMap<String, Vec<u8>> = [
+        ("base", base.to_owned()),
+        ("first", format!("{top_text}\nr")),
+        ("second", "q".into()),
+        ("third", format!("{top_text}\nend")),
+        ("other", end_text),
+        (&top, "X\n2\n3".into()),
+        (&end, "1\n2\nY".into()),
+    ]
+    .map(|(oid, content)| (oid.to_owned(), content.into_bytes()))
+    .into();
+    let two = [
+        edit_of("o1", 1, "a", "first", "base"),
+        edit_of("o2", 2, "a", "second", "base"),
+    ];
+    let merged = run(&two, &blobs).tree["a"].clone();
+    assert_ne!(merged, top);
+    let mut ops = two.to_vec();
+    ops.push(edit_of("o3", 3, "a", "third", &merged));
+    ops.push(edit_of("o4", 4, "z", "other", ""));
+    for _ in 0..ops.len() {
+        ops.rotate_left(1);
+        let r = run(&ops, &blobs);
+        let expected = format!("{top_text}\nend");
+        assert_eq!(content(&r, "a", &blobs), expected.as_bytes());
+    }
+}

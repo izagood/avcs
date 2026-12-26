@@ -33,9 +33,7 @@
 // the tree it projects changes: a key whose heads wrote the same blob (or all deleted it) used to
 // land in `needs_decision` and project nothing (or the pre-delete content); it now projects that
 // blob (or the deletion). Any store holding such a tie reduces differently, so the stamp moves.
-// 0.4.1 — merged content and stored blobs are told apart. The line merge is unchanged; what changed
-// is the oid the reducer gives to some merged content. Ordinary histories are byte-identical.
-export const MERGE3_VERSION = "text3/0.4.1";
+export const MERGE3_VERSION = "text3/0.4.0";
 
 /** A maximal changed segment: base lines [start,end) are replaced by `lines`. */
 interface Hunk {

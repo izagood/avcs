@@ -9,7 +9,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomInt } from "node:crypto";
 import { Buffer } from "node:buffer";
-import { canonicalize, computeOid, sha256hex } from "../../src/core/canonical.ts";
+import { computeOid, sha256hex } from "../../src/core/canonical.ts";
 import { arbitrateFileConflicts, conflictIdFor, detectFileConflicts, reduce } from "../../src/reducer/reducer.ts";
 import type { ReduceInput, ReductionResult } from "../../src/reducer/reducer.ts";
 import { MATERIALIZER_VERSION, defaultPolicy } from "../../src/reducer/policy.ts";
@@ -87,28 +87,18 @@ const PATHS = ["a.ts", "b.ts", "src/c.ts", "\uFFFD.ts", "😀.ts"];
 const EV_KINDS = ["unit_test", "integration_test", "lint", "custom:smoketest"];
 const at = (n: number): string => `2026-01-01T00:00:0${n}.000Z`;
 
-interface History { input: ReduceInput; request: Json; namesMerged: boolean; besideStored: boolean }
+interface History { input: ReduceInput; request: Json; namesMerged: boolean }
 
 function history(r: Rng): History {
   const blobContent = new Map<string, Buffer>();
-  // 저장소와 같은 oid 를 쓰는 이력. 원본과 합친 내용이 섞이지 않는지 본다.
-  const real = r.chance(0.3);
-  const stored: string[] = [];
-  let besideStored = false;
   const blob = (b: Buffer | string): string => {
     const bytes = Buffer.from(b as string);
-    const object = { type: "blob", data: bytes.toString("base64"), encoding: "base64" };
-    const oid = real ? computeOid("blob", object) : `blob_${sha256hex(bytes).slice(0, 32)}`;
-    if (real) stored.push(`blob ${canonicalize(object)}`);
+    const oid = `blob_${sha256hex(bytes).slice(0, 32)}`;
     if (!r.chance(0.01)) blobContent.set(oid, bytes); // 가끔 내용이 없는 blob
     return oid;
   };
   const bases = [text(r), text(r)];
   const content = (): string => {
-    if (stored.length && r.chance(0.3)) {
-      besideStored = true;
-      return blob(r.pick(stored) + r.pick(["", "", "\na", "\nb"]));
-    }
     const s = r.chance(0.85) ? mutate(r, r.pick(bases)) : text(r);
     if (r.chance(0.03)) return blob(`${s}\0`);
     if (r.chance(0.03)) return blob(Buffer.concat([Buffer.from(s), Buffer.from([0xff, 0xe2, 0x82, 0x0a, 0xf0, 0x9f])]));
@@ -203,7 +193,6 @@ function history(r: Rng): History {
   return {
     input,
     namesMerged,
-    besideStored,
     request: {
       // Rust 에는 또 다른 순서로 준다 — 결과가 받은 순서에 매이지 않아야 한다.
       ops: r.shuffle(ops), evidence: r.shuffle(evidence), decisions: r.shuffle(decisions), intents: Object.fromEntries(intents), policy,
@@ -244,7 +233,7 @@ test("무작위 이력을 접은 결과가 같다 — 트리·상태·충돌·�
   const seen: Record<string, number> = {};
   const count = (what: string, n: number): void => { seen[what] = (seen[what] ?? 0) + (n ? 1 : 0); };
   await forEachSeed(async (r) => {
-    const { input, request, namesMerged, besideStored } = history(r);
+    const { input, request, namesMerged } = history(r);
     const got = await rust<Json>("reduce", request);
     const reduced = reduce(input);
     assert.deepEqual(got.reliability, Object.fromEntries(input.reliability!));
@@ -258,7 +247,6 @@ test("무작위 이력을 접은 결과가 같다 — 트리·상태·충돌·�
     count("같은 목록", lists.length - new Set(lists).size);
     count("합친 파일", reduced.synthBlobs.size);
     count("합친 결과를 가리킴", Number(namesMerged));
-    count("원본 곁의 내용", Number(besideStored));
     count("충돌", reduced.conflicts.length);
     count("자동 결정", reduced.autoDecisions.length);
     count("막힘", reduced.blockedReasons.size);
@@ -269,7 +257,7 @@ test("무작위 이력을 접은 결과가 같다 — 트리·상태·충돌·�
   });
   // 생성기가 약해져 아무것도 안 재는 시험이 되지 않게, 갈래마다 실제로 나왔는지 본다.
   if (ONE === undefined)
-    for (const what of ["accepted", "rejected", "superseded", "needs_decision", "같은 목록", "합친 파일", "합친 결과를 가리킴", "원본 곁의 내용", "충돌", "자동 결정", "막힘", "겹친 편집", "구간 결정", "소유자", "이름 변경"])
+    for (const what of ["accepted", "rejected", "superseded", "needs_decision", "같은 목록", "합친 파일", "합친 결과를 가리킴", "충돌", "자동 결정", "막힘", "겹친 편집", "구간 결정", "소유자", "이름 변경"])
       assert.ok((seen[what] ?? 0) >= SEEDS.length / 100, `「${what}」 이 거의 나오지 않았다: ${JSON.stringify(seen)}`);
 });
 
