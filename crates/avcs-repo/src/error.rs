@@ -91,6 +91,9 @@ pub enum RepoError {
     /// oid stands for: this copy of it was changed.
     #[error("object {0} does not have the content it was stored with")]
     Mismatch(String),
+    /// The content that was asked for, or a part of it, was redacted.
+    #[error("the content {0} was redacted")]
+    Redacted(String),
     /// A content that an operation names cannot be read. If `source` is
     /// [`StoreError::NotFound`], the operation is part of a protected head and the content may
     /// still arrive.
