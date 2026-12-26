@@ -1051,7 +1051,7 @@ test("저장소의 키는 다른 저장소에서도 이 기기의 키가 되지 
   const other = (await sample()).dir;
 
   // 명령마다 새 기기에서, 이름을 줄 때와 주지 않을 때.
-  for (const command of ["provision", "decide", "approve"]) {
+  for (const command of ["provision", "decide", "approve", "commit"]) {
     for (const as of command === "provision" ? [[]] : [["--as", id], []]) {
       const dir = await copyOf(s.dir);
       const home = { AVCS_CONFIG_HOME: fresh() };
@@ -1063,6 +1063,7 @@ test("저장소의 키는 다른 저장소에서도 이 기기의 키가 되지 
         provision: ["key", "provision", id],
         decide: ["decide", conflict, "--choose", a!, ...as],
         approve: ["approve", point, "--replaces", "none", ...as],
+        commit: ["commit", "-m", "x", ...(as.length ? ["--author", id] : [])],
       }[command]!;
       const what = args.join(" ");
       assert.equal(go(...args).code, 1, what);
@@ -1072,6 +1073,72 @@ test("저장소의 키는 다른 저장소에서도 이 기기의 키가 되지 
       assert.match(rust(["key", "ls"], other, home).out, /signable on this machine \(0\):/, what);
     }
   }
+});
+
+test("이름을 주지 않았고 저장소에만 키가 있으면 commit 과 import 는 멈춘다", async () => {
+  const [mine, other] = [generateKeypair(), generateKeypair()];
+  const id = "human:h";
+  const base = (await sample()).dir;
+  assert.equal(rust(["checkout"], base).code, 0);
+  const source = fresh();
+  await mkdir(source);
+  for (const at of [base, source]) await writeFile(join(at, "new.txt"), "new\n");
+  const text = (key: { privateKey: string }): string => JSON.stringify({ actorId: id, privateKey: key.privateKey });
+  await mkdir(join(base, ".avcs", "private"), { recursive: true });
+  const held = join(".avcs", "private", `${id}.json`);
+  await writeFile(join(base, held), text(mine));
+
+  for (const command of [["commit", "-m", "x"], ["import", source, "-m", "x"]]) {
+    const dir = await copyOf(base);
+    const home = { AVCS_CONFIG_HOME: fresh() };
+    const { store } = await Repo.open(dir);
+    const before = await store.listOids();
+    const go = (...args: string[]): Ran => rust(args, dir, home);
+    for (const named of [[], ["--author", id]]) {
+      const what = [...command, ...named].join(" ");
+      const refused = go(...command, ...named);
+      assert.deepEqual([refused.code, refused.out], [1, ""], what);
+      assert.match(refused.err, /has a key of human:h in .*nothing was done\n.*if you made this key/, what);
+      assert.deepEqual(await store.listOids(), before, what);
+    }
+    // 다른 이름을 주면 그 이름으로 쓴다. 키가 없으니 서명은 없다.
+    const written = async (at: string): Promise<Operation[]> => {
+      const known = new Set(before);
+      const ops = await (await Repo.open(at)).store.collect<Operation>("operation");
+      return ops.filter((o) => !known.has(o.oid!));
+    };
+    const named = await copyOf(dir);
+    assert.equal(rust([...command, "--author", "ai:z"], named, home).code, 0);
+    for (const o of await written(named)) assert.deepEqual([o.actor.id, o.sig], ["ai:z", undefined]);
+
+    // 안내대로 옮기면 이름을 주지 않아도 그 키로 서명한다.
+    assert.equal(go("key", "import", join(dir, held)).code, 0);
+    await rm(join(dir, held));
+    const done = go(...command);
+    assert.equal(done.code, 0, done.err);
+    const ops = await written(dir);
+    assert.ok(ops.length > 0);
+    for (const o of ops) {
+      assert.equal(o.actor.id, id);
+      assert.ok(verifyMessage(mine.publicKey, o.oid!, o.sig!.sig));
+    }
+  }
+
+  // 이 기기에 다른 사람의 키가 하나 있으면 그 사람이 쓴다.
+  const home = { AVCS_CONFIG_HOME: fresh() };
+  const file = fresh();
+  await writeFile(file, JSON.stringify({ actorId: "human:o", privateKey: other.privateKey }));
+  assert.equal(rust(["key", "import", file], base, home).code, 0);
+  assert.equal(rust(["commit", "-m", "x"], base, home).code, 0);
+  const authors = (await (await Repo.open(base)).store.collect<Operation>("operation")).map((o) => o.actor.id);
+  assert.ok(authors.includes("human:o") && !authors.includes(id) && !authors.includes("human:cli"));
+  // 여럿 있어 고를 수 없으면 전처럼 이름 없이 쓴다.
+  await writeFile(file, JSON.stringify({ actorId: "human:p", privateKey: other.privateKey }));
+  assert.equal(rust(["key", "import", file], base, home).code, 0);
+  await writeFile(join(base, "new.txt"), "again\n");
+  assert.equal(rust(["commit", "-m", "y"], base, home).code, 0);
+  const last = (await (await Repo.open(base)).store.collect<Operation>("operation")).filter((o) => o.actor.id === "human:cli");
+  assert.deepEqual(last.map((o) => o.sig), [undefined]);
 });
 
 test("key ls 는 서명할 수 있는 키와 아닌 키를 나눈다", async () => {

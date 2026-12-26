@@ -86,9 +86,17 @@ impl<'s> Keys<'s> {
     }
 
     /// Who wrote what is committed: like [`who`](Self::who), with the name and the address that are
-    /// set for them.
+    /// set for them. If nobody is named and only the store has keys, it is an error: they do not
+    /// sign, and what is written would silently be nobody's.
     pub fn author(&self, named: Option<&str>) -> Result<Actor, CliError> {
         let Some(id) = self.who(named)? else {
+            if self.machine.list()?.is_empty() {
+                for id in self.own.list()? {
+                    if let Some(file) = self.in_store(&id)? {
+                        return Err(self.whose(&id, &file, None));
+                    }
+                }
+            }
             return Ok(actor("human:cli"));
         };
         let config = config_of(self.store)?;
