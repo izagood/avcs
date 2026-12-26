@@ -125,7 +125,7 @@ fn sign(
     let who = keys.who(args.needed_value("--as")?)?.ok_or_else(|| {
         CliError::told("no actor identity to approve as — pass --as <actor-id> or set AVCS_ACTOR")
     })?;
-    let signer = keys.signer(&who, output)?.ok_or_else(|| {
+    let signer = keys.signer(&who)?.ok_or_else(|| {
         CliError::told(format!(
             "no local signing key for {who} — run `avcs key provision {who}`"
         ))
