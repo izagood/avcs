@@ -864,31 +864,22 @@ fn compare(
     if !trust.is_governed() {
         return Ok(Ok(None));
     }
-    let statuses = get_view(&store, view)?.query.include_statuses;
-    if statuses.is_empty() || statuses.iter().any(|s| *s != OperationStatus::Accepted) {
-        return Ok(Err(Refusal::Statuses(statuses)));
-    }
     let within: HashSet<String> = history.keys().cloned().collect();
-    let head = match &basis.head {
-        Some(head) => Some(checkpoint(store, head)?),
-        None => None,
-    };
-    let heads = head.iter().flat_map(|head| head.head_ops.iter().cloned());
-    let replaced = closure(store, heads, false, &HashSet::new())?;
-    decisions_are_read(store, trust, &within, &replaced)?;
     let folds = Folds {
         store,
         trust,
         view,
         within: &within,
     };
-    let (fold, whole) = match folds.matching(proposed)? {
-        Ok(found) => found,
+    let State {
+        head,
+        replaced,
+        fold,
+        whole,
+    } = match folds.state(proposed, basis.head.as_deref())? {
+        Ok(state) => state,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    if let Some(refusal) = Refusal::unmerged(&fold, &within, &replaced) {
-        return Ok(Err(refusal));
-    }
     let mut other = None;
     // What the whole view gives can leave out something of the head although the history names it.
     if !whole && !replaced.is_subset(&within) {
@@ -1072,6 +1063,17 @@ pub(crate) struct Folds<'a> {
     pub within: &'a HashSet<String>,
 }
 
+/// The state that a checkpoint stands for; see [`Folds::state`].
+pub(crate) struct State {
+    /// The protected head.
+    head: Option<Checkpoint>,
+    /// The operations in the history of the head.
+    replaced: HashSet<String>,
+    pub fold: Fold,
+    /// Whether it took the whole view to get `fold`.
+    whole: bool,
+}
+
 impl Folds<'_> {
     /// The view, or if not `whole` only what is in the history. `head` is taken for the operations
     /// of the protected head, if given.
@@ -1098,6 +1100,39 @@ impl Folds<'_> {
     fn is_all(&self) -> Result<bool, RepoError> {
         let ops = self.store.oids("operation")?;
         Ok(ops.iter().all(|oid| self.within.contains(oid)))
+    }
+
+    /// The state that `proposed` stands for, next to the protected head `head`. It is refused if the
+    /// view shows other operations than the accepted ones, if those of the history do not give the
+    /// tree, or if the state is not complete. It is an error if a decision about them is not read.
+    /// Only for a repository with members.
+    pub fn state(
+        &self,
+        proposed: &Checkpoint,
+        head: Option<&str>,
+    ) -> Result<Result<State, Refusal>, RepoError> {
+        let store = self.store;
+        let statuses = get_view(&store, self.view)?.query.include_statuses;
+        if statuses.is_empty() || statuses.iter().any(|s| *s != OperationStatus::Accepted) {
+            return Ok(Err(Refusal::Statuses(statuses)));
+        }
+        let head = head.map(|head| checkpoint(store, head)).transpose()?;
+        let heads = head.iter().flat_map(|head| head.head_ops.iter().cloned());
+        let replaced = closure(store, heads, false, &HashSet::new())?;
+        decisions_are_read(store, self.trust, self.within, &replaced)?;
+        let (fold, whole) = match self.matching(proposed)? {
+            Ok(found) => found,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if let Some(refusal) = Refusal::unmerged(&fold, self.within, &replaced) {
+            return Ok(Err(refusal));
+        }
+        Ok(Ok(State {
+            head,
+            replaced,
+            fold,
+            whole,
+        }))
     }
 
     /// The state that `proposed` stands for, if the operations in its history give its tree, and

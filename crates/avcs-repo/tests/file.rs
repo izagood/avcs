@@ -132,6 +132,118 @@ fn the_operations_have_to_give_the_tree() {
 }
 
 #[test]
+fn the_view_has_to_show_what_is_accepted_and_nothing_else() {
+    let (r, ai) = team();
+    let reviewer = r.member("human:r", "reviewer");
+    r.write("f", "ai:a", Some(&ai), json!({}));
+    let rejected = r.write("g", "ai:a", Some(&ai), json!({}));
+    reject(&r, &rejected, &reviewer);
+    let shows = |statuses: Json| {
+        let view = json!({ "type": "view", "name": "main", "baseViewOid": null, "createdAt": "t",
+            "query": { "includeStatuses": statuses } });
+        r.store.set_ref("view:main", &r.put(view, None)).unwrap();
+    };
+    for statuses in [
+        json!(["accepted", "rejected"]),
+        json!(["rejected"]),
+        json!([]),
+    ] {
+        shows(statuses.clone());
+        let hash = r.tree_hash();
+        let ops = [r.write("f", "ai:a", Some(&ai), json!({})), rejected.clone()];
+        let cp = r.checkpoint(&[&ops[0], &ops[1]], &hash);
+        for path in ["f", "g", "h"] {
+            assert_eq!(code(read(&r, &cp, path)), "statuses", "{statuses} {path}");
+        }
+    }
+    shows(json!(["accepted"]));
+    let cp = now(&r);
+    assert_eq!(text(read(&r, &cp, "f")).unwrap(), "f");
+    assert_eq!(text(read(&r, &cp, "g")), None);
+}
+
+#[test]
+fn a_decision_of_a_reviewer_has_to_be_read() {
+    for of_head in [true, false] {
+        let (r, ai) = team();
+        let reviewer = r.member("human:r", "reviewer");
+        let other = r.write("g", "ai:a", Some(&ai), json!({}));
+        let op = r.write("f", "ai:a", Some(&ai), json!({}));
+        let about = if of_head {
+            r.protect(&[&other]);
+            &other
+        } else {
+            &op
+        };
+        let hash = {
+            let view = json!({ "type": "view", "name": "one", "baseViewOid": null, "createdAt": "t",
+                "query": { "includeStatuses": ["accepted"], "excludeOps": [other] } });
+            r.store.set_ref("view:one", &r.put(view, None)).unwrap();
+            let fold = fold_view(&r.store, "one", &FoldOptions::default()).unwrap();
+            fold.reduction.tree_hash
+        };
+        let cp = r.checkpoint(&[&op], &hash);
+        let unread = |by: &str, op: &str, signer: Option<&Keypair>| {
+            let decision = json!({ "type": "decision", "conflictId": "c", "chosenOps": [],
+                "rejectedOps": [op], "reason": "r", "decidedBy": { "kind": "human", "id": by },
+                "createdAt": "t" });
+            r.put_deep(decision, signer)
+        };
+        // Whoever is no reviewer decides nothing, and others are about something else.
+        unread("human:r", about, None);
+        unread("ai:a", about, Some(&ai));
+        unread("human:r", "operation_0", Some(&reviewer));
+        assert_eq!(text(read(&r, &cp, "f")).unwrap(), "f");
+
+        let oid = unread("human:r", about, Some(&reviewer));
+        for path in ["f", "h"] {
+            let answer = read(&r, &cp, path);
+            assert!(
+                matches!(&answer, Err(RepoError::Malformed { oid: o, .. }) if *o == oid),
+                "{of_head} {path}: {answer:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn nothing_of_the_history_may_be_left_out() {
+    let (r, ai) = team();
+    let long = |at: usize| -> String {
+        let line = |n| format!("{} {n}\n", if n == at { "new" } else { "line" });
+        (0..60).map(line).collect()
+    };
+    let first = r.write_blob("f", &r.blob(&long(60)), &[], &ai);
+    let edits: Vec<String> = (0..9)
+        .map(|n| {
+            r.put(
+                json!({ "type": "operation", "sessionOid": "s", "intentOid": r.intent(),
+                    "actor": { "kind": "ai_agent", "id": "ai:a" },
+                    "target": { "entityKind": "file", "entityId": "f" },
+                    "body": { "kind": "edit_file", "path": "f", "blobOid": r.blob(&long(n)),
+                        "baseBlobOid": r.blob(&long(60)) },
+                    "causalDeps": [first], "declaredPurpose": "p", "lamport": 10 + n,
+                    "createdAt": "t" }),
+                Some(&ai),
+            )
+        })
+        .collect();
+    let edits: Vec<&str> = edits.iter().map(String::as_str).collect();
+    let cp = r.checkpoint(&edits, &r.tree_hash());
+    for path in ["f", "g"] {
+        assert_eq!(code(read(&r, &cp, path)), "unmerged");
+    }
+    // The history of this one does not name what is left out.
+    let without = text(read(&r, &now(&r), "f")).unwrap();
+    assert_eq!(without.matches("new").count(), 8);
+    // What is part of the head counts for more, so the tree is another one.
+    r.protect(&edits);
+    assert_eq!(code(read(&r, &cp, "f")), "tree");
+    let cp = r.checkpoint(&edits, &r.tree_hash());
+    assert!(text(read(&r, &cp, "f")).is_some());
+}
+
+#[test]
 fn the_whole_view_may_give_the_tree() {
     let r = Repo::new();
     let (ai, ci) = (r.member("ai:a", "proposer"), r.member("ci:x", "proposer"));
@@ -211,6 +323,23 @@ fn a_redacted_file_is_told_from_others() {
         assert!(matches!(answer, Err(RepoError::Redacted(oid)) if oid == blob));
     }
     assert_eq!(text(read(&r, &cp, "h")).unwrap(), "h");
+}
+
+#[test]
+fn what_a_file_is_merged_from_may_not_be_redacted() {
+    let (r, ai) = team();
+    let admin = r.member("human:z", "admin");
+    r.write_blob("g", &r.blob("g"), &[], &ai);
+    let cp = merged(&r, &ai);
+    assert_eq!(text(read(&r, &cp, "g")).unwrap(), "g");
+    let redaction = json!({ "type": "redaction", "blobOid": r.blob(&LINES.replace('1', "one")),
+        "reason": "r", "by": "human:z", "createdAt": "t" });
+    r.put(redaction, Some(&admin));
+    assert_eq!(apply_redactions(&r.store).unwrap().applied, 1);
+    for path in ["f", "g", "h"] {
+        assert_eq!(code(read(&r, &cp, path)), "tree");
+    }
+    assert_eq!(text(read(&r, &now(&r), "g")).unwrap(), "g");
 }
 
 #[test]

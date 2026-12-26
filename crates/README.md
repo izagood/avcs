@@ -261,9 +261,14 @@ AVCS_CROSS_SEED=<seed> npm run cross   # 차분 시험이 어긋났을 때 그 s
 체크포인트의 파일 하나를 읽을 때(`avcs-repo` 의 `checkpoint_file`):
 
 - 이력과 트리를 finalize 와 같은 규칙으로 확인하고, 맞지 않으면 같은 `Refusal` 로 답한다. 확인하지 않은 내용은 내지 않는다.
-  역할·검사·승인·head 는 보지 않으니, 내용을 받아도 finalize 는 거절할 수 있다. 저장소에는 아무것도 쓰지 않는다.
+  - 뷰는 `accepted` 인 작업만 보여야 하고(`statuses`), 이력에서 합치지 못해 빠진 것이 없어야 한다(`unmerged`).
+  - 읽지 않는 결정은 reviewer 이상이 서명했고 이력이나 지금 head 의 작업을 적었으면 오류로 멈춘다.
+  - 멤버십이 없는 저장소에서는 이력과 트리만 본다.
+- 역할·검사·승인과 head 가 어떻게 바뀌는지는 보지 않으니, 내용을 받아도 finalize 는 거절할 수 있다. 저장소에는 아무것도 쓰지 않는다.
 - 뒤에 온 작업은 섞이지 않는다. 뒤에 온 결정이나 증거로 트리가 달라지면 `Refusal::Tree` 로 거절한다.
-- 파일이 없으면 `None` 이다. redaction 된 파일은 `RepoError::Redacted` 로 알린다. 다른 파일이 redaction 된 것은 상관없다.
+- 파일이 없으면 `None` 이다. redaction 된 파일은 `RepoError::Redacted` 로 알린다. 다른 파일이 통째로 redaction 된 것은 상관없다.
+  합친 파일을 만드는 데 쓴 내용이 redaction 되면 작업들이 그 트리를 내지 못하므로, 그 체크포인트의 모든 파일을 `Refusal::Tree` 로
+  거절한다. 새 체크포인트를 만들면 된다.
 - `FileLimits::memory` 는 기록과 내용이 차지하는 크기의 상한(`Limit::ObjectBytes`)을 낮춘다. 접기가 따로 쓰는 메모리는 여기에 들지
   않는다. `FileLimits::file` 은 파일 크기의 상한이고, 넘는 것을 알면 더 읽지 않는다. 둘 다 `RepoError::limit()` 이 알린다.
 - `checkpoint_file_until` 의 `stop` 은 멤버를 확인하고 오브젝트 목록을 읽는 동안에는 묻지 않는다.
