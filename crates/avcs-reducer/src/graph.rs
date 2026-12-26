@@ -1,6 +1,7 @@
 //! Causality among a set of operations.
 
 use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
 
 use avcs_objects::Operation;
 
@@ -307,6 +308,41 @@ impl<'a> Graph<'a> {
             on[at] = [any, indirect];
         }
         reached
+    }
+
+    /// Whether each operation has something built on it that somebody answers for who does not
+    /// answer for the operation itself. `people` are those who do, ascending.
+    pub fn used_by_others(&self, people: &[Rc<[u32]>]) -> Vec<bool> {
+        // As many different ones as this are enough to tell.
+        let enough = 1 + people.iter().map(|p| p.len()).max().unwrap_or(0);
+        let add = |to: &mut Vec<u32>, from: &[u32]| {
+            for &who in from {
+                if to.len() < enough && !to.contains(&who) {
+                    to.push(who);
+                }
+            }
+        };
+        let mut waiting = vec![0usize; self.deps.len()];
+        for &row in &self.row {
+            waiting[row] += 1;
+        }
+        // By row, whoever built on what it names; by operation, whoever built on it.
+        let mut by_row: Vec<Vec<u32>> = vec![Vec::new(); self.deps.len()];
+        let mut on: Vec<Vec<u32>> = vec![Vec::new(); self.ops.len()];
+        for &op in self.ranked.iter().rev() {
+            let row = self.row[op];
+            add(&mut by_row[row], &people[op]);
+            add(&mut by_row[row], &on[op]);
+            waiting[row] -= 1;
+            if waiting[row] == 0 {
+                let who = std::mem::take(&mut by_row[row]);
+                for &dep in &self.deps[row] {
+                    add(&mut on[dep], &who);
+                }
+            }
+        }
+        let other = |(on, own): (Vec<u32>, &Rc<[u32]>)| on.iter().any(|w| !own.contains(w));
+        on.into_iter().zip(people).map(other).collect()
     }
 
     /// The members of `set` that no other member was built on.

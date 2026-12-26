@@ -6,6 +6,7 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 
+use avcs_core::bytes::is_binary;
 use avcs_objects::{Operation, OperationKind};
 use serde::Serialize;
 
@@ -92,6 +93,99 @@ impl Limit {
     }
 }
 
+/// How much a reduction, or a part of it, takes of what is limited.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Cost {
+    /// See [`Limit::TotalLines`].
+    pub total_lines: u64,
+    /// See [`Limit::ComparedLines`].
+    pub compared_lines: u64,
+    /// See [`Limit::ReadBytes`].
+    pub read_bytes: u64,
+    /// See [`Limit::SettledEdits`].
+    pub settled_edits: u64,
+    /// See [`Limit::ConflictBytes`].
+    pub conflict_bytes: u64,
+    /// The most bytes of merged files that were held; see [`Limit::MergedBytes`].
+    pub held_bytes: u64,
+    /// The most bytes that went into one merge; see [`Limit::MergedBytes`]. Parts do not add up.
+    pub merging_bytes: u64,
+    /// The most concurrent edits of one file.
+    pub concurrent_edits: u64,
+    /// The most lines of one file times its concurrent edits.
+    pub lines_times_edits: u64,
+}
+
+impl Cost {
+    /// Those that add up over the parts of a reduction.
+    pub(crate) const SUMS: [Limit; 6] = [
+        Limit::TotalLines,
+        Limit::ComparedLines,
+        Limit::ReadBytes,
+        Limit::SettledEdits,
+        Limit::ConflictBytes,
+        Limit::MergedBytes,
+    ];
+
+    /// One of [`Self::SUMS`].
+    pub(crate) fn sum(&mut self, limit: Limit) -> &mut u64 {
+        match limit {
+            Limit::TotalLines => &mut self.total_lines,
+            Limit::ComparedLines => &mut self.compared_lines,
+            Limit::ReadBytes => &mut self.read_bytes,
+            Limit::SettledEdits => &mut self.settled_edits,
+            Limit::ConflictBytes => &mut self.conflict_bytes,
+            _ => &mut self.held_bytes,
+        }
+    }
+
+    pub(crate) fn get(mut self, limit: Limit) -> u64 {
+        *self.sum(limit)
+    }
+
+    /// What this and another part take together.
+    pub(crate) fn and(mut self, mut other: Self) -> Self {
+        for limit in Self::SUMS {
+            let sum = self.sum(limit);
+            *sum = sum.saturating_add(*other.sum(limit));
+        }
+        self.merging_bytes = self.merging_bytes.max(other.merging_bytes);
+        self.concurrent_edits = self.concurrent_edits.max(other.concurrent_edits);
+        self.lines_times_edits = self.lines_times_edits.max(other.lines_times_edits);
+        self
+    }
+
+    /// What is left of this once `other` is taken away, of what adds up.
+    pub(crate) fn less(mut self, mut other: Self) -> Self {
+        for limit in Self::SUMS {
+            let sum = self.sum(limit);
+            *sum = sum.saturating_sub(*other.sum(limit));
+        }
+        self
+    }
+
+    /// The lesser of both, of what adds up.
+    pub(crate) fn at_most(mut self, mut other: Self) -> Self {
+        for limit in Self::SUMS {
+            let sum = self.sum(limit);
+            *sum = (*sum).min(*other.sum(limit));
+        }
+        self
+    }
+
+    /// The first limit, of those that add up, of which this is more than `most`.
+    pub(crate) fn exceeds(self, most: Self) -> Option<Limit> {
+        let mut limits = Self::SUMS.into_iter();
+        limits.find(|&l| self.get(l) > most.get(l))
+    }
+}
+
+/// What comparing files of `a` and `b` lines counts for.
+pub(crate) fn comparison(a: u64, b: u64) -> u64 {
+    a.saturating_mul(b) / 256 + a + b + 16
+}
+
 /// The limits of one reduction, and what it has used of those that show only on the way.
 pub(crate) struct Meter<'a> {
     max: &'a dyn Fn(Limit) -> u64,
@@ -102,6 +196,14 @@ pub(crate) struct Meter<'a> {
     quoted: Cell<u64>,
     settled: Cell<u64>,
     split: Cell<u64>,
+    held: Cell<u64>,
+    merging: Cell<u64>,
+    edits: Cell<u64>,
+    lines_times_edits: Cell<u64>,
+    /// What the part at hand may use of what adds up, if that is not all.
+    share: Cell<Option<Cost>>,
+    /// The number of the part at hand.
+    part: Cell<u32>,
 }
 
 /// What it takes to read a content as text, where whatever is not UTF-8 is replaced.
@@ -149,8 +251,10 @@ pub(crate) struct Shape {
     pub text: TextShape,
     /// It can be merged by line: it is text, and not too long.
     pub mergeable: bool,
-    /// Its lines were counted; see [`Meter::split`].
-    split: Cell<bool>,
+    /// It is not text, going by how it begins.
+    pub binary: bool,
+    /// The last part of the reduction in which its lines were counted; see [`Meter::split`].
+    split: Cell<u32>,
 }
 
 impl Shape {
@@ -160,7 +264,8 @@ impl Shape {
             lines,
             text: TextShape::of(content),
             mergeable: lines <= MAX_LINES && !content.contains(&0),
-            split: Cell::new(false),
+            binary: is_binary(content),
+            split: Cell::new(0),
         }
     }
 }
@@ -204,7 +309,52 @@ impl<'a> Meter<'a> {
             quoted: Cell::new(0),
             settled: Cell::new(0),
             split: Cell::new(0),
+            held: Cell::new(0),
+            merging: Cell::new(0),
+            edits: Cell::new(0),
+            lines_times_edits: Cell::new(0),
+            share: Cell::new(None),
+            part: Cell::new(1),
         }
+    }
+
+    /// Start to count from nothing, for a part of the reduction that may use `share` of what adds
+    /// up.
+    pub fn begin(&self, share: Cost) {
+        let counts = [
+            &self.compared,
+            &self.read,
+            &self.quoted,
+            &self.settled,
+            &self.split,
+            &self.held,
+            &self.merging,
+            &self.edits,
+            &self.lines_times_edits,
+        ];
+        counts.into_iter().for_each(|c| c.set(0));
+        self.share.set(Some(share));
+        self.part.set(self.part.get() + 1);
+    }
+
+    /// What was used since [`Self::begin`].
+    pub fn used(&self) -> Cost {
+        Cost {
+            total_lines: self.split.get(),
+            compared_lines: self.compared.get(),
+            read_bytes: self.read.get(),
+            settled_edits: self.settled.get(),
+            conflict_bytes: self.quoted.get(),
+            held_bytes: self.held.get(),
+            merging_bytes: self.merging.get(),
+            concurrent_edits: self.edits.get(),
+            lines_times_edits: self.lines_times_edits.get(),
+        }
+    }
+
+    /// The most that is allowed of `limit` in the whole reduction.
+    pub fn most(&self, limit: Limit) -> u64 {
+        (self.max)(limit)
     }
 
     /// Fail if whoever asked wants no answer any more. Called before each piece of work that takes
@@ -227,14 +377,40 @@ impl<'a> Meter<'a> {
     fn add(&self, sum: &Cell<u64>, more: u64, limit: Limit) -> Result<(), ReduceError> {
         self.go_on()?;
         sum.set(sum.get().saturating_add(more));
-        self.check(limit, sum.get())
+        self.check_share(limit, sum.get())
+    }
+
+    /// [`check`](Self::check) for what adds up over the parts.
+    fn check_share(&self, limit: Limit, actual: u64) -> Result<(), ReduceError> {
+        let max = match self.share.get() {
+            Some(share) => share.get(limit),
+            None => self.most(limit),
+        };
+        if actual > max {
+            return Err(ReduceError::LimitExceeded { limit, max, actual });
+        }
+        Ok(())
+    }
+
+    /// Check the size of the merged files that are held.
+    pub fn hold(&self, bytes: u64) -> Result<(), ReduceError> {
+        self.held.set(self.held.get().max(bytes));
+        self.check_share(Limit::MergedBytes, bytes)
+    }
+
+    /// Check the size of what goes into one merge, before it.
+    pub fn merge(&self, bytes: u64) -> Result<(), ReduceError> {
+        self.merging.set(self.merging.get().max(bytes));
+        self.check(Limit::MergedBytes, bytes)
     }
 
     /// Account for comparing files of `a` and `b` lines, before doing it.
     pub fn compare(&self, a: usize, b: usize) -> Result<(), ReduceError> {
-        let (a, b) = (a as u64, b as u64);
-        let cost = a.saturating_mul(b) / 256 + a + b + 16;
-        self.add(&self.compared, cost, Limit::ComparedLines)
+        self.add(
+            &self.compared,
+            comparison(a as u64, b as u64),
+            Limit::ComparedLines,
+        )
     }
 
     /// Account for reading contents of `bytes` as text, before doing it.
@@ -254,14 +430,18 @@ impl<'a> Meter<'a> {
 
     /// Check the concurrent edits `ops` of one file, whatever they call it.
     pub fn check_file(&self, shapes: &Shapes, g: &Graph, ops: &[usize]) -> Result<(), ReduceError> {
-        self.check(Limit::ConcurrentEdits, ops.len() as u64)?;
-        self.check(Limit::LinesTimesEdits, lines_times_edits(shapes, g, ops))
+        let (edits, lines) = (ops.len() as u64, lines_times_edits(shapes, g, ops));
+        self.edits.set(self.edits.get().max(edits));
+        let most = self.lines_times_edits.get().max(lines);
+        self.lines_times_edits.set(most);
+        self.check(Limit::ConcurrentEdits, edits)?;
+        self.check(Limit::LinesTimesEdits, lines)
     }
 
     /// Account for the lines of the content `oid`, before going through them, unless that was done.
     pub fn split(&self, shapes: &Shapes, oid: &str) -> Result<(), ReduceError> {
         match shapes.0.get(oid) {
-            Some(s) if !s.split.replace(true) => {
+            Some(s) if s.split.replace(self.part.get()) != self.part.get() => {
                 self.add(&self.split, s.lines as u64, Limit::TotalLines)
             }
             _ => Ok(()),
@@ -293,7 +473,7 @@ impl<'a> Meter<'a> {
 
 /// The lines of the longest of these edits, for each of them. Files that are too long are not
 /// merged by line, however many edits they have.
-fn lines_times_edits(shapes: &Shapes, g: &Graph, edits: &[usize]) -> u64 {
+pub(crate) fn lines_times_edits(shapes: &Shapes, g: &Graph, edits: &[usize]) -> u64 {
     let lines: Vec<u64> = edits
         .iter()
         .map(|&i| lines_of(shapes, g.ops[i]))
