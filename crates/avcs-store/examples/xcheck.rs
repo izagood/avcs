@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use avcs_core::base64::decode_lenient;
 use avcs_core::identity::PublicKey;
@@ -15,7 +15,9 @@ use avcs_objects::{AnyObject, Decision};
 use avcs_reducer::merge3::{OnConflict, diff_hunks, merge3};
 use avcs_reducer::policy::{MATERIALIZER_VERSION, compute_reliability, default_policy, owners_for};
 use avcs_reducer::{ReduceInput, Reduction, SynthBlob, materialize, reduce};
-use avcs_repo::{Finalize, FoldOptions, Verdict, finalize, fold_view};
+use avcs_repo::{
+    Contention, Finalize, FoldOptions, Signer, Verdict, Writer, contention, finalize, fold_view,
+};
 use avcs_store::keystore::{KeyFile, Keystore};
 use avcs_store::lock::LockOptions;
 use avcs_store::membership::Admins;
@@ -129,6 +131,46 @@ fn reduction(req: &Json) -> Res<Json> {
         "reliability": reliability, "reduced": show(reduce(input)?, &blobs),
         "materialized": show(full, &blobs), "fileConflicts": files,
     }))
+}
+
+/// Write one thing at the time `at`, signed by `signer` if there is one, and return its oid.
+fn write(req: &Json) -> Res<Json> {
+    let store = rooted(req)?;
+    let at = UNIX_EPOCH + Duration::from_millis(typed(&req["at"])?);
+    let mut to = Writer::new(&store).at(at);
+    if let Some(key_id) = req["signer"]["keyId"].as_str() {
+        to = to.signed_by(Signer {
+            key_id: key_id.to_owned(),
+            private_key: typed(&req["signer"]["privateKey"])?,
+        });
+    }
+    let obj = &req["object"];
+    let text = |k: &str| {
+        obj[k]
+            .as_str()
+            .ok_or_else(|| format!("missing string `{k}`"))
+    };
+    let oid = match req["what"].as_str().unwrap_or_default() {
+        "blob" => to.blob(&unhex(text("hex")?)?)?,
+        "intent" => to.intent(typed(obj)?)?,
+        "session" => to.session(typed(obj)?)?,
+        "operation" => to.operation(typed(obj)?)?,
+        "evidence" => to.evidence(typed(obj)?)?,
+        "decision" => to.decision(typed(obj)?)?,
+        "approval" => to.approval(typed(obj)?)?,
+        "checkpoint" => {
+            to.checkpoint(text("view")?, text("summary")?, obj["workspace"].as_str())?
+        }
+        "line" => to.line(text("name")?, text("from")?, obj["checkpoint"].as_str())?,
+        "port" => to.port(text("op")?, text("line")?, typed(&obj["actor"])?)?,
+        "lease" => match to.lease(typed(obj)?, Duration::from_millis(typed(&req["ttl"])?))? {
+            Ok(oid) => return Ok(json!({ "granted": true, "leaseOid": oid })),
+            Err(conflicts) => return Ok(json!({ "granted": false, "conflicts": conflicts })),
+        },
+        other => return Err(format!("cannot write {other:?}").into()),
+    };
+    to.flush()?;
+    Ok(json!(oid))
 }
 
 fn run(req: &Json) -> Res<Json> {
@@ -252,6 +294,17 @@ fn run(req: &Json) -> Res<Json> {
                 "pending": fold.pending, "untrusted": fold.untrusted,
             })
         }
+        "write" => write(req)?,
+        "contention" => json!(contention(
+            &rooted(req)?,
+            &Contention {
+                keys: typed(&req["keys"])?,
+                session: req["sessionOid"].as_str(),
+                actor: req["actorId"].as_str(),
+                line: req["line"].as_str(),
+                across_lines: req["acrossLines"] == true,
+            },
+        )?),
         "finalize" => {
             let verdict = finalize(
                 &rooted(req)?,
