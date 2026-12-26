@@ -548,14 +548,18 @@ fn judge(store: Source, request: &Finalize, basis: &Basis) -> Result<Option<Refu
                 false if folds.is_all()? => &[true],
                 false => &[true, false],
             };
-            for own in scopes {
+            for (n, own) in scopes.iter().enumerate() {
+                // As well: who said a lot that matters for one of them leaves something for the other.
+                let last = n + 1 == scopes.len();
+                let mut share = if last { part.all() } else { part.half() };
                 let asked = head::Asked {
                     first: &approvers,
                     others,
                     known: &authors,
                 };
                 let scope = folds.scope(*own, None);
-                let found = head::leaving_by(store, trust, view, scope, &left, asked, &mut part)?;
+                let found = head::leaving_by(store, trust, view, scope, &left, asked, &mut share)?;
+                part.give_back(share);
                 authors.extend(found.decided);
                 passers.extend(found.passed);
                 for (who, decides) in found.unknown {
@@ -650,6 +654,7 @@ impl Change {
             trust,
             view,
             within: &self.within,
+            replaced: &self.replaced,
         }
     }
 
@@ -730,6 +735,7 @@ fn compare(
         trust,
         view,
         within: &within,
+        replaced: &replaced,
     };
     let (fold, whole) = match folds.matching(&proposed)? {
         Ok(found) => found,
@@ -916,6 +922,8 @@ struct Folds<'a> {
     view: &'a str,
     /// The operations in the history of the checkpoint.
     within: &'a HashSet<String>,
+    /// The operations in the history of the head.
+    replaced: &'a HashSet<String>,
 }
 
 impl Folds<'_> {
@@ -935,6 +943,7 @@ impl Folds<'_> {
             // See `history` and `lost`.
             gaps: true,
             lenient: false,
+            losses: Some(self.replaced).filter(|ops| !ops.is_empty()),
         }
     }
 
@@ -996,8 +1005,7 @@ impl Folds<'_> {
         let out = replaced.iter().filter(|oid| without(now, oid));
         let mut all: HashSet<String> = out.cloned().collect();
         let mut by_head = HashSet::new();
-        let lines = now.edits.may_lose(replaced);
-        if let Some(head) = head.filter(|_| lines || !all.is_empty()) {
+        if let Some(head) = head.filter(|_| !now.losses.is_empty() || !all.is_empty()) {
             let before = self.itself(replaced)?;
             if before.reduction.tree_hash == head.tree_hash {
                 all.retain(|oid| !without(&before, oid));
@@ -1006,9 +1014,10 @@ impl Folds<'_> {
                 by_head = by_itself.cloned().collect();
             }
             // The status of an edit is about all of it, and not about each line.
-            if lines {
-                let trees = [&before.reduction, &now.reduction];
-                all.extend(now.edits.outdone(self.store, replaced, trees)?);
+            if before.reduction.tree != now.reduction.tree {
+                let new = now.losses.iter();
+                let new = new.filter(|l| l.place.is_none() || !before.losses.contains(l));
+                all.extend(new.map(|l| l.op.clone()));
             }
         }
         Ok(Gone { all, by_head })

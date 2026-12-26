@@ -8,6 +8,7 @@
 mod aliases;
 mod graph;
 mod limits;
+mod losses;
 pub mod merge3;
 pub mod policy;
 mod reducer;
@@ -15,14 +16,16 @@ mod regions;
 
 pub use limits::Limit;
 #[doc(hidden)]
+pub use losses::Loss;
+#[doc(hidden)]
 pub use reducer::weigh;
 pub use reducer::{
     AutoDecision, Conflict, ConflictKind, ConflictOption, OptionScore, ReduceError, ReduceInput,
     Reduction, RegionSpan, SynthBlob, conflict_id_for, contenders, keys_of, reduce, verdicts,
 };
-#[doc(hidden)]
-pub use regions::materialize_within;
 pub use regions::{FileConflict, materialize, materialize_until};
+#[doc(hidden)]
+pub use regions::{materialize_losing, materialize_within};
 
 /// Order two strings by UTF-16 code units, as the reference implementation does.
 ///

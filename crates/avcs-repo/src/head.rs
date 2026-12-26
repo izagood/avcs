@@ -68,6 +68,11 @@ impl Work {
         Self(half)
     }
 
+    /// Set all of it apart.
+    pub fn all(&mut self) -> Self {
+        Self(std::mem::take(&mut self.0))
+    }
+
     /// Take back what is left of a part.
     pub fn give_back(&mut self, part: Self) {
         self.0 += part.0;
@@ -237,6 +242,7 @@ pub(crate) fn review(
         // Whoever asks looks at that.
         gaps: true,
         lenient,
+        losses: None,
     };
     let mut found = gather(store, trust, view, &FoldOptions::default(), scope)?;
     found.records.hold_with(held)?;

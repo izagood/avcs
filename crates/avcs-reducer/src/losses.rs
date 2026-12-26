@@ -1,0 +1,342 @@
+//! Which edits lose lines to others that were not built on them, for whoever has to know what a
+//! reduction makes of some operations. It is told while the files are put together: what they hold in
+//! the end does not tell whose lines are there.
+
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::rc::Rc;
+
+use avcs_core::bytes::is_binary;
+use avcs_objects::{Operation, OperationKind, OperationStatus};
+
+use crate::graph::oid;
+use crate::merge3::{MAX_LINES, diff_hunks};
+use crate::reducer::{ReduceError, Run, path_or_target};
+
+/// Something that an operation wrote and that is not in its file, because of an operation that was
+/// not built on it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Loss {
+    /// The operation.
+    pub op: String,
+    /// The lines that it changed, and the blob whose lines these are: all of them if it is not
+    /// compared by line. `None` if it is too much work to find out whether it lost any.
+    pub place: Option<(String, Range<usize>)>,
+}
+
+/// How much work it is at most to find out: about so many steps.
+const WORK: u64 = 2_000_000_000;
+/// Changes that are kept before starting over, about 32 MB.
+const KEPT: usize = 1 << 20;
+const ALL: Range<usize> = 0..usize::MAX;
+
+/// Lines that were replaced, and where what is there instead is in the other content.
+#[derive(Clone)]
+struct Change {
+    old: Range<usize>,
+    new: Range<usize>,
+}
+
+/// Whether two spans of the same lines have one in common, or are next to each other where one of
+/// them is empty.
+fn touch(a: &Range<usize>, b: &Range<usize>) -> bool {
+    match a.is_empty() || b.is_empty() {
+        true => a.start <= b.end && b.start <= a.end,
+        false => a.start < b.end && b.start < a.end,
+    }
+}
+
+/// Lines that both a file and an edit of it had changed.
+pub(crate) struct Contest {
+    pub lines: Range<usize>,
+    /// Whether the file has those of the edit now.
+    pub taken: bool,
+}
+
+/// An edit that is merged into a file.
+pub(crate) struct Merging<'r, 'a> {
+    pub op: usize,
+    pub path: &'r str,
+    pub base: Option<&'a str>,
+    /// What the file held before.
+    pub held: &'r [u8],
+    /// The operations that this was made of.
+    pub with: &'r [usize],
+}
+
+/// Notes what is lost.
+pub(crate) struct Losses<'a> {
+    /// Only these operations are of interest.
+    of: &'a HashSet<String>,
+    /// Those of them that are not merged themselves, as others that were built on them say all that
+    /// they do, by path.
+    carried: HashMap<String, Vec<usize>>,
+    found: HashSet<Loss>,
+    changes: HashMap<[&'a str; 2], Rc<[Change]>>,
+    kept: usize,
+    left: Cell<u64>,
+}
+
+impl<'a> Losses<'a> {
+    pub fn new(
+        run: &Run,
+        of: &'a HashSet<String>,
+        resolve: impl Fn(&str, usize) -> String,
+    ) -> Self {
+        let mut carried: HashMap<String, Vec<usize>> = HashMap::new();
+        for i in run.with_status(&[OperationStatus::Superseded]) {
+            let op = run.g.ops[i];
+            let writes = [OperationKind::PutFile, OperationKind::EditFile].contains(&op.body.kind);
+            if writes && of.contains(oid(op)) {
+                let path = resolve(path_or_target(op, &op.body.path), i);
+                carried.entry(path).or_default().push(i);
+            }
+        }
+        Self {
+            of,
+            carried,
+            found: HashSet::new(),
+            changes: HashMap::new(),
+            kept: 0,
+            left: Cell::new(WORK),
+        }
+    }
+
+    pub fn into_found(self) -> Vec<Loss> {
+        self.found.into_iter().collect()
+    }
+
+    /// Whether there is that much work left, which is done then.
+    fn spend(&self, work: u64) -> bool {
+        let left = self.left.get().checked_sub(work);
+        self.left.set(left.unwrap_or(0));
+        left.is_some()
+    }
+
+    fn is_of(&self, run: &Run, op: usize) -> bool {
+        self.of.contains(oid(run.g.ops[op]))
+    }
+
+    fn lose(&mut self, run: &Run, op: usize, place: Option<(Option<&str>, Range<usize>)>) {
+        let place = place.filter(|_| self.spend(256));
+        let place = place.map(|(base, lines)| (base.unwrap_or_default().to_owned(), lines));
+        self.found.insert(Loss {
+            op: run.oid(op),
+            place,
+        });
+    }
+
+    /// The operations of interest that are only in `path` as `op` was built on them, but not those
+    /// that `other` was built on as well.
+    fn carried_by(&self, run: &Run, path: &str, op: usize, other: usize) -> Vec<usize> {
+        let Some(all) = self.carried.get(path) else {
+            return Vec::new();
+        };
+        // Without work left they are all taken for lost, which is little work for each.
+        self.spend(all.len() as u64);
+        let known = |i: &usize| other == *i || run.g.descends(other, *i);
+        let all = all.iter().copied();
+        all.filter(|i| run.g.descends(op, *i) && !known(i))
+            .collect()
+    }
+
+    /// The whole file `path` is what `op` says, whatever `with` had made of it.
+    pub fn replaced(&mut self, run: &Run, op: usize, path: &str, with: &[usize]) {
+        for &loser in with.iter().filter(|i| !run.g.descends(op, **i)) {
+            if self.is_of(run, loser) {
+                self.lose(run, loser, Some((None, ALL)));
+            }
+            for below in self.carried_by(run, path, loser, op) {
+                self.lose(run, below, Some((None, ALL)));
+            }
+        }
+    }
+
+    /// What `to` changed of `from`. `None` if they are not compared by line, or that is too much work.
+    fn changes<'c>(
+        &mut self,
+        run: &Run,
+        [from, to]: [Option<&'a str>; 2],
+        content: &dyn Fn(&str) -> &'c [u8],
+    ) -> Result<Option<Rc<[Change]>>, ReduceError> {
+        let key = [from, to].map(Option::unwrap_or_default);
+        if let Some(known) = self.changes.get(&key) {
+            return Ok(Some(known.clone()));
+        }
+        let [from, to] = key.map(content);
+        let Some(changes) = self.compare(run, [from, to])? else {
+            return Ok(None);
+        };
+        // A content that is missing can still turn up, as the result of a merge.
+        if !from.is_empty() && !to.is_empty() {
+            let size = changes.len() + 8;
+            if self.kept + size > KEPT {
+                (self.changes, self.kept) = (HashMap::new(), 0);
+            }
+            self.kept += size;
+            self.changes.insert(key, changes.clone());
+        }
+        Ok(Some(changes))
+    }
+
+    fn compare(
+        &self,
+        run: &Run,
+        [from, to]: [&[u8]; 2],
+    ) -> Result<Option<Rc<[Change]>>, ReduceError> {
+        run.meter.go_on()?;
+        // Counted before they are split.
+        let lines = |content: &[u8]| 1 + content.iter().filter(|b| **b == b'\n').count();
+        let (n, m) = (lines(from), lines(to));
+        let work = (n as u64 * m as u64) / 64 + 8 * (n + m) as u64 + 1_000;
+        if n > MAX_LINES || m > MAX_LINES || is_binary(from) || is_binary(to) || !self.spend(work) {
+            return Ok(None);
+        }
+        let [from, to] = [from, to].map(String::from_utf8_lossy);
+        let [from, to] = [&from, &to].map(|text| text.split('\n').collect::<Vec<_>>());
+        let (mut at, mut then) = (0, 0);
+        let changes = diff_hunks(&from, &to).into_iter().map(|h| {
+            let start = at + (h.start - then);
+            (at, then) = (start + h.lines.len(), h.end);
+            Change {
+                old: h.start..h.end,
+                new: start..at,
+            }
+        });
+        Ok(Some(changes.collect()))
+    }
+
+    /// `op` loses what it changed of the lines `at` of `base`. Returns whether it changed any.
+    fn lose_at<'c>(
+        &mut self,
+        run: &Run<'a>,
+        op: usize,
+        (base, at): (Option<&'a str>, &[Range<usize>]),
+        content: &dyn Fn(&str) -> &'c [u8],
+    ) -> Result<bool, ReduceError> {
+        let Some(own) = self.changes(run, [base, blob_of(run, op)], content)? else {
+            self.lose(run, op, None);
+            return Ok(true);
+        };
+        let mut any = false;
+        for change in own.iter() {
+            if at.iter().any(|at| touch(at, &change.old)) {
+                any = true;
+                self.lose(run, op, Some((base, change.old.clone())));
+            }
+        }
+        Ok(any)
+    }
+
+    /// An edit was merged, where `contests` are the lines that others had changed as well. `None` if
+    /// it was not merged by line, so that nothing of it was taken.
+    pub fn merged<'c>(
+        &mut self,
+        run: &Run<'a>,
+        edit: Merging<'_, 'a>,
+        contests: Option<&[Contest]>,
+        content: &dyn Fn(&str) -> &'c [u8],
+    ) -> Result<(), ReduceError> {
+        let Merging { op, path, base, .. } = edit;
+        let others = edit.with.iter().copied();
+        let others: Vec<usize> = others.filter(|i| !run.g.descends(op, *i)).collect();
+        let Some(contests) = contests else {
+            if self.is_of(run, op) {
+                self.lose(run, op, Some((base, ALL)));
+            }
+            for other in others {
+                for below in self.carried_by(run, path, op, other) {
+                    self.lose(run, below, Some((base, ALL)));
+                }
+            }
+            return Ok(());
+        };
+        let of = |taken: bool| {
+            let these = contests.iter().filter(|c| c.taken == taken);
+            these.map(|c| c.lines.clone()).collect::<Vec<_>>()
+        };
+        let (taken, refused) = (of(true), of(false));
+        if !refused.is_empty() && self.is_of(run, op) {
+            self.lose_at(run, op, (base, &refused), content)?;
+        }
+        if !taken.is_empty() {
+            for &other in &others {
+                if self.is_of(run, other) {
+                    self.lose_at(run, other, (base, &taken), content)?;
+                }
+                for below in self.carried_by(run, path, other, op) {
+                    self.lose_at(run, below, (base, &taken), content)?;
+                }
+            }
+        }
+        self.unseen(run, &edit, &others, &taken, content)
+    }
+
+    /// What `edit` was built on can have lines that the file never had, as it only holds what others
+    /// made of an older one: they are lost, except for the lines `taken` from the edit.
+    fn unseen<'c>(
+        &mut self,
+        run: &Run<'a>,
+        edit: &Merging<'_, 'a>,
+        others: &[usize],
+        taken: &[Range<usize>],
+        content: &dyn Fn(&str) -> &'c [u8],
+    ) -> Result<(), ReduceError> {
+        let base = edit.base;
+        let mut held: Option<Vec<Range<usize>>> = None;
+        for &other in others {
+            let from = run.g.ops[other].body.base_blob_oid.as_deref();
+            let from = from.filter(|from| !from.is_empty());
+            if from == base {
+                continue;
+            }
+            let carried = self.carried_by(run, edit.path, edit.op, other);
+            if carried.is_empty() {
+                continue;
+            }
+            if held.is_none() {
+                let was = base.map_or(&[][..], content);
+                let Some(changes) = self.compare(run, [was, edit.held])? else {
+                    for below in carried {
+                        self.lose(run, below, None);
+                    }
+                    continue;
+                };
+                let changes = changes.iter().map(|c| c.old.clone());
+                held = Some(
+                    changes
+                        .filter(|c| !taken.iter().any(|t| touch(t, c)))
+                        .collect(),
+                );
+            }
+            let held = held.as_deref().unwrap_or_default();
+            let theirs = self.changes(run, [base, blob_of(run, other)], content)?;
+            let new = self.changes(run, [from, base], content)?;
+            let (Some(theirs), Some(new)) = (theirs, new) else {
+                for below in carried {
+                    self.lose(run, below, None);
+                }
+                continue;
+            };
+            let gone = held
+                .iter()
+                .filter(|h| theirs.iter().any(|t| touch(&t.old, h)));
+            let gone: Vec<&Range<usize>> = gone.collect();
+            let new = new.iter().filter(|c| gone.iter().any(|g| touch(g, &c.new)));
+            let new: Vec<Range<usize>> = new.map(|c| c.old.clone()).collect();
+            if new.is_empty() {
+                continue;
+            }
+            for below in carried {
+                self.lose_at(run, below, (from, &new), content)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn blob_of<'a>(run: &Run<'a>, op: usize) -> Option<&'a str> {
+    let op: &'a Operation = run.g.ops[op];
+    op.body.blob_oid.as_deref()
+}

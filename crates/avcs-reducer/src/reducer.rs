@@ -13,6 +13,7 @@ use serde::Serialize;
 use crate::cmp_utf16;
 use crate::graph::{Graph, has, oid};
 use crate::limits::{Limit, Meter, Shapes};
+use crate::losses::Loss;
 use crate::policy::{Evaluation, evaluate, owners_for};
 use crate::regions::{Projection, SynthContent, file_conflicts, project};
 
@@ -706,13 +707,22 @@ impl<'a> Run<'a> {
     }
 
     pub fn finish(self) -> Result<Reduction, ReduceError> {
+        Ok(self.finish_losing(None)?.0)
+    }
+
+    /// Also tells what is lost of the operations `of`.
+    pub fn finish_losing(
+        self,
+        of: Option<&'a HashSet<String>>,
+    ) -> Result<(Reduction, Vec<Loss>), ReduceError> {
+        let (projection, losses) = project(&self, &self.with_status(self.input.project), of)?;
         let Projection {
             tree, mut synth, ..
-        } = project(&self, &self.with_status(self.input.project))?;
+        } = projection;
         let accepted = self.with_status(&[OperationStatus::Accepted]);
         let head_ops = self.oids(&self.g.heads(&accepted));
         let oids = (0..self.status.len()).map(|i| self.oid(i));
-        Ok(Reduction {
+        let reduction = Reduction {
             tree_hash: tree_hash(&tree)?,
             synth_blobs: tree
                 .values()
@@ -725,7 +735,8 @@ impl<'a> Run<'a> {
             conflicts: self.conflicts,
             auto_decisions: self.auto_decisions,
             blocked_reasons: self.blocked,
-        })
+        };
+        Ok((reduction, losses))
     }
 }
 
