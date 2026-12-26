@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { computeOid } from "../../src/core/canonical.ts";
 import { generateKeypair, signMessage, verifyMessage } from "../../src/core/identity.ts";
 import { Repo } from "../../src/api/repo.ts";
+import { redactedStub } from "../../src/store/applyRedactions.ts";
 import type { Actor, AnyObject, Intent, Operation } from "../../src/objects/types.ts";
 
 const RUST = process.env.AVCS_BIN ?? fileURLToPath(new URL("../../target/debug/avcs", import.meta.url));
@@ -736,6 +737,53 @@ test("commit 은 git 의 브랜치와 무시 규칙을 따른다", async () => {
   await writeFile(join(r, "topic.txt"), "again\n");
   const again = rust(["commit", "-m", "again"], r);
   assert.deepEqual([again.code, /caught up/.test(again.err)], [0, false]);
+});
+
+test("trunk 를 담을 때는 지워진 내용의 파일만 뺀다", async () => {
+  const { dir, repo } = await sample();
+  const git = (cwd: string, ...args: string[]): string => {
+    const ran = run("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], cwd);
+    assert.equal(ran.code, 0, `${args.join(" ")}: ${ran.err}`);
+    return ran.out.trim();
+  };
+  git(dir, "init", "-q", "-b", "main");
+  assert.equal(rust(["checkout"], dir).code, 0);
+  // 뷰에 있던 파일 하나와, 뷰가 모르는 파일 하나.
+  for (const path of ["a.txt", "new.txt"]) await writeFile(join(dir, path), "a.txt\n");
+  await writeFile(join(dir, ".gitignore"), ".avcs/\n");
+  await writeFile(join(dir, "trunk.txt"), "trunk\n");
+  git(dir, "add", "-A");
+  git(dir, "commit", "-q", "-m", "trunk");
+  git(dir, "checkout", "-q", "-b", "topic");
+  const blobOid = await repo.putBlob("a.txt\n");
+  const redactionOid = await repo.store.put({ type: "redaction", blobOid, sha256: "0", length: 6, reason: "r", by: "human:h", createdAt: "2026-01-01T00:00:00.000Z" } as unknown as AnyObject);
+  await repo.store.overwriteAt(blobOid, redactedStub("r", redactionOid));
+
+  // 작업 폴더에 있으면 거절한다.
+  await writeFile(join(dir, "topic.txt"), "topic\n");
+  const refused = rust(["commit", "-m", "topic"], await copyOf(dir));
+  assert.deepEqual([refused.code, refused.out], [1, ""]);
+  assert.match(refused.err, /nothing was committed: the content of a\.txt/);
+
+  // 하나는 고치고 하나는 지웠다.
+  await writeFile(join(dir, "a.txt"), "fixed\n");
+  await rm(join(dir, "new.txt"));
+  const [r, t] = [await copyOf(dir), await copyOf(dir)];
+  const [ofRust, ofTs] = [rust(["commit", "-m", "topic"], r), ts(["commit", "-m", "topic"], t)];
+  assert.deepEqual([ofRust.code, ofTs.code], [0, 0], ofRust.err + ofTs.err);
+  assert.match(ofRust.err, /2 file\(s\) of trunk \w+ were left out of the base view, .*: a\.txt, new\.txt\n/);
+  assert.match(ofRust.out, /^ {2}A topic\.txt\n {2}M a\.txt\ncommitted 2 change\(s\) into workspace topic/);
+  const base = async (at: string): Promise<string[]> => [...(await (await Repo.open(at)).materialize()).tree.keys()].sort();
+  const all = [".gitignore", "a.txt", "b/한글.txt", "c.txt", "trunk.txt"];
+  assert.deepEqual(await base(r), all);
+  // TS 는 빼지 않고, 내용이 지워진 채로 뷰에 넣는다.
+  assert.deepEqual(await base(t), [...all, "new.txt"].sort());
+  assert.ok(await (await Repo.open(r)).gitCheckpoint(git(dir, "rev-parse", "main")));
+
+  // 다음부터는 다시 담지도 알리지도 않는다.
+  await writeFile(join(r, "topic.txt"), "again\n");
+  const again = rust(["commit", "-m", "again"], r);
+  assert.deepEqual([again.code, /trunk/.test(again.err)], [0, false], again.err);
 });
 
 test("commit 과 import 는 .git 이 있는 폴더만 git 저장소로 본다", async () => {

@@ -180,6 +180,7 @@ impl By {
             workspace: scope.workspace.as_deref(),
             intent: None,
             all_gone: false,
+            without_evicted: false,
             ignored: &|_| false,
         }
     }
@@ -305,7 +306,19 @@ fn catch_up(
     let short = fork.get(..7).unwrap_or(&fork);
     let message = format!("trunk catch-up: {short} {}", git::subject(dir, &fork));
     let base = Scope::default();
-    let done = by.write(store, &files, by.capture(message.trim(), &base), output)?;
+    let what = Capture {
+        // Nobody can change what this commit has.
+        without_evicted: true,
+        ..by.capture(message.trim(), &base)
+    };
+    let done = by.write(store, &files, what, output)?;
+    if !done.evicted.is_empty() {
+        output.note(format!(
+            "{} file(s) of trunk {short} were left out of the base view, since their content was evicted from this repo: {}",
+            done.evicted.len(),
+            some(&done.evicted).join(", ")
+        ));
+    }
     if fold(store, "main", None, output)?
         .reduction
         .conflicts

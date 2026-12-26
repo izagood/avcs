@@ -50,6 +50,7 @@ impl Work {
             workspace: None,
             intent: None,
             all_gone: false,
+            without_evicted: false,
             ignored: &|_| false,
         };
         change(&mut what);
@@ -185,6 +186,35 @@ fn an_evicted_content_is_not_committed_again() {
 }
 
 #[test]
+fn an_evicted_content_can_be_left_out() {
+    let work = Work::new();
+    for (path, text) in [("a", "secret"), ("b", "1"), ("gone", "1")] {
+        work.write(path, text);
+    }
+    work.commit();
+    work.purge("secret");
+    // Where it was, at a new path, and in place of another content.
+    for path in ["b", "new"] {
+        work.write(path, "secret");
+    }
+    let commit = || work.try_commit(|what| what.without_evicted = true).unwrap();
+    let done = commit();
+    assert_eq!(done.evicted, ["a", "b", "new"]);
+    assert!(done.operations.is_empty() && done.removed.is_empty());
+
+    work.write("c", "2");
+    work.remove("gone");
+    let done = commit();
+    assert_eq!(done.evicted, ["a", "b", "new"]);
+    assert_eq!(
+        (&done.added[..], &done.removed[..]),
+        (&["c".into()][..], &["gone".into()][..])
+    );
+    assert_eq!((done.modified.len(), done.operations.len()), (0, 2));
+    assert_eq!(work.files(), ["a", "b", "c"]);
+}
+
+#[test]
 fn a_redacted_content_is_not_committed_again() {
     let repo = common::Repo::new();
     let admin = repo.member("human:admin", "admin");
@@ -311,6 +341,7 @@ fn what_a_cut_off_checkout_left_is_no_change() {
         workspace: None,
         intent: None,
         all_gone: false,
+        without_evicted: false,
         ignored: &|_| false,
     };
     let reduction = work.fold().reduction;
@@ -388,6 +419,7 @@ fn what_would_not_count_is_not_written() {
             workspace: None,
             intent: None,
             all_gone: false,
+            without_evicted: false,
             ignored: &|_| false,
         };
         to.capture(&dir.0, &fold.reduction, what)
