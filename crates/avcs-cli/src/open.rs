@@ -23,16 +23,26 @@ pub fn open(dir: &Path) -> Result<ObjectStore, CliError> {
 }
 
 /// Bring `store` into the order that storing, packing and judging who is an admin need. Others
-/// may be writing to it. If something is damaged this is an error, and nothing may be stored.
-pub fn settle(store: &ObjectStore, output: &mut Output) -> Result<FsckReport, CliError> {
+/// may be writing to it.
+///
+/// This writes to the store: it completes the logs, chooses the better copies and removes what
+/// killed processes left. It does so even if something is damaged, and then returns an error, which
+/// says in `outcome` what became of the command. Nothing else may be stored after that.
+pub fn settle(
+    store: &ObjectStore,
+    outcome: &str,
+    output: &mut Output,
+) -> Result<FsckReport, CliError> {
     let _ = store.remove_leftovers(LEFT_BEHIND)?;
     let comparison = store.compare_copies()?;
     let report = store.fsck(true)?;
     let bad = report.corrupt.len() + report.lost.count.max(comparison.lost.count);
     if bad > 0 {
         return Err(CliError::told(format!(
-            "{bad} object(s) in this store are damaged or may have lost their signature — nothing \
-             was stored. Run `avcs fsck` to see which, and get them from a peer again"
+            "{bad} object(s) in this store are damaged or may have lost their signature — {outcome}. \
+             Before that, \
+             the logs were completed, better copies chosen and left-over files removed where \
+             needed. Run `avcs fsck` to see which objects, and get them from a peer again"
         )));
     }
     if comparison.undecided.count > 0 {
@@ -43,6 +53,36 @@ pub fn settle(store: &ObjectStore, output: &mut Output) -> Result<FsckReport, Cl
         ));
     }
     Ok(report)
+}
+
+/// [`settle`], and tell about revocations that no root key confirms. The command goes on, but it has
+/// failed.
+pub fn settle_and_tell(
+    store: &ObjectStore,
+    outcome: &str,
+    output: &mut Output,
+) -> Result<(), CliError> {
+    let report = settle(store, outcome, output)?;
+    let (revocations, or_more) = revocations(&report);
+    if !revocations.is_empty() {
+        output.note(format!(
+            "{}{or_more} revocation(s) here are not confirmed by a trusted root key, and the keys \
+             they name may still be in use — run `avcs fsck`",
+            revocations.len()
+        ));
+        output.failed = true;
+    }
+    Ok(())
+}
+
+/// The revocations that no root key confirms, and what to say after their number if there may be
+/// more than are listed.
+fn revocations(report: &FsckReport) -> (Vec<&Unverified>, &'static str) {
+    let all = &report.unverified;
+    // They come first in the list, which may be cut short.
+    let found: Vec<&Unverified> = all.first.iter().filter(|u| u.revocation).collect();
+    let cut = all.count > all.first.len() && found.len() == all.first.len();
+    (found, if cut { " or more" } else { "" })
 }
 
 /// Say that nobody is an admin here, if there are members but no root key.
@@ -64,13 +104,10 @@ pub fn tell_unverified(report: &FsckReport, output: &mut Output) {
     if all.is_empty() {
         return;
     }
-    // They come first in the list, which may be cut short.
-    let revocations: Vec<&Unverified> = all.first.iter().filter(|u| u.revocation).collect();
-    let cut = all.count > all.first.len() && revocations.len() == all.first.len();
+    let (revocations, or_more) = revocations(report);
     if !revocations.is_empty() {
-        let or_more = if cut { " or more" } else { "" };
-        output.say(format!(
-            "\n✗ {}{or_more} revocation(s) that no trusted root key confirms — the keys they name may still be in use:",
+        output.part(format!(
+            "✗ {}{or_more} revocation(s) that no trusted root key confirms — the keys they name may still be in use:",
             revocations.len()
         ));
         for u in &revocations {
@@ -79,9 +116,9 @@ pub fn tell_unverified(report: &FsckReport, output: &mut Output) {
         output.failed = true;
     }
     let others = all.count - revocations.len();
-    if others > 0 && !cut {
-        output.say(format!(
-            "\nℹ {others} membership(s) without effect: no trusted root key confirms them, or the key they name cannot be used"
+    if others > 0 && or_more.is_empty() {
+        output.part(format!(
+            "ℹ {others} membership(s) without effect: no trusted root key confirms them, or the key they name cannot be used"
         ));
     }
     output.say("   get memberships from the hub again; what stays here has to be signed by a trusted root again");

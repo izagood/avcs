@@ -16,7 +16,7 @@ use crate::Output;
 use crate::args::Args;
 use crate::commands::{here, text, trunk_of};
 use crate::error::CliError;
-use crate::open::{open, settle, tell_no_root};
+use crate::open::{open, settle_and_tell, tell_no_root};
 
 /// What a working tree writes into: the base view, a line or a workspace over the base view.
 #[derive(Debug, Default)]
@@ -76,14 +76,7 @@ fn ready(output: &mut Output) -> Result<ObjectStore, CliError> {
     // Who counts is judged only where there are members. Another implementation writes here too, so
     // the best copy of what they signed has to be found first, each time.
     if store.has_roots() || !store.list_oids(Some("membership"))?.is_empty() {
-        let report = settle(&store, output)?;
-        let first = &report.unverified.first;
-        let revocations = first.iter().filter(|u| u.revocation).count();
-        if revocations > 0 {
-            output.note(format!(
-                "{revocations} revocation(s) here are not confirmed by a trusted root key — run `avcs fsck`"
-            ));
-        }
+        settle_and_tell(&store, "no view was folded", output)?;
     }
     Ok(store)
 }
@@ -194,7 +187,7 @@ pub fn status(args: &Args, output: &mut Output) -> Result<(), CliError> {
             (None, "main") => String::new(),
             (None, view) => format!(" {view}"),
         };
-        output.say(format!("\nrun `avcs conflicts{of}` to review"));
+        output.part(format!("run `avcs conflicts{of}` to review"));
     }
     Ok(())
 }
@@ -214,7 +207,7 @@ pub fn conflicts(args: &Args, output: &mut Output) -> Result<(), CliError> {
         return Ok(());
     }
     for c in &fold.reduction.conflicts {
-        output.say(format!("\n● {}  [{}]  @ {}", c.id, word(&c.kind), c.key));
+        output.part(format!("● {}  [{}]  @ {}", c.id, word(&c.kind), c.key));
         output.say(format!("  {}", c.reason));
         for o in &c.options {
             let (actor, purpose) = attributed(&store, o);
@@ -311,7 +304,7 @@ pub fn metrics(args: &Args, output: &mut Output) -> Result<(), CliError> {
         "counters": { "materialize.calls": 1 },
         "timings": { "reduce.ms": { "count": 1, "totalMs": ms, "maxMs": ms, "avgMs": ms } },
     });
-    output.say(format!("{all:#}"));
+    output.lines(&format!("{all:#}"));
     Ok(())
 }
 
@@ -320,7 +313,7 @@ pub fn reindex(output: &mut Output) -> Result<(), CliError> {
     let store = open(&here()?)?;
     tell_no_root(&store, output)?;
     // This completes the logs as well.
-    settle(&store, output)?;
+    settle_and_tell(&store, "the entity index was left as it was", output)?;
     let mut entries = Vec::new();
     let (mut ops, mut unknown) = (0, 0);
     for op in store.list(Some("operation"))? {

@@ -3898,3 +3898,159 @@ fn whoever_makes_one_edit_of_the_head_win_over_another_answers_for_it() {
     assert_eq!(approved_by(&t, "human:r", &t.reviewer), "approvals");
     assert_eq!(approved_by(&t, "human:w", &second), "finalized");
 }
+
+/// Edits of the file "a" by one person, one of each of these lines.
+fn many(
+    t: &Team,
+    on: &str,
+    (by, key): (&str, &Keypair),
+    lines: std::ops::Range<usize>,
+) -> Vec<String> {
+    lines
+        .map(|n| edit_line(t, "a", n, "many", &[on], (by, key)))
+        .collect()
+}
+
+const LONG: usize = 60;
+
+fn long(at: usize, to: &str) -> String {
+    let lines = (0..LONG).map(|n| {
+        if n == at {
+            format!("{to} {n}\n")
+        } else {
+            format!("line {n}\n")
+        }
+    });
+    lines.collect()
+}
+
+/// An edit of line `n` of the file that is now at `path`.
+fn edit_line(
+    t: &Team,
+    path: &str,
+    n: usize,
+    to: &str,
+    deps: &[&str],
+    (by, key): (&str, &Keypair),
+) -> String {
+    let [base, blob] = [long(LONG, ""), long(n, to)].map(|text| t.r.blob(&text));
+    t.r.put(
+        json!({ "type": "operation", "sessionOid": "s", "intentOid": t.r.intent(),
+            "actor": { "kind": "ai_agent", "id": by },
+            "target": { "entityKind": "file", "entityId": path },
+            "body": { "kind": "edit_file", "path": path, "blobOid": blob, "baseBlobOid": base },
+            "causalDeps": deps, "declaredPurpose": "p", "lamport": 10 + n, "createdAt": "t" }),
+        Some(key),
+    )
+}
+
+#[test]
+fn whoever_decides_about_a_file_with_many_edits_answers_for_it() {
+    for (renamed, way) in [(true, 0), (true, 1), (true, 2), (false, 2)] {
+        let case = format!("{renamed} {way}");
+        let t = Team::new(json!({ "requiredApprovals": 1 }));
+        let [second, third] = ["human:v", "human:w"].map(|by| t.r.member(by, "reviewer"));
+        let ai = t.r.member("ai:b", "proposer");
+        let first = t.r.write_blob("a", &t.r.blob(&long(LONG, "")), &[], &t.ai);
+        let old = edit_line(&t, "a", 50, "ours", &[&first], ("ai:a", &t.ai));
+        let other = t.write("c");
+        advance(&t);
+        let rename = json!({ "kind": "rename_file", "fromPath": "a", "path": "b" });
+        let rename = t.r.put(
+            json!({ "type": "operation", "sessionOid": "s", "intentOid": t.r.intent(),
+                "actor": { "kind": "ai_agent", "id": "ai:b" },
+                "target": { "entityKind": "file", "entityId": "a" }, "body": rename,
+                "causalDeps": [first], "declaredPurpose": "p", "lamport": 3, "createdAt": "t" }),
+            Some(&ai),
+        );
+        let (path, deps) = match renamed {
+            true => ("b", vec![first.as_str(), &rename]),
+            false => ("a", vec![first.as_str()]),
+        };
+        let new = edit_line(&t, path, 50, "new", &deps, ("ai:b", &ai));
+        t.r.passes(&new, "ci:x", Some(&t.ci));
+        let more = many(&t, &first, ("ai:b", &ai), 0..8);
+        assert!(content(&t, "b").contains("ours 50"), "{case}");
+        let (chosen, rejected) = match way {
+            0 => (vec![&new], vec![]),
+            1 => (vec![&new], vec![&more[7]]),
+            _ => (vec![], vec![&more[0]]),
+        };
+        let said = decision("human:r", &chosen, &rejected);
+        t.r.put(said, Some(&t.reviewer));
+        // About another file.
+        t.r.put(decision("human:v", &[&other], &[]), Some(&second));
+        assert!(content(&t, "b").contains("new 50"), "{case}");
+        assert_eq!(leaves(&t), (vec![old], true), "{case}");
+        let head = t.head().unwrap();
+        for (by, key, expected) in [
+            ("human:r", &t.reviewer, "approvals"),
+            ("human:v", &second, "finalized"),
+            ("human:w", &third, "finalized"),
+        ] {
+            assert_eq!(approved_by(&t, by, key), expected, "{case} {by}");
+            t.r.store.set_ref("head:main", &head).unwrap();
+        }
+    }
+}
+
+#[test]
+fn nothing_is_left_out_of_what_becomes_the_head() {
+    let t = Team::new(json!({}));
+    let first = t.r.write_blob("a", &t.r.blob(&long(LONG, "")), &[], &t.ai);
+    advance(&t);
+    let edits = many(&t, &first, ("ai:a", &t.ai), 0..9);
+    let fold = fold_view(&t.r.store, "main", &FoldOptions::default()).unwrap();
+    let aside: Vec<String> = fold.set_aside.into_iter().map(|a| a.operation).collect();
+    assert_eq!(aside, edits[8..]);
+    // Its history names what is left out.
+    let edits: Vec<&str> = edits.iter().map(String::as_str).collect();
+    let cp = t.r.checkpoint(&edits, &fold.reduction.tree_hash);
+    t.approve(&cp, "human:m", Some(&t.maintainer), "approve", "1");
+    let expected = Refusal::Unmerged {
+        operations: aside.iter().cloned().collect(),
+        files: Vec::new().into_iter().collect(),
+    };
+    assert_eq!(t.refusal(&cp), Some(expected.clone()));
+    assert_eq!(expected.code(), "unmerged");
+    assert_eq!(leaving(&t.r.store, "main", &cp).unwrap(), Err(expected));
+    // What is not in the history holds nobody up.
+    let head = t.head().unwrap();
+    assert_eq!(t.code(&t.now()), "finalized");
+    t.r.store.set_ref("head:main", &head).unwrap();
+
+    reject(&t, "human:r", &t.reviewer, &[&aside[0]]);
+    assert_eq!(t.refusal(&cp), None);
+}
+
+#[test]
+fn what_is_left_out_beside_the_history_holds_nobody_up() {
+    let t = Team::new(json!({}));
+    let first = t.r.write_blob("a", &t.r.blob(&long(LONG, "")), &[], &t.ai);
+    advance(&t);
+    let edits = many(&t, &first, ("ai:a", &t.ai), 0..9);
+    // Something else waits for a decision, so it takes the whole view to get the tree.
+    let [x, _] = ["1", "2"].map(|text| t.r.write_blob("x", &t.r.blob(text), &[], &t.ai));
+    t.after("c", &[&x], Some(&t.ai));
+    let fold = fold_view(&t.r.store, "main", &FoldOptions::default()).unwrap();
+    let aside: Vec<String> = fold.set_aside.into_iter().map(|a| a.operation).collect();
+    assert_eq!(aside, edits[8..]);
+    assert!(!fold.reduction.conflicts.is_empty());
+    let mut heads: Vec<&str> = fold.reduction.head_ops.iter().map(String::as_str).collect();
+    assert!(!heads.contains(&aside[0].as_str()));
+    let own = t.r.checkpoint(&heads, "");
+    let Some(Refusal::Tree { actual }) = t.refusal(&own) else {
+        panic!()
+    };
+    assert_ne!(actual, fold.reduction.tree_hash);
+
+    // Not if the history names it.
+    heads.push(&aside[0]);
+    let cp = t.r.checkpoint(&heads, &fold.reduction.tree_hash);
+    let expected = Refusal::Unmerged {
+        operations: aside.iter().cloned().collect(),
+        files: Listed::default(),
+    };
+    assert_eq!(t.refusal(&cp), Some(expected));
+    assert_eq!(t.code(&t.now()), "finalized");
+}

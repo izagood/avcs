@@ -11,7 +11,7 @@ use serde_json::{Map, Value as Json};
 use crate::Output;
 use crate::args::Args;
 use crate::error::CliError;
-use crate::open::{open, settle, tell_no_root, tell_unverified};
+use crate::open::{open, settle, settle_and_tell, tell_no_root, tell_unverified};
 use crate::roots::{Root, Roots, read_key};
 use crate::views;
 
@@ -98,7 +98,7 @@ pub fn run(args: &Args, output: &mut Output) -> Result<(), CliError> {
             )));
         }
         other => {
-            output.say(HELP);
+            output.lines(HELP);
             output.failed = other.is_some_and(|c| c != "help");
         }
     }
@@ -184,7 +184,7 @@ fn root_add(
     }
     // Which copies count depends on the roots, so everything is looked at again.
     let store = store.with_roots(keys(&roots.list()?));
-    let report = settle(&store, output)?;
+    let report = settle(&store, "the root key is trusted nevertheless", output)?;
     tell_unverified(&report, output);
     Ok(())
 }
@@ -234,7 +234,7 @@ fn root_rm(
         "no longer trusting root key {}",
         root.fingerprint()
     ));
-    let report = settle(&store, output)?;
+    let report = settle(&store, "the root key was removed nevertheless", output)?;
     tell_unverified(&report, output);
     tell_no_root(&store, output)
 }
@@ -248,7 +248,7 @@ fn revocations(report: &FsckReport) -> usize {
 fn pack(output: &mut Output) -> Result<(), CliError> {
     let store = open(&here()?)?;
     tell_no_root(&store, output)?;
-    settle(&store, output)?;
+    settle_and_tell(&store, "nothing was packed", output)?;
     let packed = store.pack()?;
     output.say(format!(
         "packed {packed} loose object(s) into a packfile (blobs left loose)"
@@ -275,14 +275,14 @@ fn fsck(args: &Args, output: &mut Output) -> Result<(), CliError> {
     let r = store.fsck(rebuild)?;
     output.say(format!("checked {} object(s)", r.objects_checked));
     if !r.corrupt.is_empty() {
-        output.say(format!("\n✗ {} corrupt object(s):", r.corrupt.len()));
+        output.part(format!("✗ {} corrupt object(s):", r.corrupt.len()));
         for c in &r.corrupt {
             output.say(format!("   {}  — {}", c.oid, c.reason));
         }
     }
     if !r.lost.is_empty() {
-        output.say(format!(
-            "\n✗ {} object(s) that may have lost their signature:",
+        output.part(format!(
+            "✗ {} object(s) that may have lost their signature:",
             r.lost.count
         ));
         for oid in &r.lost.first {
@@ -290,15 +290,15 @@ fn fsck(args: &Args, output: &mut Output) -> Result<(), CliError> {
         }
     }
     if !r.outranked.is_empty() {
-        output.say(format!(
-            "\n✗ {} object(s) with a better copy in a pack (`avcs pack` chooses it)",
+        output.part(format!(
+            "✗ {} object(s) with a better copy in a pack (`avcs pack` chooses it)",
             r.outranked.len()
         ));
     }
     let missing = r.ops_missing_from_log.len();
     if missing > 0 {
-        output.say(format!(
-            "\n{} op-log drift: {missing} operation(s) missing from the log{}",
+        output.part(format!(
+            "{} op-log drift: {missing} operation(s) missing from the log{}",
             if rebuild { "↻ repaired" } else { "✗" },
             if rebuild {
                 ""
@@ -308,21 +308,21 @@ fn fsck(args: &Args, output: &mut Output) -> Result<(), CliError> {
         ));
     }
     if !r.objects_missing_from_log.is_empty() {
-        output.say(format!(
-            "\nℹ {} object(s) {} the object log",
+        output.part(format!(
+            "ℹ {} object(s) {} the object log",
             r.objects_missing_from_log.len(),
             if rebuild { "added to" } else { "missing from" }
         ));
     }
     if !r.log_entries_missing_object.is_empty() {
-        output.say(format!(
-            "\nℹ {} op-log entr(y/ies) without an object (GC'd or lost)",
+        output.part(format!(
+            "ℹ {} op-log entr(y/ies) without an object (GC'd or lost)",
             r.log_entries_missing_object.len()
         ));
     }
     if !r.foreign.is_empty() {
-        output.say(format!(
-            "\nℹ {} record(s) or file(s) that this version does not handle",
+        output.part(format!(
+            "ℹ {} record(s) or file(s) that this version does not handle",
             r.foreign.count
         ));
     }
@@ -334,10 +334,10 @@ fn fsck(args: &Args, output: &mut Output) -> Result<(), CliError> {
     }
     tell_unverified(&r, output);
     let sound = !r.is_damaged() && r.outranked.is_empty();
-    output.say(match (sound, missing) {
-        (true, 0) => "\n✓ healthy",
-        (true, _) if rebuild => "\n✓ repaired",
-        _ => "\n✗ problems found",
+    output.part(match (sound, missing) {
+        (true, 0) => "✓ healthy",
+        (true, _) if rebuild => "✓ repaired",
+        _ => "✗ problems found",
     });
     output.failed |= !sound || (missing > 0 && !rebuild);
     tell_no_root(&store, output)
@@ -439,20 +439,21 @@ fn log(output: &mut Output) -> Result<(), CliError> {
             .get(&oid)
             .map(|u| format!("  (undone by {}…)", short(u)))
             .unwrap_or_default();
-        let entry = format!(
-            "[{lamport:03}] {}  {} {}:{}{mark}\n        {}",
+        let what = format!(
+            "[{lamport:03}] {}  {} {}:{}{mark}",
             inner("actor", "id"),
             inner("body", "kind"),
             inner("target", "entityKind"),
             inner("target", "entityId"),
-            text(&op, "declaredPurpose"),
         );
-        ops.push((lamport, oid, entry));
+        let purpose = format!("        {}", text(&op, "declaredPurpose"));
+        ops.push((lamport, oid, what, purpose));
     }
     // The oid makes the order the same on every machine.
     ops.sort_unstable_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-    for (.., entry) in ops {
-        output.say(entry);
+    for (.., what, purpose) in ops {
+        output.say(what);
+        output.say(purpose);
     }
     Ok(())
 }
@@ -465,7 +466,7 @@ fn show(args: &Args, output: &mut Output) -> Result<(), CliError> {
     let object = ObjectStore::new(here()?).get(oid)?;
     let json =
         serde_json::to_string_pretty(&object).map_err(|e| CliError::told(format!("{oid}: {e}")))?;
-    output.say(json);
+    output.lines(&json);
     Ok(())
 }
 

@@ -93,6 +93,8 @@ pub struct Fold {
     pub unverified_memberships: Vec<String>,
     /// Edits that were accepted together.
     pub(crate) edits: Edits,
+    /// The operations about each of `unmerged`.
+    pub(crate) unmerged_ops: Vec<Vec<String>>,
 }
 
 /// An operation that waits for a content.
@@ -279,6 +281,7 @@ pub(crate) fn fold(
         file_conflicts: filtered.file_conflicts,
         set_aside,
         unmerged,
+        unmerged_ops: filtered.unmerged_ops,
         pending: found.pending,
         missing: found.missing,
         weakened: Listed::default(),
@@ -979,6 +982,18 @@ impl Gathered<'_> {
     ) -> Result<(Reduction, Vec<FileConflict>), RepoError> {
         let filtered = self.reduce_all(heard, reliability)?;
         Ok((filtered.reduction, filtered.file_conflicts))
+    }
+
+    /// The operations and the files that are left out because there is too much to merge.
+    pub fn without(
+        &self,
+        heard: &Heard,
+        reliability: &HashMap<String, i64>,
+    ) -> Result<(Vec<String>, Vec<String>), RepoError> {
+        let filtered = self.reduce_all(heard, reliability)?;
+        let ops = filtered.set_aside.into_iter().map(|a| a.op);
+        let files = filtered.unmerged.into_iter().map(|(file, _)| file);
+        Ok((ops.collect(), files.collect()))
     }
 
     /// What `filtered` leaves out.

@@ -4,7 +4,7 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -50,7 +50,7 @@ async function sample(): Promise<{ dir: string; repo: Repo; ops: string[] }> {
     const blobOid = await repo.putBlob(`${path}\n`);
     ops.push(await repo.proposeOperation({
       sessionOid, intentOid, actor, target: { entityKind: "file", entityId: path },
-      body: { kind: "put_file", path, blobOid }, declaredPurpose: `add ${path}\n두 번째 줄 "x"`, causalDeps: ops.slice(-1),
+      body: { kind: "put_file", path, blobOid }, declaredPurpose: `add ${path} "x"`, causalDeps: ops.slice(-1),
     }));
   }
   await repo.store.put({ type: "undo", ops: [ops[2]!], actor, reason: "r", createdAt: "2026-01-01T00:00:00.000Z" } as unknown as AnyObject);
@@ -167,8 +167,76 @@ test("fsck 는 손상과 빠진 로그를 똑같이 알린다", async () => {
   const [r, t] = [rust(["fsck"], dir), ts(["fsck"], dir)];
   assert.deepEqual([r.code, t.code], [1, 1]);
   assert.ok(r.out.includes(ops[0]!) && t.out.includes(ops[0]!));
-  // 손상된 저장소에는 아무것도 쓰지 않는다.
-  assert.equal(rust(["pack"], dir).code, 1);
+  // 손상된 저장소에서는 묶거나 색인을 바꾸지 않는다. 작업 로그는 채운다.
+  await writeFile(join(dir, ".avcs", "oplog"), "");
+  const loose = async (): Promise<string[]> => (await readdir(join(repo.store.root, "objects"), { recursive: true })).sort();
+  const before = await loose();
+  const stopped = rust(["pack"], dir);
+  assert.equal(stopped.code, 1);
+  assert.match(stopped.err, /nothing was packed.*logs were completed/);
+  assert.deepEqual(await loose(), before);
+  assert.notEqual(await readFile(join(dir, ".avcs", "oplog"), "utf8"), "");
+  const index = await repo.store.readEntityIndex("file:a.txt");
+  const kept = rust(["reindex"], dir);
+  assert.equal(kept.code, 1);
+  assert.match(kept.err, /index was left as it was/);
+  assert.deepEqual(await repo.store.readEntityIndex("file:a.txt"), index);
+
+  // root 키는 그래도 등록되고 빠진다.
+  const key = fresh();
+  await writeFile(key, generateKeypair().publicKey);
+  const added = rust(["root", "add", key], dir);
+  assert.equal(added.code, 1);
+  assert.match(added.err, /root key is trusted nevertheless/);
+  const listed = rust(["root", "ls"], dir).out;
+  assert.match(listed, /\(1\)/);
+  const view = rust(["status"], dir);
+  assert.deepEqual([view.code, view.out], [1, ""]);
+  assert.match(view.err, /no view was folded/);
+  const removed = rust(["root", "rm", /[0-9a-f]{64}/.exec(listed)![0]], dir);
+  assert.equal(removed.code, 1);
+  assert.match(removed.err, /root key was removed nevertheless/);
+  assert.match(rust(["root", "ls"], dir).out, /\(0\)/);
+});
+
+test("저장소에 든 글은 보이는 글자로만, 한 줄로 나온다", async () => {
+  const { dir, repo, ops } = await sample();
+  const odd = "\u001b[2J\u0007\u009b\u007f\r\n\t\u202e\u2028";
+  const shown = String.raw`\u001b[2J\u0007\u009b\u007f\r\n\t\u202e\u2028`;
+  const intentOid = await repo.createIntent({ title: "two", owner: "human:h" });
+  const sessionOid = await repo.startSession({ intentOid, actor });
+  const baseBlobOid = await repo.putBlob("a.txt\n");
+  const write = async (path: string, by: string): Promise<string> => repo.proposeOperation({
+    sessionOid, intentOid, actor: { kind: "ai_agent", id: `ai:${by}${odd}` }, target: { entityKind: "file", entityId: path },
+    body: { kind: "edit_file", path, blobOid: await repo.putBlob(`${by}\n`), baseBlobOid }, declaredPurpose: `why${odd}${by}`,
+    causalDeps: [ops[1]!],
+  });
+  const oid = await write("a.txt", "one");
+  await write("a.txt", "two");
+  await write(`p${odd}q`, "one");
+  await write(`p${odd}q`, "two");
+  await repo.createLine("rel/2");
+  await write(`r${odd}s`, "one");
+
+  const wanted: [string[], string[]][] = [
+    [["log"], [`ai:one${shown}`, `file:p${shown}q`, `why${shown}one`]],
+    [["conflicts"], [`ai:one${shown}`, `p${shown}q`, `why${shown}two`]],
+    [["show", oid], [`ai:one`, `why`]],
+    [["materialize"], [`r${shown}s`]],
+    [["diff", "rel/2", "main"], [`r${shown}s`]],
+    [["show", `x${odd}`], []],
+    [["head", `x${odd}`], [`x${shown}: `]],
+    [["materialize", `x${odd}`], []],
+  ];
+  for (const [args, parts] of wanted) {
+    const { out, err } = rust(args, dir);
+    for (const text of [out, err]) assert.doesNotMatch(text, /[^\P{Cc}\n]|[\u2028\u2029\u202a-\u202e\u2066-\u2069]/u, args.join(" "));
+    for (const part of parts) assert.ok(out.includes(part), `${args.join(" ")}: ${part}`);
+    if (args[0] === "head") assert.equal(out.trimEnd().split("\n").length, 1);
+  }
+  // 저장된 글이 줄을 늘리지 않는다.
+  assert.equal(rust(["log"], dir).out.trimEnd().split("\n").length, 2 * (ops.length + 5));
+  assert.deepEqual(JSON.parse(rust(["show", oid], dir).out), await repo.store.get(oid));
 });
 
 test("저장소가 없거나 잘못 부르면 똑같이 거절한다", async () => {
@@ -235,4 +303,18 @@ test("root 키는 이 기기의 이 저장소에만 등록된다", async () => {
   assert.match(forced.out, /✗ 1 revocation/);
   assert.equal(rust(["fsck"], dir).code, 1);
   assert.match(rust(["root", "ls"], dir).out, /\(1\)/);
+
+  // 할 일은 하지만, 알리고 실패로 끝난다.
+  const commands = [["status"], ["conflicts"], ["materialize"], ["diff"], ["metrics"], ["pack"], ["reindex"]];
+  for (const args of commands) {
+    const told = rust(args, dir);
+    assert.equal(told.code, 1, args.join(" "));
+    assert.match(told.err, /1 revocation\(s\) here are not confirmed/, args.join(" "));
+    if (args[0] !== "materialize") assert.notEqual(told.out, "", args.join(" "));
+  }
+  assert.equal(rust(["root", "add", first], dir).code, 0);
+  for (const args of commands) {
+    const fine = rust(args, dir);
+    assert.deepEqual([fine.code, fine.err], [0, ""], args.join(" "));
+  }
 });
