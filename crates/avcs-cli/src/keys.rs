@@ -173,10 +173,13 @@ impl<'s> Keys<'s> {
                  the place of the other, and then delete the file"
             ),
         };
-        CliError::told(format!(
-            "this repo has a key of {id} in {shown}. A key can come with a repo, so it does not say \
-             whose it is, and nothing was done\n  {next}"
-        ))
+        CliError::Lines(vec![
+            format!(
+                "this repo has a key of {id} in {shown}. A key can come with a repo, so it does not \
+                 say whose it is, and nothing was done"
+            ),
+            format!("  {next}"),
+        ])
     }
 
     /// List `key` in the store as that of `id`, whatever is listed so far.
