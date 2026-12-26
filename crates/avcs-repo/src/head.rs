@@ -2953,9 +2953,30 @@ mod tests {
             let who = who.unwrap();
             trials.first = first_of(&now, &index);
             let favouring = Favouring::of(who, &heard, &index);
-            let alone =
-                favouring_matters(&mut trials, &mut heard, who, &favouring, &mut { TRIALS });
-            assert_eq!(alone.unwrap(), Some(true), "{n}");
+            let mut within = |more: &mut usize| {
+                favouring_matters(&mut trials, &mut heard, who, &favouring, more).unwrap()
+            };
+            let mut left = TRIALS;
+            assert_eq!(within(&mut left), Some(true), "{n}");
+            // It is not found out with less to look at than that takes.
+            let took = TRIALS - left;
+            assert!(took > 0, "{n}");
+            assert_eq!(within(&mut { took }), Some(true), "{n}");
+            assert_eq!(within(&mut { took - 1 }), None, "{n}");
+            // Neither with less work than it is to put together what is looked at.
+            let within = |trials: &mut Trials, heard: &mut Heard| {
+                favouring_matters(trials, heard, who, &favouring, &mut { TRIALS }).unwrap()
+            };
+            (trials.looking, trials.reducing, trials.left) = (0, 0, WORK);
+            PUT_TOGETHER.set(0);
+            assert_eq!(within(&mut trials, &mut heard), Some(true), "{n}");
+            let work = WORK - trials.left;
+            let count = PUT_TOGETHER.get() as u64;
+            assert!(work >= count && (count > 0) == (n < 3), "{n}: {count}");
+            if let Some(less) = work.checked_sub(1) {
+                trials.left = less;
+                assert_eq!(within(&mut trials, &mut heard), None, "{n}");
+            }
             let told = told(&found, &mut heard, &["human:p"]);
             let mut who = told.decided.iter().chain(&told.passed);
             assert!(who.any(|name| name == "human:p"), "{n}: {told:?}");
