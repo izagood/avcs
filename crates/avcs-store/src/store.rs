@@ -357,6 +357,11 @@ impl ObjectStore {
         self
     }
 
+    /// The root keys the store was given, the preferred one first.
+    pub fn roots(&self) -> &[PublicKey] {
+        &self.roots
+    }
+
     /// Whether the store was given root keys; see [`with_roots`](Self::with_roots).
     pub fn has_roots(&self) -> bool {
         !self.roots.is_empty()
