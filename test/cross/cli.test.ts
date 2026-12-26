@@ -410,7 +410,9 @@ test("손상된 저장소에는 아무것도 저장하지 않는다", async () =
   await rm(join(s.repo.store.root, "refs"), { recursive: true });
   await mkdir(join(s.repo.store.root, "refs"));
   const before = (await s.repo.store.listOids()).sort();
-  for (const args of [["init"], ["checkpoint"], ["decide", id, "--choose", "operation_"]]) {
+  const writes = [["init"], ["checkpoint"], ["decide", id, "--choose", "operation_"], ["commit", "-m", "x"], ["commit", "-m", "x", "--line", "new"], ["import", "."]];
+  await writeFile(join(s.dir, "new.txt"), "new");
+  for (const args of writes) {
     const stopped = rust(args, s.dir, home);
     assert.equal(stopped.code, 1, args[0]);
     assert.match(stopped.err, /damaged or may have lost/, args[0]);
