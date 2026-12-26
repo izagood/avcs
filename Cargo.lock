@@ -3,6 +3,19 @@
 version = 4
 
 [[package]]
+name = "avcs-cli"
+version = "0.1.0"
+dependencies = [
+ "avcs-core",
+ "avcs-reducer",
+ "avcs-repo",
+ "avcs-store",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "avcs-core"
 version = "0.1.0"
 dependencies = [
