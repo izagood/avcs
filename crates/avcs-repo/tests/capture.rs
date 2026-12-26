@@ -213,6 +213,11 @@ fn what_could_not_be_checked_out_is_not_deleted() {
         work.put_anywhere(path, path);
     }
     work.check_out();
+    // Also if there is no record of the checkout, as after that of another implementation.
+    let record = work.store.read_aux("projection.json").unwrap().unwrap();
+    work.store.write_aux("projection.json", b"{}").unwrap();
+    assert_eq!(work.commit().operations.len(), 0);
+    work.store.write_aux("projection.json", &record).unwrap();
     work.write("new", "1");
     let done = work.commit();
     assert_eq!(
