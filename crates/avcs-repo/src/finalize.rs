@@ -197,18 +197,19 @@ pub enum Refusal {
     /// No maintainer is among those who approved the checkpoint.
     #[error("needs the approval of a maintainer")]
     OwnerApproval,
-    /// There is more to merge than is merged at once, so the tree is without something that nothing
-    /// speaks against; see [`Fold::set_aside`] and [`Fold::unmerged`]. Decide about it, or build on
-    /// what is there.
+    /// There is more to merge than is merged at once, so the tree is without something of the history
+    /// that nothing speaks against; see [`Fold::set_aside`] and [`Fold::unmerged`]. Decide about it,
+    /// or build on what is there.
     #[error(
         "{} operation(s) are left out and {} file(s) are not merged because there is too much to merge",
         operations.count,
         files.count
     )]
     Unmerged {
-        /// The operations that are set aside.
+        /// The operations of the history that are set aside.
         operations: Listed<String>,
-        /// The files that are not merged.
+        /// The files that are not merged and where something of the history waits for a decision
+        /// that was not part of the head.
         files: Listed<String>,
     },
     /// The operations of the head give other files than when it was finalized, and it takes too much
@@ -230,14 +231,30 @@ pub enum Refusal {
 }
 
 impl Refusal {
-    /// If `fold` is without something because there is too much to merge.
-    pub(crate) fn unmerged(fold: &Fold) -> Option<Self> {
-        if fold.set_aside.is_empty() && fold.unmerged.is_empty() {
+    /// If `fold` is without something of the history `within` because there is too much to merge.
+    /// `replaced` are the operations of the head: a file that is not merged is as they left it.
+    pub(crate) fn unmerged(
+        fold: &Fold,
+        within: &HashSet<String>,
+        replaced: &HashSet<String>,
+    ) -> Option<Self> {
+        let waits = |oid: &String| {
+            let status = fold.reduction.statuses.get(oid);
+            within.contains(oid)
+                && !replaced.contains(oid)
+                && status == Some(&OperationStatus::NeedsDecision)
+        };
+        let aside = fold.set_aside.iter().map(|s| &s.operation);
+        let aside: Vec<String> = aside.filter(|oid| within.contains(*oid)).cloned().collect();
+        let files = fold.unmerged.iter().zip(&fold.unmerged_ops);
+        let files = files.filter(|(_, ops)| ops.iter().any(waits));
+        let files: Vec<String> = files.map(|(u, _)| u.file.clone()).collect();
+        if aside.is_empty() && files.is_empty() {
             return None;
         }
         Some(Refusal::Unmerged {
-            operations: fold.set_aside.iter().map(|s| s.operation.clone()).collect(),
-            files: fold.unmerged.iter().map(|u| u.file.clone()).collect(),
+            operations: aside.into_iter().collect(),
+            files: files.into_iter().collect(),
         })
     }
 
@@ -798,7 +815,7 @@ fn compare(
         Ok(found) => found,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    if let Some(refusal) = Refusal::unmerged(&fold) {
+    if let Some(refusal) = Refusal::unmerged(&fold, &within, &replaced) {
         return Ok(Err(refusal));
     }
     let mut other = None;
@@ -1593,10 +1610,12 @@ pub(crate) mod common;
 #[cfg(test)]
 mod tests {
     use avcs_core::identity::{Keypair, sign_message};
+    use avcs_reducer::Limit;
     use serde_json::json;
 
     use super::common::Repo;
     use super::*;
+    use crate::read::OTHER_MAX;
 
     #[test]
     fn times_are_written_as_the_reference_implementation_does() {
@@ -1690,6 +1709,83 @@ mod tests {
             verdict.unwrap(),
             Verdict::Refused(Refusal::HeadMoved { current: head })
         );
+    }
+
+    #[test]
+    fn a_file_that_is_not_merged_holds_up_only_what_waits_in_it() {
+        let r = Repo::new();
+        let (ai, m) = (
+            r.member("ai:a", "proposer"),
+            r.member("human:m", "maintainer"),
+        );
+        r.protection(json!({}));
+        let text = |n: usize| -> String {
+            let lines = (0..9).map(|i| format!("{}{i}\n", if i == n { "new " } else { "" }));
+            lines.collect()
+        };
+        let base = r.blob(&text(99));
+        let first = r.write_blob("f", &base, &[], &ai);
+        let edit = |n: usize| {
+            r.put(
+                json!({ "type": "operation", "sessionOid": "s", "intentOid": r.intent(),
+                    "actor": { "kind": "ai_agent", "id": "ai:a" },
+                    "target": { "entityKind": "file", "entityId": "f" },
+                    "body": { "kind": "edit_file", "path": "f", "baseBlobOid": base,
+                        "blobOid": r.blob(&text(n)) },
+                    "causalDeps": [first], "declaredPurpose": "p", "lamport": 2 + n,
+                    "createdAt": "t" }),
+                Some(&ai),
+            )
+        };
+        let ask = |checkpoint: &str| {
+            let parent = r.store.get_ref("head:main").unwrap();
+            let message = finalize_message("main", checkpoint, parent.as_deref());
+            let signature = sign_message(&m.private_key, &message).unwrap();
+            let request = Finalize {
+                view: "main",
+                checkpoint,
+                parent: parent.as_deref(),
+                by: "human:m",
+                signature: Some(&signature),
+            };
+            finalize(&r.store, &request).unwrap()
+        };
+        assert_eq!(
+            ask(&r.checkpoint(&[&first], &r.tree_hash())),
+            Verdict::Finalized
+        );
+        let edits = [edit(1), edit(7)];
+        // Something else waits for a decision, so it takes the whole view to get the tree.
+        let [x, _] = ["1", "2"].map(|text| r.write_blob("x", &r.blob(text), &[], &ai));
+        let other = r.write_blob("c", &r.blob("3"), &[&x], &ai);
+
+        OTHER_MAX.set(Some((Limit::ComparedLines, 0)));
+        let fold = crate::fold_view(&r.store, "main", &FoldOptions::default()).unwrap();
+        let files: Vec<&str> = fold.unmerged.iter().map(|u| u.file.as_str()).collect();
+        assert_eq!(files, ["f"]);
+        assert_eq!(fold.set_aside.len(), 2);
+        let tree = &fold.reduction.tree_hash;
+        let refused = Refusal::Unmerged {
+            operations: [edits[0].clone()].into_iter().collect(),
+            files: ["f".to_owned()].into_iter().collect(),
+        };
+        let with = r.checkpoint(&[&first, &other, &edits[0]], tree);
+        assert_eq!(ask(&with), Verdict::Refused(refused));
+        let without = r.checkpoint(&[&first, &other], tree);
+        assert_eq!(ask(&without), Verdict::Finalized);
+
+        // What waits for a choice is not set aside.
+        let set: HashSet<String> = [first.clone(), edits[0].clone()].into();
+        let mut fold = fold;
+        fold.set_aside.clear();
+        let head: HashSet<String> = [first].into();
+        let files = |refusal| match refusal {
+            Some(Refusal::Unmerged { operations, files }) => (operations.count, files.count),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(files(Refusal::unmerged(&fold, &set, &head)), (0, 1));
+        assert_eq!(Refusal::unmerged(&fold, &set, &set), None);
+        OTHER_MAX.set(None);
     }
 
     #[test]

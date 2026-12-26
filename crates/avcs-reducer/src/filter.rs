@@ -92,6 +92,8 @@ pub struct Filtered {
     /// there would have been too much of. Nothing in it needs to be in `set_aside`: what waits for
     /// a choice can change which of the settled operations count.
     pub unmerged: Vec<(String, Limit)>,
+    /// The operations about each of `unmerged`.
+    pub unmerged_ops: Vec<Vec<String>>,
     /// What it took.
     pub used: Cost,
     /// The groups of files that were merged: the first path of each, what was expected and what
@@ -107,6 +109,7 @@ impl Filtered {
             file_conflicts,
             set_aside: Vec::new(),
             unmerged: Vec::new(),
+            unmerged_ops: Vec::new(),
             used: Cost::default(),
             merged: Vec::new(),
         }
@@ -927,6 +930,8 @@ impl<'a> Work<'a> {
             used = used.and(spent);
             out.add(o.settled);
             out.unmerged.push((b.path.clone(), refused));
+            let ops = b.ops.iter().map(|&i| self.run.oid(i));
+            out.unmerged_ops.push(ops.collect());
             self.fall_back(b, &settled, &sides[ALL], refused, &mut out);
         }
         Ok(self.finish(out, used, merged)?)
@@ -1116,6 +1121,7 @@ impl<'a> Work<'a> {
             file_conflicts,
             set_aside,
             unmerged: out.unmerged,
+            unmerged_ops: out.unmerged_ops,
             used,
             merged,
         })
@@ -1158,6 +1164,7 @@ struct Output {
     synth: BTreeMap<String, SynthBlob>,
     found: Vec<(usize, FileConflict, Vec<usize>)>,
     unmerged: Vec<(String, Limit)>,
+    unmerged_ops: Vec<Vec<String>>,
 }
 
 impl Output {

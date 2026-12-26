@@ -375,11 +375,8 @@ fn answer(
         let conflicts = contentions(store, trust, view, fold)?;
         return Ok(Answer::Conflict(conflicts));
     }
-    if !fold.set_aside.is_empty() || !fold.unmerged.is_empty() {
-        return Ok(Answer::Refused(Refusal::Unmerged {
-            operations: fold.set_aside.into_iter().map(|s| s.operation).collect(),
-            files: fold.unmerged.into_iter().map(|u| u.file).collect(),
-        }));
+    if let Some(refusal) = Refusal::unmerged(&fold, &both, &theirs) {
+        return Ok(Answer::Refused(refusal));
     }
 
     let mut joined = joined(basis, ticket, &submitted, &fold);

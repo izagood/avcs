@@ -490,6 +490,46 @@ fn nothing_is_left_out_for_there_being_too_much() {
 }
 
 #[test]
+fn what_is_left_out_beside_the_history_holds_nobody_up() {
+    let t = Team::new(json!({}));
+    let text = |n: usize| -> String {
+        let lines = (0..40).map(|i| format!("{}{i}\n", if i == n { "new " } else { "" }));
+        lines.collect()
+    };
+    let blob = t.r.blob(&text(99));
+    let base = t.r.write_blob("f", &blob, &[], &t.ai);
+    t.advance(&t.r.checkpoint(&[&base], &t.r.tree_hash()));
+    for n in 0..9 {
+        t.r.put(
+            json!({ "type": "operation", "sessionOid": "s", "intentOid": t.r.intent(),
+                "actor": { "kind": "ai_agent", "id": "ai:a" },
+                "target": { "entityKind": "file", "entityId": "f" },
+                "body": { "kind": "edit_file", "path": "f", "baseBlobOid": blob,
+                    "blobOid": t.r.blob(&text(4 * n)) },
+                "causalDeps": [base], "declaredPurpose": "p", "lamport": 2, "createdAt": "t" }),
+            Some(&t.ai),
+        );
+    }
+    // Something else waits for a decision, so it takes the whole view to get the tree.
+    let x = t.put("x", "1", false, &[]);
+    t.put("x", "2", false, &[]);
+    t.put("c", "3", false, &[&x]);
+    let fold = fold_view(&t.r.store, "main", &FoldOptions::default()).unwrap();
+    assert_eq!(fold.set_aside.len(), 1);
+    let aside = &fold.set_aside[0].operation;
+    let mut heads: Vec<&str> = fold.reduction.head_ops.iter().map(String::as_str).collect();
+    let cp = t.r.checkpoint(&heads, &fold.reduction.tree_hash);
+    heads.push(aside);
+    let more = t.r.checkpoint(&heads, &fold.reduction.tree_hash);
+    let expected = Refusal::Unmerged {
+        operations: [aside.clone()].into_iter().collect(),
+        files: Vec::new().into_iter().collect(),
+    };
+    assert_eq!(t.refusal(&more), expected);
+    assert_eq!(t.advance(&cp), cp);
+}
+
+#[test]
 fn a_workspace_has_to_land_first() {
     let t = Team::new(json!({}));
     let a = t.put("a", "1", false, &[]);
