@@ -1,6 +1,7 @@
 //! Applying operations to the tree, and settling the lines that concurrent edits contend for.
 
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -14,8 +15,8 @@ use crate::cmp_utf16;
 use crate::graph::oid;
 use crate::limits::{Limit, Meter, TextShape};
 use crate::merge3::{
-    ConflictRegion, OnConflict, RegionOption, dedup_in_order, diff_hunks, merge3_metered,
-    whole_file_region,
+    ConflictRegion, MAX_LINES, OnConflict, RegionOption, dedup_in_order, diff_bytes, diff_hunks,
+    merge3_metered, whole_file_region,
 };
 use crate::reducer::{
     AutoDecision, Conflict, ConflictKind, ConflictOption, OptionScore, ReduceError, ReduceInput,
@@ -346,13 +347,19 @@ fn edit<'a>(
         if held.is_some() {
             return Ok(());
         }
+        // Counted before it is copied. What it takes the place of may go, so by itself.
+        run.meter.check(Limit::MergedBytes, new.len() as u64)?;
         trails.insert(path.clone(), Trail::default());
         (new.to_vec(), new_shape)
     } else {
+        // Merging holds each of them as text, and the result next to them.
+        let texts = base_shape.bytes + new_shape.bytes + current_shape.bytes;
+        run.meter.check(Limit::MergedBytes, texts)?;
         let base = text_of(base, base_shape);
         let trail = trails.entry(path.clone()).or_default();
         let applied = &trail.ops[..];
-        let base_lines: Vec<&str> = base.split('\n').collect();
+        // Only for a file that is merged by line; others can have far too many.
+        let base_lines = OnceCell::new();
         let mut look = |incumbent: usize| {
             let op: &'a Operation = run.g.ops[incumbent];
             let blob = present(&op.body.blob_oid);
@@ -360,9 +367,17 @@ fn edit<'a>(
                 let blob_shape = blob.map_or(TextShape::EMPTY, shape);
                 run.meter.read(base_shape.bytes + blob_shape.bytes)?;
                 let text = text_of(blob.map_or(&[][..], content), blob_shape);
-                let lines: Vec<&str> = text.split('\n').collect();
-                run.meter.compare(base_lines.len(), lines.len())?;
-                let hunks = diff_hunks(&base_lines, &lines);
+                let base_lines: &Vec<&str> = base_lines.get_or_init(|| base.split('\n').collect());
+                let count = text.split('\n').count();
+                run.meter.compare(base_lines.len(), count)?;
+                // The size is checked before comparing.
+                if count > MAX_LINES {
+                    let held = texts + blob_shape.bytes + diff_bytes(base_lines.len(), count);
+                    run.meter.check(Limit::MergedBytes, held)?;
+                }
+                let mut lines: Vec<&str> = Vec::with_capacity(count);
+                lines.extend(text.split('\n'));
+                let hunks = diff_hunks(base_lines, &lines);
                 Ok(hunks.iter().map(|h| (h.start, h.end)).collect())
             })?;
             let (score, excluded) = run.weigh(incumbent);

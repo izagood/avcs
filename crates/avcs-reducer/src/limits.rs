@@ -28,7 +28,9 @@ pub enum Limit {
     /// Lines compared, over all comparisons. Each counts the lines of both files, 16 for itself
     /// and one for every 256 pairs of lines.
     ComparedLines,
-    /// Bytes of merged files held at one time.
+    /// Bytes of merged files held at one time. Also of the three texts that go into one merge: the
+    /// base, the edit and the current file, checked before merging them. The size is
+    /// also checked before comparing an edit from before.
     MergedBytes,
     /// Bytes of the contents read to apply edits, as text, counted each time.
     ReadBytes,
@@ -391,8 +393,8 @@ mod tests {
             (Limit::LinesTimesEdits, 9),
             // 3 + 3 lines: once per edit to look for conflicts, then 1 + 2 + 2 to merge them.
             (Limit::ComparedLines, 8 * (6 + 16)),
-            // Only the latest merge is held, not the ones it replaced.
-            (Limit::MergedBytes, 5),
+            // Base, edit and current file. Only the latest merge is held, not those it replaced.
+            (Limit::MergedBytes, 15),
             // Base, edit and current file: 3 x 5 bytes each time.
             (Limit::ReadBytes, 45),
             (Limit::ConflictBytes, 20),
@@ -470,6 +472,77 @@ mod tests {
         blobs.insert("bin".into(), b"\0\xff".to_vec());
         let binary = (8 + 4 + 8) + (8 + 3 + 4);
         assert_limit(&edits(&["bin", "a"]), &blobs, Limit::ReadBytes, binary);
+    }
+
+    #[test]
+    fn the_size_of_a_merge_is_checked_before_it() {
+        let mut blobs = contents(&[("base", "1\n2"), ("a", "1\nZ"), ("b", "Y")]);
+        // Base, edit and current file, which is the base at first.
+        assert_limit(&edits(&["a"]), &blobs, Limit::MergedBytes, 3 + 3 + 3);
+        assert_limit(&edits(&["b"]), &blobs, Limit::MergedBytes, 3 + 1 + 3);
+        // 4 bytes, and 8 as text.
+        blobs.insert("raw".into(), b"\xff\xff\n2".to_vec());
+        assert_limit(&edits(&["raw"]), &blobs, Limit::MergedBytes, 3 + 8 + 3);
+        // The merges held at the end can still be more than what goes into any one of them.
+        let mut ops = edits(&["n0", "n1", "n2", "n3"]);
+        for (i, op) in ops.iter_mut().enumerate() {
+            op.body.path = Some(format!("f{i}"));
+            blobs.insert(format!("n{i}"), format!("1\n{i}").into_bytes());
+        }
+        assert_limit(&ops, &blobs, Limit::MergedBytes, 4 * 3);
+    }
+
+    #[test]
+    fn a_binary_file_counts_only_for_what_is_held() {
+        // It is not merged, so its base and the way it reads as text do not matter.
+        let mut blobs = contents(&[("base", "1\n2")]);
+        blobs.insert("bin".into(), b"\0\xff\xff\xff".to_vec());
+        assert_limit(&edits(&["bin"]), &blobs, Limit::MergedBytes, 4);
+        assert_limit(&edits(&["bin", "bin"]), &blobs, Limit::MergedBytes, 4);
+    }
+
+    #[test]
+    fn a_file_too_long_to_merge_by_line_is_still_taken_whole() {
+        let long = |last: &str| "\n".repeat(MAX_LINES) + last;
+        let (base, a, b) = (long("0"), long("1"), long("2"));
+        let blobs = contents(&[("base", &base), ("a", &a), ("b", &b)]);
+        let size = MAX_LINES as u64 + 1;
+        assert_limit(&edits(&["a"]), &blobs, Limit::MergedBytes, 3 * size);
+        assert_limit(&edits(&["a", "b"]), &blobs, Limit::MergedBytes, 3 * size);
+    }
+
+    #[test]
+    fn the_size_of_a_comparison_is_checked_before_it() {
+        let count = |base: &str, lines: usize| {
+            let blobs = contents(&[
+                ("base", base),
+                ("a", &"\n".repeat(lines - 1)),
+                ("b", "Y"),
+                ("other", "Z"),
+                ("c", "W"),
+            ]);
+            let mut ops = edits(&["a", "b", "c"]);
+            ops[2].body.base_blob_oid = Some("other".into());
+            (ops, blobs)
+        };
+        let size = MAX_LINES + 1;
+        // Base, edit and current file, then the text, its lines and the pairs of lines.
+        let (ops, blobs) = count("0", size);
+        let actual = 3 + (size - 1) + size * 128 + size / 8;
+        assert_limit(&ops, &blobs, Limit::MergedBytes, actual as u64);
+        // The lines of the base count too.
+        let (ops, mut blobs) = count("0", size);
+        blobs.insert("other".into(), "\n".repeat(999).into_bytes());
+        let actual = (1 + 1 + 999) + (size - 1) + size * 128 + 1000 * size / 8;
+        assert_limit(&ops, &blobs, Limit::MergedBytes, actual as u64);
+        // One line less can be merged by line, and only what goes into the merge counts.
+        let (ops, blobs) = count("0", MAX_LINES);
+        assert_limit(
+            &ops,
+            &blobs,
+            Limit::MergedBytes,
+            1 + 1 + (MAX_LINES as u64 - 1),
+        );
     }
 
     #[test]
