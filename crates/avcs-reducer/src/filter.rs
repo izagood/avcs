@@ -19,6 +19,7 @@ use crate::aliases::Aliases;
 use crate::cmp_utf16;
 use crate::graph::{Graph, has, oid};
 use crate::limits::{Cost, Limit, Meter, Shape, comparison, lines_times_edits};
+use crate::losses::{Lose, Loss, WORK};
 use crate::merge3::{MAX_LINES, diff_bytes};
 use crate::reducer::{
     AutoDecision, Conflict, ReduceError, ReduceInput, Reduction, Run, SynthBlob, groups,
@@ -97,6 +98,9 @@ pub struct Filtered {
     /// The groups of files that were merged: the first path of each, what was expected and what
     /// it took.
     pub merged: Vec<(String, Cost, Cost)>,
+    /// What is lost of the operations that [`materialize_filtered_losing`] was asked about. Not of
+    /// those that are set aside: their status tells.
+    pub losses: Vec<Loss>,
 }
 
 impl Filtered {
@@ -109,6 +113,7 @@ impl Filtered {
             unmerged: Vec::new(),
             used: Cost::default(),
             merged: Vec::new(),
+            losses: Vec::new(),
         }
     }
 }
@@ -133,6 +138,8 @@ struct Side<'a> {
     projected: Vec<usize>,
     /// What is accepted, ascending.
     accepted: Vec<usize>,
+    /// Whether others carry the effect of each operation.
+    superseded: Vec<bool>,
 }
 
 /// Why there is no result.
@@ -186,6 +193,7 @@ struct Folded {
     /// The bytes of merged files that are kept, and how many more were held on the way.
     kept: u64,
     slack: u64,
+    losses: Vec<Loss>,
 }
 
 struct Work<'a> {
@@ -204,6 +212,9 @@ struct Work<'a> {
     /// Whether somebody else built on each operation.
     leaned_on: Option<Vec<bool>>,
     links: Links,
+    /// The operations to tell the losses of, and how much work may still be done for it.
+    lose: Option<&'a HashSet<String>>,
+    lose_left: Cell<u64>,
 }
 
 /// [`materialize_until`](crate::materialize_until), which sets edits aside instead of failing
@@ -215,7 +226,20 @@ pub fn materialize_filtered(
     max: &dyn Fn(Limit) -> u64,
     stop: &dyn Fn() -> bool,
 ) -> Result<Filtered, Failed> {
+    materialize_filtered_losing(input, filter, max, stop, None)
+}
+
+/// [`materialize_filtered`], which also tells what is lost of the operations `of`.
+#[doc(hidden)]
+pub fn materialize_filtered_losing(
+    input: ReduceInput,
+    filter: Filter,
+    max: &dyn Fn(Limit) -> u64,
+    stop: &dyn Fn() -> bool,
+    of: Option<&HashSet<String>>,
+) -> Result<Filtered, Failed> {
     let mut work = Work::new(input, filter, max, stop)?;
+    work.lose = of;
     let settled = work.only_settled()?;
     let files = work.files();
     let mut refused = Vec::new();
@@ -255,7 +279,7 @@ pub fn settled_cost(
     let bundles = work.bundles(&sides[SETTLED..], &[]);
     let (mut used, mut slack) = (Cost::default(), 0);
     for b in &bundles {
-        let folded = work.fold(b, &sides[SETTLED], 0, work.most().less(used));
+        let folded = work.fold(b, &sides[SETTLED], 0, work.most().less(used), None);
         let folded = folded.map_err(|e| work.failed(e, &bundles, &sides[SETTLED]))?;
         slack = slack.max(folded.slack);
         used = used.and(folded.spent());
@@ -281,6 +305,7 @@ impl Folded {
         self.tree.extend(other.tree);
         self.synth.extend(other.synth);
         self.found.extend(other.found);
+        self.losses.extend(other.losses);
     }
 }
 
@@ -338,6 +363,8 @@ impl<'a> Work<'a> {
             aside: vec![None; run.g.ops.len()],
             leaned_on: None,
             links,
+            lose: None,
+            lose_left: Cell::new(WORK),
             run,
         })
     }
@@ -634,20 +661,22 @@ impl<'a> Work<'a> {
         order.dedup();
         let mut projected = g.topological(&order);
         projected.retain(left);
-        let side = |projected: Vec<usize>, accepted: Vec<usize>| {
+        let side = |projected: Vec<usize>, state: &State| {
+            let accepted = state.with(&accepted);
+            let superseded = state.status.iter();
             let mut ascending = projected.clone();
             ascending.sort_unstable();
             Side {
                 aliases: [Aliases::new(g, &ascending), Aliases::new(g, &accepted)],
                 projected,
                 accepted,
+                superseded: superseded
+                    .map(|s| *s == OperationStatus::Superseded)
+                    .collect(),
             }
         };
         let alone = g.topological(&settled.with(self.run.input.project));
-        [
-            side(projected, self.all.with(&accepted)),
-            side(alone, settled.with(&accepted)),
-        ]
+        [side(projected, &self.all), side(alone, settled)]
     }
 
     /// The files by what renames connect them.
@@ -744,13 +773,15 @@ impl<'a> Work<'a> {
         most
     }
 
-    /// Fold what `side` has of `b`, with at most `share`.
+    /// Fold what `side` has of `b`, with at most `share`. `lose`: also tell what is lost,
+    /// where that side tells which operations others carry the effect of.
     fn fold(
         &self,
         b: &Bundle,
         side: &Side<'a>,
         n: usize,
         share: Cost,
+        lose: Option<&Side>,
     ) -> Result<Folded, ReduceError> {
         let run = &self.run;
         run.meter.begin(share);
@@ -770,7 +801,15 @@ impl<'a> Work<'a> {
                 *at = first[fc.file.as_str()];
             }
         }
-        let (mut p, _) = replay(run, &b.projected[n], projected, None)?;
+        let lose = self.lose.zip(lose).map(|(of, by)| {
+            let superseded = b.ops.iter().copied().filter(|&i| by.superseded[i]);
+            Lose {
+                of,
+                superseded: superseded.collect(),
+                left: &self.lose_left,
+            }
+        });
+        let (mut p, losses) = replay(run, &b.projected[n], projected, lose)?;
         let mut kept = 0;
         let mut synth = Vec::new();
         for o in p.tree.values() {
@@ -789,6 +828,7 @@ impl<'a> Work<'a> {
             slack: run.meter.used().held_bytes - kept,
             used: run.meter.used(),
             kept,
+            losses,
         })
     }
 
@@ -799,11 +839,12 @@ impl<'a> Work<'a> {
         parts: &[Bundle],
         side: &Side<'a>,
         share: Cost,
+        lose: Option<&Side>,
     ) -> Result<Folded, ReduceError> {
         let mut all = Folded::default();
         for &part in &b.parts {
             let share = share.less(all.spent());
-            all.add(self.fold(&parts[part], side, 0, share)?);
+            all.add(self.fold(&parts[part], side, 0, share, lose)?);
         }
         Ok(all)
     }
@@ -832,7 +873,9 @@ impl<'a> Work<'a> {
                     .chain(&b.accepted[ALL])
                     .all(as_settled);
             let share = most.less(used).less(reserved);
-            let folded = self.fold_settled(b, &parts, &sides[SETTLED], share);
+            // What is not merged can be decided in another way all the same.
+            let lose = same.then_some(&sides[ALL]);
+            let folded = self.fold_settled(b, &parts, &sides[SETTLED], share, lose);
             let folded = folded.map_err(|e| self.failed(e, &parts, &sides[SETTLED]))?;
             if same {
                 used = used.and(folded.spent());
@@ -899,7 +942,7 @@ impl<'a> Work<'a> {
             };
             let refused = match refused {
                 Some(limit) => limit,
-                None => match self.fold(b, &sides[ALL], ALL, own) {
+                None => match self.fold(b, &sides[ALL], ALL, own, Some(&sides[ALL])) {
                     Ok(folded) => {
                         spend(folded.spent());
                         reserved = reserved.less(o.settled.spent());
@@ -926,6 +969,12 @@ impl<'a> Work<'a> {
             reserved = reserved.less(spent);
             used = used.and(spent);
             out.add(o.settled);
+            if self.lose.is_some() {
+                // It was not known yet that this is what is shown. It fits, as it did before.
+                let side = &sides[SETTLED];
+                let again = self.fold_settled(b, &parts, side, most, Some(side))?;
+                out.losses.extend(again.losses);
+            }
             out.unmerged.push((b.path.clone(), refused));
             self.fall_back(b, &settled, &sides[ALL], refused, &mut out);
         }
@@ -1058,9 +1107,21 @@ impl<'a> Work<'a> {
                 continue;
             }
             let status = &self.all.status[i];
+            let there = matches!(status, Accepted | Superseded);
+            // Only the first edit of a file is shown, as it is.
+            let of_interest = self
+                .lose
+                .is_some_and(|of| of.contains(oid(self.run.g.ops[i])));
+            if there && of_interest {
+                out.losses.push(Loss {
+                    op: self.run.oid(i),
+                    place: None,
+                    path: b.path.as_str().into(),
+                    certain: false,
+                });
+            }
             let covered = *status == Superseded && shown.iter().any(|&s| self.run.g.descends(s, i));
             // What waits for a choice is among the conflicts already.
-            let there = matches!(status, Accepted | Superseded);
             if there && !covered && !shown.contains(&i) {
                 self.all.status[i] = NeedsDecision;
                 self.aside[i] = Some(limit);
@@ -1118,6 +1179,7 @@ impl<'a> Work<'a> {
             unmerged: out.unmerged,
             used,
             merged,
+            losses: out.losses,
         })
     }
 }
@@ -1158,12 +1220,14 @@ struct Output {
     synth: BTreeMap<String, SynthBlob>,
     found: Vec<(usize, FileConflict, Vec<usize>)>,
     unmerged: Vec<(String, Limit)>,
+    losses: Vec<Loss>,
 }
 
 impl Output {
     fn add(&mut self, folded: Folded) {
         self.tree.extend(folded.tree);
         self.found.extend(folded.found);
+        self.losses.extend(folded.losses);
         for (oid, blob) in folded.synth {
             self.add_synth(oid, blob);
         }

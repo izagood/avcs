@@ -12,7 +12,7 @@ use avcs_objects::{
 use avcs_reducer::policy::{Evaluation, compute_reliability_with};
 use avcs_reducer::{
     Failed, FileConflict, Filter, Filtered, Limit, Loss, ReduceError, ReduceInput, Reduction,
-    materialize_filtered, materialize_losing,
+    materialize_filtered_losing, materialize_losing,
 };
 use avcs_store::membership::Voucher;
 use avcs_store::{ObjectStore, StoreError};
@@ -274,12 +274,12 @@ pub(crate) fn fold(
     let scope_losses = scope.losses;
     let mut found = gather(store, trust, name, options, scope)?;
     let heard = hear(&mut found)?;
-    let (filtered, losses) = found.reduce_all(&heard, &heard.standing(&found.ops), scope_losses)?;
+    let filtered = found.reduce_all(&heard, &heard.standing(&found.ops), scope_losses)?;
     let (set_aside, unmerged) = found.left_out(&filtered);
     let mut fold = Fold {
         reduction: filtered.reduction,
         file_conflicts: filtered.file_conflicts,
-        losses: losses.into_iter().collect(),
+        losses: filtered.losses.into_iter().collect(),
         set_aside,
         unmerged,
         pending: found.pending,
@@ -993,7 +993,7 @@ impl Gathered<'_> {
         heard: &Heard,
         reliability: &HashMap<String, i64>,
     ) -> Result<(Reduction, Vec<FileConflict>), RepoError> {
-        let (filtered, _) = self.reduce_all(heard, reliability, None)?;
+        let filtered = self.reduce_all(heard, reliability, None)?;
         Ok((filtered.reduction, filtered.file_conflicts))
     }
 
@@ -1023,7 +1023,7 @@ impl Gathered<'_> {
         heard: &Heard,
         reliability: &HashMap<String, i64>,
         of: Option<&HashSet<String>>,
-    ) -> Result<(Filtered, Vec<Loss>), RepoError> {
+    ) -> Result<Filtered, RepoError> {
         let input = ReduceInput {
             ops: &self.ops,
             evidence: &heard.evidence,
@@ -1039,7 +1039,10 @@ impl Gathered<'_> {
         let stop = self.records.store.stop();
         let reduced = match &self.filter {
             None => materialize_losing(input, &max_of, stop, of)
-                .map(|(r, found, losses)| (Filtered::whole(r, found), losses))
+                .map(|(reduction, file_conflicts, losses)| Filtered {
+                    losses,
+                    ..Filtered::whole(reduction, file_conflicts)
+                })
                 .map_err(Failed::from),
             Some(known) => {
                 let filter = Filter {
@@ -1047,14 +1050,7 @@ impl Gathered<'_> {
                     people: &known.people,
                     held: &known.held,
                 };
-                // It does not tell what is lost, so that is unknown of all of them.
-                let unknown = of.into_iter().flatten().map(|op| Loss {
-                    op: op.clone(),
-                    place: None,
-                    path: "".into(),
-                    certain: false,
-                });
-                materialize_filtered(input, filter, &max_of, stop).map(|f| (f, unknown.collect()))
+                materialize_filtered_losing(input, filter, &max_of, stop, of)
             }
         };
         reduced.map_err(|Failed { source, shares }| match source {
@@ -1348,9 +1344,8 @@ mod tests {
             |f: &Fold, i: &usize| f.reduction.statuses[&ops[*i]] == OperationStatus::NeedsDecision;
         let (without, with) = (folded(false), folded(true));
         assert!(!(0..ops.len()).any(|i| waits(&without, &i)));
-        // Whether they lose anything is not found out then.
-        assert!(with.losses.iter().all(|l| l.place.is_none()));
-        assert_eq!(with.losses.len(), ops.len());
+        // Of what is left out it is not told, and there is less that others lose lines to.
+        assert!(with.losses.is_subset(&without.losses));
         (0..ops.len()).filter(|i| waits(&with, i)).collect()
     }
 

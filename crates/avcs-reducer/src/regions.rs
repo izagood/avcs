@@ -1,7 +1,7 @@
 //! Applying operations to the tree, and settling the lines that concurrent edits contend for.
 
 use std::borrow::Cow;
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -14,7 +14,7 @@ use crate::aliases::Aliases;
 use crate::cmp_utf16;
 use crate::graph::oid;
 use crate::limits::{Limit, Meter, TextShape};
-use crate::losses::{Contest, Loss, Losses, Merging};
+use crate::losses::{Contest, Lose, Loss, Losses, Merging, WORK};
 use crate::merge3::{
     ConflictRegion, MAX_LINES, OnConflict, RegionOption, dedup_in_order, diff_bytes, diff_hunks,
     merge3_metered, whole_file_region,
@@ -310,7 +310,13 @@ pub(crate) fn project<'a>(
     of: Option<&'a HashSet<String>>,
 ) -> Result<(Projection<'a>, Vec<Loss>), ReduceError> {
     let aliases = Aliases::new(&run.g, projected);
-    replay(run, &run.g.topological(projected), &aliases, of)
+    let left = Cell::new(WORK);
+    let lose = of.map(|of| Lose {
+        of,
+        superseded: run.with_status(&[OperationStatus::Superseded]),
+        left: &left,
+    });
+    replay(run, &run.g.topological(projected), &aliases, lose)
 }
 
 /// [`project`] where `projected` are in the order in which they are replayed.
@@ -318,7 +324,7 @@ pub(crate) fn replay<'a>(
     run: &Run<'a>,
     projected: &[usize],
     aliases: &Aliases<'a>,
-    of: Option<&'a HashSet<String>>,
+    lose: Option<Lose<'_, 'a>>,
 ) -> Result<(Projection<'a>, Vec<Loss>), ReduceError> {
     let g = &run.g;
     let names = |i: &usize| {
@@ -338,7 +344,7 @@ pub(crate) fn replay<'a>(
     };
     let mut memo = SpanMemo::default();
     let resolve = |path: &str, i| aliases.resolve(g, path, i).to_owned();
-    let mut losses = of.map(|of| Losses::new(run, projected, of, resolve));
+    let mut losses = lose.map(|lose| Losses::new(run, projected, lose, resolve));
     // Which operations the current content of each path is made of.
     let mut trails: HashMap<String, Trail> = HashMap::new();
     let filled = |s: &Option<String>| s.clone().filter(|s| !s.is_empty());
@@ -408,7 +414,7 @@ fn edit<'a>(
     run: &Run<'a>,
     p: &mut Projection<'a>,
     trails: &mut HashMap<String, Trail<'a>>,
-    (memo, losses): (&mut SpanMemo<'a>, &mut Option<Losses<'a>>),
+    (memo, losses): (&mut SpanMemo<'a>, &mut Option<Losses<'_, 'a>>),
     i: usize,
     path: String,
     blob: &'a str,

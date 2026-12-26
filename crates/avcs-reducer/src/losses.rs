@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use avcs_core::bytes::is_binary;
-use avcs_objects::{Operation, OperationKind, OperationStatus};
+use avcs_objects::{Operation, OperationKind};
 
 use crate::graph::{has, oid};
 use crate::merge3::{MAX_LINES, diff_hunks};
@@ -31,7 +31,7 @@ pub struct Loss {
 }
 
 /// How much work it is at most to find out: about so many steps.
-const WORK: u64 = 2_000_000_000;
+pub(crate) const WORK: u64 = 2_000_000_000;
 /// Changes that are kept before starting over, about 32 MB.
 const KEPT: usize = 1 << 20;
 const ALL: Range<usize> = 0..usize::MAX;
@@ -73,8 +73,19 @@ pub(crate) struct Merging<'r, 'a> {
     pub with: &'r [usize],
 }
 
+/// What to find out about.
+#[derive(Clone)]
+pub(crate) struct Lose<'r, 'a> {
+    /// The operations that are of interest.
+    pub of: &'a HashSet<String>,
+    /// The operations that others, which were built on them, carry the effect of.
+    pub superseded: Vec<usize>,
+    /// How much work may still be done, for all files together.
+    pub left: &'r Cell<u64>,
+}
+
 /// Notes what is lost.
-pub(crate) struct Losses<'a> {
+pub(crate) struct Losses<'r, 'a> {
     /// Only these operations are of interest.
     of: &'a HashSet<String>,
     /// Those of them that are not merged themselves, as others that were built on them say all that
@@ -84,20 +95,25 @@ pub(crate) struct Losses<'a> {
     found: HashMap<Arc<str>, HashMap<Found<'a>, bool>>,
     changes: HashMap<[&'a str; 2], Rc<[Change]>>,
     kept: usize,
-    left: Cell<u64>,
+    left: &'r Cell<u64>,
 }
 
-impl<'a> Losses<'a> {
+impl<'r, 'a> Losses<'r, 'a> {
     /// `projected` are the operations that the files are made of, and `resolve` tells what one of
     /// them means by a path.
     pub fn new(
         run: &Run,
         projected: &[usize],
-        of: &'a HashSet<String>,
+        lose: Lose<'r, 'a>,
         resolve: impl Fn(&str, usize) -> String,
     ) -> Self {
+        let Lose {
+            of,
+            superseded,
+            left,
+        } = lose;
         let mut carried: HashMap<String, Vec<usize>> = HashMap::new();
-        for i in run.with_status(&[OperationStatus::Superseded]) {
+        for i in superseded {
             let op = run.g.ops[i];
             let writes = [OperationKind::PutFile, OperationKind::EditFile].contains(&op.body.kind);
             if writes && of.contains(oid(op)) {
@@ -111,7 +127,7 @@ impl<'a> Losses<'a> {
             found: HashMap::new(),
             changes: HashMap::new(),
             kept: 0,
-            left: Cell::new(WORK),
+            left,
         };
         // Whatever was built on them can have been left out.
         let writes = projected.iter().copied().filter(|i| {
@@ -490,7 +506,7 @@ fn lines_of(content: &[u8]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use avcs_core::Value;
-    use avcs_objects::Decision;
+    use avcs_objects::{Decision, OperationStatus};
 
     use super::*;
     use crate::policy::default_policy;
