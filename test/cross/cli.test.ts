@@ -582,3 +582,115 @@ test("효력이 없을 결정은 쓰지 않는다", async () => {
   assert.equal(made.code, 0, made.err);
   assert.match(rust(["conflicts"], s.dir, home).out, /no open conflicts/);
 });
+
+test("root 키로 멤버를 임명하고 폐기한다", async () => {
+  const dir = (await sample()).dir;
+  const [home, away] = [{ AVCS_CONFIG_HOME: fresh() }, { AVCS_CONFIG_HOME: fresh() }];
+  const keys = fresh();
+  await mkdir(keys);
+  const root = join(keys, "root.pem");
+  const go = (args: string[], who = home): Ran => rust(args, dir, who);
+  const ok = (args: string[], who = home): Ran => {
+    const ran = go(args, who);
+    assert.deepEqual([ran.code, args.join(" ")], [0, args.join(" ")], ran.err);
+    return ran;
+  };
+
+  // root 키는 저장소 밖에만 만들고, 있는 파일을 덮지 않는다.
+  for (const inside of ["root.pem", ".avcs/root.pem", "src/../root.pem"]) assert.equal(go(["root", "new", inside]).code, 1, inside);
+  ok(["root", "new", root]);
+  if (process.platform !== "win32") assert.equal((await stat(root)).mode & 0o777, 0o600);
+  const made = await readFile(root, "utf8");
+  assert.equal(go(["root", "new", root]).code, 1);
+  assert.equal(await readFile(root, "utf8"), made);
+  assert.ok(!ok(["root", "ls"]).out.includes(made.split("\n")[1]!));
+
+  // 등록하지 않은 root 로는 임명하지 못한다.
+  ok(["key", "provision", "human:h"]);
+  const appoint = ["member", "add", "human:h", "--role", "maintainer", "--root-key", root];
+  assert.match(go(appoint).err, /does not trust the root key/);
+  ok(["root", "add", `${root}.pub`]);
+  assert.match(ok(appoint).out, /human:h is a maintainer here/);
+
+  // 다른 기기의 사람은 공개키를 보낸다. 저장소에 적힌 키는 쓰지 않는다.
+  ok(["key", "provision", "human:k"], away);
+  assert.match(go(["member", "add", "human:k", "--role", "reviewer", "--root-key", root]).err, /no key of human:k/);
+  const sent = join(keys, "k.pub");
+  const shown = ok(["key", "show", "human:k"], away).out;
+  assert.match(shown, /^-----BEGIN PUBLIC KEY-----\n[^\n]+\n-----END PUBLIC KEY-----\n$/);
+  await writeFile(sent, shown);
+  ok(["member", "add", "human:k", "--role", "reviewer", "--root-key", root, "--public-key", sent]);
+  assert.match(ok(["member", "ls"]).out, /members \(2\):\n {2}human:h {2}maintainer {2}key [0-9a-f]{64}\n {2}human:k {2}reviewer /);
+  // TS 도 그 멤버를 안다.
+  const reopened = await Repo.open(dir);
+  assert.deepEqual([await reopened.roleOf("human:h"), await reopened.roleOf("human:k")], ["maintainer", "reviewer"]);
+
+  for (const bad of [["--role", "king"], ["--role"], []]) assert.equal(go(["member", "add", "x", ...bad, "--root-key", root]).code, 1);
+  assert.equal(go(["member", "add", "human:h", "--role", "admin"]).code, 1);
+  assert.equal(go(["member", "add", "human:h", "--role", "admin", "--root-key", sent]).code, 1);
+
+  assert.match(go(["member", "revoke", "nobody", "--root-key", root]).err, /nothing was revoked/);
+  assert.match(ok(["member", "revoke", "human:k", "--root-key", root]).out, /counts no more/);
+  const left = ok(["member", "ls"]).out;
+  assert.match(left, /members \(1\):[^]*revoked keys \(1\):\n {2}human:k/);
+  assert.match(go(["member", "add", "human:k", "--role", "reader", "--root-key", root, "--public-key", sent]).err, /was revoked/);
+  assert.equal(await (await Repo.open(dir)).roleOf("human:k"), "reader");
+});
+
+test("root 키를 바꿀 때 폐기를 새 키로 다시 서명한다", async () => {
+  const dir = (await sample()).dir;
+  const home = { AVCS_CONFIG_HOME: fresh() };
+  const keys = fresh();
+  await mkdir(keys);
+  const [old, next] = [join(keys, "old.pem"), join(keys, "next.pem")];
+  const go = (...args: string[]): Ran => rust(args, dir, home);
+  const ok = (...args: string[]): Ran => {
+    const ran = go(...args);
+    assert.equal(ran.code, 0, `${args.join(" ")}: ${ran.err}`);
+    return ran;
+  };
+  for (const file of [old, next]) ok("root", "new", file);
+  const print = async (file: string): Promise<string> => {
+    const { createHash, createPublicKey } = await import("node:crypto");
+    return createHash("sha256").update(createPublicKey(await readFile(file, "utf8")).export({ type: "spki", format: "der" })).digest("hex");
+  };
+  ok("root", "add", `${old}.pub`);
+  for (const id of ["human:a", "human:b"]) {
+    ok("key", "provision", id);
+    ok("member", "add", id, "--role", "admin", "--root-key", old);
+  }
+  ok("member", "revoke", "human:a", "--root-key", old);
+  await new Promise((r) => setTimeout(r, 20));
+  ok("root", "add", `${next}.pub`);
+
+  const oldPrint = (await print(old)).slice(0, 16);
+  assert.match(go("root", "rm", oldPrint).err, /avcs member resign/);
+  const signed = ok("member", "resign", "--root-key", next).out;
+  // 임명은 저절로 넘어가지 않는다.
+  assert.match(signed, /signed {2,}?membership_\w+ {2}revokes human:a|signed membership_\w+ {2}revokes human:a/);
+  assert.match(signed, /check each of them[^]*appoints human:b/);
+  assert.match(ok("member", "resign", "--root-key", next).out, /nothing to sign again/);
+  // 덜 앞서는 키로는 바뀌지 않는다.
+  const revocation = /signed (membership_\w+)/.exec(signed)![1]!;
+  assert.match(go("member", "resign", revocation, "--root-key", old).err, /preferred/);
+  assert.equal(go("member", "resign", "membership_00", "--root-key", next).code, 1);
+
+  ok("root", "rm", oldPrint);
+  const after = go("member", "ls").out;
+  assert.match(after, /members \(0\):[^]*revoked keys \(1\):\n {2}human:a/);
+  ok("member", "add", "human:b", "--role", "admin", "--root-key", next);
+  assert.match(go("member", "ls").out, /members \(1\):\n {2}human:b/);
+});
+
+test("admin 이 서명하지 않은 redaction 이 있으면 멤버를 정할 때 알린다", async () => {
+  const s = await sample();
+  const home = { AVCS_CONFIG_HOME: fresh() };
+  const root = fresh();
+  await s.repo.store.put({ type: "redaction", blobOid: await s.repo.putBlob("x"), sha256: "0", length: 1, reason: "r", by: "human:h", createdAt: "2026-01-01T00:00:00.000Z" } as unknown as AnyObject);
+  assert.equal(rust(["root", "new", root], s.dir, home).code, 0);
+  assert.match(rust(["root", "add", `${root}.pub`], s.dir, home).err, /1 redaction\(s\) here are not signed by an admin/);
+  assert.equal(rust(["key", "provision", "human:h"], s.dir, home).code, 0);
+  const made = rust(["member", "add", "human:h", "--role", "admin", "--root-key", root], s.dir, home);
+  assert.equal(made.code, 0);
+  assert.match(made.err, /has to redact the same content again/);
+});

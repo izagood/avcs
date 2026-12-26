@@ -178,7 +178,12 @@ impl<'s> Writer<'s> {
         Ok(missing_role(self.store, &value)?)
     }
 
-    fn put_signed(&mut self, obj: impl Into<AnyObject>) -> Result<String, WriteError> {
+    /// Who signs, if anybody does.
+    pub(crate) fn signer(&self) -> Option<&Signer> {
+        self.signer.as_ref()
+    }
+
+    pub(crate) fn put_signed(&mut self, obj: impl Into<AnyObject>) -> Result<String, WriteError> {
         let (_, value) = self.sign(obj.into())?;
         Ok(self.batch.put(&value)?)
     }

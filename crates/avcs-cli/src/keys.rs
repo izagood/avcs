@@ -8,7 +8,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use avcs_core::identity::{generate_keypair, public_key_from_private};
+use avcs_core::identity::{PublicKey, generate_keypair, public_key_from_private};
 use avcs_objects::{Actor, ActorKind};
 use avcs_repo::Signer;
 use avcs_store::keystore::{KeyFile, Keystore, config_home};
@@ -132,6 +132,30 @@ impl<'s> Keys<'s> {
         Ok(())
     }
 
+    /// The public half of the key that this device signs as `id` with.
+    pub fn public(&self, id: &str) -> Result<Option<PublicKey>, CliError> {
+        let key = match held(&self.own, id)? {
+            Some(key) => Some(key),
+            None => held(&self.machine, id)?,
+        };
+        let public = key.map(|key| {
+            public_key_from_private(&key.private_key).and_then(|pem| PublicKey::from_pem(&pem))
+        });
+        Ok(public.transpose().map_err(StoreError::from)?)
+    }
+
+    /// List `key` in the store as that of `id`, whatever is listed so far.
+    pub fn list_member(&self, id: &str, key: &PublicKey) -> Result<(), CliError> {
+        self.write_public(id, &kind_of(id), &key.to_pem())
+    }
+
+    fn write_public(&self, id: &str, kind: &str, public: &str) -> Result<(), CliError> {
+        let record = json!({ "keyId": id, "publicKey": public, "actorId": id, "actorKind": kind });
+        let file = format!("keys/{id}.json");
+        self.store.write_aux(&file, record.to_string().as_bytes())?;
+        Ok(())
+    }
+
     /// List the public half of `private_key` in the store as that of `id`. If the store has another
     /// one, that stays unless `replace`.
     fn list_public(
@@ -155,9 +179,7 @@ impl<'s> Keys<'s> {
             }
             return Ok(());
         }
-        let record = json!({ "keyId": id, "publicKey": public, "actorId": id, "actorKind": kind });
-        self.store.write_aux(&file, record.to_string().as_bytes())?;
-        Ok(())
+        self.write_public(id, kind, &public)
     }
 }
 
@@ -168,11 +190,24 @@ pub fn key(args: &Args, output: &mut Output) -> Result<(), CliError> {
     match args.word(1).filter(|w| !w.is_empty()) {
         Some("provision") => provision(&keys, args, output),
         Some("import") => import(&keys, args, output),
+        Some("show") => show(&keys, args, output),
         Some("ls") | None => list(&keys, output),
         Some(other) => Err(CliError::told(format!(
             "unknown key subcommand: {other} — use `avcs key provision <actor-id>`, `avcs key import <src>` or `avcs key ls`"
         ))),
     }
+}
+
+/// Print the public key alone, so that it can be sent to whoever makes members.
+fn show(keys: &Keys, args: &Args, output: &mut Output) -> Result<(), CliError> {
+    let id = args
+        .name(2)
+        .ok_or_else(|| CliError::told("usage: avcs key show <actor-id>"))?;
+    let key = keys
+        .public(id)?
+        .ok_or_else(|| CliError::told(format!("no local signing key for {id}")))?;
+    output.lines(key.to_pem().trim_end());
+    Ok(())
 }
 
 fn provision(keys: &Keys, args: &Args, output: &mut Output) -> Result<(), CliError> {

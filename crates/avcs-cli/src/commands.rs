@@ -11,9 +11,9 @@ use serde_json::Value as Json;
 use crate::Output;
 use crate::args::Args;
 use crate::error::CliError;
-use crate::open::{open, settle, settle_and_tell, tell_no_root, tell_unverified};
-use crate::roots::{Root, Roots, read_key};
-use crate::{decide, keys, setup, views};
+use crate::open::{open, settle, settle_and_tell, tell_no_root, tell_redactions, tell_unverified};
+use crate::roots::{Root, Roots, is_inside, read_key};
+use crate::{decide, keys, members, setup, views};
 
 const HELP: &str = "\
 avcs <command>
@@ -21,13 +21,18 @@ avcs <command>
   init [dir] [--mode m]       create a repo (--mode sidecar|committed, default sidecar)
   config [user.name|user.email|actor] [value] [--unset]  author identity (git-style; name/email are attribution, not identity)
   status [view]               operation/conflict summary
-  key provision <actor-id> | key import <src> | key ls
+  key provision <actor-id> | key import <src> | key ls | key show <actor-id>
                               machine-level signing identity (~/.avcs/private; decisions, hub writes)
   conflicts [view] [--workspace w]  list decisions a human owes (defaults to this branch's scope)
   decide <conflict-id> [--choose <op-oid>] [--reason r] [--as <id>] [--policy p]
                               record a signed decision that settles a conflict (omit --choose to see the options)
   root add <key-file> | root ls | root rm <fingerprint> [--force]
                               root keys this device trusts for this repo (they decide who is an admin)
+  root new <file>             make a root key, in a file outside of the repo
+  member ls | member add <actor-id> --role r --root-key <file> [--public-key <file>]
+         | member revoke <actor-id | fingerprint> --root-key <file>
+         | member resign [<oid>...] --root-key <file>
+                              who may do what here (reader, proposer, reviewer, maintainer, admin); signed by a root key
   pack                        fold loose objects into a packfile (blobs stay loose)
   compact [view]              nothing to do in this version (history is always folded whole)
   reindex                     rebuild the entity index (after a git pull of .avcs objects)
@@ -85,6 +90,7 @@ pub fn run(args: &Args, output: &mut Output) -> Result<(), CliError> {
         Some("decide") => decide::decide(args, output)?,
         Some("checkpoint") => decide::checkpoint(args, output)?,
         Some("root") => root(args, output)?,
+        Some("member") => members::member(args, output)?,
         Some("pack") => pack(output)?,
         Some("compact") => compact(args, output)?,
         Some("fsck") => fsck(args, output)?,
@@ -131,6 +137,12 @@ fn root(args: &Args, output: &mut Output) -> Result<(), CliError> {
                 .ok_or_else(|| CliError::told("usage: avcs root add <key-file>"))?;
             root_add(store, &roots, Path::new(file), output)
         }
+        Some("new") => {
+            let file = args
+                .name(2)
+                .ok_or_else(|| CliError::told("usage: avcs root new <file>"))?;
+            members::new_root(&store, Path::new(file), output)
+        }
         Some("rm") => {
             let which = args
                 .name(2)
@@ -149,7 +161,7 @@ fn root(args: &Args, output: &mut Output) -> Result<(), CliError> {
             tell_no_root(&store.with_roots(keys(&found)), output)
         }
         Some(other) => Err(CliError::told(format!(
-            "unknown root subcommand: {other} — use `avcs root add <key-file>`, `avcs root ls` or `avcs root rm <fingerprint>`"
+            "unknown root subcommand: {other} — use `avcs root new <file>`, `avcs root add <key-file>`, `avcs root ls` or `avcs root rm <fingerprint>`"
         ))),
     }
 }
@@ -165,15 +177,13 @@ fn root_add(
     output: &mut Output,
 ) -> Result<(), CliError> {
     // What is in the store may be from a peer, who must not pick the roots.
-    let full = std::fs::canonicalize(file).map_err(CliError::at(file))?;
-    let inside = std::fs::canonicalize(store.root()).map_err(CliError::at(store.root()))?;
-    if full.starts_with(inside) {
+    if is_inside(file, store.root())? {
         return Err(CliError::told(
             "that file is inside the store, where a peer may have put it — get the root key from \
              whoever runs the repo",
         ));
     }
-    let root = read_key(&full)?;
+    let root = read_key(file)?;
     let added = roots.add(&root)?;
     output.say(format!(
         "{} root key {}",
@@ -193,7 +203,7 @@ fn root_add(
     let store = store.with_roots(keys(&roots.list()?));
     let report = settle(&store, "the root key is trusted nevertheless", output)?;
     tell_unverified(&report, output);
-    Ok(())
+    tell_redactions(&store, output)
 }
 
 fn root_rm(
@@ -231,7 +241,8 @@ fn root_rm(
         if after > before || after >= Listed::<Unverified>::MAX {
             return Err(CliError::told(format!(
                 "{} revocation(s) are confirmed by this root key only, and the keys they name could \
-                 be used again. Have another trusted root sign them again first, or use --force",
+                 be used again. Have another trusted root sign them again first with \
+                 `avcs member resign --root-key <file>`, or use --force",
                 (after - before).max(1)
             )));
         }
@@ -243,6 +254,7 @@ fn root_rm(
     ));
     let report = settle(&store, "the root key was removed nevertheless", output)?;
     tell_unverified(&report, output);
+    tell_redactions(&store, output)?;
     tell_no_root(&store, output)
 }
 

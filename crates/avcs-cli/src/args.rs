@@ -2,8 +2,8 @@ use std::ffi::OsString;
 
 use crate::error::CliError;
 
-/// Every option that takes the word after it, in all commands of the reference.
-const VALUED: [&str; 27] = [
+/// Every option that takes the word after it, in all commands of the reference and of this tool.
+const VALUED: [&str; 30] = [
     "--as",
     "--at",
     "--author",
@@ -22,9 +22,12 @@ const VALUED: [&str; 27] = [
     "--policy",
     "--port",
     "--profile",
+    "--public-key",
     "--reason",
     "--remote",
     "--repo",
+    "--role",
+    "--root-key",
     "--scope",
     "--to",
     "--view",
@@ -76,6 +79,20 @@ impl Args {
     pub fn name(&self, i: usize) -> Option<&str> {
         self.word(i)
             .filter(|w| !w.is_empty() && !w.starts_with("--"))
+    }
+
+    /// The words from `i` on that are neither options nor their values.
+    pub fn names(&self, i: usize) -> Vec<&str> {
+        let mut names = Vec::new();
+        let mut words = self.0.iter().map(String::as_str).skip(i);
+        while let Some(word) = words.next() {
+            if VALUED.contains(&word) {
+                words.next();
+            } else if !word.is_empty() && !word.starts_with('-') {
+                names.push(word);
+            }
+        }
+        names
     }
 
     /// The word after `option`.
