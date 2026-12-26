@@ -57,6 +57,19 @@ impl Work {
         let work = OTHER_WORK.get().unwrap_or(WORK);
         Self(work)
     }
+
+    /// Set half of it apart. So whoever is asked about next is looked at although others said a lot
+    /// that matters for this.
+    pub fn half(&mut self) -> Self {
+        let half = self.0 / 2;
+        self.0 -= half;
+        Self(half)
+    }
+
+    /// Take back what is left of a part.
+    pub fn give_back(&mut self, part: Self) {
+        self.0 += part.0;
+    }
 }
 
 /// Operations of a protected head that leave its files, and the paths they are about.
@@ -3413,8 +3426,9 @@ mod tests {
         let [(before, between), (then, after)] = shared[..] else {
             panic!("{shared:?}");
         };
-        assert_eq!((before, between), (WORK, then));
-        assert!(before > between && between > after, "{shared:?}");
+        // What the first one leaves of its half is there for the second one.
+        assert_eq!((before, WORK / 2 + between), (WORK / 2, then));
+        assert!(before > between && then > after, "{shared:?}");
         // Whoever is found by what leaves is not looked at again.
         let [(before, between), (then, last)] = spent(true)[..] else {
             panic!();

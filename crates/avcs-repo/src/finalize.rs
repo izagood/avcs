@@ -547,7 +547,9 @@ fn judge(store: Source, request: &Finalize, basis: &Basis) -> Result<Option<Refu
             };
             let scope = folds.scope(!change.by_view(), None);
             let view = request.view;
-            let found = head::leaving_by(store, trust, view, scope, &left, asked, &mut work)?;
+            let mut part = work.half();
+            let found = head::leaving_by(store, trust, view, scope, &left, asked, &mut part)?;
+            work.give_back(part);
             authors.extend(found.decided);
             passers = found.passed;
             unclear = found.unknown;
@@ -966,8 +968,8 @@ impl Folds<'_> {
         Ok(lost.into_iter().collect())
     }
 
-    /// The operations among `replaced`, those of `head`, that `now`, the whole view, does without. Not
-    /// those that the files of the head were already without.
+    /// The operations among `replaced`, those of `head`, that `now`, the whole view, does without, or
+    /// without lines that they wrote. Not those that the files of the head were already without.
     fn left_out(
         &self,
         replaced: &HashSet<String>,
@@ -978,13 +980,19 @@ impl Folds<'_> {
         let out = replaced.iter().filter(|oid| without(now, oid));
         let mut all: HashSet<String> = out.cloned().collect();
         let mut by_head = HashSet::new();
-        if let Some(head) = head.filter(|_| !all.is_empty()) {
+        let lines = now.edits.may_lose(replaced);
+        if let Some(head) = head.filter(|_| lines || !all.is_empty()) {
             let before = self.itself(replaced)?;
             if before.reduction.tree_hash == head.tree_hash {
                 all.retain(|oid| !without(&before, oid));
             } else {
                 let by_itself = all.iter().filter(|oid| without(&before, oid));
                 by_head = by_itself.cloned().collect();
+            }
+            // The status of an edit is about all of it, and not about each line.
+            if lines {
+                let trees = [&before.reduction, &now.reduction];
+                all.extend(now.edits.outdone(self.store, replaced, trees)?);
             }
         }
         Ok(Gone { all, by_head })

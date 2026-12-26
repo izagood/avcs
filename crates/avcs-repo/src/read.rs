@@ -538,6 +538,11 @@ impl Contents {
         Ok(Reading::Read)
     }
 
+    /// Read one content, which is not kept.
+    pub fn content(&mut self, store: Source, oid: &str) -> Result<Vec<u8>, RepoError> {
+        Ok(self.read(store, oid, |_| Ok(()))?.0)
+    }
+
     /// Read one content. Also returns about how many bytes it takes up. As soon as more of that is
     /// known, and before the memory is used, `room` is asked whether there is so much.
     fn read(
