@@ -22,7 +22,8 @@ use crate::error::CliError;
 use crate::open::open;
 use crate::setup::configured_actor;
 
-/// The keys that can be used in one store. One that is kept in the store itself comes first.
+/// The keys that can be used in one store. Those of this device sign. One in the store itself may
+/// have come with the store, so it does not.
 pub struct Keys<'s> {
     store: &'s ObjectStore,
     own: Keystore,
@@ -61,14 +62,15 @@ impl<'s> Keys<'s> {
         })
     }
 
-    /// Every actor to sign as, and whether the key is one of the store itself.
+    /// Every actor that there is a key for, and whether the store itself has one.
     fn all(&self) -> Result<BTreeMap<String, bool>, CliError> {
         let machine = self.machine.list()?.into_iter().map(|id| (id, false));
         let own = self.own.list()?.into_iter().map(|id| (id, true));
         Ok(machine.chain(own).collect())
     }
 
-    /// Who works here: `named`, or `$AVCS_ACTOR`, or who the settings say, or whose the only key is.
+    /// Who works here: `named`, or `$AVCS_ACTOR`, or who the settings say, or whose the only key
+    /// of this device is.
     pub fn who(&self, named: Option<&str>) -> Result<Option<String>, CliError> {
         let set = |id: &String| !id.is_empty();
         let known = named.map(str::to_owned);
@@ -79,57 +81,26 @@ impl<'s> Keys<'s> {
         if let Some(id) = configured_actor(self.store)?.filter(set) {
             return Ok(Some(id));
         }
-        let mut all = self.all()?.into_keys();
+        let mut all = self.machine.list()?.into_iter();
         Ok(all.next().filter(|_| all.next().is_none()))
     }
 
-    /// What to sign as `id` with. A key that only the store has is copied to this device's, so that
-    /// other stores can use it, unless `$AVCS_KEYSTORE_ADOPT` is `0` or `false`.
-    pub fn signer(&self, id: &str, output: &mut Output) -> Result<Option<Signer>, CliError> {
-        let signer = |key: KeyFile| Signer {
-            key_id: id.to_owned(),
-            private_key: key.private_key,
-        };
-        let Some(key) = held(&self.own, id)? else {
-            return Ok(held(&self.machine, id)?.map(signer));
-        };
-        let adopt = std::env::var("AVCS_KEYSTORE_ADOPT");
-        if !matches!(adopt.as_deref(), Ok("0" | "false")) {
-            self.adopt(id, &key, output)?;
-        }
-        Ok(Some(signer(key)))
-    }
-
-    fn adopt(&self, id: &str, key: &KeyFile, output: &mut Output) -> Result<(), CliError> {
-        match held(&self.machine, id)? {
-            Some(other) if other.private_key == key.private_key => {}
-            Some(_) => output.note(format!(
-                "{id}: this checkout holds a private key that differs from the one in the machine keystore \
-                 ({}) — keeping both; this repo keeps signing with its own. Remove one to reconcile.",
-                self.machine.dir().display()
-            )),
-            None => {
-                let kind = key.actor_kind.clone().unwrap_or_else(|| kind_of(id));
-                let copy = KeyFile {
-                    actor_id: id.to_owned(),
-                    actor_kind: Some(kind),
-                    ..key.clone()
-                };
-                // The store can go on signing without the copy.
-                output.note(match self.machine.save(&copy) {
-                    Ok(path) => format!(
-                        "{id}: private key adopted from this checkout into the machine keystore ({}); \
-                         other repos on this machine can now sign as {id}. The copy in this repo still takes precedence.",
-                        path.display()
-                    ),
-                    Err(e) => format!(
-                        "{id}: could not adopt this checkout's key into the machine keystore ({e}); \
-                         this repo still signs with its own copy"
-                    ),
-                });
+    /// What to sign as `id` with: the key that this device holds for them. It is an error if the store
+    /// has a file for a key of `id` that is not the same one: a person has to say first which key is
+    /// theirs. Only `key import` moves a key to this device.
+    pub fn signer(&self, id: &str) -> Result<Option<Signer>, CliError> {
+        let key = held(&self.machine, id)?;
+        if let Some(file) = self.in_store(id)? {
+            let own = held(&self.own, id).ok().flatten();
+            let own = own.map(|own| own.private_key);
+            if own.is_none() || own.as_ref() != key.as_ref().map(|key| &key.private_key) {
+                return Err(self.whose(id, &file, key.as_ref()));
             }
         }
-        Ok(())
+        Ok(key.map(|key| Signer {
+            key_id: id.to_owned(),
+            private_key: key.private_key,
+        }))
     }
 
     /// The public half of the key that this device holds for `id`, to tell others whose it is. It is
@@ -179,8 +150,8 @@ impl<'s> Keys<'s> {
             ),
             _ => format!(
                 "this device holds another one, in {machine}: if that is yours, delete the file in \
-                 the repo; if the one in the repo is, `avcs key import '{shown}'` puts it in the \
-                 place of the other, and then delete the file"
+                 the repo; if the one in the repo is, `avcs key import '{shown}' --force` puts it in \
+                 the place of the other, and then delete the file"
             ),
         };
         CliError::told(format!(
@@ -268,7 +239,7 @@ fn provision(keys: &Keys, args: &Args, output: &mut Output) -> Result<(), CliErr
         )));
     }
     let path = keys.machine.path(id)?;
-    if let Some(held) = keys.signer(id, output)? {
+    if let Some(held) = keys.signer(id)? {
         keys.list_public(id, &kind, &held.private_key, false, output)?;
         output.say(format!(
             "{id} already has a local signing key (unchanged); this repo now trusts it"
@@ -277,11 +248,17 @@ fn provision(keys: &Keys, args: &Args, output: &mut Output) -> Result<(), CliErr
     }
     let private_key = generate_keypair().map_err(StoreError::from)?.private_key;
     // The key first: without the public half in the store this can be run again.
-    keys.machine.save(&KeyFile {
+    let made = keys.machine.save_new(&KeyFile {
         actor_id: id.to_owned(),
         private_key: private_key.clone(),
         actor_kind: Some(kind.clone()),
     })?;
+    if made.is_none() {
+        return Err(CliError::told(format!(
+            "no key was made: {} is there, but holds no key that can be read — repair it, or move it away",
+            path.display()
+        )));
+    }
     keys.list_public(id, &kind, &private_key, true, output)?;
     output.say(format!(
         "provisioned signing key for {id} in the machine keystore ({})",
@@ -293,7 +270,9 @@ fn provision(keys: &Keys, args: &Args, output: &mut Output) -> Result<(), CliErr
 
 fn import(keys: &Keys, args: &Args, output: &mut Output) -> Result<(), CliError> {
     let source = args.name(2).ok_or_else(|| {
-        CliError::told("usage: avcs key import <repo-dir | key-file> [--as <actor-id>] [--repo]")
+        CliError::told(
+            "usage: avcs key import <repo-dir | key-file> [--as <actor-id>] [--repo] [--force]",
+        )
     })?;
     let named = args.value("--as");
     let file = key_file(source, named)?;
@@ -318,7 +297,7 @@ fn import(keys: &Keys, args: &Args, output: &mut Output) -> Result<(), CliError>
             file.display()
         )));
     };
-    public_key_from_private(private_key)
+    let public = public_key_from_private(private_key)
         .map_err(|e| CliError::told(format!("{}: {e}", file.display())))?;
     let kind = json["actorKind"]
         .as_str()
@@ -328,11 +307,26 @@ fn import(keys: &Keys, args: &Args, output: &mut Output) -> Result<(), CliError>
     } else {
         &keys.machine
     };
-    let path = to.save(&KeyFile {
+    let key = KeyFile {
         actor_id: id.to_owned(),
         private_key: private_key.to_owned(),
         actor_kind: Some(kind.clone()),
-    })?;
+    };
+    let path = to.path(id)?;
+    // One that cannot even be read is another one.
+    let held = to.load(id).ok().flatten();
+    let held = held.and_then(|key| public_key_from_private(&key.private_key).ok());
+    if held.as_ref() != Some(&public) {
+        if args.has("--force") {
+            to.save(&key)?;
+        } else if to.save_new(&key)?.is_none() {
+            return Err(CliError::told(format!(
+                "nothing was imported: {} already holds something else for {id} — keep a copy of it if it may \
+                 still be needed, and replace it with --force",
+                path.display()
+            )));
+        }
+    }
     keys.list_public(id, &kind, private_key, false, output)?;
     output.say(match args.has("--repo") {
         true => format!("imported signing key for {id} into this repo only"),
@@ -378,15 +372,27 @@ fn key_file(source: &str, named: Option<&str>) -> Result<PathBuf, CliError> {
 }
 
 fn list(keys: &Keys, output: &mut Output) -> Result<(), CliError> {
-    let (all, machine) = (keys.all()?, keys.machine.list()?);
-    output.say(format!("signable on this machine ({}):", all.len()));
-    for (id, is_own) in &all {
-        let place = match (is_own, machine.contains(id)) {
-            (false, _) => "machine keystore",
-            (true, true) => "this repo's override — shadows the machine key for this actor",
-            (true, false) => "this repo only — not in the machine keystore",
+    let machine = keys.machine.list()?;
+    let (mut signs, mut idle) = (Vec::new(), Vec::new());
+    for (id, is_own) in keys.all()? {
+        let can_sign = matches!(keys.signer(&id), Ok(Some(_)));
+        let place = match (can_sign, is_own, machine.contains(&id)) {
+            (true, false, _) => "machine keystore",
+            (true, true, _) => "machine keystore — this repo has the same key",
+            (false, true, true) => {
+                "this repo has something else for this actor than the machine keystore"
+            }
+            (false, true, false) => "this repo only — not in the machine keystore",
+            (false, false, _) => "machine keystore — holds no key that can be read",
         };
-        output.say(format!("  {id}  ({place})"));
+        let to = if can_sign { &mut signs } else { &mut idle };
+        to.push(format!("  {id}  ({place})"));
+    }
+    output.say(format!("signable on this machine ({}):", signs.len()));
+    signs.iter().for_each(|line| output.say(line));
+    if !idle.is_empty() {
+        output.say(format!("not used to sign ({}):", idle.len()));
+        idle.iter().for_each(|line| output.say(line));
     }
     output.say(format!("  keystore: {}", keys.machine.dir().display()));
     let dir = keys.store.root().join("keys");

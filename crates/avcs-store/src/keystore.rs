@@ -5,14 +5,13 @@
 
 use std::fmt;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::StoreError;
 use crate::error::AtPath;
-use crate::fsio::{names, read_opt};
+use crate::fsio::{Durability, Staged, is_taken, names, read_opt};
 
 /// A key file.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,8 +96,26 @@ impl Keystore {
         Ok(self.dir().join(format!("{actor_id}.json")))
     }
 
-    /// Write a key file, readable by its owner only; returns its path.
+    /// Write a key file, readable by its owner only, in place of the one that is there; returns its
+    /// path. Whenever this stops, the file is the old one or the new one.
     pub fn save(&self, key: &KeyFile) -> Result<PathBuf, StoreError> {
+        let (path, disk, staged) = self.stage(key)?;
+        staged.publish()?;
+        disk.sync_parent(&path)?;
+        Ok(path)
+    }
+
+    /// [`save`](Self::save), but only if nothing is there. Otherwise returns `None`.
+    pub fn save_new(&self, key: &KeyFile) -> Result<Option<PathBuf>, StoreError> {
+        let (path, disk, staged) = self.stage(key)?;
+        if !staged.publish_new()? {
+            return Ok(None);
+        }
+        disk.sync_parent(&path)?;
+        Ok(Some(path))
+    }
+
+    fn stage(&self, key: &KeyFile) -> Result<(PathBuf, Durability, Staged), StoreError> {
         let path = self.path(&key.actor_id)?;
         let dir = self.dir();
         create_private_dir(&dir).at(&dir)?;
@@ -111,21 +128,20 @@ impl Keystore {
             let _ = set_mode(d, 0o700);
         }
         let json = serde_json::to_vec(key).map_err(|e| StoreError::Invalid(e.to_string()))?;
-        let mut open = fs::OpenOptions::new();
-        open.write(true).create(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
-        let mut f = open.open(&path).at(&path)?;
-        // The mode above applies only to a new file; tighten an existing one before the key
-        // goes in, not after.
-        set_mode(&path, 0o600).at(&path)?;
-        f.set_len(0).at(&path)?;
-        f.write_all(&json).at(&path)?;
-        Ok(path)
+        // Bulk speed is no reason to lose a key.
+        let disk = Durability { fsync: true };
+        let staged = disk.stage_private(&path, &json)?;
+        Ok((path, disk, staged))
+    }
+
+    /// Whether there is anything in the place of the key of `actor_id`, also if
+    /// [`load`](Self::load) cannot make a key of it.
+    pub fn is_taken(&self, actor_id: &str) -> Result<bool, StoreError> {
+        Ok(is_taken(&self.path(actor_id)?))
     }
 
     /// The key held for `actor_id`. A file that cannot be parsed counts as absent: both mean
-    /// "cannot sign".
+    /// "cannot sign". [`is_taken`](Self::is_taken) tells them apart.
     pub fn load(&self, actor_id: &str) -> Result<Option<KeyFile>, StoreError> {
         Ok(read_opt(&self.path(actor_id)?)?
             .and_then(|raw| serde_json::from_slice::<KeyFile>(&raw).ok())

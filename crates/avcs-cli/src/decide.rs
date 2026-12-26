@@ -73,7 +73,7 @@ pub fn decide(args: &Args, output: &mut Output) -> Result<(), CliError> {
              in .avcs/config.json, or run `avcs key provision <actor-id>`",
         )
     })?;
-    let signer = keys.signer(&who, output)?.ok_or_else(|| {
+    let signer = keys.signer(&who)?.ok_or_else(|| {
         CliError::Lines(vec![
             format!("no local signing key for {who} — run `avcs key provision {who}`"),
             "  an unsigned decision is dropped by the trust gate: the conflict would stay open with nothing to show for it".into(),
