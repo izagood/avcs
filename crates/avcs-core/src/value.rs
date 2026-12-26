@@ -122,7 +122,12 @@ impl From<serde_json::Value> for Value {
             // downstream rather than hashed.
             serde_json::Value::Number(n) => Value::Num(n.as_f64().unwrap_or(f64::NAN)),
             serde_json::Value::String(s) => Value::Str(s),
-            serde_json::Value::Array(a) => Value::Arr(a.into_iter().map(Into::into).collect()),
+            serde_json::Value::Array(a) => {
+                let mut items: Vec<Value> = a.into_iter().map(Into::into).collect();
+                // It takes over the memory of `a`, which may have room for twice as many.
+                items.shrink_to_fit();
+                Value::Arr(items)
+            }
             serde_json::Value::Object(o) => {
                 Value::Obj(o.into_iter().map(|(k, v)| (k, v.into())).collect())
             }
