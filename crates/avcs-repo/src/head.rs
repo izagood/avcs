@@ -1795,6 +1795,8 @@ pub(crate) fn named_in(d: &Decision) -> impl Iterator<Item = &String> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use avcs_core::identity::Keypair;
     use avcs_reducer::Limit;
     use serde_json::json;
@@ -2286,7 +2288,7 @@ mod tests {
                     more("a", "ai:a"),
                     more("b", "ai:b"),
                 ],
-                vec!["q lint x", "p - w", "p + w", "p - a", "p lint b"],
+                vec!["p lint a", "p - w", "p + w", "p - a", "p lint b"],
             ),
             (
                 vec![
@@ -2378,22 +2380,22 @@ mod tests {
             serde_json::from_value::<Evidence>(e).unwrap()
         });
         let evidence: Vec<Evidence> = evidence.collect();
-        let asked_for = std::cell::Cell::new(0);
+        let (asked_for, before, most) = <(Cell<usize>, Cell<usize>, Cell<usize>)>::default();
         // What comes of it if it is told to stop when it asks for that many times.
         let within = |work: u64, times: usize| {
-            asked_for.set(usize::MAX);
-            let stop = || match asked_for.get() {
-                usize::MAX => false,
-                n => {
-                    asked_for.set(n + 1);
-                    n >= times
-                }
+            asked_for.set(0);
+            let stop = || {
+                let count = PUT_TOGETHER.get();
+                most.set(most.get().max(count - before.replace(count).min(count)));
+                asked_for.replace(asked_for.get() + 1) >= times
             };
             let records = Records::new(Source::until(&r.store, &stop), &trust, "main");
             let blobs = HashMap::from([("blob".to_owned(), b"1".to_vec())]);
-            let found = Gathered::of(records, ops.clone(), blobs);
+            let found = Gathered::of(records, ops.clone(), blobs.clone());
+            let records = Records::new(Source::new(&r.store), &trust, "main");
+            let everything = Gathered::of(records, ops.clone(), blobs);
             let mut heard = Heard::of(evidence.clone(), Vec::new());
-            let (now, open) = found.reduce(&heard).unwrap();
+            let (now, open) = everything.reduce(&heard).unwrap();
             let people = BTreeSet::from(["human:p".to_owned()]);
             PUT_TOGETHER.set(0);
             asked_for.set(0);
@@ -2407,16 +2409,18 @@ mod tests {
             );
             (told, PUT_TOGETHER.get())
         };
-        let (told, count) = within(0, usize::MAX - 1);
+        let (told, count) = within(0, usize::MAX);
         assert!(told.unwrap().unknown.contains_key("human:p"));
         assert_eq!(count, 0);
-        let (told, count) = within(WORK, usize::MAX - 1);
+        let (told, count) = within(WORK, usize::MAX);
         assert!(told.is_ok() && count > 60, "{count}");
+        // It asks again before it puts together the next.
+        assert_eq!(most.get(), 1);
         let all = asked_for.get();
         for times in (0..all).step_by(1 + all / 40) {
-            let (told, count) = within(WORK, times);
+            let (told, _) = within(WORK, times);
             assert!(told.unwrap_err().is_stopped(), "{times}");
-            assert!(count <= times + 1, "{count} {times}");
+            assert_eq!(asked_for.get(), times + 1);
         }
     }
 
