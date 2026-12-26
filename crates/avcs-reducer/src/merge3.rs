@@ -138,6 +138,8 @@ pub(crate) fn merge3_metered<E>(
             }
         }
     }
+    // It holds the text of every hunk once more.
+    drop(by_key);
     // Sides are pushed in ascending order, so the first is the lowest.
     hunks.sort_by_key(|(h, sides)| (h.start, h.end, sides[0]));
 
