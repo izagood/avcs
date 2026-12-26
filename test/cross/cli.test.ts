@@ -451,7 +451,7 @@ test("key 는 두 구현이 같다", async () => {
   assert.equal(rust(["key", "provision", "human:z", "--kind", "nope"], both.rust).code, 1);
   assert.ok(!(await readdir(join(both.rust, ".avcs", "keys"))).some((f) => /^(a|human:z)/.test(f)));
 
-  // 가져오기. 저장소에만 두면 그 저장소에서 앞선다.
+  // 가져오기. 저장소에 다른 키가 있으면 provision 은 멈춘다.
   const [one, other] = [generateKeypair(), generateKeypair()];
   const [first, second] = [fresh(), fresh()];
   await writeFile(first, JSON.stringify({ actorId: "ai:i", privateKey: one.privateKey }));
@@ -461,7 +461,7 @@ test("key 는 두 구현이 같다", async () => {
   assert.match(both.same(["key", "import", second, "--repo"]).err, /DIFFERENT public key/);
   assert.equal(await mode(both.rust, ".avcs"), before);
   assert.match(both.same(["key", "ls"]).out, /ai:i {2}\(this repo's override/);
-  assert.match(both.same(["key", "provision", "ai:i"]).err, /differs from the one in the machine keystore/);
+  assert.match(rust(["key", "provision", "ai:i"], both.rust, { AVCS_CONFIG_HOME: both.homes[0]! }).err, /holds another one/);
   // 저장소에서 가져오기
   const from = await pair((await sample()).dir);
   from.same(["key", "import", both.rust]);
@@ -490,17 +490,14 @@ test("decide 는 똑같이 거절하고 똑같이 정한다", async () => {
   assert.match(both.same(["decide", "none"]).err, /no open conflict/);
   assert.match(both.same(["decide", id]).err, /no actor identity/);
   assert.match(both.same(["decide", id, "--as", "human:h"]).err, /no local signing key/);
-  // 한 저장소의 하나뿐인 키는 이 기기의 키가 된다.
+  // 저장소에만 있는 키는 key import 한 번으로 이어진다.
   const key = generateKeypair();
   for (const at of [both.rust, both.ts]) {
     await mkdir(join(at, ".avcs", "private"));
     await writeFile(join(at, ".avcs", "private", "human:h.json"), JSON.stringify({ actorId: "human:h", privateKey: key.privateKey }));
   }
-  assert.match(both.same(["decide", id], { AVCS_KEYSTORE_ADOPT: "0" }).err, /^error: --choose is required/);
-  // 옮겼다는 알림은 그 뒤에 실패해도 나온다.
-  assert.match(rust(["decide", id], both.rust, { AVCS_CONFIG_HOME: both.homes[0]! }).err, /adopted from this checkout[^]*--choose is required/);
-  assert.equal(ts(["decide", id], both.ts, { AVCS_CONFIG_HOME: both.homes[1]! }).code, 1);
-  assert.deepEqual((await json(both.homes[0]!, "private", "human:h.json")), (await json(both.homes[1]!, "private", "human:h.json")));
+  both.same(["key", "import", ".avcs/private/human:h.json"]);
+  assert.match(both.same(["decide", id]).err, /^error: --choose is required/);
   for (const args of [["--choose"], ["--choose", "operation_"], ["--choose", "x"], ["--view", "rel/1"], ["--workspace"], ["--as"]]) assert.equal(both.same(["decide", id, ...args]).code, 1);
   assert.equal((await s.repo.store.listOids("decision")).length, 0);
 
@@ -800,12 +797,92 @@ test("저장소의 private/ 에 그 이름의 키가 있으면 key show 와 memb
   }
 });
 
+test("이 기기의 키로만 서명하고, 저장소의 키를 옮기지 않는다", async () => {
+  const [mine, other] = [generateKeypair(), generateKeypair()];
+  const id = "human:h";
+  const text = (key: { privateKey: string }): string => JSON.stringify({ actorId: id, privateKey: key.privateKey });
+  const s = await sample();
+  const root = { keyId: "root", ...generateKeypair() };
+  const rootFile = fresh();
+  await writeFile(rootFile, root.publicKey);
+  const people = { "ai:a": generateKeypair(), "ai:b": generateKeypair(), [id]: mine };
+  for (const [actorId, { publicKey }] of Object.entries(people)) {
+    await s.repo.registerMembership({ actorId, publicKey, role: actorId === id ? "admin" : "proposer", actorKind: "ai_agent", root });
+  }
+  const signed = (by: "ai:a" | "ai:b") => ({ by, signWith: { keyId: by, privateKey: people[by].privateKey } });
+  const [a] = await contested({ ...s, ops: [] }, [signed("ai:a"), signed("ai:b")]);
+  // [이 기기의 키, 저장소의 파일, 안내]. 안내가 없으면 서명한다.
+  const cases: [typeof mine | null, string | null, RegExp | null][] = [
+    [null, text(mine), /if you made this key/],
+    [null, "x", /cannot be read as a key/],
+    [mine, text(other), /holds another one/],
+    [mine, "x", /cannot be read as a key/],
+    [mine, text(mine), null],
+    [mine, null, null],
+  ];
+  for (const [device, inStore, told] of cases) {
+    const dir = await copyOf(s.dir);
+    const home = { AVCS_CONFIG_HOME: fresh() };
+    const go = (...args: string[]): Ran => rust(args, dir, home);
+    assert.equal(go("root", "add", rootFile).code, 0);
+    const conflict = /● (\S+)/.exec(go("conflicts").out)![1]!;
+    const point = /checkpoint_[0-9a-f]+/.exec(go("checkpoint").out)![0];
+    const file = fresh();
+    if (device) {
+      await writeFile(file, text(device));
+      assert.equal(go("key", "import", file).code, 0);
+    }
+    if (inStore) {
+      await mkdir(join(dir, ".avcs", "private"), { recursive: true });
+      await writeFile(join(dir, ".avcs", "private", `${id}.json`), inStore);
+    }
+    const { store } = await Repo.open(dir);
+    const before = (await store.listOids()).length;
+    const commands = [["key", "provision", id], ["approve", point, "--replaces", "none", "--as", id], ["decide", conflict, "--choose", a!, "--as", id]];
+    for (const args of commands) {
+      const ran = go(...args);
+      const what = `${args.slice(0, 2).join(" ")} ${told}: ${ran.err}`;
+      assert.equal(ran.code, told ? 1 : 0, what);
+      if (told) assert.match(ran.err, told, what);
+      if (told) assert.equal(ran.out, "", what);
+    }
+    // 이 기기의 키는 그대로다.
+    const held = await readFile(join(home.AVCS_CONFIG_HOME, "private", `${id}.json`), "utf8").catch(() => null);
+    assert.equal(held && JSON.parse(held).privateKey, device && device.privateKey);
+    const written = (await store.listOids()).length - before;
+    assert.equal(written, told ? 0 : 2);
+    for (const type of ["approval", "decision"] as const) {
+      const oids = await store.listOids(type);
+      assert.equal(oids.length, told ? 0 : 1);
+      for (const oid of oids) {
+        const { sig } = await store.get(oid) as unknown as { sig: { sig: string } };
+        assert.ok(verifyMessage(mine.publicKey, oid, sig.sig));
+      }
+    }
+  }
+
+  // 이름이 없으면 이 기기의 키 가운데서만 고른다.
+  const dir = await copyOf(s.dir);
+  const home = { AVCS_CONFIG_HOME: fresh() };
+  assert.equal(rust(["root", "add", rootFile], dir, home).code, 0);
+  const conflict = /● (\S+)/.exec(rust(["conflicts"], dir, home).out)![1]!;
+  await mkdir(join(dir, ".avcs", "private"), { recursive: true });
+  await writeFile(join(dir, ".avcs", "private", "human:x.json"), text(other));
+  assert.match(rust(["decide", conflict, "--choose", a!], dir, home).err, /no actor identity/);
+  const file = fresh();
+  await writeFile(file, text(mine));
+  assert.equal(rust(["key", "import", file], dir, home).code, 0);
+  const decided = rust(["decide", conflict, "--choose", a!], dir, home);
+  assert.match(decided.out, /settled by human:h/, decided.err);
+});
+
 test("이 기기의 키 저장소가 저장소의 private/ 와 같은 폴더이면 그 키를 쓴다", async () => {
   const dir = (await sample()).dir;
   const home = { AVCS_CONFIG_HOME: join(dir, ".avcs") };
   assert.equal(rust(["key", "provision", "human:h"], dir, home).code, 0);
   const shown = rust(["key", "show", "human:h"], dir, home);
   assert.equal(shown.code, 0, shown.err);
+  assert.match(rust(["key", "provision", "human:h"], dir, home).out, /unchanged/);
 });
 
 test("다시 임명하면 그 키에 남는 역할을 보여 준다", async () => {
