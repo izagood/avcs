@@ -1034,9 +1034,9 @@ impl Folds<'_> {
                 all.extend(new.map(|l| l.op.clone()));
                 // Which of several equal lines is whose, it does not tell.
                 let sides = [&before, now].map(|fold| (&fold.reduction, &fold.written[..]));
-                all.extend(displaced(sides, replaced, &mut |oid| {
-                    content(self.store, oid)
-                })?);
+                let read = &mut |oid: &str| content(self.store, oid);
+                let more = displaced(sides, replaced, &all, read)?;
+                all.extend(more);
             }
         }
         Ok(Gone { all, by_head })

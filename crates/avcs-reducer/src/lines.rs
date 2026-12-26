@@ -6,6 +6,7 @@ use std::borrow::Cow;
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::BuildHasher;
+use std::sync::OnceLock;
 
 use avcs_objects::{Operation, OperationKind, OperationStatus};
 
@@ -22,10 +23,57 @@ pub struct Written {
     pub op: String,
     /// The file, by the path that it has in the tree.
     pub path: String,
-    /// The content that it changed, or `None` if it is about the whole file, whatever that held.
-    pub base: Option<Option<String>>,
-    /// The content that it made of it, if any.
-    pub blob: Option<String>,
+    /// Whether it named the file by another path.
+    moved: bool,
+    did: Did,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Did {
+    /// It changed some lines: how many more there are of each, by [`hash`], or fewer.
+    Change(Box<[(u64, i64)]>),
+    /// It is about the whole file, which holds this now, if there is one.
+    Whole(Option<String>),
+}
+
+/// What tells a line from others. Nobody can know beforehand which of them have the same.
+fn hash(line: &[u8]) -> u64 {
+    static BY: OnceLock<RandomState> = OnceLock::new();
+    BY.get_or_init(RandomState::new).hash_one(line)
+}
+
+/// How often each line is there, by its [`hash`].
+type Count = HashMap<u64, i64>;
+
+/// Count the lines of `content`, each `times`.
+fn count(content: &[u8], times: i64, into: &mut Count) {
+    for line in content.split(|b| *b == b'\n') {
+        *into.entry(hash(line)).or_default() += times;
+    }
+}
+
+/// How many more there are of each line in `to` than in `from`. Without a content there is none.
+fn change([from, to]: [Option<&[u8]>; 2]) -> Box<[(u64, i64)]> {
+    let mut sides = [from, to];
+    if let [Some(from), Some(to)] = sides {
+        // Mostly little is different, so only the lines between what is the same are counted.
+        let same = from.iter().zip(to).take_while(|(a, b)| a == b).count();
+        let start = from[..same].iter().rposition(|b| *b == b'\n');
+        let start = start.map_or(0, |at| at + 1);
+        let [from, to] = [&from[start..], &to[start..]];
+        let rest = from.iter().rev().zip(to.iter().rev());
+        let same = rest.take_while(|(a, b)| a == b).count();
+        let end = from[from.len() - same..].iter().position(|b| *b == b'\n');
+        let end = end.map_or(0, |at| same - at);
+        sides = [from, to].map(|side| Some(&side[..side.len() - end]));
+    }
+    let mut own = Count::new();
+    for (side, times) in sides.into_iter().zip([-1, 1]) {
+        if let Some(side) = side {
+            count(side, times, &mut own);
+        }
+    }
+    own.into_iter().filter(|(_, n)| *n != 0).collect()
 }
 
 /// The places of `ops` in an order where each comes after those that it was built on.
@@ -58,10 +106,12 @@ fn ordered(ops: &[Operation]) -> Vec<usize> {
     order
 }
 
-/// What those of `ops` did that count, as they have such a status in `now`. Whatever they were built
+/// What those of `ops` did that count, as they have such a status in `now`. `blobs` holds
+/// the contents that they name. Whatever they were built
 /// on comes before them.
 pub fn written(
     ops: &[Operation],
+    blobs: &HashMap<String, Vec<u8>>,
     now: &Reduction,
     stop: &dyn Fn() -> bool,
 ) -> Result<Vec<Written>, ReduceError> {
@@ -92,17 +142,22 @@ pub fn written(
     let mut written = Vec::new();
     for (i, op) in all.into_iter().filter(|(_, op)| counts(op)) {
         let body = &op.body;
-        let (path, base, blob) = match body.kind {
-            OperationKind::PutFile => (&body.path, None, filled(&body.blob_oid)),
+        let (named, did) = match body.kind {
+            OperationKind::PutFile => (&body.path, Did::Whole(filled(&body.blob_oid))),
             OperationKind::EditFile => {
-                let base = Some(filled(&body.base_blob_oid));
-                (&body.path, base, filled(&body.blob_oid))
+                let sides = [&body.base_blob_oid, &body.blob_oid].map(|oid| {
+                    let oid = oid.as_ref().filter(|oid| !oid.is_empty());
+                    oid.and_then(|oid| blobs.get(oid))
+                        .map(|content| &content[..])
+                });
+                (&body.path, Did::Change(change(sides)))
             }
-            OperationKind::DeleteFile => (&body.path, None, None),
-            OperationKind::RenameFile => (&body.from_path, None, None),
+            OperationKind::DeleteFile => (&body.path, Did::Whole(None)),
+            OperationKind::RenameFile => (&body.from_path, Did::Whole(None)),
             OperationKind::Note | OperationKind::Other(_) => continue,
         };
-        let mut path = path_or_target(op, path);
+        let named = path_or_target(op, named);
+        let mut path = named;
         if let Some((g, aliases)) = &moved {
             // The file is still the same one.
             if renames(op) && aliases.moves(path) {
@@ -113,63 +168,41 @@ pub fn written(
         written.push(Written {
             op: op.oid.clone().unwrap_or_default(),
             path: path.to_owned(),
-            base,
-            blob,
+            moved: path != named,
+            did,
         });
     }
     Ok(written)
 }
 
-/// How often each line is there, by its hash.
-type Count = HashMap<u64, i64>;
-
-struct Lines<'r, E> {
-    by: RandomState,
-    read: &'r mut dyn FnMut(&str) -> Result<Vec<u8>, E>,
-}
-
-impl<E> Lines<'_, E> {
-    /// Count those of `content`, each `times`.
-    fn count(&self, content: &[u8], times: i64, into: &mut Count) {
-        for line in content.split(|b| *b == b'\n') {
-            *into.entry(self.by.hash_one(line)).or_default() += times;
-        }
-    }
-
-    fn count_blob(&mut self, oid: Option<&str>, times: i64, into: &mut Count) -> Result<(), E> {
-        if let Some(oid) = oid {
-            let content = (self.read)(oid)?;
-            self.count(&content, times, into);
-        }
-        Ok(())
-    }
-
-    fn count_file(
-        &mut self,
-        of: &Reduction,
-        path: &str,
-        times: i64,
-        into: &mut Count,
-    ) -> Result<(), E> {
-        let Some(oid) = of.tree.get(path) else {
-            return Ok(());
-        };
-        let content = match of.synth_blobs.get(oid) {
-            Some(SynthBlob::Merged(content)) => Cow::Borrowed(&content[..]),
-            Some(SynthBlob::Same(oid)) => Cow::Owned((self.read)(oid)?),
-            None => Cow::Owned((self.read)(oid)?),
-        };
-        self.count(&content, times, into);
-        Ok(())
-    }
+/// Count the lines of the file `path` of `now`, each `times`.
+fn count_file<E>(
+    now: &Reduction,
+    path: &str,
+    times: i64,
+    read: &mut dyn FnMut(&str) -> Result<Vec<u8>, E>,
+    into: &mut Count,
+) -> Result<(), E> {
+    let Some(oid) = now.tree.get(path) else {
+        return Ok(());
+    };
+    let content = match now.synth_blobs.get(oid) {
+        Some(SynthBlob::Merged(content)) => Cow::Borrowed(&content[..]),
+        Some(SynthBlob::Same(oid)) => Cow::Owned(read(oid)?),
+        None => Cow::Owned(read(oid)?),
+    };
+    count(&content, times, into);
+    Ok(())
 }
 
 /// Those of the operations `of` that wrote lines which a file of `before` has and one of `now` does
 /// not, or took away lines which only that of `now` has, where the others of `now` did not do so
-/// themselves. Each reduction comes with what was [`written`] in it. `read` gets a content.
+/// themselves. Each reduction comes with what was [`written`] in it. `read` gets a content. Not
+/// those of a file where some of `known`, which are lost, wrote as well.
 pub fn displaced<E>(
     [before, now]: [(&Reduction, &[Written]); 2],
     of: &HashSet<String>,
+    known: &HashSet<String>,
     read: &mut dyn FnMut(&str) -> Result<Vec<u8>, E>,
 ) -> Result<HashSet<String>, E> {
     let mut moved: HashMap<&str, &str> = HashMap::new();
@@ -186,22 +219,20 @@ pub fn displaced<E>(
         ours.entry([&w.path, to]).or_default().push(w);
     }
 
-    let mut lines = Lines {
-        by: RandomState::new(),
-        read,
-    };
     let mut lost = HashSet::new();
     let ours_all = &ours;
     for (&[from, to], ours) in ours_all {
         let (was, is) = (before.0.tree.get(from), now.0.tree.get(to));
-        if was.is_none() || was == is {
+        let told = || ours.iter().any(|w| known.contains(&w.op));
+        let moved = || from != to || ours.iter().any(|w| w.moved);
+        if was.is_none() || was == is || (told() && !moved()) {
             continue;
         }
         let mut held = Count::new();
-        lines.count_file(before.0, from, 1, &mut held)?;
+        count_file(before.0, from, 1, read, &mut held)?;
         // How many more there are now, or fewer.
         let mut more = Count::new();
-        lines.count_file(now.0, to, 1, &mut more)?;
+        count_file(now.0, to, 1, read, &mut more)?;
         for (line, n) in &held {
             *more.entry(*line).or_default() -= n;
         }
@@ -215,16 +246,19 @@ pub fn displaced<E>(
             if more.is_empty() {
                 break;
             }
-            let mut own = Count::new();
-            lines.count_blob(w.blob.as_deref(), 1, &mut own)?;
-            match &w.base {
-                Some(base) => lines.count_blob(base.as_deref(), -1, &mut own)?,
-                None => {
+            let own = match &w.did {
+                Did::Change(own) => own.iter().copied().collect(),
+                Did::Whole(blob) => {
+                    let mut own = Count::new();
+                    if let Some(blob) = blob {
+                        count(&read(blob)?, 1, &mut own);
+                    }
                     for (line, n) in &held {
                         *own.entry(*line).or_default() -= n;
                     }
+                    own
                 }
-            }
+            };
             more.retain(|line, n| {
                 let own = own.get(line).copied().unwrap_or_default();
                 // Only as far as it did the same.
@@ -238,29 +272,33 @@ pub fn displaced<E>(
             continue;
         }
         // How often at most those before had the lines that there are more of.
-        let mut most = Count::new();
+        let mut most: Count = more
+            .iter()
+            .filter(|(_, n)| **n > 0)
+            .map(|(l, _)| (*l, 0))
+            .collect();
         for w in ours {
-            let mut own = Count::new();
-            lines.count_blob(w.blob.as_deref(), 1, &mut own)?;
-            let has: Vec<(u64, i64)> = more
-                .iter()
-                .filter(|(_, n)| **n > 0)
-                .map(|(line, _)| (*line, own.get(line).copied().unwrap_or_default()))
-                .collect();
-            match &w.base {
-                Some(base) => lines.count_blob(base.as_deref(), -1, &mut own)?,
-                // It took away what the file had and it does not have.
-                None => {
-                    for (line, n) in &most {
-                        let own = own.entry(*line).or_default();
-                        *own = (*own - n).min(0);
+            let own = match &w.did {
+                Did::Change(own) => {
+                    let own: Count = own.iter().copied().collect();
+                    for (line, most) in &mut most {
+                        *most += own.get(line).copied().unwrap_or_default().max(0);
                     }
+                    own
                 }
-            }
-            for (line, n) in has {
-                let most = most.entry(line).or_default();
-                *most = n.max(*most);
-            }
+                Did::Whole(blob) => {
+                    let mut own = Count::new();
+                    if let Some(blob) = blob {
+                        count(&read(blob)?, 1, &mut own);
+                    }
+                    // It took away what the file had and it does not have.
+                    for (line, most) in &mut most {
+                        let own = own.entry(*line).or_default();
+                        (*most, *own) = ((*own).max(*most), (*own - *most).min(0));
+                    }
+                    own
+                }
+            };
             let undone = |(line, n): (&u64, &i64)| {
                 let own = own.get(line).copied().unwrap_or_default();
                 own != 0 && own.signum() == -n.signum()
@@ -327,16 +365,44 @@ mod tests {
         let (last, head) = ops.split_last().unwrap();
         let last = last.oid.as_deref().unwrap();
         let of: HashSet<String> = head.iter().filter_map(|op| op.oid.clone()).collect();
+        let text = |oid: &str| oid.replace(' ', "\n").into_bytes();
+        let named = ops
+            .iter()
+            .flat_map(|op| [&op.body.blob_oid, &op.body.base_blob_oid]);
+        let blobs = named
+            .flatten()
+            .map(|oid| (oid.clone(), text(oid)))
+            .collect();
         let [before, now] = [(was, &[last][..]), (is, &[])].map(|(tree, out)| {
             let r = reduction(tree, ops, out);
-            let w = written(ops, &r, &|| false).unwrap();
+            let w = written(ops, &blobs, &r, &|| false).unwrap();
             (r, w)
         });
         let sides = [&before, &now].map(|(r, w)| (r, &w[..]));
-        let read = &mut |oid: &str| Ok::<_, ()>(oid.replace(' ', "\n").into_bytes());
-        let mut lost: Vec<String> = displaced(sides, &of, read).unwrap().into_iter().collect();
+        let read = &mut |oid: &str| Ok::<_, ()>(text(oid));
+        let known = HashSet::new();
+        let mut lost: Vec<String> = displaced(sides, &of, &known, read)
+            .unwrap()
+            .into_iter()
+            .collect();
         lost.sort();
         lost
+    }
+
+    #[test]
+    fn only_lines_that_are_different_are_counted() {
+        let texts = [
+            "", "x", "\n", "x\n", "\nx", "x\nx", "x\ny", "y\nx\nx", "xx\nx", "x\n\nx",
+        ];
+        for (from, to) in texts.iter().flat_map(|a| texts.iter().map(move |b| (a, b))) {
+            let [from, to] = [from, to].map(|text| text.as_bytes());
+            let mut expected = Count::new();
+            count(from, -1, &mut expected);
+            count(to, 1, &mut expected);
+            expected.retain(|_, n| *n != 0);
+            let found: Count = change([Some(from), Some(to)]).into_iter().collect();
+            assert_eq!(found, expected, "{from:?} {to:?}");
+        }
     }
 
     #[test]

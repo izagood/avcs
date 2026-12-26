@@ -279,7 +279,12 @@ pub(crate) fn fold(
     let filtered = found.reduce_all(&heard, &heard.standing(&found.ops), scope_losses)?;
     let (set_aside, unmerged) = found.left_out(&filtered);
     let written = match scope_losses {
-        Some(_) => written(&found.ops, &filtered.reduction, store.stop())?,
+        Some(_) => written(
+            &found.ops,
+            &found.contents.blobs,
+            &filtered.reduction,
+            store.stop(),
+        )?,
         None => Vec::new(),
     };
     let mut fold = Fold {
