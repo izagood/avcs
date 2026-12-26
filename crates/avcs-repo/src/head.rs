@@ -2962,16 +2962,150 @@ mod tests {
         }
     }
 
+    /// What somebody said is looked at together with how high and how low authors can stand by it.
+    #[test]
+    fn whoever_spoke_about_what_is_between_answers_for_it() {
+        type Written<'a> = (&'a str, &'a str, &'a str, &'a str);
+        // Those that are about no file of the tree lack a test.
+        let more = |oid: &'static str, by| (oid, by, "", "");
+        let ways: [(Vec<Written>, Vec<&str>); 4] = [
+            (
+                vec![
+                    ("w", "ai:a", "put", "1"),
+                    ("x", "ai:c", "put", "2"),
+                    ("y", "ai:c", "put", "2"),
+                    ("z", "ai:b", "put", "1"),
+                    more("a", "ai:a"),
+                    more("b", "ai:b"),
+                ],
+                vec![
+                    "p - y", "p - x", "p lint w", "p lint z", "p lint w", "q - y", "q lint z",
+                    "q - a", "q lint b", "q lint a",
+                ],
+            ),
+            (
+                vec![
+                    ("w", "ai:c", "edit", "x\n2\n"),
+                    ("x", "ai:a", "edit", "y\n2\n"),
+                    ("y", "ai:c", "edit", "1\nx\n"),
+                    ("z", "ai:b", "edit", "1\nx\n"),
+                    more("b", "ai:b"),
+                    more("c", "ai:c"),
+                ],
+                vec!["p - y", "p lint x", "q - c", "p lint b", "p - y"],
+            ),
+            (
+                vec![
+                    ("x", "ai:a", "edit", "1\ny\n"),
+                    ("y", "ai:c", "edit", "y\n2\n"),
+                    ("z", "ai:b", "edit", "1\ny\n"),
+                    more("a", "ai:a"),
+                    more("c", "ai:c"),
+                ],
+                vec![
+                    "p lint z", "p lint x", "p lint c", "q lint a", "q - a", "p - x", "p - x",
+                ],
+            ),
+            (
+                vec![
+                    ("w", "ai:b", "edit", "1\ny\n"),
+                    ("x", "ai:a", "edit", "y\n2\n"),
+                    ("y", "ai:b", "edit", "y\n2\n"),
+                    ("z", "ai:a", "edit", "1\ny\n"),
+                    more("a", "ai:a"),
+                    more("b", "ai:b"),
+                ],
+                vec![
+                    "p lint a",
+                    "p lint w",
+                    "p - z",
+                    "q - b",
+                    "p lint x",
+                    "p - x",
+                    "q unit_test b",
+                    "q lint x",
+                    "q - a",
+                ],
+            ),
+        ];
+        let r = Repo::new();
+        let trust = Trust::load(&r.store).unwrap();
+        for (n, (written, said)) in ways.into_iter().enumerate() {
+            let mut blobs = HashMap::from([("".to_owned(), b"1\n2\n".to_vec())]);
+            let ops = written.iter().map(|(oid, by, how, content)| {
+                blobs.insert(
+                    content.to_string(),
+                    match *how {
+                        "" => b"1\n2\n".to_vec(),
+                        _ => content.as_bytes().to_vec(),
+                    },
+                );
+                let path = if how.is_empty() { oid } else { "f" };
+                let body = match *how {
+                    "edit" => json!({ "kind": "edit_file", "path": path, "blobOid": content,
+                        "baseBlobOid": "" }),
+                    _ => json!({ "kind": "put_file", "path": path, "blobOid": content }),
+                };
+                let op = json!({ "type": "operation", "sessionOid": "s", "intentOid": "i",
+                    "actor": { "kind": "ai_agent", "id": by },
+                    "target": { "entityKind": "file", "entityId": path }, "body": body,
+                    "causalDeps": [], "declaredPurpose": "p", "lamport": 1, "createdAt": "t",
+                    "effects": { "changesBehavior": how.is_empty() } });
+                let mut op: Operation = serde_json::from_value(op).unwrap();
+                op.oid = Some(oid.to_string());
+                op
+            });
+            let ops: Vec<Operation> = ops.collect();
+            let (mut evidence, mut decisions) = (Vec::new(), Vec::new());
+            for (at, said) in said.iter().enumerate() {
+                let words: Vec<&str> = said.split(' ').collect();
+                let by = json!({ "kind": "human", "id": format!("human:{}", words[0]) });
+                if words[1] == "-" {
+                    let d = json!({ "conflictId": "c", "chosenOps": [], "rejectedOps": [words[2]],
+                        "decidedBy": by, "reason": "r", "createdAt": at.to_string() });
+                    decisions.push(serde_json::from_value::<Decision>(d).unwrap());
+                } else {
+                    let e = json!({ "forOps": [words[2]], "result": "pass", "kind": words[1],
+                        "producedBy": by, "createdAt": at.to_string() });
+                    evidence.push(serde_json::from_value::<Evidence>(e).unwrap());
+                }
+            }
+            let records = Records::new(Source::new(&r.store), &trust, "main");
+            let found = Gathered::of(records, ops, blobs);
+            let mut heard = Heard::of(evidence, decisions);
+            let told = told(&found, &mut heard, &["human:p"]);
+            assert!(told.decided.contains("human:p"), "{n}: {told:?}");
+        }
+    }
+
     /// Nothing is put together for whom there is no work left, and it stops where it is told to.
     #[test]
     fn what_somebody_said_is_put_together_only_to_look_at_it() {
-        let r = Repo::new();
-        let trust = Trust::load(&r.store).unwrap();
         let (mut ops, _) = passed_once(60);
         for op in &mut ops {
             let body = json!({ "kind": "put_file", "path": "f", "blobOid": "blob" });
             op.body = serde_json::from_value(body).unwrap();
         }
+        put_together_only_to_look_at_it(&ops);
+        // The same where one author wrote all of them but the last, and a person has to choose.
+        for (n, op) in ops.iter_mut().enumerate().take(20) {
+            let body = json!({ "kind": "delete_file", "path": "f", "baseBlobOid": n.to_string() });
+            op.body = serde_json::from_value(body).unwrap();
+            op.actor.id = "ai:0".into();
+        }
+        ops.truncate(21);
+        ops[20].body.path = Some("g".into());
+        ops.push(Operation {
+            oid: Some("operation_g".into()),
+            ..ops[0].clone()
+        });
+        ops[21].body.path = Some("g".into());
+        put_together_only_to_look_at_it(&ops);
+    }
+
+    fn put_together_only_to_look_at_it(ops: &[Operation]) {
+        let r = Repo::new();
+        let trust = Trust::load(&r.store).unwrap();
         let evidence = ops.iter().map(|op| {
             let e = json!({ "forOps": [op.oid], "result": "pass", "kind": "unit_test",
                 "producedBy": { "kind": "human", "id": "human:p" }, "createdAt": "t" });
@@ -2989,9 +3123,9 @@ mod tests {
             };
             let records = Records::new(Source::until(&r.store, &stop), &trust, "main");
             let blobs = HashMap::from([("blob".to_owned(), b"1".to_vec())]);
-            let found = Gathered::of(records, ops.clone(), blobs.clone());
+            let found = Gathered::of(records, ops.to_vec(), blobs.clone());
             let records = Records::new(Source::new(&r.store), &trust, "main");
-            let everything = Gathered::of(records, ops.clone(), blobs);
+            let everything = Gathered::of(records, ops.to_vec(), blobs);
             let mut heard = Heard::of(evidence.clone(), Vec::new());
             let (now, open) = everything.reduce(&heard).unwrap();
             let people = BTreeSet::from(["human:p".to_owned()]);
@@ -3011,7 +3145,7 @@ mod tests {
         assert!(told.unwrap().0.unknown.contains_key("human:p"));
         assert_eq!(count, 0);
         let (told, count) = within(WORK, usize::MAX);
-        assert!(told.is_ok() && count > 60, "{count}");
+        assert!(told.is_ok() && count > ops.len(), "{count}");
         // It asks again before it puts together the next.
         assert_eq!(most.get(), 1);
         let all = asked_for.get();
