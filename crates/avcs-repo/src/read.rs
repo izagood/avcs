@@ -17,6 +17,7 @@ use avcs_store::redaction::redacted_stub;
 use avcs_store::{ObjectStore, StoreError};
 use serde::de::DeserializeOwned;
 
+use crate::memo::{self, Memo};
 use crate::trust::Records;
 use crate::{Absent, RepoError};
 
@@ -25,6 +26,7 @@ use crate::{Absent, RepoError};
 pub(crate) struct Source<'a> {
     store: &'a ObjectStore,
     stop: &'a dyn Fn() -> bool,
+    memo: Option<&'a Memo>,
     /// The most bytes of [`Limit::ObjectBytes`], if that is less than usual.
     memory: u64,
 }
@@ -39,8 +41,16 @@ impl<'a> Source<'a> {
         Self {
             store,
             stop,
+            memo: None,
             memory: u64::MAX,
         }
+    }
+
+    /// The same, where each operation is [read](read_operation) from the store once, as far as
+    /// `memo` has room.
+    pub fn with(self, memo: &'a Memo) -> Self {
+        let memo = Some(memo);
+        Self { memo, ..self }
     }
 
     /// The same, but what is held of the objects may take up `memory` bytes at most.
@@ -125,6 +135,10 @@ pub(crate) fn read_typed<T: DeserializeOwned>(
 /// [malformed](RepoError::Malformed): it is the same wherever it is stored.
 pub(crate) fn read(store: Source, oid: &str) -> Result<Value, RepoError> {
     store.go_on()?;
+    get(store, oid)
+}
+
+fn get(store: Source, oid: &str) -> Result<Value, RepoError> {
     match store.get(oid) {
         Err(e @ StoreError::Corrupt { .. }) => Err(match store.unread(oid)? {
             Some(reason) => RepoError::malformed(oid, reason),
@@ -132,6 +146,12 @@ pub(crate) fn read(store: Source, oid: &str) -> Result<Value, RepoError> {
         }),
         got => Ok(got?),
     }
+}
+
+/// [`read`] what an operation or a checkpoint names as an operation.
+pub(crate) fn read_operation(store: Source, oid: &str) -> Result<memo::Operation, RepoError> {
+    store.go_on()?;
+    memo::Operation::read(store.memo, oid, || get(store, oid))
 }
 
 /// `obj`, stored as `oid`, which has to be of type `kind`.
@@ -239,9 +259,9 @@ pub(crate) fn closure(
     };
     heads.into_iter().for_each(|oid| look(&oid, &mut todo));
     while let Some(oid) = todo.pop() {
-        if let Some(op) = if_present(read(store, &oid))? {
+        if let Some(op) = if_present(read_operation(store, &oid))? {
             if checked {
-                check_oid(&oid, &op)?;
+                op.check(&oid)?;
             }
             deps(&op).for_each(|dep| look(dep, &mut todo));
         }
@@ -315,8 +335,8 @@ fn usable_closure(
         ops.iter().for_each(|op| look(&by, op, &mut todo));
     }
     while let Some((by, oid)) = todo.pop() {
-        let op = if_present(read(store, &oid)).and_then(|op| {
-            op.iter().try_for_each(|op| check_oid(&oid, op))?;
+        let op = if_present(read_operation(store, &oid)).and_then(|op| {
+            op.iter().try_for_each(|op| op.check(&oid))?;
             Ok(op)
         });
         match op {
