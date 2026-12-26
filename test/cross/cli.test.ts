@@ -1,0 +1,174 @@
+// TS ↔ Rust CLI 비교 — 같은 저장소에서 같은 명령은 출력과 종료 코드가 같아야 한다.
+//
+// 다른 곳은 crates/README.md 의 「CLI」 표에 적는다.
+import { after, test } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { computeOid } from "../../src/core/canonical.ts";
+import { generateKeypair, signMessage } from "../../src/core/identity.ts";
+import { Repo } from "../../src/api/repo.ts";
+import type { Actor, AnyObject } from "../../src/objects/types.ts";
+
+const RUST = process.env.AVCS_BIN ?? fileURLToPath(new URL("../../target/debug/avcs", import.meta.url));
+const TS = fileURLToPath(new URL("../../src/cli.ts", import.meta.url));
+
+// 시스템의 임시 폴더는 심볼릭 링크일 수 있다.
+const scratch = await realpath(await mkdtemp(join(tmpdir(), "avcs-cross-cli-")));
+after(() => rm(scratch, { recursive: true, force: true }));
+let made = 0;
+const fresh = (): string => join(scratch, String(made++));
+
+type Ran = { out: string; err: string; code: number | null };
+const run = (bin: string, args: string[], cwd: string): Ran => {
+  const env = { ...process.env, AVCS_CONFIG_HOME: join(scratch, "home"), NODE_NO_WARNINGS: "1" };
+  const r = spawnSync(bin, args, { cwd, env, encoding: "utf8" });
+  return { out: r.stdout, err: r.stderr, code: r.status };
+};
+const ts = (args: string[], cwd: string): Ran => run(process.execPath, ["--experimental-strip-types", TS, ...args], cwd);
+const rust = (args: string[], cwd: string): Ran => run(RUST, args, cwd);
+/** 두 구현이 같은 답을 내는지 보고, 그 답을 돌려준다. */
+const same = (args: string[], cwd: string): Ran => {
+  const answer = rust(args, cwd);
+  assert.deepEqual(answer, ts(args, cwd), args.join(" "));
+  return answer;
+};
+
+const actor: Actor = { kind: "ai_agent", id: "ai:a" };
+/** 작업 셋, 그중 하나를 되돌린 것, 라인 하나가 있는 저장소. */
+async function sample(): Promise<{ dir: string; repo: Repo; ops: string[] }> {
+  const dir = fresh();
+  await mkdir(dir);
+  const repo = await Repo.init(dir);
+  const intentOid = await repo.createIntent({ title: "one", owner: "human:h" });
+  const sessionOid = await repo.startSession({ intentOid, actor });
+  const ops: string[] = [];
+  for (const path of ["a.txt", "b/한글.txt", "c.txt"]) {
+    const blobOid = await repo.putBlob(`${path}\n`);
+    ops.push(await repo.proposeOperation({
+      sessionOid, intentOid, actor, target: { entityKind: "file", entityId: path },
+      body: { kind: "put_file", path, blobOid }, declaredPurpose: `add ${path}\n두 번째 줄 "x"`, causalDeps: ops.slice(-1),
+    }));
+  }
+  await repo.store.put({ type: "undo", ops: [ops[2]!], actor, reason: "r", createdAt: "2026-01-01T00:00:00.000Z" } as unknown as AnyObject);
+  await repo.createLine("rel/1");
+  return { dir, repo, ops };
+}
+
+test("읽는 명령은 두 구현의 답이 같다", async () => {
+  const { dir, repo } = await sample();
+  assert.match(same(["log"], dir).out, /undone by/);
+  assert.match(same(["lines"], dir).out, /rel\/1/);
+  assert.match(same(["head"], dir).out, /not finalized/);
+  await repo.store.setRef("head:main", "checkpoint_00000000000000000000000000000000");
+  same(["head"], dir);
+  same(["head", "rel/1"], dir);
+  for (const oid of await repo.store.listOids()) assert.equal(same(["show", oid], dir).code, 0);
+  assert.match(same(["fsck"], dir).out, /healthy/);
+});
+
+async function copyOf(dir: string): Promise<string> {
+  const to = fresh();
+  await cp(dir, to, { recursive: true });
+  return to;
+}
+/** 저장소를 바꾸는 명령은 둘째가 할 일이 없으므로, 사본에서 한 번씩 돌린다. */
+async function sameOnCopies(args: string[], dir: string): Promise<{ answer: Ran; rust: string; ts: string }> {
+  const [a, b] = [await copyOf(dir), await copyOf(dir)];
+  const answer = rust(args, a);
+  assert.deepEqual(answer, ts(args, b), args.join(" "));
+  return { answer, rust: a, ts: b };
+}
+
+test("pack 과 trunk 는 저장소를 똑같이 바꾼다", async () => {
+  const { dir } = await sample();
+  const packed = await sameOnCopies(["pack"], dir);
+  assert.match(packed.answer.out, /packed [1-9]/);
+  for (const at of [packed.rust, packed.ts]) {
+    same(["log"], at);
+    assert.match(same(["fsck"], at).out, /healthy/);
+  }
+  same(["trunk"], dir);
+  const set = await sameOnCopies(["trunk", "develop"], dir);
+  const config = async (d: string): Promise<unknown> => JSON.parse(await readFile(join(d, ".avcs", "config.json"), "utf8"));
+  assert.deepEqual(await config(set.rust), await config(set.ts));
+  same(["trunk"], set.rust);
+});
+
+test("fsck 는 손상과 빠진 로그를 똑같이 알린다", async () => {
+  const { dir, repo, ops } = await sample();
+  await writeFile(join(dir, ".avcs", "oplog"), "");
+  assert.equal(same(["fsck"], dir).code, 1);
+  assert.match((await sameOnCopies(["fsck", "--rebuild"], dir)).answer.out, /repaired/);
+  assert.equal(rust(["fsck", "--rebuild"], dir).code, 0);
+  const hex = ops[0]!.slice("operation_".length);
+  await writeFile(join(repo.store.root, "objects", hex.slice(0, 2), `${ops[0]}.json`), "{");
+  const [r, t] = [rust(["fsck"], dir), ts(["fsck"], dir)];
+  assert.deepEqual([r.code, t.code], [1, 1]);
+  assert.ok(r.out.includes(ops[0]!) && t.out.includes(ops[0]!));
+  // 손상된 저장소에는 아무것도 쓰지 않는다.
+  assert.equal(rust(["pack"], dir).code, 1);
+});
+
+test("저장소가 없거나 잘못 부르면 똑같이 거절한다", async () => {
+  const dir = fresh();
+  await mkdir(dir);
+  for (const args of [["head"], ["lines"], ["trunk"], ["pack"], ["fsck"], ["show"], ["log"]]) same(args, dir);
+  assert.equal(rust(["nonsense"], dir).code, ts(["nonsense"], dir).code);
+  assert.equal(rust(["pack", "--help"], dir).code, 0);
+  assert.equal(rust([], dir).code, ts([], dir).code);
+  const later = rust(["status"], dir);
+  assert.equal(later.code, 1);
+  assert.match(later.err, /not in the Rust version yet/);
+});
+
+test("root 키는 이 기기의 이 저장소에만 등록된다", async () => {
+  const { dir, repo } = await sample();
+  const [one, two] = [generateKeypair(), generateKeypair()];
+  const [first, second] = [fresh(), fresh()];
+  await writeFile(first, one.publicKey);
+  await writeFile(second, two.publicKey);
+  const member = generateKeypair();
+  await repo.registerMembership({ actorId: "human:h", publicKey: member.publicKey, role: "admin", actorKind: "human", root: { keyId: "root", ...one } });
+
+  // 멤버가 있는데 root 키가 없으면 알린다.
+  assert.match(rust(["fsck"], dir).err, /trusts no root key/);
+  assert.match(rust(["root", "ls"], dir).out, /\(0\)/);
+
+  const added = rust(["root", "add", first], dir);
+  assert.equal(added.code, 0, added.err);
+  const [print] = /[0-9a-f]{64}/.exec(added.out)!;
+  assert.match(rust(["root", "add", first], dir).out, /already trusting/);
+  assert.ok(rust(["root", "ls"], dir).out.includes(print));
+  assert.equal(rust(["fsck"], dir).err, "");
+  assert.match(rust(["root", "ls"], await copyOf(dir)).out, /\(0\)/, "다른 저장소에는 등록되지 않는다");
+
+  // 저장소 안의 파일과 개인키는 받지 않는다.
+  const inside = join(dir, ".avcs", "root.pem");
+  await writeFile(inside, two.publicKey);
+  assert.equal(rust(["root", "add", inside], dir).code, 1);
+  const secret = fresh();
+  await writeFile(secret, two.privateKey);
+  const refused = rust(["root", "add", secret], dir);
+  assert.equal(refused.code, 1);
+  assert.ok(!refused.err.includes(two.privateKey.split("\n")[1]!));
+
+  // 이 root 만 서명한 폐기가 있으면 그 root 를 빼지 않는다.
+  const revoked = { type: "membership", actorId: "human:h", publicKey: member.publicKey, role: "admin", issuedBy: "root", createdAt: "2026-01-01T00:00:00.000Z", revokedAt: "2026-01-02T00:00:00.000Z" };
+  const sig = { keyId: "root", alg: "ed25519", sig: signMessage(one.privateKey, computeOid("membership", revoked)) };
+  await repo.store.put({ ...revoked, sig } as unknown as AnyObject);
+  assert.equal(rust(["fsck"], dir).code, 0);
+  assert.equal(rust(["root", "add", second], dir).code, 0);
+  const kept = rust(["root", "rm", print], dir);
+  assert.equal(kept.code, 1);
+  assert.match(kept.err, /revocation/);
+  assert.match(rust(["root", "ls"], dir).out, /\(2\)/);
+  const forced = rust(["root", "rm", print, "--force"], dir);
+  assert.equal(forced.code, 1, "확인되지 않는 폐기가 남으면 실패로 끝난다");
+  assert.match(forced.out, /✗ 1 revocation/);
+  assert.equal(rust(["fsck"], dir).code, 1);
+  assert.match(rust(["root", "ls"], dir).out, /\(1\)/);
+});

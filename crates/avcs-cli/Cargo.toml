@@ -1,0 +1,23 @@
+[package]
+name = "avcs-cli"
+description = "The avcs command line tool"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "avcs"
+path = "src/main.rs"
+
+[dependencies]
+avcs-core = { workspace = true }
+avcs-store = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

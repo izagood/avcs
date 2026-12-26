@@ -1,0 +1,38 @@
+use std::path::PathBuf;
+
+use avcs_store::StoreError;
+
+/// Why a command did not do what it was asked to.
+#[derive(Debug, thiserror::Error)]
+pub enum CliError {
+    /// There is no store here.
+    #[error("not an AVCS repo: {} (run `avcs init`)", .0.display())]
+    NoRepo(PathBuf),
+    /// The store failed.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    /// Reading or writing something outside of the store failed.
+    #[error("{}: {source}", .path.display())]
+    Io {
+        /// What was being accessed.
+        path: PathBuf,
+        /// The underlying error.
+        source: std::io::Error,
+    },
+    /// Anything else, in words for the person.
+    #[error("{0}")]
+    Told(String),
+}
+
+impl CliError {
+    /// An error in words.
+    pub fn told(what: impl Into<String>) -> Self {
+        Self::Told(what.into())
+    }
+
+    /// Says which file `source` is about.
+    pub fn at(path: impl Into<PathBuf>) -> impl FnOnce(std::io::Error) -> Self {
+        let path = path.into();
+        move |source| Self::Io { path, source }
+    }
+}

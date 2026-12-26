@@ -1,0 +1,456 @@
+//! One function for each command.
+
+use std::collections::HashMap;
+use std::env::current_dir;
+use std::path::{Path, PathBuf};
+
+use avcs_core::Value;
+use avcs_store::{FsckReport, Listed, ObjectStore, Unverified, is_repo};
+use serde_json::{Map, Value as Json};
+
+use crate::Output;
+use crate::args::Args;
+use crate::error::CliError;
+use crate::open::{open, settle, tell_no_root, tell_unverified};
+use crate::roots::{Root, Roots, read_key};
+
+const HELP: &str = "\
+avcs <command>
+
+  root add <key-file> | root ls | root rm <fingerprint> [--force]
+                              root keys this device trusts for this repo (they decide who is an admin)
+  pack                        fold loose objects into a packfile (blobs stay loose)
+  compact [view]              nothing to do in this version (history is always folded whole)
+  fsck [--rebuild]            verify object integrity + op-log; --rebuild repairs the log
+  head [view]                 show the protected head
+  lines                       list lineage lines (Phase 8)
+  trunk [<branch>]            show/set the branch that carries the base view (docs/20)
+  log                         operation history
+  show <oid>                  dump an object
+  version | --version | -v    print the avcs version
+  help | --help | -h          show this help
+";
+
+/// Commands of the reference that this version does not have yet.
+const MISSING: [&str; 34] = [
+    "blame",
+    "bundle",
+    "checkout",
+    "checkpoint",
+    "clone",
+    "commit",
+    "config",
+    "conflicts",
+    "decide",
+    "diff",
+    "gc",
+    "git-hook",
+    "git-mode",
+    "git-sync",
+    "import",
+    "init",
+    "install-hooks",
+    "key",
+    "land",
+    "materialize",
+    "mcp",
+    "metrics",
+    "pull",
+    "push",
+    "reindex",
+    "release",
+    "remote",
+    "serve",
+    "shared",
+    "status",
+    "submit",
+    "sync",
+    "unbundle",
+    "undo",
+];
+const ALSO_MISSING: [&str; 3] = ["verify-git", "workspace", "worktree"];
+
+/// Run the command that `args` name.
+pub fn run(args: &Args, output: &mut Output) -> Result<(), CliError> {
+    match args.command() {
+        Some("version") => output.say(format!("avcs {}", env!("CARGO_PKG_VERSION"))),
+        Some("root") => root(args, output)?,
+        Some("pack") => pack(output)?,
+        Some("compact") => compact(args, output)?,
+        Some("fsck") => fsck(args, output)?,
+        Some("head") => head(args, output)?,
+        Some("lines") => lines(output)?,
+        Some("trunk") => trunk(args, output)?,
+        Some("log") => log(output)?,
+        Some("show") => show(args, output)?,
+        Some(c) if MISSING.contains(&c) || ALSO_MISSING.contains(&c) => {
+            return Err(CliError::told(format!(
+                "`avcs {c}` is not in the Rust version yet"
+            )));
+        }
+        other => {
+            output.say(HELP);
+            output.failed = other.is_some_and(|c| c != "help");
+        }
+    }
+    Ok(())
+}
+
+fn here() -> Result<PathBuf, CliError> {
+    current_dir().map_err(CliError::at("."))
+}
+
+fn root(args: &Args, output: &mut Output) -> Result<(), CliError> {
+    let dir = here()?;
+    if !is_repo(&dir) {
+        return Err(CliError::NoRepo(dir));
+    }
+    let store = ObjectStore::new(&dir);
+    let roots = Roots::of(&store)?;
+    match args.word(1) {
+        Some("add") => {
+            let file = args
+                .name(2)
+                .ok_or_else(|| CliError::told("usage: avcs root add <key-file>"))?;
+            root_add(store, &roots, Path::new(file), output)
+        }
+        Some("rm") => {
+            let which = args
+                .name(2)
+                .ok_or_else(|| CliError::told("usage: avcs root rm <fingerprint> [--force]"))?;
+            root_rm(store, &roots, which, args.has("--force"), output)
+        }
+        Some("ls") | None => {
+            let found = roots.list()?;
+            output.say(format!(
+                "root keys trusted for this repo ({}):",
+                found.len()
+            ));
+            for r in &found {
+                output.say(format!("  {}", r.fingerprint()));
+            }
+            tell_no_root(&store.with_roots(keys(&found)), output)
+        }
+        Some(other) => Err(CliError::told(format!(
+            "unknown root subcommand: {other} — use `avcs root add <key-file>`, `avcs root ls` or `avcs root rm <fingerprint>`"
+        ))),
+    }
+}
+
+fn keys(roots: &[Root]) -> Vec<avcs_core::identity::PublicKey> {
+    roots.iter().map(|r| r.0).collect()
+}
+
+fn root_add(
+    store: ObjectStore,
+    roots: &Roots,
+    file: &Path,
+    output: &mut Output,
+) -> Result<(), CliError> {
+    // What is in the store may be from a peer, who must not pick the roots.
+    let full = std::fs::canonicalize(file).map_err(CliError::at(file))?;
+    let inside = std::fs::canonicalize(store.root()).map_err(CliError::at(store.root()))?;
+    if full.starts_with(inside) {
+        return Err(CliError::told(
+            "that file is inside the store, where a peer may have put it — get the root key from \
+             whoever runs the repo",
+        ));
+    }
+    let root = read_key(&full)?;
+    let added = roots.add(&root)?;
+    output.say(format!(
+        "{} root key {}",
+        if added {
+            "trusting"
+        } else {
+            "already trusting"
+        },
+        root.fingerprint()
+    ));
+    if added {
+        output.say(
+            "  check this fingerprint with whoever runs the repo: this key decides who is an admin",
+        );
+    }
+    // Which copies count depends on the roots, so everything is looked at again.
+    let store = store.with_roots(keys(&roots.list()?));
+    let report = settle(&store, output)?;
+    tell_unverified(&report, output);
+    Ok(())
+}
+
+fn root_rm(
+    store: ObjectStore,
+    roots: &Roots,
+    which: &str,
+    force: bool,
+    output: &mut Output,
+) -> Result<(), CliError> {
+    let which = which.to_ascii_lowercase();
+    let all = roots.list()?;
+    let (gone, left): (Vec<Root>, Vec<Root>) = all
+        .into_iter()
+        .partition(|r| r.fingerprint().starts_with(&which));
+    let root = match gone.as_slice() {
+        [one] => *one,
+        [] => return Err(CliError::told(format!("no trusted root key {which}"))),
+        _ => {
+            return Err(CliError::told(format!(
+                "{which} fits several root keys — give more of the fingerprint"
+            )));
+        }
+    };
+    let store = store.with_roots(keys(&left));
+    // Without any root nobody is an admin, so there is nothing that a revoked key could do.
+    if !force && !left.is_empty() {
+        let all: Vec<Root> = left.iter().copied().chain([root]).collect();
+        let before = revocations(
+            &ObjectStore::new(here()?)
+                .with_roots(keys(&all))
+                .fsck(false)?,
+        );
+        let after = revocations(&store.fsck(false)?);
+        // The list is cut short, so more than that cannot be told apart.
+        if after > before || after >= Listed::<Unverified>::MAX {
+            return Err(CliError::told(format!(
+                "{} revocation(s) are confirmed by this root key only, and the keys they name could \
+                 be used again. Have another trusted root sign them again first, or use --force",
+                (after - before).max(1)
+            )));
+        }
+    }
+    roots.remove(&root)?;
+    output.say(format!(
+        "no longer trusting root key {}",
+        root.fingerprint()
+    ));
+    let report = settle(&store, output)?;
+    tell_unverified(&report, output);
+    tell_no_root(&store, output)
+}
+
+/// How many revocations no root confirms, as far as they are listed.
+fn revocations(report: &FsckReport) -> usize {
+    let first = &report.unverified.first;
+    first.iter().filter(|u| u.revocation).count()
+}
+
+fn pack(output: &mut Output) -> Result<(), CliError> {
+    let store = open(&here()?)?;
+    tell_no_root(&store, output)?;
+    settle(&store, output)?;
+    let packed = store.pack()?;
+    output.say(format!(
+        "packed {packed} loose object(s) into a packfile (blobs left loose)"
+    ));
+    Ok(())
+}
+
+fn compact(args: &Args, output: &mut Output) -> Result<(), CliError> {
+    open(&here()?)?;
+    let view = args.name(1).unwrap_or("main");
+    output.say(format!(
+        "nothing to compact in {view}: this version always folds the whole history and keeps no snapshot"
+    ));
+    Ok(())
+}
+
+fn fsck(args: &Args, output: &mut Output) -> Result<(), CliError> {
+    let dir = here()?;
+    if !is_repo(&dir) {
+        return Err(CliError::told("not an AVCS repo (no .avcs here)"));
+    }
+    let store = open(&dir)?;
+    let rebuild = args.has("--rebuild");
+    let r = store.fsck(rebuild)?;
+    output.say(format!("checked {} object(s)", r.objects_checked));
+    if !r.corrupt.is_empty() {
+        output.say(format!("\n✗ {} corrupt object(s):", r.corrupt.len()));
+        for c in &r.corrupt {
+            output.say(format!("   {}  — {}", c.oid, c.reason));
+        }
+    }
+    if !r.lost.is_empty() {
+        output.say(format!(
+            "\n✗ {} object(s) that may have lost their signature:",
+            r.lost.count
+        ));
+        for oid in &r.lost.first {
+            output.say(format!("   {oid}"));
+        }
+    }
+    if !r.outranked.is_empty() {
+        output.say(format!(
+            "\n✗ {} object(s) with a better copy in a pack (`avcs pack` chooses it)",
+            r.outranked.len()
+        ));
+    }
+    let missing = r.ops_missing_from_log.len();
+    if missing > 0 {
+        output.say(format!(
+            "\n{} op-log drift: {missing} operation(s) missing from the log{}",
+            if rebuild { "↻ repaired" } else { "✗" },
+            if rebuild {
+                ""
+            } else {
+                " (run `avcs fsck --rebuild`)"
+            }
+        ));
+    }
+    if !r.objects_missing_from_log.is_empty() {
+        output.say(format!(
+            "\nℹ {} object(s) {} the object log",
+            r.objects_missing_from_log.len(),
+            if rebuild { "added to" } else { "missing from" }
+        ));
+    }
+    if !r.log_entries_missing_object.is_empty() {
+        output.say(format!(
+            "\nℹ {} op-log entr(y/ies) without an object (GC'd or lost)",
+            r.log_entries_missing_object.len()
+        ));
+    }
+    if !r.foreign.is_empty() {
+        output.say(format!(
+            "\nℹ {} record(s) or file(s) that this version does not handle",
+            r.foreign.count
+        ));
+    }
+    if r.rebuilt.is_some() {
+        output.say(format!(
+            "   op-log rebuilt → {} entr(y/ies)",
+            store.read_op_log()?.len()
+        ));
+    }
+    tell_unverified(&r, output);
+    let sound = !r.is_damaged() && r.outranked.is_empty();
+    output.say(match (sound, missing) {
+        (true, 0) => "\n✓ healthy",
+        (true, _) if rebuild => "\n✓ repaired",
+        _ => "\n✗ problems found",
+    });
+    output.failed |= !sound || (missing > 0 && !rebuild);
+    tell_no_root(&store, output)
+}
+
+fn head(args: &Args, output: &mut Output) -> Result<(), CliError> {
+    let store = open(&here()?)?;
+    let view = args.word(1).unwrap_or("main");
+    let head = store.get_ref(&format!("head:{view}"))?;
+    output.say(format!(
+        "{view}: {}",
+        head.as_deref().unwrap_or("(not finalized)")
+    ));
+    Ok(())
+}
+
+fn lines(output: &mut Output) -> Result<(), CliError> {
+    let store = open(&here()?)?;
+    output.say("main  (root)");
+    for line in store.list(Some("line"))? {
+        let line = line?;
+        let fork = line.str_field("forkCheckpointOid").map(short);
+        output.say(format!(
+            "{}  ← forked from {} @ {}",
+            text(&line, "name"),
+            text(&line, "baseLine"),
+            fork.unwrap_or("undefined")
+        ));
+    }
+    Ok(())
+}
+
+fn trunk(args: &Args, output: &mut Output) -> Result<(), CliError> {
+    let store = open(&here()?)?;
+    let raw = store.read_aux("config.json")?;
+    let config = raw
+        .as_deref()
+        .map(serde_json::from_slice::<Map<String, Json>>);
+    if let Some(branch) = args.name(1) {
+        let mut config = match config {
+            None => Map::new(),
+            Some(Ok(config)) => config,
+            // It holds more than the trunk. Writing over it would lose the rest.
+            Some(Err(e)) => return Err(CliError::told(format!("config.json: {e}"))),
+        };
+        config.insert("trunk".into(), branch.into());
+        let json = serde_json::to_string_pretty(&config)
+            .map_err(|e| CliError::told(format!("config.json: {e}")))?;
+        store.write_aux("config.json", format!("{json}\n").as_bytes())?;
+        output.say(format!("trunk set to: {branch}"));
+        return Ok(());
+    }
+    let config = config.and_then(Result::ok).unwrap_or_default();
+    let set = config.get("trunk").and_then(Json::as_str);
+    let set = set.filter(|t| !t.is_empty());
+    output.say(format!("trunk: {}", set.unwrap_or("main")));
+    if set.is_none() {
+        output.say("  (not configured — main and master both count as trunk, as before `avcs trunk` existed)");
+    }
+    output.say("  every other branch maps to a workspace of the same name; `git merge` into trunk lands it");
+    Ok(())
+}
+
+fn log(output: &mut Output) -> Result<(), CliError> {
+    // Like the reference, an empty history where there is no store.
+    let store = ObjectStore::new(here()?);
+    let mut undone: HashMap<String, String> = HashMap::new();
+    for undo in store.list(Some("undo"))? {
+        let undo = undo?;
+        let (Some(oid), Some(Value::Arr(ops))) = (undo.str_field("oid"), undo.get("ops")) else {
+            continue;
+        };
+        for op in ops.iter().filter_map(Value::as_str) {
+            undone.insert(op.to_owned(), oid.to_owned());
+        }
+    }
+    let mut ops = Vec::new();
+    for oid in store.list_oids(Some("operation"))? {
+        let op = store.get(&oid)?;
+        let lamport = op.get("lamport").and_then(Value::as_int).unwrap_or(0);
+        let inner = |object: &str, field: &str| {
+            let object = op.get(object);
+            object.map_or("", |o| text(o, field)).to_owned()
+        };
+        let mark = undone
+            .get(&oid)
+            .map(|u| format!("  (undone by {}…)", short(u)))
+            .unwrap_or_default();
+        let entry = format!(
+            "[{lamport:03}] {}  {} {}:{}{mark}\n        {}",
+            inner("actor", "id"),
+            inner("body", "kind"),
+            inner("target", "entityKind"),
+            inner("target", "entityId"),
+            text(&op, "declaredPurpose"),
+        );
+        ops.push((lamport, oid, entry));
+    }
+    // The oid makes the order the same on every machine.
+    ops.sort_unstable_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    for (.., entry) in ops {
+        output.say(entry);
+    }
+    Ok(())
+}
+
+fn show(args: &Args, output: &mut Output) -> Result<(), CliError> {
+    let oid = args
+        .word(1)
+        .filter(|w| !w.is_empty())
+        .ok_or_else(|| CliError::told("usage: avcs show <oid>"))?;
+    let object = ObjectStore::new(here()?).get(oid)?;
+    let json =
+        serde_json::to_string_pretty(&object).map_err(|e| CliError::told(format!("{oid}: {e}")))?;
+    output.say(json);
+    Ok(())
+}
+
+fn text<'v>(object: &'v Value, field: &str) -> &'v str {
+    object.str_field(field).unwrap_or_default()
+}
+
+/// The start of an oid, enough for a person to tell it by.
+fn short(oid: &str) -> &str {
+    oid.get(..16).unwrap_or(oid)
+}
