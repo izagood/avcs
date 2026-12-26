@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use avcs_core::Value;
@@ -16,19 +15,20 @@ use crate::Output;
 use crate::args::Args;
 use crate::commands::{here, text, trunk_of};
 use crate::error::CliError;
+use crate::git::branch;
 use crate::open::{open, settle_and_tell, tell_no_root};
 
 /// What a working tree writes into: the base view, a line or a workspace over the base view.
 #[derive(Debug, Default)]
-struct Scope {
-    line: Option<String>,
-    workspace: Option<String>,
+pub struct Scope {
+    pub line: Option<String>,
+    pub workspace: Option<String>,
 }
 
 impl Scope {
     /// That of the git branch of `dir`. A branch other than the trunk is a workspace, unless there
     /// is a line of its name.
-    fn of(store: &ObjectStore, dir: &Path) -> Result<Self, CliError> {
+    pub fn of(store: &ObjectStore, dir: &Path) -> Result<Self, CliError> {
         let Some(branch) = branch(dir).filter(|b| b != "HEAD") else {
             return Ok(Self::default());
         };
@@ -48,26 +48,13 @@ impl Scope {
         })
     }
 
-    fn label(&self) -> String {
+    pub fn label(&self) -> String {
         match (&self.workspace, &self.line) {
             (Some(w), _) => format!("workspace {w}"),
             (None, Some(l)) => format!("line {l}"),
             (None, None) => "base view".into(),
         }
     }
-}
-
-/// The git branch that is checked out in `dir`, if git knows one.
-fn branch(dir: &Path) -> Option<String> {
-    let git = Command::new("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(dir)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    let name = String::from_utf8(git.stdout).ok()?.trim().to_owned();
-    (git.status.success() && !name.is_empty()).then_some(name)
 }
 
 /// The store here, ready for its views to be folded.
@@ -81,7 +68,7 @@ fn ready(output: &mut Output) -> Result<ObjectStore, CliError> {
     Ok(store)
 }
 
-fn fold(
+pub fn fold(
     store: &ObjectStore,
     view: &str,
     workspace: Option<&str>,
@@ -237,7 +224,7 @@ pub fn conflicts(args: &Args, output: &mut Output) -> Result<(), CliError> {
 
 /// Who made the option and what for. A conflict of overlapping edits does not say, but the
 /// operation does.
-fn attributed(store: &ObjectStore, option: &ConflictOption) -> (String, String) {
+pub fn attributed(store: &ObjectStore, option: &ConflictOption) -> (String, String) {
     let told = (option.actor.clone(), option.purpose.clone());
     if !option.actor.is_empty() {
         return told;

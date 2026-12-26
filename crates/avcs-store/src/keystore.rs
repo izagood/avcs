@@ -56,19 +56,34 @@ pub fn config_home() -> Result<PathBuf, StoreError> {
 #[derive(Debug, Clone)]
 pub struct Keystore {
     home: PathBuf,
+    /// Whether `home` holds nothing that others may read.
+    is_private: bool,
 }
 
 impl Keystore {
     /// The keystore under `home`, usually [`config_home`].
     pub fn new(home: impl Into<PathBuf>) -> Self {
-        Self { home: home.into() }
+        Self {
+            home: home.into(),
+            is_private: true,
+        }
     }
 
-    fn dir(&self) -> PathBuf {
+    /// The keys that only the store at `root` signs with: `<root>/private/<actor id>.json`.
+    pub fn of_store(root: impl Into<PathBuf>) -> Self {
+        Self {
+            home: root.into(),
+            is_private: false,
+        }
+    }
+
+    /// The directory of the key files.
+    pub fn dir(&self) -> PathBuf {
         self.home.join("private")
     }
 
-    fn path(&self, actor_id: &str) -> Result<PathBuf, StoreError> {
+    /// Where the key of `actor_id` is kept. Fails if the id cannot name a file.
+    pub fn path(&self, actor_id: &str) -> Result<PathBuf, StoreError> {
         let bad = actor_id.is_empty()
             || actor_id == "."
             || actor_id == ".."
@@ -87,7 +102,10 @@ impl Keystore {
         let path = self.path(&key.actor_id)?;
         let dir = self.dir();
         create_private_dir(&dir).at(&dir)?;
-        for d in [&self.home, &dir] {
+        for d in [&self.home, &dir]
+            .into_iter()
+            .skip(usize::from(!self.is_private))
+        {
             // May be someone else's directory (a shared $XDG_CONFIG_HOME); the mode of the
             // file itself still protects the key.
             let _ = set_mode(d, 0o700);

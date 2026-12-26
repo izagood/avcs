@@ -6,20 +6,26 @@ use std::path::{Path, PathBuf};
 
 use avcs_core::Value;
 use avcs_store::{FsckReport, Listed, ObjectStore, Unverified, is_repo};
-use serde_json::{Map, Value as Json};
+use serde_json::Value as Json;
 
 use crate::Output;
 use crate::args::Args;
 use crate::error::CliError;
 use crate::open::{open, settle, settle_and_tell, tell_no_root, tell_unverified};
 use crate::roots::{Root, Roots, read_key};
-use crate::views;
+use crate::{decide, keys, setup, views};
 
 const HELP: &str = "\
 avcs <command>
 
+  init [dir] [--mode m]       create a repo (--mode sidecar|committed, default sidecar)
+  config [user.name|user.email|actor] [value] [--unset]  author identity (git-style; name/email are attribution, not identity)
   status [view]               operation/conflict summary
+  key provision <actor-id> | key import <src> | key ls
+                              machine-level signing identity (~/.avcs/private; decisions, hub writes)
   conflicts [view] [--workspace w]  list decisions a human owes (defaults to this branch's scope)
+  decide <conflict-id> [--choose <op-oid>] [--reason r] [--as <id>] [--policy p]
+                              record a signed decision that settles a conflict (omit --choose to see the options)
   root add <key-file> | root ls | root rm <fingerprint> [--force]
                               root keys this device trusts for this repo (they decide who is an admin)
   pack                        fold loose objects into a packfile (blobs stay loose)
@@ -32,6 +38,7 @@ avcs <command>
   diff <viewA> <viewB>        added/removed/modified paths
   log                         operation history
   materialize [view]          list the files of a view
+  checkpoint <view> [-m msg]  freeze a verified state
   metrics [view]              fold a view and print how long it took
   show <oid>                  dump an object
   version | --version | -v    print the avcs version
@@ -39,23 +46,18 @@ avcs <command>
 ";
 
 /// Commands of the reference that this version does not have yet.
-const MISSING: [&str; 31] = [
+const MISSING: [&str; 26] = [
     "blame",
     "bundle",
     "checkout",
-    "checkpoint",
     "clone",
     "commit",
-    "config",
-    "decide",
     "gc",
     "git-hook",
     "git-mode",
     "git-sync",
     "import",
-    "init",
     "install-hooks",
-    "key",
     "land",
     "mcp",
     "pull",
@@ -77,6 +79,11 @@ const MISSING: [&str; 31] = [
 pub fn run(args: &Args, output: &mut Output) -> Result<(), CliError> {
     match args.command() {
         Some("version") => output.say(format!("avcs {}", env!("CARGO_PKG_VERSION"))),
+        Some("init") => setup::init(args, output)?,
+        Some("config") => setup::config(args, output)?,
+        Some("key") => keys::key(args, output)?,
+        Some("decide") => decide::decide(args, output)?,
+        Some("checkpoint") => decide::checkpoint(args, output)?,
         Some("root") => root(args, output)?,
         Some("pack") => pack(output)?,
         Some("compact") => compact(args, output)?,
@@ -370,38 +377,17 @@ fn lines(output: &mut Output) -> Result<(), CliError> {
     Ok(())
 }
 
-type Config = Result<Map<String, Json>, serde_json::Error>;
-
-/// The settings of the repo, if there are any.
-fn config_of(store: &ObjectStore) -> Result<Option<Config>, CliError> {
-    let raw = store.read_aux("config.json")?;
-    Ok(raw.as_deref().map(serde_json::from_slice))
-}
-
 /// The branch that is set as the trunk. Settings that cannot be read count as none.
 pub fn trunk_of(store: &ObjectStore) -> Result<Option<String>, CliError> {
-    let config = config_of(store)?.and_then(Result::ok).unwrap_or_default();
+    let config = setup::config_of(store)?;
     let set = config.get("trunk").and_then(Json::as_str);
     Ok(set.filter(|t| !t.is_empty()).map(str::to_owned))
 }
 
 fn trunk(args: &Args, output: &mut Output) -> Result<(), CliError> {
     let store = open(&here()?)?;
-    let raw = store.read_aux("config.json")?;
-    let config = raw
-        .as_deref()
-        .map(serde_json::from_slice::<Map<String, Json>>);
     if let Some(branch) = args.name(1) {
-        let mut config = match config {
-            None => Map::new(),
-            Some(Ok(config)) => config,
-            // It holds more than the trunk. Writing over it would lose the rest.
-            Some(Err(e)) => return Err(CliError::told(format!("config.json: {e}"))),
-        };
-        config.insert("trunk".into(), branch.into());
-        let json = serde_json::to_string_pretty(&config)
-            .map_err(|e| CliError::told(format!("config.json: {e}")))?;
-        store.write_aux("config.json", format!("{json}\n").as_bytes())?;
+        setup::set_config(&store, "trunk", Some(branch))?;
         output.say(format!("trunk set to: {branch}"));
         return Ok(());
     }

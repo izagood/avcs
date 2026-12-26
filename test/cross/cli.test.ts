@@ -4,12 +4,12 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { computeOid } from "../../src/core/canonical.ts";
-import { generateKeypair, signMessage } from "../../src/core/identity.ts";
+import { generateKeypair, signMessage, verifyMessage } from "../../src/core/identity.ts";
 import { Repo } from "../../src/api/repo.ts";
 import type { Actor, AnyObject } from "../../src/objects/types.ts";
 
@@ -23,13 +23,13 @@ let made = 0;
 const fresh = (): string => join(scratch, String(made++));
 
 type Ran = { out: string; err: string; code: number | null };
-const run = (bin: string, args: string[], cwd: string): Ran => {
-  const env = { ...process.env, AVCS_CONFIG_HOME: join(scratch, "home"), NODE_NO_WARNINGS: "1" };
+const run = (bin: string, args: string[], cwd: string, more: Record<string, string> = {}): Ran => {
+  const env = { ...process.env, AVCS_CONFIG_HOME: join(scratch, "home"), NODE_NO_WARNINGS: "1", ...more };
   const r = spawnSync(bin, args, { cwd, env, encoding: "utf8" });
   return { out: r.stdout, err: r.stderr, code: r.status };
 };
-const ts = (args: string[], cwd: string): Ran => run(process.execPath, ["--experimental-strip-types", TS, ...args], cwd);
-const rust = (args: string[], cwd: string): Ran => run(RUST, args, cwd);
+const ts = (args: string[], cwd: string, more?: Record<string, string>): Ran => run(process.execPath, ["--experimental-strip-types", TS, ...args], cwd, more);
+const rust = (args: string[], cwd: string, more?: Record<string, string>): Ran => run(RUST, args, cwd, more);
 /** 두 구현이 같은 답을 내는지 보고, 그 답을 돌려준다. */
 const same = (args: string[], cwd: string): Ran => {
   const answer = rust(args, cwd);
@@ -317,4 +317,268 @@ test("root 키는 이 기기의 이 저장소에만 등록된다", async () => {
     const fine = rust(args, dir);
     assert.deepEqual([fine.code, fine.err], [0, ""], args.join(" "));
   }
+});
+
+/** 구현마다 저장소의 사본과 설정 폴더를 따로 두고 같은 명령을 차례로 돌려, 답과 남은 저장소를 견준다. */
+async function pair(dir: string): Promise<{ same: (args: string[], more?: Record<string, string>) => Ran; rust: string; ts: string; homes: string[] }> {
+  const [r, t] = [await copyOf(dir), await copyOf(dir)];
+  const homes = [fresh(), fresh()];
+  const even = (x: Ran, at: string, home: string): Ran => {
+    const text = (s: string): string => s.replaceAll(at, "<repo>").replaceAll(home, "<home>").replace(/\b(decision|checkpoint)_[0-9a-f]{32}/g, "$1_…");
+    return { out: text(x.out), err: text(x.err), code: x.code };
+  };
+  const both = (args: string[], more: Record<string, string> = {}): Ran => {
+    const answer = even(rust(args, r, { AVCS_CONFIG_HOME: homes[0]!, ...more }), r, homes[0]!);
+    assert.deepEqual(answer, even(ts(args, t, { AVCS_CONFIG_HOME: homes[1]!, ...more }), t, homes[1]!), args.join(" "));
+    return answer;
+  };
+  return { same: both, rust: r, ts: t, homes };
+}
+const json = async (...path: string[]): Promise<Record<string, unknown>> => JSON.parse(await readFile(join(...path), "utf8"));
+/** a.txt 를 두고 다투는 두 작업을 더한다. */
+async function contested(sample: { dir: string; repo: Repo; ops: string[] }, write: { by: string; signWith?: { keyId: string; privateKey: string } }[]): Promise<string[]> {
+  const { repo, ops } = sample;
+  const intentOid = await repo.createIntent({ title: "two", owner: "human:h" });
+  const sessionOid = await repo.startSession({ intentOid, actor });
+  const baseBlobOid = await repo.putBlob("a.txt\n");
+  const made: string[] = [];
+  for (const { by, signWith } of write) {
+    made.push(await repo.proposeOperation({
+      sessionOid, intentOid, actor: { kind: "ai_agent", id: by }, target: { entityKind: "file", entityId: "a.txt" },
+      body: { kind: "edit_file", path: "a.txt", blobOid: await repo.putBlob(`${by}\n`), baseBlobOid }, declaredPurpose: `${by} 의 까닭`,
+      causalDeps: ops.slice(1, 2), ...(signWith ? { signWith } : {}),
+    }));
+  }
+  return made;
+}
+
+test("init 은 같은 저장소를 만든다", async () => {
+  const base = fresh();
+  await mkdir(join(base, "src"), { recursive: true });
+  await writeFile(join(base, "src", "a.txt"), "a");
+  await writeFile(join(base, "b.log"), "b");
+  const both = await pair(base);
+  const shape = async (at: string): Promise<unknown> => {
+    const files = (await readdir(join(at, ".avcs"), { recursive: true })).filter((f) => !f.startsWith("objects") && !/log$/.test(f)).sort();
+    const store = (await Repo.open(at)).store;
+    const refs = await Promise.all(["policy", "view:main"].map(async (n) => {
+      const { oid: _, createdAt: __, ...rest } = await store.get((await store.getRef(n))!) as unknown as Json;
+      return rest;
+    }));
+    return { files, refs, config: await json(at, ".avcs", "config.json"), ignore: await readFile(join(at, ".avcs", ".gitignore"), "utf8") };
+  };
+  type Json = Record<string, unknown>;
+  const alike = async (): Promise<void> => assert.deepEqual(await shape(both.rust), await shape(both.ts));
+  assert.match(both.same(["init"]).out, /2 file\(s\) present/);
+  await alike();
+  // 다시 해도 있던 것은 그대로다.
+  const policy = await (await Repo.open(both.rust)).store.getRef("policy");
+  both.same(["init", "--mode", "committed"]);
+  await alike();
+  assert.equal(await (await Repo.open(both.rust)).store.getRef("policy"), policy);
+  assert.match(both.same(["init", "sub/dir"]).out, /sub\/dir\/\.avcs/);
+
+  // git 이 무시하는 파일은 세지 않고, 원격의 기본 브랜치를 trunk 로 삼는다.
+  const git = (dir: string, ...args: string[]): void => assert.equal(run("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], dir).code, 0, args.join(" "));
+  const inGit = await copyOf(base);
+  git(inGit, "init", "-q", "-b", "main");
+  await writeFile(join(inGit, ".gitignore"), "*.log\n");
+  git(inGit, "add", ".");
+  git(inGit, "commit", "-q", "-m", "x");
+  git(inGit, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/develop");
+  const two = await pair(inGit);
+  const made = two.same(["init", "--no-hooks"]);
+  assert.match(made.out, /detected trunk: develop[^]*2 file\(s\)/);
+  assert.match(rust(["init"], await copyOf(inGit)).err, /no git hooks were installed/);
+  // 연결된 작업 폴더에는 따로 만들지 않는다.
+  const linked = fresh();
+  git(two.rust, "worktree", "add", "-q", linked);
+  const refused = rust(["init"], linked);
+  assert.equal(refused.code, 1);
+  assert.deepEqual(refused, ts(["init"], linked));
+  assert.equal(rust(["init", "--force"], linked).code, 0);
+});
+
+test("손상된 저장소에는 아무것도 저장하지 않는다", async () => {
+  const s = await sample();
+  await contested(s, [{ by: "ai:a" }, { by: "ai:b" }]);
+  const home = { AVCS_CONFIG_HOME: fresh() };
+  assert.equal(rust(["key", "provision", "human:h"], s.dir, home).code, 0);
+  const id = /● (\S+)/.exec(rust(["conflicts"], s.dir).out)![1]!;
+  const hex = s.ops[2]!.slice("operation_".length);
+  await writeFile(join(s.repo.store.root, "objects", hex.slice(0, 2), `${s.ops[2]}.json`), "{");
+  await rm(join(s.repo.store.root, "refs"), { recursive: true });
+  await mkdir(join(s.repo.store.root, "refs"));
+  const before = (await s.repo.store.listOids()).sort();
+  for (const args of [["init"], ["checkpoint"], ["decide", id, "--choose", "operation_"]]) {
+    const stopped = rust(args, s.dir, home);
+    assert.equal(stopped.code, 1, args[0]);
+    assert.match(stopped.err, /damaged or may have lost/, args[0]);
+    assert.deepEqual((await s.repo.store.listOids()).sort(), before, args[0]);
+  }
+  assert.deepEqual(await readdir(join(s.repo.store.root, "refs")), []);
+});
+
+test("config 는 두 구현이 같다", async () => {
+  const both = await pair((await sample()).dir);
+  for (const args of [[], ["user.name", "하나"], ["User.Name"], ["email", "h@example.invalid"], ["actor", "human:h"], [], ["actor", "--unset"], ["actor"], ["name", "--x"], ["nope"]]) both.same(["config", ...args]);
+  assert.deepEqual(await json(both.rust, ".avcs", "config.json"), await json(both.ts, ".avcs", "config.json"));
+  await writeFile(join(both.rust, ".avcs", "config.json"), "{");
+  assert.equal(rust(["config", "actor", "human:k"], both.rust).code, 1);
+  assert.equal(await readFile(join(both.rust, ".avcs", "config.json"), "utf8"), "{");
+});
+
+test("key 는 두 구현이 같다", async () => {
+  const both = await pair((await sample()).dir);
+  const mode = async (...path: string[]): Promise<number> => (await stat(join(...path))).mode & 0o777;
+  both.same(["key"]);
+  assert.match(both.same(["key", "provision", "human:h"]).out, /provisioned/);
+  assert.match(both.same(["key", "provision", "human:h"]).out, /unchanged/);
+  both.same(["key", "provision", "x", "--kind", "ci_bot"]);
+  both.same(["key", "ls"]);
+  for (const args of [["provision"], ["import"], ["import", "none"], ["nope"]]) assert.equal(both.same(["key", ...args]).code, 1);
+  for (const [at, home] of [[both.rust, both.homes[0]!], [both.ts, both.homes[1]!]] as const) {
+    const [file, listed] = [await json(home, "private", "x.json"), await json(at, ".avcs", "keys", "x.json")];
+    assert.deepEqual([file.actorId, file.actorKind, listed.actorId, listed.keyId, listed.actorKind], ["x", "ci_bot", "x", "x", "ci_bot"]);
+    // 서로의 키를 읽는다.
+    const sig = signMessage(file.privateKey as string, "m");
+    assert.ok(verifyMessage(listed.publicKey as string, "m", sig));
+  }
+  const [file, dir] = [await mode(both.homes[0]!, "private", "x.json"), await mode(both.homes[0]!, "private")];
+  if (process.platform !== "win32") assert.deepEqual([file, dir], [0o600, 0o700]);
+  assert.equal(rust(["key", "provision", "a/b"], both.rust).code, 1);
+  assert.equal(rust(["key", "provision", "human:z", "--kind", "nope"], both.rust).code, 1);
+  assert.ok(!(await readdir(join(both.rust, ".avcs", "keys"))).some((f) => /^(a|human:z)/.test(f)));
+
+  // 가져오기. 저장소에만 두면 그 저장소에서 앞선다.
+  const [one, other] = [generateKeypair(), generateKeypair()];
+  const [first, second] = [fresh(), fresh()];
+  await writeFile(first, JSON.stringify({ actorId: "ai:i", privateKey: one.privateKey }));
+  await writeFile(second, JSON.stringify({ actorId: "ai:i", privateKey: other.privateKey, actorKind: "ai_agent" }));
+  both.same(["key", "import", first]);
+  const before = await mode(both.rust, ".avcs");
+  assert.match(both.same(["key", "import", second, "--repo"]).err, /DIFFERENT public key/);
+  assert.equal(await mode(both.rust, ".avcs"), before);
+  assert.match(both.same(["key", "ls"]).out, /ai:i {2}\(this repo's override/);
+  assert.match(both.same(["key", "provision", "ai:i"]).err, /differs from the one in the machine keystore/);
+  // 저장소에서 가져오기
+  const from = await pair((await sample()).dir);
+  from.same(["key", "import", both.rust]);
+  from.same(["key", "import", both.rust, "--as", "nobody"]);
+  await writeFile(join(both.rust, ".avcs", "private", "ai:j.json"), JSON.stringify({ actorId: "ai:j", privateKey: one.privateKey }));
+  assert.match(from.same(["key", "import", both.rust]).err, /say which one/);
+  from.same(["key", "import", both.rust, "--as", "ai:j"]);
+  await writeFile(first, "x");
+  from.same(["key", "import", first]);
+  await writeFile(first, "{}");
+  from.same(["key", "import", first]);
+  const bad = "not a key";
+  await writeFile(first, JSON.stringify({ actorId: "ai:k", privateKey: bad }));
+  const refused = rust(["key", "import", first], from.rust);
+  assert.equal(refused.code, 1);
+  assert.ok(!refused.err.includes(bad));
+  for (const secret of [one, other]) assert.ok(!rust(["key", "ls"], both.rust).out.includes(secret.privateKey.split("\n")[1]!));
+});
+
+test("decide 는 똑같이 거절하고 똑같이 정한다", async () => {
+  const s = await sample();
+  const [a, b] = await contested(s, [{ by: "ai:a" }, { by: "ai:b" }]);
+  const both = await pair(s.dir);
+  const id = /● (\S+)/.exec(both.same(["conflicts"]).out)![1]!;
+  assert.match(both.same(["decide"]).err, /^error: usage[^\n]*\n {2}run/);
+  assert.match(both.same(["decide", "none"]).err, /no open conflict/);
+  assert.match(both.same(["decide", id]).err, /no actor identity/);
+  assert.match(both.same(["decide", id, "--as", "human:h"]).err, /no local signing key/);
+  // 한 저장소의 하나뿐인 키는 이 기기의 키가 된다.
+  const key = generateKeypair();
+  for (const at of [both.rust, both.ts]) {
+    await mkdir(join(at, ".avcs", "private"));
+    await writeFile(join(at, ".avcs", "private", "human:h.json"), JSON.stringify({ actorId: "human:h", privateKey: key.privateKey }));
+  }
+  assert.match(both.same(["decide", id], { AVCS_KEYSTORE_ADOPT: "0" }).err, /^error: --choose is required/);
+  // 옮겼다는 알림은 그 뒤에 실패해도 나온다.
+  assert.match(rust(["decide", id], both.rust, { AVCS_CONFIG_HOME: both.homes[0]! }).err, /adopted from this checkout[^]*--choose is required/);
+  assert.equal(ts(["decide", id], both.ts, { AVCS_CONFIG_HOME: both.homes[1]! }).code, 1);
+  assert.deepEqual((await json(both.homes[0]!, "private", "human:h.json")), (await json(both.homes[1]!, "private", "human:h.json")));
+  for (const args of [["--choose"], ["--choose", "operation_"], ["--choose", "x"], ["--view", "rel/1"], ["--workspace"], ["--as"]]) assert.equal(both.same(["decide", id, ...args]).code, 1);
+  assert.equal((await s.repo.store.listOids("decision")).length, 0);
+
+  assert.match(both.same(["decide", id, "--choose", a!.slice(0, 30)]).out, /settled by human:h[^]*chose {2}ai:a[^]*reject ai:b/);
+  const decisions = await Promise.all([both.rust, both.ts].map(async (at) => {
+    const store = (await Repo.open(at)).store;
+    const oids = await store.listOids("decision");
+    assert.equal(oids.length, 1);
+    const { oid, createdAt: _, sig, ...rest } = await store.get(oids[0]!) as unknown as { oid: string; createdAt: string; sig: { sig: string } };
+    assert.ok(verifyMessage(key.publicKey, oid, sig.sig));
+    return rest as Record<string, unknown>;
+  }));
+  assert.deepEqual(decisions[0], decisions[1]);
+  assert.deepEqual([decisions[0]!.chosenOps, decisions[0]!.rejectedOps], [[a], [b]]);
+  assert.match(both.same(["conflicts"]).out, /no open conflicts/);
+  assert.match(both.same(["decide", id]).err, /no open conflict[^]*\(none/);
+});
+
+test("checkpoint 는 같은 상태를 적는다", async () => {
+  const s = await sample();
+  const both = await pair(s.dir);
+  const latest = async (at: string, view = "main"): Promise<Record<string, unknown>> => {
+    const store = (await Repo.open(at)).store;
+    const { oid: _, createdAt: __, viewOid: ___, ...rest } = await store.get((await store.getRef(`checkpoint:${view}:latest`))!) as unknown as Record<string, unknown>;
+    return rest;
+  };
+  assert.match(both.same(["checkpoint", "main", "-m", "첫 번째"]).out, /^checkpoint_/);
+  assert.deepEqual(await latest(both.rust), await latest(both.ts));
+  assert.deepEqual([(await latest(both.rust)).summary, (await latest(both.rust)).status], ["첫 번째", "verified"]);
+  both.same(["checkpoint", "rel/1"]);
+  assert.deepEqual(await latest(both.rust, "rel/1"), await latest(both.ts, "rel/1"));
+  assert.equal(both.same(["checkpoint", "none"]).code, 1);
+  await contested(s, [{ by: "ai:a" }, { by: "ai:b" }]);
+  const draft = rust(["checkpoint"], s.dir);
+  assert.equal(draft.code, 0);
+  assert.match(draft.err, /is a draft/);
+});
+
+test("효력이 없을 결정은 쓰지 않는다", async () => {
+  const s = await sample();
+  const root = { keyId: "root", ...generateKeypair() };
+  const people = { "ai:a": "proposer", "ai:b": "proposer", "human:r": "reviewer", "human:gone": "reviewer" } as const;
+  const home = { AVCS_CONFIG_HOME: fresh() };
+  const keys: Record<string, { publicKey: string; privateKey: string }> = {};
+  for (const [actorId, role] of Object.entries(people)) {
+    keys[actorId] = generateKeypair();
+    await s.repo.registerMembership({ actorId, publicKey: keys[actorId].publicKey, role, actorKind: "ai_agent", root });
+  }
+  const gone = { type: "membership", actorId: "human:gone", publicKey: keys["human:gone"]!.publicKey, role: "reviewer", issuedBy: "root", createdAt: "2026-01-01T00:00:00.000Z", revokedAt: "2026-01-02T00:00:00.000Z" };
+  await s.repo.store.put({ ...gone, sig: { keyId: "root", alg: "ed25519", sig: signMessage(root.privateKey, computeOid("membership", gone)) } } as unknown as AnyObject);
+  const signed = (by: string) => ({ by, signWith: { keyId: by, privateKey: keys[by]!.privateKey } });
+  const [a] = await contested({ ...s, ops: [] }, [signed("ai:a"), signed("ai:b")]);
+  const at = async (id: string, privateKey: string): Promise<void> => {
+    const file = fresh();
+    await writeFile(file, JSON.stringify({ actorId: id, privateKey }));
+    assert.equal(rust(["key", "import", file], s.dir, home).code, 0);
+  };
+  for (const [id, key] of Object.entries(keys)) await at(id, key.privateKey);
+  await at("human:stranger", generateKeypair().privateKey);
+
+  // root 키가 없으면 누가 정할 수 있는지 모른다.
+  for (const args of [["decide", "x"], ["checkpoint"]]) {
+    const before = (await s.repo.store.listOids()).length;
+    const unknown = rust(args, s.dir, home);
+    assert.equal(unknown.code, 1);
+    assert.match(unknown.err, /trusts no root key/);
+    assert.equal((await s.repo.store.listOids()).length, before);
+  }
+  const file = fresh();
+  await writeFile(file, root.publicKey);
+  assert.equal(rust(["root", "add", file], s.dir, home).code, 0);
+  const id = /● (\S+)/.exec(rust(["conflicts"], s.dir, home).out)![1]!;
+  for (const who of ["ai:a", "human:gone", "human:stranger"]) {
+    const refused = rust(["decide", id, "--choose", a!, "--as", who], s.dir, home);
+    assert.deepEqual([refused.code, refused.out], [1, ""], who);
+    assert.match(refused.err, /nothing was decided: .*reviewer/, who);
+  }
+  assert.deepEqual(await s.repo.store.listOids("decision"), []);
+  const made = rust(["decide", id, "--choose", a!, "--as", "human:r"], s.dir, home);
+  assert.equal(made.code, 0, made.err);
+  assert.match(rust(["conflicts"], s.dir, home).out, /no open conflicts/);
 });

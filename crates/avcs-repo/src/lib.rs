@@ -34,7 +34,7 @@ pub use lease::{
     Concern, LeaseConflict, LeaseHolder, Rival, Warning, active_leases, contention, scopes_overlap,
 };
 pub use read::{active_policy, get_view, landed_workspaces};
-pub use trust::Trust;
+pub use trust::{Trust, missing_role};
 pub use view::{
     Fold, FoldOptions, Missing, SetAside, Unknown, Unmerged, fold_view, fold_view_until,
 };
