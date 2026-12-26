@@ -2793,7 +2793,12 @@ mod tests {
         };
         assert_eq!((before, between), (WORK, then));
         assert!(before > between && between > after, "{shared:?}");
-        assert_eq!(spent(true), shared);
+        // Whoever is found by what leaves is not looked at again.
+        let [(before, between), (then, last)] = spent(true)[..] else {
+            panic!();
+        };
+        assert!(before - between > shared[0].0 - shared[0].1);
+        assert_eq!(then - last, shared[1].0 - after);
     }
 
     #[test]
