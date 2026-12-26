@@ -215,6 +215,26 @@ fn an_evicted_content_can_be_left_out() {
 }
 
 #[test]
+fn a_renamed_file_that_is_left_out_is_only_gone_from_its_old_path() {
+    let work = Work::new();
+    for (path, text) in [("a", "secret"), ("b", "1"), ("c", "2")] {
+        work.write(path, text);
+    }
+    work.commit();
+    work.purge("secret");
+    work.remove("a");
+    work.write("moved", "secret");
+    let done = work.try_commit(|what| what.without_evicted = true).unwrap();
+    assert_eq!(
+        (&done.evicted[..], &done.removed[..]),
+        (&["moved".into()][..], &["a".into()][..])
+    );
+    assert!(done.added.is_empty() && done.modified.is_empty() && done.renamed.is_empty());
+    assert_eq!(done.operations.len(), 1);
+    assert_eq!(work.files(), ["b", "c"]);
+}
+
+#[test]
 fn a_redacted_content_is_not_committed_again() {
     let repo = common::Repo::new();
     let admin = repo.member("human:admin", "admin");

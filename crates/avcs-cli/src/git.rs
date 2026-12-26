@@ -1,21 +1,74 @@
 //! What git knows about a directory. Without git, or outside of its repositories, nothing.
 
 use std::collections::HashSet;
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::error::CliError;
 
-/// `git` in `dir`. Every call has to start here: only a `.git` makes a directory a repository, not
-/// what else is in it. Git before 2.38 does not know this setting and ignores it.
-fn command(dir: &Path) -> Command {
+/// Where git looks for a repository from.
+enum Found {
+    /// One that was named in the environment.
+    Named,
+    /// The closest directory with a `.git`.
+    At(PathBuf),
+}
+
+/// The repository of git that `dir` belongs to: only a `.git` makes a directory one, not what else is
+/// in it. If git could take another directory on the way there for a repository, there is none.
+fn find(dir: &Path) -> Option<Found> {
+    if env::var_os("GIT_DIR").is_some() {
+        return Some(Found::Named);
+    }
+    let dir = fs::canonicalize(dir).ok()?;
+    for at in dir.ancestors() {
+        if is_like_a_git_dir(at) {
+            return None;
+        }
+        // Git goes on above a directory `.git` that is no repository.
+        let git = at.join(".git");
+        if git.is_file() || is_like_a_git_dir(&git) {
+            return Some(Found::At(at.to_path_buf()));
+        }
+    }
+    None
+}
+
+/// Whether git could take `dir` itself for a repository. More than it does, never less.
+fn is_like_a_git_dir(dir: &Path) -> bool {
+    let is_there = |name: &str| dir.join(name).symlink_metadata().is_ok();
+    // Git takes a symbolic link for a HEAD even if it leads nowhere.
+    let head = dir.join("HEAD").symlink_metadata();
+    head.is_ok_and(|head| !head.is_dir()) && (is_there("refs") || is_there("commondir"))
+}
+
+/// `git` in `dir`, unless it belongs to no repository. Every call has to start here.
+fn command(dir: &Path) -> Option<Command> {
+    let found = find(dir)?;
     let mut git = Command::new("git");
+    // `find` is enough for a git that does not know this setting, which is any before 2.38.
     git.args(["-c", "safe.bareRepository=explicit"])
         .current_dir(dir)
         .stdin(Stdio::null())
         .stderr(Stdio::null());
-    git
+    if let Found::At(top) = found
+        && let Some(above) = top.parent()
+    {
+        // Git does not look further up than we did.
+        let set = env::var_os("GIT_CEILING_DIRECTORIES");
+        let all = set.iter().flat_map(env::split_paths);
+        match env::join_paths(all.chain([above.to_path_buf()])) {
+            Ok(all) => {
+                git.env("GIT_CEILING_DIRECTORIES", all);
+            }
+            // A name with a `:` can not be told to git. Then nothing may be there that it could take.
+            Err(_) if above.ancestors().any(is_like_a_git_dir) => return None,
+            Err(_) => {}
+        }
+    }
+    Some(git)
 }
 
 /// What `git <args>` prints in `dir`, if it succeeds.
@@ -24,7 +77,7 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
 }
 
 fn output(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let git = command(dir).args(args).output().ok()?;
+    let git = command(dir)?.args(args).output().ok()?;
     git.status.success().then_some(git.stdout)
 }
 
@@ -100,6 +153,7 @@ pub fn write_files(dir: &Path, commit: &str, to: &Path) -> Result<PathBuf, CliEr
     ];
     for step in steps {
         let done = command(dir)
+            .ok_or_else(failed)?
             .args(step)
             .env("GIT_INDEX_FILE", to.join("index"))
             .stdout(Stdio::null())

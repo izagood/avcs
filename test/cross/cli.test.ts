@@ -4,6 +4,7 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -786,27 +787,118 @@ test("trunk 를 담을 때는 지워진 내용의 파일만 뺀다", async () =>
   assert.deepEqual([again.code, /trunk/.test(again.err)], [0, false], again.err);
 });
 
-test("commit 과 import 는 .git 이 있는 폴더만 git 저장소로 본다", async () => {
-  const git = (cwd: string, ...args: string[]): void => {
-    const ran = run("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], cwd);
-    assert.equal(ran.code, 0, `${args.join(" ")}: ${ran.err}`);
-  };
+/** `safe.bareRepository` 를 모르는 git 이 있는 환경. 받지 못한 부름은 `missed` 에 적힌다. */
+const oldGit = async (): Promise<{ env: Record<string, string>; missed: string }> => {
+  const dir = fresh();
+  await mkdir(dir);
+  const missed = join(dir, "missed");
+  const script = `#!/bin/sh
+[ "$1 $2" = "-c safe.bareRepository=explicit" ] || { echo "$*" >> "$MISSED"; exit 1; }
+shift 2
+PATH="$REAL_PATH" exec git "$@"
+`;
+  await writeFile(join(dir, "git"), script, { mode: 0o755 });
+  const path = process.env.PATH ?? "";
+  return { env: { PATH: `${dir}:${path}`, REAL_PATH: path, MISSED: missed }, missed };
+};
+const gitOk = (cwd: string, ...args: string[]): void => {
+  const ran = run("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "protocol.file.allow=always", ...args], cwd);
+  assert.equal(ran.code, 0, `${args.join(" ")}: ${ran.err}`);
+};
+/** `topic` 브랜치에 커밋이 하나 있고 `out` 을 무시하는 git 저장소. */
+const gitRepo = async (): Promise<string> => {
   const work = fresh();
-  await mkdir(work);
-  git(work, "init", "-q", "-b", "topic");
-  git(work, "commit", "-q", "--allow-empty", "-m", "one");
-  const bare = fresh();
-  git(work, "clone", "-q", "--bare", ".", bare);
-  assert.equal(rust(["init"], bare).code, 0);
-  const done = rust(["commit", "-m", "x"], bare);
-  assert.deepEqual([done.code, /into base view as/.test(done.out)], [0, true], done.out + done.err);
+  await mkdir(join(work, "sub"), { recursive: true });
+  gitOk(work, "init", "-q", "-b", "topic");
+  await writeFile(join(work, ".gitignore"), "out\n.avcs/\n");
+  await writeFile(join(work, "sub/kept"), "1\n");
+  gitOk(work, "add", "-A");
+  gitOk(work, "commit", "-q", "-m", "one");
+  return work;
+};
 
-  // git 저장소 안에 있으면 무시하는 파일을 알 수 없으니 담지 않는다.
-  await cp(bare, join(work, "bare"), { recursive: true, filter: (from) => !from.endsWith(".avcs") });
-  assert.equal(rust(["init"], work).code, 0);
-  const refused = rust(["import", "bare"], work);
-  assert.deepEqual([refused.code, refused.out], [1, ""]);
-  assert.match(refused.err, /git does not tell which files it ignores/);
+test("commit 과 import 는 .git 이 있는 폴더만 git 저장소로 본다", async () => {
+  const old = await oldGit();
+  for (const env of [{}, old.env]) {
+    const work = await gitRepo();
+    // 이름에 `:` 이 있어도 같다.
+    for (const bare of [fresh(), `${fresh()}:x`]) {
+      gitOk(work, "clone", "-q", "--bare", ".", bare);
+      // `.git` 이 저장소가 아니면 그 위도 저장소로 보지 않는다.
+      const [deep, broken] = [join(bare, "deep"), join(bare, "broken")];
+      await mkdir(deep);
+      await mkdir(join(broken, ".git/refs"), { recursive: true });
+      await writeFile(join(broken, ".git/HEAD"), "x\n");
+      for (const dir of [bare, deep]) {
+        assert.equal(rust(["init"], dir, env).code, 0);
+        await writeFile(join(dir, "file"), "1\n");
+        const done = rust(["commit", "-m", "x"], dir, env);
+        assert.deepEqual([done.code, /into base view as/.test(done.out)], [0, true], done.out + done.err);
+      }
+      assert.equal(rust(["init"], broken, env).code, 0);
+      const refused = rust(["commit", "-m", "x"], broken, env);
+      assert.deepEqual([refused.code, refused.out], [1, ""]);
+    }
+
+    // git 저장소 안에 있으면 무시하는 파일을 알 수 없으니 담지 않는다.
+    gitOk(work, "clone", "-q", "--bare", ".", "sub/bare");
+    await mkdir(join(work, "sub/bare/deep/er"), { recursive: true });
+    await writeFile(join(work, "sub/bare/deep/er/file"), "1\n");
+    // 다른 저장소의 것을 함께 쓰는 폴더도 그렇다.
+    await mkdir(join(work, "sub/shared"));
+    await symlink("refs/heads/topic", join(work, "sub/shared/HEAD"));
+    await writeFile(join(work, "sub/shared/commondir"), "../bare\n");
+    assert.equal(rust(["init"], work, env).code, 0);
+    for (const from of ["sub/bare", "sub/bare/deep/er", "sub/shared"]) {
+      const refused = rust(["import", from], work, env);
+      assert.deepEqual([refused.code, refused.out], [1, ""], from);
+      assert.match(refused.err, /git does not tell which files it ignores/);
+    }
+  }
+  assert.equal(existsSync(old.missed), false);
+});
+
+test("git 의 여러 작업 폴더에서 브랜치와 무시 규칙을 따른다", async () => {
+  const old = await oldGit();
+  for (const env of [{}, old.env]) {
+    const work = await gitRepo();
+    const [linked, bare, outer, colon] = [fresh(), fresh(), await gitRepo(), join(fresh(), "a:b", "work")];
+    gitOk(work, "clone", "-q", ".", colon);
+    gitOk(colon, "remote", "remove", "origin");
+    gitOk(work, "worktree", "add", "-q", "-b", "linked", linked);
+    gitOk(work, "clone", "-q", "--bare", ".", bare);
+    gitOk(bare, "worktree", "add", "-q", "-b", "inside", "tree");
+    gitOk(outer, "submodule", "--quiet", "add", work, "module");
+    gitOk(join(outer, "module"), "checkout", "-q", "-b", "module");
+    // git 은 빈 `.git` 을 지나친다.
+    await mkdir(join(outer, "sub/empty/.git"), { recursive: true });
+    for (const [dir, branch] of [
+      [work, "topic"],
+      [join(work, "sub"), "topic"],
+      [colon, "topic"],
+      [linked, "linked"],
+      [join(linked, "sub"), "linked"],
+      [join(bare, "tree"), "inside"],
+      [join(outer, "module/sub"), "module"],
+      [join(outer, "sub/empty"), "topic"],
+    ] as const) {
+      assert.equal(rust(["init", "--force"], dir, env).code, 0, dir);
+      for (const name of ["new", "out"]) await writeFile(join(dir, name), "1\n");
+      const done = rust(["commit", "-m", "x"], dir, env);
+      assert.equal(done.code, 0, done.err);
+      assert.match(done.out, new RegExp(`into workspace ${branch}`), dir);
+      assert.deepEqual([/ A new\n/.test(done.out), / A out\n/.test(done.out)], [true, false], done.out);
+      await rm(join(dir, ".avcs"), { recursive: true });
+    }
+    // 환경이 저장소를 정해 주면 그것을 쓴다.
+    const named = fresh();
+    await mkdir(named);
+    assert.equal(rust(["init"], named, env).code, 0);
+    await writeFile(join(named, "new"), "1\n");
+    const done = rust(["commit", "-m", "x"], named, { ...env, GIT_DIR: join(work, ".git") });
+    assert.match(done.out, /into workspace topic/, done.err);
+  }
+  assert.equal(existsSync(old.missed), false);
 });
 
 test("키 파일은 --force 없이 다른 것으로 바뀌지 않는다", async () => {
