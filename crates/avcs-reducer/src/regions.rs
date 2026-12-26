@@ -317,7 +317,7 @@ pub(crate) fn project<'a>(
     };
     let mut memo = SpanMemo::default();
     let resolve = |path: &str, i| aliases.resolve(g, path, i).to_owned();
-    let mut losses = of.map(|of| Losses::new(run, of, resolve));
+    let mut losses = of.map(|of| Losses::new(run, projected, of, resolve));
     // Which operations the current content of each path is made of.
     let mut trails: HashMap<String, Trail> = HashMap::new();
     let filled = |s: &Option<String>| s.clone().filter(|s| !s.is_empty());

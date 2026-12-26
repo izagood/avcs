@@ -10,7 +10,7 @@ use std::rc::Rc;
 use avcs_core::bytes::is_binary;
 use avcs_objects::{Operation, OperationKind, OperationStatus};
 
-use crate::graph::oid;
+use crate::graph::{has, oid};
 use crate::merge3::{MAX_LINES, diff_hunks};
 use crate::reducer::{ReduceError, Run, path_or_target};
 
@@ -79,8 +79,11 @@ pub(crate) struct Losses<'a> {
 }
 
 impl<'a> Losses<'a> {
+    /// `projected` are the operations that the files are made of, and `resolve` tells what one of
+    /// them means by a path.
     pub fn new(
         run: &Run,
+        projected: &[usize],
         of: &'a HashSet<String>,
         resolve: impl Fn(&str, usize) -> String,
     ) -> Self {
@@ -93,14 +96,34 @@ impl<'a> Losses<'a> {
                 carried.entry(path).or_default().push(i);
             }
         }
-        Self {
+        let mut losses = Self {
             of,
-            carried,
+            carried: HashMap::new(),
             found: HashSet::new(),
             changes: HashMap::new(),
             kept: 0,
             left: Cell::new(WORK),
+        };
+        // Whatever was built on them can have been left out.
+        let writes = projected.iter().copied().filter(|i| {
+            use OperationKind::{DeleteFile, EditFile, PutFile};
+            matches!(run.g.ops[*i].body.kind, PutFile | EditFile | DeleteFile)
+        });
+        let mut by_path: HashMap<String, Vec<usize>> = HashMap::new();
+        for i in writes.filter(|_| !carried.is_empty()) {
+            let op = run.g.ops[i];
+            let path = resolve(path_or_target(op, &op.body.path), i);
+            by_path.entry(path).or_default().push(i);
         }
+        for (path, ops) in &carried {
+            let carriers = by_path.get(path).map_or(&[][..], |ops| ops);
+            let covered = run.g.covered(carriers.iter().copied());
+            for &op in ops.iter().filter(|op| !has(&covered, **op)) {
+                losses.lose(run, op, Some((None, ALL)));
+            }
+        }
+        losses.carried = carried;
+        losses
     }
 
     pub fn into_found(self) -> Vec<Loss> {
@@ -139,6 +162,16 @@ impl<'a> Losses<'a> {
         let all = all.iter().copied();
         all.filter(|i| run.g.descends(op, *i) && !known(i))
             .collect()
+    }
+
+    /// There is no work left to find out what is lost of `op`, `with` and what they were built on.
+    fn all_unknown(&mut self, run: &Run, path: &str, op: usize, with: &[usize]) {
+        let carried = self.carried.get(path).cloned().unwrap_or_default();
+        for op in with.iter().chain([&op]).copied().chain(carried) {
+            if self.is_of(run, op) {
+                self.lose(run, op, None);
+            }
+        }
     }
 
     /// The whole file `path` is what `op` says, whatever `with` had made of it.
@@ -262,6 +295,10 @@ impl<'a> Losses<'a> {
         }
         if !taken.is_empty() {
             for &other in &others {
+                if self.left.get() == 0 {
+                    self.all_unknown(run, path, op, edit.with);
+                    return Ok(());
+                }
                 if self.is_of(run, other) {
                     self.lose_at(run, other, (base, &taken), content)?;
                 }
@@ -270,7 +307,69 @@ impl<'a> Losses<'a> {
                 }
             }
         }
-        self.unseen(run, &edit, &others, &taken, content)
+        self.alike(run, &edit, &others, content)?;
+        self.unseen(run, &edit, &taken, content)
+    }
+
+    /// Lines that `edit` takes away can be those that somebody else wrote, if the two were built on
+    /// different contents: by line, equal ones are not told apart. All that are equal are lost.
+    fn alike<'c>(
+        &mut self,
+        run: &Run<'a>,
+        edit: &Merging<'_, 'a>,
+        others: &[usize],
+        content: &dyn Fn(&str) -> &'c [u8],
+    ) -> Result<(), ReduceError> {
+        let base_of = |op: usize| {
+            let op: &'a Operation = run.g.ops[op];
+            let base = op.body.base_blob_oid.as_deref();
+            base.filter(|base| !base.is_empty())
+        };
+        let mut away: Option<HashSet<String>> = None;
+        for &other in others.iter().filter(|i| base_of(**i) != edit.base) {
+            if self.left.get() == 0 {
+                self.all_unknown(run, edit.path, edit.op, edit.with);
+                return Ok(());
+            }
+            let mut of = self.carried_by(run, edit.path, other, edit.op);
+            of.extend(self.is_of(run, other).then_some(other));
+            if of.is_empty() {
+                continue;
+            }
+            if away.is_none() {
+                let pair = [edit.base, blob_of(run, edit.op)];
+                let Some(own) = self.changes(run, pair, content)? else {
+                    self.all_unknown(run, edit.path, edit.op, edit.with);
+                    return Ok(());
+                };
+                let lines = lines_of(edit.base.map_or(&[][..], content));
+                let gone = own.iter().flat_map(|c| &lines[c.old.clone()]);
+                away = Some(gone.cloned().collect());
+            }
+            let away = away.as_ref().filter(|away| !away.is_empty());
+            let Some(away) = away else {
+                return Ok(());
+            };
+            for op in of {
+                let (base, blob) = (base_of(op), blob_of(run, op));
+                let Some(own) = self.changes(run, [base, blob], content)? else {
+                    self.lose(run, op, None);
+                    continue;
+                };
+                let text = blob.map_or(&[][..], content);
+                if !self.spend(text.len() as u64) {
+                    self.lose(run, op, None);
+                    continue;
+                }
+                let lines = lines_of(text);
+                for change in own.iter() {
+                    if lines[change.new.clone()].iter().any(|l| away.contains(l)) {
+                        self.lose(run, op, Some((base, change.old.clone())));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// What `edit` was built on can have lines that the file never had, as it only holds what others
@@ -279,15 +378,23 @@ impl<'a> Losses<'a> {
         &mut self,
         run: &Run<'a>,
         edit: &Merging<'_, 'a>,
-        others: &[usize],
         taken: &[Range<usize>],
         content: &dyn Fn(&str) -> &'c [u8],
     ) -> Result<(), ReduceError> {
         let base = edit.base;
         let mut held: Option<Vec<Range<usize>>> = None;
-        for &other in others {
-            let from = run.g.ops[other].body.base_blob_oid.as_deref();
-            let from = from.filter(|from| !from.is_empty());
+        for &other in edit.with {
+            if self.left.get() == 0 {
+                self.all_unknown(run, edit.path, edit.op, edit.with);
+                return Ok(());
+            }
+            let body = &run.g.ops[other].body;
+            // What the edit was built on can be newer than all that the file is made of.
+            let from = match run.g.descends(edit.op, other) {
+                true => &body.blob_oid,
+                false => &body.base_blob_oid,
+            };
+            let from = from.as_deref().filter(|from| !from.is_empty());
             if from == base {
                 continue;
             }
@@ -339,4 +446,9 @@ impl<'a> Losses<'a> {
 fn blob_of<'a>(run: &Run<'a>, op: usize) -> Option<&'a str> {
     let op: &'a Operation = run.g.ops[op];
     op.body.blob_oid.as_deref()
+}
+
+fn lines_of(content: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(content);
+    text.split('\n').map(str::to_owned).collect()
 }
