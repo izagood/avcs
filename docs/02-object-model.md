@@ -74,8 +74,8 @@ interface Actor { kind: "human"|"ai_agent"|"ci_bot"; id: string; model?: string 
 { checkpointOid, by, verdict: "approve"|"request_changes", createdAt, reason?, replaces? }
 ```
 `replaces` 는 승인할 때의 보호된 head(체크포인트 oid)다. 무엇을 바꾸는 승인인지 적는다. 다른 칸처럼 oid 와 서명에 들어가고,
-없으면 적지 않으므로 이 칸이 생기기 전의 승인은 oid 와 서명이 그대로다. Rust 구현은 head 의 작업이 빠지는 finalize 에서
-이 칸이 지금 head 와 같은 `approve` 만 센다. 그래서 이 칸을 적지 않는 클라이언트의 승인은 그런 finalize 에서 세지 않는다
+없으면 적지 않으므로 이 칸이 생기기 전의 승인은 oid 와 서명이 그대로다. Rust 구현은 head 의 작업이 빠지거나 그 작업들이
+더는 head 의 트리를 만들지 않는 finalize 에서 이 칸이 지금 head 와 같은 `approve` 만 센다. 그래서 이 칸을 적지 않는 클라이언트의 승인은 그런 finalize 에서 세지 않는다
 (`crates/README.md`). TS 구현은 이 칸을 적지도 보지도 않는다.
 
 ## 보조 객체

@@ -176,11 +176,12 @@ pub enum Refusal {
         /// Those that count.
         approvals: Listed<String>,
     },
-    /// Operations of the head leave with the checkpoint, so only approvals that name this head in
-    /// `replaces` count, and without the `others` there are too few, or none of a maintainer. Who
-    /// gave these has to look at what [leaves](leaving) and approve the checkpoint again.
+    /// Operations of the head leave with the checkpoint, or the head gives other files now than when
+    /// it was finalized. So only approvals that name this head in `replaces` count, and without the
+    /// `others` there are too few, or none of a maintainer. Who gave these has to look at what
+    /// [leaves](leaving) and how the files change, and approve the checkpoint again.
     #[error(
-        "operations of the head {head} leave, and {} approval(s) do not say that they replace it; approve again after looking at what leaves",
+        "operations of the head {head} leave or count otherwise than before, and {} approval(s) do not say that they replace it; approve again after looking at what changes",
         others.count
     )]
     Replaces {
@@ -279,6 +280,7 @@ const ATTEMPTS: usize = 5;
 ///   So does that of somebody who brought about that the head changes otherwise:
 ///   - If operations of the head are not part of the history, those who decided about them, and those
 ///     who wrote or promoted others that are about the same files, or decided about these.
+///   - If they are, but new ones take their place, those who decided about either.
 ///   - If the operations of the head do not give its tree any more, those who decided about them, and
 ///     those who promoted any that no member signed and that only their own word lets pass. Those
 ///     without whose evidence they would give yet another tree do not approve it either, but the
@@ -286,9 +288,9 @@ const ATTEMPTS: usize = 5;
 ///     answers for what of it counts now.
 /// - As many people as the approvals that it takes can agree to approve what one of them did. If no
 ///   approval is required, a maintainer finalizes alone.
-/// - If operations of the head [leave](leaving) and the protection does not allow to force, an
-///   approval counts only if its `replaces` is the head. One that does not count takes nothing back
-///   that was said before it. A request for changes always counts.
+/// - If operations of the head [leave](leaving), or do not give its tree any more, and the protection
+///   does not allow to force, an approval counts only if its `replaces` is the head. One that does
+///   not count takes nothing back that was said before it. A request for changes always counts.
 /// - Whoever promoted a new operation that no member signed is taken for one of its authors. If
 ///   nobody did, a view with a protection refuses it, also if it is part of another view's head.
 ///   If the protection asks for approvals or checks, such an operation has to be accepted, or
@@ -363,11 +365,22 @@ pub struct Leaving {
     /// Not those that the files of the head are already without, if they are still part of the
     /// checkpoint. Always empty in a repository without members.
     pub operations: Listed<String>,
+    /// Whether an approval of the checkpoint counts only if it names the head in `replaces`. So it is
+    /// if `operations` leave, and also if there are none but the operations of the head do not give
+    /// its tree any more: then look at how the files change. Never if the view has no protection, or
+    /// one that allows to force.
+    pub needs_replaces: bool,
 }
 
 /// What `checkpoint` would take out of the protected head of `view`, to be shown before somebody
-/// approves it. [`finalize`] goes by the same. It is refused if [`finalize`] would refuse it for
-/// its history or its tree, whoever asks and whatever was said about it.
+/// approves it. [`finalize`] goes by the same. It is refused if the history of the checkpoint is not
+/// in order, if its operations do not give its tree, or if it [loses](Refusal::Rollback) something
+/// of the head.
+///
+/// That it is not refused does not mean that [`finalize`] takes the checkpoint. Besides who asks, the
+/// checks and the approvals, that also looks at whether the head [passed](Refusal::Weakened) by a key
+/// that was revoked, at whether the tree [stays](Refusal::TreeAsHead) once the checkpoint is the
+/// head, and at who answers for what is new.
 ///
 /// Take [`Leaving::head`] for the approval, and do not read the head again: it may have moved.
 pub fn leaving(
@@ -391,18 +404,25 @@ pub fn leaving_until(
         Some(oid) => protection(store, oid)?.allow_force_push,
         None => false,
     };
-    let operations = match compare(store, view, checkpoint, &basis, force)? {
+    let (mut operations, mut needs_replaces) = (Listed::default(), false);
+    match compare(store, view, checkpoint, &basis, force)? {
         Ok(Some(change)) => {
             let folds = change.folds(store, &basis.trust, view);
-            let mut gone: Vec<String> = change.gone(&folds)?.into_iter().collect();
+            let mut gone: Vec<String> = change.gone(&folds)?.all.into_iter().collect();
             gone.sort();
-            gone.into_iter().collect()
+            if basis.protection.is_some() && !force {
+                needs_replaces = !gone.is_empty() || change.head_differs(&folds)?;
+            }
+            operations = gone.into_iter().collect();
         }
-        Ok(None) => Listed::default(),
+        Ok(None) => (),
         Err(refusal) => return Ok(Err(refusal)),
-    };
-    let head = basis.head;
-    Ok(Ok(Leaving { head, operations }))
+    }
+    Ok(Ok(Leaving {
+        head: basis.head,
+        operations,
+        needs_replaces,
+    }))
 }
 
 /// Take the lock `name`, as long as `store` goes on.
@@ -477,10 +497,8 @@ fn judge(store: Source, request: &Finalize, basis: &Basis) -> Result<Option<Refu
     let mut leaves = false;
     if protection.is_some() {
         let gone = change.gone(&folds)?;
-        leaves = !gone.is_empty();
-        if change.by_view() {
-            authors = folds.displaced_by(&change.replaced, gone, change.now())?;
-        }
+        leaves = !gone.all.is_empty();
+        authors = folds.displaced_by(&change.replaced, gone, change.now(), change.by_view())?;
     }
     let Change {
         history,
@@ -499,7 +517,7 @@ fn judge(store: Source, request: &Finalize, basis: &Basis) -> Result<Option<Refu
         authors: BTreeSet::new(),
         passers: BTreeSet::new(),
         unclear: BTreeMap::new(),
-        replaces: basis.head.as_deref().filter(|_| leaves && !force),
+        replaces: None,
     });
     let said = match case.as_ref().map(|case| case.said()) {
         Some(Err(e)) if e.is_stopped() => return Err(e),
@@ -522,6 +540,7 @@ fn judge(store: Source, request: &Finalize, basis: &Basis) -> Result<Option<Refu
         authors.extend(review.changed_by);
         passers = review.passed_by;
         unclear = review.unknown;
+        leaves |= review.differs;
     }
     let (Some(protection), Some(case), Some(said)) = (&protection, &mut case, said) else {
         return folds.as_head(fold, *whole);
@@ -561,6 +580,7 @@ fn judge(store: Source, request: &Finalize, basis: &Basis) -> Result<Option<Refu
         return Ok(Some(refusal));
     }
     (case.authors, case.passers, case.unclear) = (authors, passers, unclear);
+    case.replaces = basis.head.as_deref().filter(|_| leaves && !force);
     if let Some(refusal) = case.checks(history, fold)? {
         return Ok(Some(refusal));
     }
@@ -605,11 +625,29 @@ impl Change {
 
     /// The operations of the head that leave: they are not in the history, or
     /// [left out](Folds::left_out).
-    fn gone(&self, folds: &Folds) -> Result<HashSet<String>, RepoError> {
+    fn gone(&self, folds: &Folds) -> Result<Gone, RepoError> {
         let mut gone = folds.left_out(&self.replaced, self.head.as_ref(), self.now())?;
-        gone.extend(self.replaced.difference(&self.within).cloned());
+        let others = self.replaced.difference(&self.within).cloned();
+        gone.all.extend(others);
         Ok(gone)
     }
+
+    /// Whether the operations of the head do not give its tree any more.
+    fn head_differs(&self, folds: &Folds) -> Result<bool, RepoError> {
+        let Some(head) = &self.head else {
+            return Ok(false);
+        };
+        let itself = folds.itself(&self.replaced)?;
+        Ok(itself.reduction.tree_hash != head.tree_hash)
+    }
+}
+
+/// Operations of the head that leave.
+struct Gone {
+    all: HashSet<String>,
+    /// Those of them that the head by itself does without now, whatever else there is.
+    /// [`head::review`] tells who brought that about.
+    by_head: HashSet<String>,
 }
 
 /// Compare `proposed`, a checkpoint of `view`, with the head. It is refused if its history or its
@@ -902,36 +940,51 @@ impl Folds<'_> {
         replaced: &HashSet<String>,
         head: Option<&Checkpoint>,
         now: &Fold,
-    ) -> Result<HashSet<String>, RepoError> {
+    ) -> Result<Gone, RepoError> {
         let without = |fold: &Fold, oid: &String| {
             use OperationStatus::{Accepted, Superseded};
             let status = fold.reduction.statuses.get(oid);
             !matches!(status, Some(Accepted | Superseded))
         };
         let out = replaced.iter().filter(|oid| without(now, oid));
-        let mut out: HashSet<String> = out.cloned().collect();
-        if let Some(head) = head.filter(|_| !out.is_empty()) {
-            let itself = Folds {
-                within: replaced,
-                ..*self
-            };
-            let before = itself.fold(false, Some(replaced))?;
+        let mut all: HashSet<String> = out.cloned().collect();
+        let mut by_head = HashSet::new();
+        if let Some(head) = head.filter(|_| !all.is_empty()) {
+            let before = self.itself(replaced)?;
             if before.reduction.tree_hash == head.tree_hash {
-                out.retain(|oid| !without(&before, oid));
+                all.retain(|oid| !without(&before, oid));
+            } else {
+                let by_itself = all.iter().filter(|oid| without(&before, oid));
+                by_head = by_itself.cloned().collect();
             }
         }
-        Ok(out)
+        Ok(Gone { all, by_head })
+    }
+
+    /// The head by itself as it is now, which was built on `replaced`, its own operations included.
+    fn itself(&self, replaced: &HashSet<String>) -> Result<Fold, RepoError> {
+        let itself = Folds {
+            within: replaced,
+            ..*self
+        };
+        itself.fold(false, Some(replaced))
     }
 
     /// Who may have brought about that `gone`, operations among `replaced`, those of the head,
-    /// [leave](Change::gone): whoever wrote or promoted others in `now`, the whole view, that are
-    /// about the same files, and whoever decided about either.
+    /// [leave](Change::gone): whoever wrote or promoted others in `now` that are about the same
+    /// files, and whoever decided about either. If `now` is not the whole view, but what is in the
+    /// history, not who only decided about what the head does without by itself.
     fn displaced_by(
         &self,
         replaced: &HashSet<String>,
-        mut gone: HashSet<String>,
+        gone: Gone,
         now: &Fold,
+        by_view: bool,
     ) -> Result<BTreeSet<String>, RepoError> {
+        let Gone {
+            all: mut gone,
+            by_head,
+        } = gone;
         if gone.is_empty() {
             return Ok(BTreeSet::new());
         }
@@ -949,6 +1002,9 @@ impl Folds<'_> {
             if let Some((op, _)) = read_op(oid)? {
                 files.extend(keys_of(&op)?);
             }
+        }
+        if !by_view {
+            gone.retain(|oid| !by_head.contains(oid));
         }
         let mut people = BTreeSet::new();
         for (oid, status) in &now.reduction.statuses {
@@ -1009,7 +1065,8 @@ struct Case<'a> {
     /// Who may be among `authors`, or `passers` if they decided nothing, which it says as well. That
     /// is too much to find out, so they are taken for it.
     unclear: BTreeMap<String, bool>,
-    /// The head, if operations of it leave: then an approval has to name it.
+    /// The head, if operations of it leave or do not give its tree any more: then an approval has to
+    /// name it.
     replaces: Option<&'a str>,
 }
 
