@@ -1,0 +1,672 @@
+//! What the client does with the answers of a hub.
+
+use std::collections::{HashMap, VecDeque};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use avcs_core::identity::{Keypair, PublicKey, generate_keypair, sign_message, verify_message};
+use avcs_core::{Value, compute_oid, sha256_hex};
+use avcs_hub::{Address, Hub, HubError, PullOptions, Pulled, PushOptions, Retry, Signer};
+use avcs_store::ObjectStore;
+use avcs_store::redaction::apply_redactions;
+use serde_json::{Value as Json, json};
+
+#[derive(Debug, Clone)]
+struct Asked {
+    method: String,
+    /// With the query.
+    path: String,
+    headers: HashMap<String, String>,
+    body: String,
+}
+
+impl Asked {
+    fn json(&self) -> Json {
+        serde_json::from_str(&self.body).unwrap()
+    }
+    fn is(&self, what: &str) -> bool {
+        format!("{} {}", self.method, self.path) == what
+    }
+}
+
+/// An answer: status, headers, body. `None` cuts the connection off.
+type Said = Option<(u16, &'static str, String)>;
+
+fn ok(body: Json) -> Said {
+    Some((200, "", body.to_string()))
+}
+
+/// A hub that says what a test wants it to.
+struct Fake {
+    url: String,
+    asked: Arc<Mutex<Vec<Asked>>>,
+}
+
+impl Fake {
+    fn new(answer: impl Fn(&Asked) -> Said + Send + Sync + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/a/b", listener.local_addr().unwrap());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (all, answer) = (Arc::clone(&asked), Arc::new(answer));
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let (all, answer) = (Arc::clone(&all), Arc::clone(&answer));
+                thread::spawn(move || serve(stream.unwrap(), &all, &*answer));
+            }
+        });
+        Self { url, asked }
+    }
+
+    fn hub(&self, signer: Option<Signer>) -> Hub {
+        Hub::new(Address::parse(&self.url).unwrap(), signer).with_retry(Retry {
+            attempts: 3,
+            base: Duration::from_millis(1),
+            max: Duration::from_millis(5),
+            budget: Duration::from_secs(1),
+        })
+    }
+
+    fn asked(&self) -> Vec<Asked> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+fn serve(stream: TcpStream, all: &Mutex<Vec<Asked>>, answer: &dyn Fn(&Asked) -> Said) {
+    let mut input = BufReader::new(stream.try_clone().unwrap());
+    let mut output = stream;
+    loop {
+        let mut line = String::new();
+        if input.read_line(&mut line).unwrap_or(0) == 0 {
+            return;
+        }
+        let mut words = line.split_whitespace().map(str::to_owned);
+        let (method, path) = (words.next().unwrap(), words.next().unwrap());
+        let mut headers = HashMap::new();
+        loop {
+            let mut line = String::new();
+            input.read_line(&mut line).unwrap();
+            let Some((name, value)) = line.trim().split_once(": ") else {
+                break;
+            };
+            headers.insert(name.to_lowercase(), value.to_owned());
+        }
+        let length = headers
+            .get("content-length")
+            .map_or(0, |n| n.parse().unwrap());
+        let mut body = vec![0; length];
+        input.read_exact(&mut body).unwrap();
+        let path = path.strip_prefix("/a/b").unwrap().to_owned();
+        let body = String::from_utf8(body).unwrap();
+        let asked = Asked {
+            method,
+            path,
+            headers,
+            body,
+        };
+        all.lock().unwrap().push(asked.clone());
+        let Some((status, headers, body)) = answer(&asked) else {
+            return;
+        };
+        let head = format!(
+            "HTTP/1.1 {status} X\r\n{headers}content-length: {}\r\n\r\n",
+            body.len()
+        );
+        // The client may not want to hear all of it.
+        if output.write_all((head + &body).as_bytes()).is_err() {
+            return;
+        }
+    }
+}
+
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("avcs-hub-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+    fn store(&self) -> ObjectStore {
+        let store = ObjectStore::new(&self.0);
+        store.init().unwrap();
+        store
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// `obj` as a hub gives it, signed by `key`.
+fn object(mut obj: Json, key: Option<(&str, &Keypair)>) -> Json {
+    let oid = oid_of(&obj);
+    if let Some((id, key)) = key {
+        let sig = sign_message(&key.private_key, &oid).unwrap();
+        obj["sig"] = json!({ "keyId": id, "alg": "ed25519", "sig": sig });
+    }
+    obj["oid"] = oid.into();
+    obj
+}
+
+fn oid_of(obj: &Json) -> String {
+    let value = Value::from(obj.clone());
+    compute_oid(obj["type"].as_str().unwrap(), value.as_obj().unwrap()).unwrap()
+}
+
+fn blob(text: &str) -> Json {
+    let data = avcs_core::base64::encode(text.as_bytes());
+    object(
+        json!({ "type": "blob", "data": data, "encoding": "base64" }),
+        None,
+    )
+}
+
+fn operation(path: &str, blob: &Json, more: Json) -> Json {
+    let mut op = json!({ "type": "operation", "sessionOid": "s", "intentOid": "i",
+        "actor": { "kind": "human", "id": "human:a" },
+        "target": { "entityKind": "file", "entityId": path },
+        "body": { "kind": "put_file", "path": path, "blobOid": blob["oid"] },
+        "causalDeps": [], "declaredPurpose": "p", "lamport": 7, "createdAt": "t" });
+    op.as_object_mut()
+        .unwrap()
+        .extend(more.as_object().unwrap().clone());
+    object(op, None)
+}
+
+fn membership(id: &str, key: &Keypair, role: &str, root: Option<&Keypair>) -> Json {
+    let m = json!({ "type": "membership", "actorId": id, "publicKey": key.public_key,
+        "role": role, "createdAt": "t" });
+    object(m, root.map(|root| ("root", root)))
+}
+
+fn redaction(blob: &Json, admin: Option<&Keypair>) -> Json {
+    let r = json!({ "type": "redaction", "blobOid": blob["oid"], "reason": "r",
+        "by": "human:a", "createdAt": "t" });
+    object(r, admin.map(|key| ("human:a", key)))
+}
+
+fn oid(obj: &Json) -> &str {
+    obj["oid"].as_str().unwrap()
+}
+
+fn oids(objects: &[Json]) -> Vec<&str> {
+    objects.iter().map(oid).collect()
+}
+
+/// What a hub with these objects answers.
+fn holding(objects: Vec<Json>) -> impl Fn(&Asked) -> Said + Send + Sync {
+    move |asked| {
+        let path = asked.path.split('?').next().unwrap();
+        ok(match path {
+            "/version" => json!({ "batch": true, "batchMaxBytes": 100_000 }),
+            "/have" => json!(oids(&objects)),
+            "/sync" => json!({ "oids": oids(&objects), "cursor": objects.len() }),
+            "/objects/fetch" => {
+                let wanted = asked.json()["oids"].clone();
+                let wanted = wanted.as_array().unwrap();
+                let found = objects.iter().filter(|o| wanted.contains(&o["oid"]));
+                json!({ "objects": found.collect::<Vec<_>>(), "truncated": false })
+            }
+            "/objects/batch" => {
+                let sent = asked.json()["objects"].clone();
+                let sent = sent.as_array().unwrap().iter();
+                let stored = sent.map(|o| json!({ "oid": o["oid"], "status": "stored" }));
+                json!({ "results": stored.collect::<Vec<_>>() })
+            }
+            "/refs" => json!({ "refs": {} }),
+            "/landed" => json!({ "landed": [] }),
+            _ => return Some((404, "", "{}".into())),
+        })
+    }
+}
+
+fn pull(fake: &Fake, store: &ObjectStore) -> Result<Pulled, HubError> {
+    fake.hub(None).pull(store, &PullOptions::default())
+}
+
+/// How far the hub was read, as it is kept.
+fn cursors(store: &ObjectStore) -> Option<Json> {
+    let raw = store.read_aux("sync-cursors.json").unwrap()?;
+    Some(serde_json::from_slice(&raw).unwrap())
+}
+
+#[test]
+fn every_attempt_is_signed_anew() {
+    let key = generate_keypair().unwrap();
+    let turns = Mutex::new(VecDeque::from([
+        Some((429, "retry-after: 0\r\n", "{}".into())),
+        Some((503, "retry-after: 0\r\n", "{}".into())),
+        None,
+    ]));
+    let good = holding(Vec::new());
+    let fake = Fake::new(move |asked| match asked.path.as_str() {
+        "/objects/batch" => turns
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| good(asked)),
+        _ => good(asked),
+    });
+    let dir = Dir::new();
+    let store = dir.store();
+    store.put(&blob("a").into()).unwrap();
+    let signer = Signer::new("human:a", key.private_key.clone()).unwrap();
+    let pushed = fake.hub(Some(signer)).push(&store, &PushOptions::default());
+    assert_eq!(pushed.unwrap().pushed, 1);
+
+    let asked = fake.asked();
+    let field = |asked: &Asked, name: &str| {
+        let header = &asked.headers["authorization"];
+        let (_, rest) = header.split_once(&format!(" {name}=\"")).unwrap();
+        rest.split_once('"').unwrap().0.to_owned()
+    };
+    let mut nonces: Vec<String> = asked.iter().map(|a| field(a, "nonce")).collect();
+    nonces.sort();
+    nonces.dedup();
+    assert_eq!(nonces.len(), asked.len());
+    let writes: Vec<_> = asked
+        .iter()
+        .filter(|a| a.is("POST /objects/batch"))
+        .collect();
+    assert_eq!(writes.len(), 4);
+    for write in writes {
+        let hash = sha256_hex(&write.body);
+        assert_eq!(write.headers["avcs-content-sha256"], hash);
+        let (ts, nonce) = (field(write, "ts"), field(write, "nonce"));
+        let message = format!("POST\n/objects/batch\n{ts}\n{nonce}\n{hash}");
+        assert!(verify_message(
+            &key.public_key,
+            &message,
+            &field(write, "sig")
+        ));
+        let bound = format!("{message}\n/a/b");
+        assert!(verify_message(
+            &key.public_key,
+            &bound,
+            &field(write, "bsig")
+        ));
+    }
+}
+
+#[test]
+fn a_hub_that_stays_busy_is_told_of() {
+    let fake = Fake::new(|_| Some((429, "", r#"{"error":"later\u001b[2J"}"#.into())));
+    let dir = Dir::new();
+    let e = pull(&fake, &dir.store()).unwrap_err();
+    let HubError::Status { status, reason, .. } = e else {
+        panic!("{e}");
+    };
+    assert_eq!((status, reason.as_str()), (429, "later [2J"));
+    assert!(fake.asked().iter().filter(|a| a.is("GET /version")).count() == 4);
+}
+
+#[test]
+fn a_token_is_for_reading_only() {
+    let fake = Fake::new(holding(vec![blob("a")]));
+    let (from, to) = (Dir::new(), Dir::new());
+    from.store().put(&blob("b").into()).unwrap();
+    let hub = fake.hub(None).with_token(Some("t-1"));
+    hub.pull(&to.store(), &PullOptions::default()).unwrap();
+    hub.push(&from.store(), &PushOptions::default()).unwrap();
+    for asked in fake.asked() {
+        let sent = asked.headers.get("authorization").map(String::as_str);
+        let expected = (!asked.is("POST /objects/batch")).then_some("Bearer t-1");
+        assert_eq!(sent, expected, "{} {}", asked.method, asked.path);
+    }
+}
+
+#[test]
+fn only_what_was_asked_for_and_is_what_its_oid_says_is_stored() {
+    let (good, other) = (blob("good"), blob("other"));
+    let mut wrong = blob("wrong");
+    wrong["data"] = blob("right")["data"].clone();
+    let mut evicted = blob("evicted");
+    evicted["data"] = blob("[REDACTED]")["data"].clone();
+    evicted["redacted"] = true.into();
+    let named = vec![good.clone(), wrong.clone(), evicted.clone()];
+    let base = holding(named.clone());
+    let all = json!({ "objects": [good, wrong, evicted, other] });
+    let fake = Fake::new(move |asked| match asked.path.as_str() {
+        "/objects/fetch" => ok(all.clone()),
+        _ => base(asked),
+    });
+    let dir = Dir::new();
+    let store = dir.store();
+    for _ in 0..2 {
+        let pulled = pull(&fake, &store).unwrap();
+        assert_eq!(store.list_oids(None).unwrap(), [oid(&named[0])]);
+        assert_eq!(pulled.unusable.first, [oid(&named[1])]);
+        assert_eq!(pulled.missing.count, 0);
+    }
+    // What the hub owes is asked for again, though it is not named again.
+    let fake = Fake::new(holding(Vec::new()));
+    let before = store.read_aux("hub-pending.json").unwrap().unwrap();
+    let before: Json = serde_json::from_slice(&before).unwrap();
+    let owed = before.as_object().unwrap().values().next().unwrap();
+    let moved = json!({ &fake.url: owed }).to_string();
+    store
+        .write_aux("hub-pending.json", moved.as_bytes())
+        .unwrap();
+    let pulled = pull(&fake, &store).unwrap();
+    assert_eq!(pulled.missing.first, [oid(&named[1])]);
+}
+
+#[test]
+fn an_answer_that_is_too_much_is_asked_for_in_parts() {
+    let objects: Vec<Json> = (0..5).map(|n| blob(&n.to_string())).collect();
+    let base = holding(objects.clone());
+    let heavy = oid(&objects[2]).to_owned();
+    let fake = Fake::new(move |asked| {
+        let is_in = asked.path == "/objects/fetch" && asked.body.contains(&heavy);
+        if is_in || asked.path == format!("/objects/{heavy}") {
+            return Some((200, "", format!("[{}[]]", "[],".repeat(1_400_000))));
+        }
+        base(asked)
+    });
+    let dir = Dir::new();
+    let store = dir.store();
+    let pulled = pull(&fake, &store).unwrap();
+    assert_eq!(pulled.pulled, 4);
+    assert_eq!(pulled.unusable.first, [oid(&objects[2])]);
+}
+
+#[test]
+fn an_answer_is_read_up_to_a_limit() {
+    let base = holding(vec![blob("a")]);
+    let fake = Fake::new(move |asked| match asked.path.as_str() {
+        "/refs" => ok(json!({ "refs": {}, "more": "x".repeat(9 << 20) })),
+        _ => base(asked),
+    });
+    let dir = Dir::new();
+    let store = dir.store();
+    let e = pull(&fake, &store).unwrap_err();
+    assert!(matches!(e, HubError::Answer { .. }), "{e}");
+    assert_eq!(cursors(&store), None);
+}
+
+#[test]
+fn an_answer_that_is_cut_short_is_continued() {
+    let objects: Vec<Json> = (0..7).map(|n| blob(&n.to_string())).collect();
+    let base = holding(objects.clone());
+    let fake = Fake::new(move |asked| match asked.path.as_str() {
+        "/objects/fetch" => {
+            let wanted = asked.json()["oids"].clone();
+            let wanted = wanted.as_array().unwrap();
+            let mut found: Vec<_> = objects
+                .iter()
+                .filter(|o| wanted.contains(&o["oid"]))
+                .collect();
+            found.truncate(2);
+            ok(json!({ "objects": found, "truncated": true }))
+        }
+        _ => base(asked),
+    });
+    let dir = Dir::new();
+    let store = dir.store();
+    assert_eq!(pull(&fake, &store).unwrap().pulled, 7);
+    assert_eq!(cursors(&store).unwrap()[&fake.url], 7);
+}
+
+/// A root, an admin that it appointed, and a blob that the admin redacted.
+struct Governed {
+    root: Keypair,
+    admin: Keypair,
+    blob: Json,
+}
+
+impl Governed {
+    fn new() -> Self {
+        Self {
+            root: generate_keypair().unwrap(),
+            admin: generate_keypair().unwrap(),
+            blob: blob("content"),
+        }
+    }
+    fn store(&self, dir: &Dir) -> ObjectStore {
+        dir.store()
+            .with_roots([PublicKey::from_pem(&self.root.public_key).unwrap()])
+    }
+    fn member(&self) -> Json {
+        membership("human:a", &self.admin, "admin", Some(&self.root))
+    }
+    fn redaction(&self) -> Json {
+        redaction(&self.blob, Some(&self.admin))
+    }
+    fn is_evicted(&self, store: &ObjectStore) -> bool {
+        let stored = store.get(oid(&self.blob)).unwrap();
+        stored.get("redacted").is_some()
+    }
+}
+
+#[test]
+fn redactions_are_applied_after_everything_came() {
+    let g = Governed::new();
+    let late = operation("a", &g.blob, json!({}));
+    let base = holding(vec![
+        g.member(),
+        g.blob.clone(),
+        g.redaction(),
+        late.clone(),
+    ]);
+    let fails = Arc::new(Mutex::new(true));
+    let still = Arc::clone(&fails);
+    let fake = Fake::new(move |asked| {
+        let fails = *still.lock().unwrap();
+        // The redaction is in the last part.
+        if fails && asked.path == "/objects/fetch" && asked.body.contains("operation_") {
+            return Some((500, "", "{}".into()));
+        }
+        base(asked)
+    });
+    let dir = Dir::new();
+    let store = g.store(&dir);
+    store
+        .put_many(&[
+            g.member().into(),
+            g.redaction().into(),
+            g.blob.clone().into(),
+        ])
+        .unwrap();
+    assert!(matches!(
+        pull(&fake, &store),
+        Err(HubError::Status { status: 500, .. })
+    ));
+    assert!(!g.is_evicted(&store));
+    assert_eq!(cursors(&store), None);
+
+    *fails.lock().unwrap() = false;
+    assert_eq!(pull(&fake, &store).unwrap().redactions.applied, 1);
+    assert!(g.is_evicted(&store));
+    assert!(cursors(&store).is_some());
+}
+
+#[test]
+fn a_pull_fails_if_redactions_cannot_be_applied() {
+    let g = Governed::new();
+    let fake = Fake::new(holding(vec![g.blob.clone(), g.redaction()]));
+    let dir = Dir::new();
+    let store = g.store(&dir);
+    let member = store.put(&g.member().into()).unwrap();
+    let hex = member.split_once('_').unwrap().1;
+    let file = store
+        .root()
+        .join("objects")
+        .join(&hex[..2])
+        .join(format!("{member}.json"));
+    std::fs::write(file, "damaged").unwrap();
+    let e = pull(&fake, &store).unwrap_err();
+    assert!(matches!(e, HubError::Redactions(_)), "{e}");
+    assert_eq!(cursors(&store), None);
+}
+
+#[test]
+fn copies_that_do_not_count_are_asked_for_again() {
+    let g = Governed::new();
+    let bare_member = membership("human:a", &g.admin, "admin", None);
+    let bare_op = operation("a", &g.blob, json!({}));
+    let op = {
+        let mut op = bare_op.clone();
+        op.as_object_mut().unwrap().remove("oid");
+        object(op, Some(("human:a", &g.admin)))
+    };
+    let hub = vec![g.member(), g.redaction(), g.blob.clone(), op.clone()];
+    let fake = Fake::new(holding(hub));
+    let dir = Dir::new();
+    let store = g.store(&dir);
+    let here = [
+        bare_member,
+        redaction(&g.blob, None),
+        g.blob.clone(),
+        bare_op,
+    ];
+    store.put_many(&here.map(Value::from)).unwrap();
+    assert_eq!(apply_redactions(&store).unwrap().applied, 0);
+    let pulled = pull(&fake, &store).unwrap();
+    assert_eq!((pulled.pulled, pulled.replaced), (0, 3));
+    assert_eq!(pulled.redactions.applied, 1);
+    assert!(pulled.redactions.refused.is_empty() && g.is_evicted(&store));
+    assert_eq!(store.get(oid(&op)).unwrap(), Value::from(op));
+}
+
+#[test]
+fn refs_have_to_name_what_they_are_for() {
+    let policy = object(json!({ "type": "policy", "rules": [] }), None);
+    let base = holding(vec![policy.clone(), blob("a")]);
+    let refs = json!({ "refs": { "policy": policy["oid"], "head:main": policy["oid"],
+        "view:main": policy["oid"], "protection:x": "../x", "head:y": blob("a")["oid"] } });
+    let fake = Fake::new(move |asked| match asked.path.as_str() {
+        "/refs" => ok(refs.clone()),
+        _ => base(asked),
+    });
+    let dir = Dir::new();
+    let store = dir.store();
+    pull(&fake, &store).unwrap();
+    let refs: Vec<_> = store.list_refs().unwrap().into_iter().collect();
+    assert_eq!(refs, [("policy".to_owned(), oid(&policy).to_owned())]);
+}
+
+/// The oids that were sent, in this order.
+fn sent(fake: &Fake) -> Vec<String> {
+    let asked = fake.asked();
+    let batches = asked.iter().filter(|a| a.is("POST /objects/batch"));
+    let objects = batches.flat_map(|a| a.json()["objects"].as_array().unwrap().clone());
+    objects.map(|o| oid(&o).to_owned()).collect()
+}
+
+fn ledger(store: &ObjectStore) -> Json {
+    let raw = store.read_aux("pushed-ops.json").unwrap();
+    raw.map_or(Json::Null, |raw| serde_json::from_slice(&raw).unwrap())
+}
+
+#[test]
+fn private_operations_and_their_content_stay() {
+    let fake = Fake::new(holding(Vec::new()));
+    let dir = Dir::new();
+    let store = dir.store();
+    let (secret, shared) = (blob("secret"), blob("shared"));
+    let mine = operation("a", &secret, json!({ "private": true }));
+    let mine_too = operation("b", &shared, json!({ "private": true }));
+    let public = operation("b", &shared, json!({}));
+    let mut evicted = blob("gone");
+    evicted["redacted"] = true.into();
+    evicted["data"] = "".into();
+    for obj in [&secret, &shared, &mine, &mine_too, &public] {
+        store.put(&obj.clone().into()).unwrap();
+    }
+    store
+        .overwrite_at(oid(&evicted), &evicted.clone().into())
+        .unwrap();
+    let pushed = fake
+        .hub(None)
+        .push(&store, &PushOptions::default())
+        .unwrap();
+    assert_eq!((pushed.pushed, pushed.private, pushed.evicted), (2, 1, 1));
+    assert_eq!(sent(&fake), [oid(&shared), oid(&public)]);
+    assert_eq!(ledger(&store), json!({ oid(&public): [&fake.url] }));
+}
+
+#[test]
+fn what_a_hub_may_have_is_written_down() {
+    let op = operation("a", &blob("a"), json!({}));
+    let cases: [(Said, bool); 5] = [
+        (Some((500, "", "{}".into())), true),
+        (ok(json!({ "results": [] })), true),
+        (None, true),
+        (Some((401, "", "{}".into())), false),
+        (Some((403, "", "{}".into())), false),
+    ];
+    for (said, is_kept) in cases {
+        let base = holding(Vec::new());
+        let what = format!("{said:?}");
+        let fake = Fake::new(move |asked| match asked.path.as_str() {
+            "/objects/batch" => said.clone(),
+            _ => base(asked),
+        });
+        let dir = Dir::new();
+        let store = dir.store();
+        store.put(&op.clone().into()).unwrap();
+        let pushed = fake.hub(None).push(&store, &PushOptions::default());
+        assert_eq!(pushed.is_ok(), what.contains("403"), "{what}");
+        assert_eq!(ledger(&store) != Json::Null, is_kept, "{what}");
+    }
+}
+
+#[test]
+fn a_request_that_is_too_large_is_sent_in_parts() {
+    let base = holding(Vec::new());
+    let fake = Fake::new(move |asked| match asked.path.as_str() {
+        "/objects/batch" if asked.json()["objects"].as_array().unwrap().len() > 2 => {
+            Some((413, "", "{}".into()))
+        }
+        _ => base(asked),
+    });
+    let dir = Dir::new();
+    let store = dir.store();
+    for n in 0..7 {
+        store.put(&blob(&n.to_string()).into()).unwrap();
+    }
+    let pushed = fake
+        .hub(None)
+        .push(&store, &PushOptions::default())
+        .unwrap();
+    assert_eq!(pushed.pushed, 7);
+}
+
+#[test]
+fn a_hub_without_batches_gets_and_gives_one_at_a_time() {
+    let there = blob("there");
+    let base = holding(vec![there.clone()]);
+    let fake = Fake::new(move |asked| match asked.path.as_str() {
+        "/version" | "/objects/fetch" | "/objects/batch" | "/sync?since=0" => {
+            Some((404, "", "{}".into()))
+        }
+        path if path == format!("/objects/{}", oid(&there)) => ok(there.clone()),
+        "/objects" if asked.body.contains("operation") => {
+            Some((403, "", r#"{"error":"no"}"#.into()))
+        }
+        "/objects" => ok(json!({})),
+        _ => base(asked),
+    });
+    let dir = Dir::new();
+    let store = dir.store();
+    let mine = blob("mine");
+    store.put(&mine.clone().into()).unwrap();
+    store.put(&operation("a", &mine, json!({})).into()).unwrap();
+    assert_eq!(pull(&fake, &store).unwrap().pulled, 1);
+    let pushed = fake
+        .hub(None)
+        .push(&store, &PushOptions::default())
+        .unwrap();
+    assert_eq!((pushed.pushed, pushed.refused.count), (1, 1));
+    assert_eq!(pushed.refused.first[0].reason, "no");
+    assert_eq!(ledger(&store), Json::Null);
+}

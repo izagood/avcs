@@ -1,0 +1,547 @@
+//! Getting objects from a hub.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+use avcs_core::{CoreError, Value, assert_interop_safe, base64, compute_oid};
+use avcs_objects::{AnyObject, Operation};
+use avcs_reducer::keys_of;
+use avcs_store::lock::LockOptions;
+use avcs_store::membership::{Admins, Governance};
+use avcs_store::redaction::{Redactions, apply_redactions};
+use avcs_store::{Listed, ObjectStore, StoreError};
+use serde::Deserialize;
+use serde_json::{Value as Json, json};
+
+use crate::client::{Does, LISTS, OBJECTS, Request, SMALL, is_too_much};
+use crate::oids::{Oids, is_oid, type_of};
+use crate::{Hub, HubError};
+
+/// How far each hub was read, by address. The reference implementation uses the same file.
+const CURSORS: &str = "sync-cursors.json";
+/// What each hub named but did not give, by address.
+const PENDING: &str = "hub-pending.json";
+/// If more is missing, the hub is read from the same place again instead.
+const MOST_PENDING: usize = 10_000;
+/// The set of landed workspaces: a blob with their names.
+pub(crate) const LANDED: &str = "workspaces.landed";
+/// What counts only with the signature of who made it, and may come again with a better one.
+/// Memberships and redactions do too, but the store tells which of those to get again.
+const SIGNED: [&str; 7] = [
+    "operation",
+    "evidence",
+    "decision",
+    "approval",
+    "release",
+    "override",
+    "promotion",
+];
+
+/// How to pull.
+#[derive(Debug, Clone)]
+pub struct PullOptions {
+    /// Get these again, though they are here: objects that are damaged or have lost their
+    /// signature, see [`fsck`](ObjectStore::fsck). The store keeps the better copy.
+    pub again: Vec<String>,
+    /// How many objects to ask for at once.
+    pub at_once: usize,
+}
+
+impl Default for PullOptions {
+    fn default() -> Self {
+        Self {
+            again: Vec::new(),
+            at_once: 512,
+        }
+    }
+}
+
+/// What came of a pull.
+#[derive(Debug, Clone)]
+pub struct Pulled {
+    /// How many objects are new here.
+    pub pulled: usize,
+    /// How many were here already, and now are a better copy.
+    pub replaced: usize,
+    /// The highest lamport time of the operations that came, or 0. Later operations have to come
+    /// after it.
+    pub max_lamport: i64,
+    /// Blobs of which the hub has only the mark of their eviction. They are not stored: if a
+    /// redaction that counts names them, applying it leaves the mark here, too.
+    pub withheld: Listed<String>,
+    /// Objects that are not what their oid stands for, or that this implementation cannot read.
+    /// They are not stored, and are asked for again the next time.
+    pub unusable: Listed<String>,
+    /// Objects that the hub named and did not give. They are asked for again the next time.
+    pub missing: Listed<String>,
+    /// Objects whose stored copy cannot be read and was not replaced; see
+    /// [`Put::unreadable`](avcs_store::Put::unreadable).
+    pub unreadable: Listed<String>,
+    /// What came of the redactions in the store, which were applied after all objects were here.
+    /// **Tell the user of what was left out**, as its content may still be here.
+    pub redactions: Redactions,
+}
+
+impl Hub {
+    /// Get what `store` lacks from this hub, then apply the redactions.
+    ///
+    /// Give the store its root keys first; see [`ObjectStore::with_roots`]. An object that is here
+    /// already is asked for again if the copy here has no signature that counts: a membership, a
+    /// redaction, or another object that the hub names anew or whose author became a member just
+    /// now.
+    ///
+    /// Redactions are applied only if everything was read without an error, and the place up to
+    /// which the hub was read is kept only after that. So after an error, pull again, and until it
+    /// succeeds do not show or write out content: some may have come that is to be evicted.
+    ///
+    /// The policy, protections and heads of the hub are taken over like in the reference
+    /// implementation. Who is a member is not: only the signature of a root tells.
+    pub fn pull(&self, store: &ObjectStore, options: &PullOptions) -> Result<Pulled, HubError> {
+        store.init()?;
+        let base = self.address().as_str();
+        let batch = self.abilities()?.batch;
+        let since = kept(store, CURSORS)?.get(base).and_then(Json::as_u64);
+        let (named, cursor) = self.named(since.unwrap_or(0))?;
+
+        let mut seen = HashSet::new();
+        let (mut wanted, mut held) = (Vec::new(), Vec::new());
+        for oid in named.into_iter().chain(pending(store, base)?) {
+            if seen.insert(oid.clone()) {
+                match store.has(&oid)? {
+                    true => held.push(oid),
+                    false => wanted.push(oid),
+                }
+            }
+        }
+        let mut fetch = Fetch::new(self, store, batch, options.at_once);
+        // Memberships decide which copy of the rest is the better one.
+        wanted.sort_by_key(|oid| match type_of(oid) {
+            "membership" => 0,
+            "redaction" => 2,
+            _ => 1,
+        });
+        fetch.get(wanted)?;
+        // Of what is here already, only the copy is in question, so nothing is missing without it.
+        let lacking = std::mem::take(&mut fetch.lacking);
+        let mut again: BTreeSet<String> = options.again.iter().cloned().collect();
+        let uncounted = uncounted(store, held, fetch.members_came);
+        again.extend(uncounted.map_err(HubError::Redactions)?);
+        again.retain(|oid| is_oid(oid));
+        fetch.get(again.into_iter().collect())?;
+
+        let mut redactions = apply_redactions(store).map_err(HubError::Redactions)?;
+        let better: Vec<String> = redactions
+            .refused
+            .iter()
+            .chain(redactions.damaged.first.iter().map(|c| &c.oid))
+            .filter(|oid| is_oid(oid))
+            .cloned()
+            .collect();
+        if !better.is_empty() {
+            let applied = redactions.applied;
+            fetch.get(better)?;
+            redactions = apply_redactions(store).map_err(HubError::Redactions)?;
+            redactions.applied += applied;
+        }
+        self.adopt_refs(store)?;
+        self.adopt_landed(store)?;
+        if let Some(cursor) = cursor {
+            keep(store, base, cursor, &lacking)?;
+        }
+
+        let Fetch { mut came, .. } = fetch;
+        came.missing = lacking
+            .into_iter()
+            .filter(|oid| !came.is_unusable.contains(oid))
+            .collect();
+        Ok(Pulled {
+            pulled: came.pulled,
+            replaced: came.replaced,
+            max_lamport: came.max_lamport,
+            withheld: came.withheld.into_iter().collect(),
+            unusable: came.is_unusable.into_iter().collect(),
+            missing: came.missing,
+            unreadable: came.unreadable,
+            redactions,
+        })
+    }
+
+    /// The objects that were stored on the hub after `since`, and the place to go on from. An older
+    /// hub names all it has, without a place.
+    fn named(&self, since: u64) -> Result<(Vec<String>, Option<u64>), HubError> {
+        #[derive(Deserialize)]
+        struct News {
+            oids: Oids,
+            cursor: u64,
+        }
+        let query = format!("?since={since}");
+        let request = Request {
+            query: &query,
+            ..Request::get("/sync", LISTS)
+        };
+        let answer = self.ask(&request)?;
+        if answer.is_unsupported() {
+            return Ok((self.have()?, None));
+        }
+        let news: News = answer.json(&request)?;
+        Ok((news.oids.0, Some(news.cursor)))
+    }
+
+    /// Take over the refs that say how the repository is governed. The others are local.
+    fn adopt_refs(&self, store: &ObjectStore) -> Result<(), HubError> {
+        #[derive(Deserialize)]
+        struct Refs {
+            refs: BTreeMap<String, Json>,
+        }
+        let request = Request::get("/refs", SMALL);
+        let answer = self.ask(&request)?;
+        if answer.is_unsupported() {
+            return Ok(());
+        }
+        for (name, oid) in answer.json::<Refs>(&request)?.refs {
+            let kind = match name.split_once(':') {
+                None if name == "policy" => "policy",
+                Some(("member", _)) => "membership",
+                Some(("protection", _)) => "protection",
+                Some(("head", _)) => "checkpoint",
+                _ => continue,
+            };
+            let oid = oid
+                .as_str()
+                .filter(|oid| is_oid(oid) && type_of(oid) == kind);
+            if let Some(oid) = oid
+                && store.has(oid)?
+            {
+                match store.set_ref(&name, oid) {
+                    // The hub's name for it cannot be one here.
+                    Ok(()) | Err(StoreError::Invalid(_)) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Add the landed workspaces of the hub to those here. Older hubs do not tell them.
+    fn adopt_landed(&self, store: &ObjectStore) -> Result<(), HubError> {
+        #[derive(Deserialize)]
+        struct Landed {
+            landed: Vec<String>,
+        }
+        let request = Request::get("/landed", SMALL);
+        let answer = self.ask(&request)?;
+        if answer.is_unsupported() {
+            return Ok(());
+        }
+        let theirs = answer.json::<Landed>(&request)?.landed;
+        let _alone = store.lock(LANDED, &LockOptions::default())?;
+        let mut names = landed(store)?;
+        let before = names.len();
+        names.extend(theirs);
+        if names.len() > before {
+            let text = serde_json::to_string(&names).map_err(|e| CoreError::Json(e.to_string()))?;
+            let blob = json!({
+                "type": "blob", "data": base64::encode(text.as_bytes()), "encoding": "base64"
+            });
+            let oid = store.put(&blob.into())?;
+            store.set_ref(LANDED, &oid)?;
+        }
+        Ok(())
+    }
+}
+
+/// The names of the landed workspaces. If they cannot be read that is an error and no empty set,
+/// as the next write would make that the set.
+pub(crate) fn landed(store: &ObjectStore) -> Result<BTreeSet<String>, StoreError> {
+    let Some(oid) = store.get_ref(LANDED)? else {
+        return Ok(BTreeSet::new());
+    };
+    let blob = store.get(&oid)?;
+    let data = base64::decode_lenient(blob.str_field("data").unwrap_or_default());
+    serde_json::from_slice(&data).map_err(|e| StoreError::Corrupt {
+        oid,
+        reason: format!("not the names of workspaces: {e}"),
+    })
+}
+
+/// Of the objects that are here, those whose copy does not count. `held` are the ones the hub names
+/// anew. If memberships came, others may have a better copy on the hub by now, too.
+fn uncounted(
+    store: &ObjectStore,
+    held: Vec<String>,
+    members_came: bool,
+) -> Result<Vec<String>, StoreError> {
+    let admins = Admins::load(store)?;
+    let mut again = admins.unverified.clone();
+    if admins.governance != Governance::Rooted {
+        // Without a root nobody can tell which copy is the better one.
+        return Ok(Vec::new());
+    }
+    let look = match members_came {
+        true => store.list_oids(None)?,
+        false => held,
+    };
+    for oid in look {
+        if SIGNED.contains(&type_of(&oid)) {
+            match store.get(&oid) {
+                Ok(obj) if admins.voucher(&oid, &obj).is_some() => {}
+                Ok(_) | Err(StoreError::Corrupt { .. }) => again.push(oid),
+                Err(StoreError::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(again)
+}
+
+/// A file of the store that keeps something for each hub. One that cannot be read counts as empty:
+/// then more is asked for than needed.
+fn kept(store: &ObjectStore, file: &str) -> Result<serde_json::Map<String, Json>, StoreError> {
+    let raw = store.read_aux(file)?;
+    Ok(raw
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
+        .unwrap_or_default())
+}
+
+fn pending(store: &ObjectStore, base: &str) -> Result<Vec<String>, StoreError> {
+    let all = kept(store, PENDING)?;
+    let oids = all.get(base).and_then(Json::as_array);
+    let oids = oids.into_iter().flatten().filter_map(Json::as_str);
+    Ok(oids.filter(|oid| is_oid(oid)).map(str::to_owned).collect())
+}
+
+/// Keep how far the hub was read, and what it still owes.
+fn keep(
+    store: &ObjectStore,
+    base: &str,
+    cursor: u64,
+    lacking: &BTreeSet<String>,
+) -> Result<(), StoreError> {
+    if lacking.len() > MOST_PENDING {
+        return Ok(());
+    }
+    let _alone = store.lock("hub-cursors", &LockOptions::default())?;
+    let write = |file, all| store.write_aux(file, Json::Object(all).to_string().as_bytes());
+    let mut all = kept(store, PENDING)?;
+    let changed = match lacking.is_empty() {
+        true => all.remove(base).is_some(),
+        false => all.insert(base.into(), json!(lacking)) != Some(json!(lacking)),
+    };
+    // First what is owed: the hub does not name it again after the cursor.
+    if changed {
+        write(PENDING, all)?;
+    }
+    let mut cursors = kept(store, CURSORS)?;
+    cursors.insert(base.into(), cursor.into());
+    write(CURSORS, cursors)
+}
+
+/// What came so far.
+#[derive(Default)]
+struct Came {
+    pulled: usize,
+    replaced: usize,
+    max_lamport: i64,
+    withheld: BTreeSet<String>,
+    is_unusable: BTreeSet<String>,
+    missing: Listed<String>,
+    unreadable: Listed<String>,
+}
+
+/// Gets objects and stores them.
+struct Fetch<'a> {
+    hub: &'a Hub,
+    store: &'a ObjectStore,
+    /// Whether the hub gives many at once.
+    batch: bool,
+    at_once: usize,
+    /// Whether a membership came that was not here.
+    members_came: bool,
+    /// What was asked for and did not come, or not in a form that can be stored.
+    lacking: BTreeSet<String>,
+    came: Came,
+}
+
+/// What an object from the hub is.
+enum Is {
+    /// The object with this oid.
+    Object(String),
+    /// The mark of the eviction of this blob.
+    Evicted(String),
+    /// Something else, sent as the object with this oid.
+    Other(Option<String>),
+}
+
+fn identify(obj: &Value) -> Is {
+    let claimed = obj.str_field("oid").filter(|oid| is_oid(oid));
+    let kind = obj.str_field("type").unwrap_or_default();
+    let is_safe = assert_interop_safe(obj, kind).is_ok();
+    let actual = obj.as_obj().filter(|_| is_safe);
+    let actual = actual.and_then(|map| compute_oid(kind, map).ok());
+    match (actual, claimed.map(str::to_owned)) {
+        (Some(actual), Some(claimed)) if actual != claimed => {
+            let is_mark = obj.get("redacted").and_then(Value::as_bool) == Some(true);
+            match is_mark && kind == "blob" && type_of(&claimed) == "blob" {
+                true => Is::Evicted(claimed),
+                false => Is::Other(Some(claimed)),
+            }
+        }
+        (Some(actual), _) => Is::Object(actual),
+        (None, claimed) => Is::Other(claimed),
+    }
+}
+
+impl<'a> Fetch<'a> {
+    fn new(hub: &'a Hub, store: &'a ObjectStore, batch: bool, at_once: usize) -> Self {
+        Self {
+            hub,
+            store,
+            batch,
+            at_once: at_once.max(1),
+            members_came: false,
+            lacking: BTreeSet::new(),
+            came: Came::default(),
+        }
+    }
+
+    /// Get `wanted`, in this order.
+    fn get(&mut self, wanted: Vec<String>) -> Result<(), HubError> {
+        let mut parts: Vec<Vec<String>> = wanted.chunks(self.at_once).map(<[_]>::to_vec).collect();
+        parts.reverse();
+        while let Some(part) = parts.pop() {
+            if !self.batch {
+                for oid in part {
+                    self.get_one(oid)?;
+                }
+                continue;
+            }
+            let body = json!({ "oids": part }).to_string();
+            let request = Request::post(Does::Read, "/objects/fetch", &body, OBJECTS);
+            let answer = self.hub.ask(&request)?;
+            if answer.is_unsupported() {
+                // It said that it could.
+                self.batch = false;
+                parts.push(part);
+                continue;
+            }
+            if !answer.is_ok() {
+                return Err(answer.failure(&request));
+            }
+            let read = answer.text.as_deref().map(Value::from_json);
+            let read = match read {
+                // One object may be the reason, and the others are not to go without because of it.
+                None => None,
+                Some(Err(e)) if is_too_much(&e) => None,
+                Some(Err(e)) => return Err(request.misread(e.to_string())),
+                Some(Ok(read)) => Some(read),
+            };
+            let Some(Value::Obj(mut read)) = read else {
+                if read.is_some() {
+                    return Err(request.misread("not an object"));
+                }
+                match part.len() {
+                    1 => {
+                        for oid in part {
+                            self.get_one(oid)?;
+                        }
+                    }
+                    n => {
+                        let mut first = part;
+                        let second = first.split_off(n / 2);
+                        parts.extend([second, first]);
+                    }
+                }
+                continue;
+            };
+            let Some(Value::Arr(objects)) = read.remove("objects") else {
+                return Err(request.misread("no `objects`"));
+            };
+            let is_cut = read.get("truncated").and_then(Value::as_bool) == Some(true);
+            let asked = part.len();
+            let mut open: HashSet<String> = part.iter().cloned().collect();
+            self.take(objects, &mut open)?;
+            let rest: Vec<String> = part.into_iter().filter(|oid| open.contains(oid)).collect();
+            // Without any progress, asking again would go on forever.
+            match is_cut && rest.len() < asked {
+                true if rest.is_empty() => {}
+                true => parts.push(rest),
+                false => self.lacking.extend(rest),
+            }
+        }
+        Ok(())
+    }
+
+    fn get_one(&mut self, oid: String) -> Result<(), HubError> {
+        // An oid has no characters that would have to be written in another way.
+        let path = format!("/objects/{oid}");
+        let request = Request::get(&path, OBJECTS);
+        let answer = self.hub.ask(&request)?;
+        if answer.status == 404 {
+            self.lacking.insert(oid);
+            return Ok(());
+        }
+        if !answer.is_ok() {
+            return Err(answer.failure(&request));
+        }
+        let mut open = HashSet::from([oid.clone()]);
+        if let Some(Ok(obj)) = answer.text.as_deref().map(Value::from_json) {
+            self.take(vec![obj], &mut open)?;
+        }
+        if open.contains(&oid) {
+            self.came.is_unusable.insert(oid.clone());
+            self.lacking.insert(oid);
+        }
+        Ok(())
+    }
+
+    /// Store those of `objects` that are in `open`, and take them out of it. Whatever was not asked
+    /// for is left out.
+    fn take(&mut self, objects: Vec<Value>, open: &mut HashSet<String>) -> Result<(), HubError> {
+        let mut good = Vec::with_capacity(objects.len());
+        for obj in objects {
+            match identify(&obj) {
+                Is::Object(oid) if open.remove(&oid) => good.push(obj),
+                Is::Evicted(oid) if open.remove(&oid) => {
+                    self.came.withheld.insert(oid);
+                }
+                Is::Other(Some(oid)) if open.remove(&oid) => {
+                    self.lacking.insert(oid.clone());
+                    self.came.is_unusable.insert(oid);
+                }
+                _ => {}
+            }
+        }
+        let puts = self.store.put_many(&good)?;
+        let mut index = Vec::new();
+        for (obj, put) in good.iter().zip(&puts) {
+            if put.unreadable {
+                self.came.unreadable.push(put.oid.clone());
+                continue;
+            }
+            self.came.replaced += usize::from(put.replaced);
+            let kind = type_of(&put.oid);
+            self.members_came |= kind == "membership" && (put.replaced || !put.existed);
+            if kind == "operation" {
+                let lamport = obj.get("lamport").and_then(Value::as_int).unwrap_or(0);
+                self.came.max_lamport = self.came.max_lamport.max(lamport);
+            }
+            if put.existed {
+                continue;
+            }
+            self.came.pulled += 1;
+            if kind == "operation" {
+                index.extend(keys(obj).into_iter().map(|key| (key, put.oid.clone())));
+            }
+        }
+        Ok(self.store.append_entity_index_many(&index)?)
+    }
+}
+
+/// What an operation is indexed under. One of a kind that this version does not know is stored,
+/// but not indexed.
+fn keys(obj: &Value) -> Vec<String> {
+    let op: Option<Operation> = match AnyObject::from_value(obj) {
+        Ok(AnyObject::Operation(op)) => Some(*op),
+        _ => None,
+    };
+    op.and_then(|op| keys_of(&op).ok()).unwrap_or_default()
+}
