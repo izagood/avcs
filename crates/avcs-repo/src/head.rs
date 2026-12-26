@@ -3486,9 +3486,20 @@ mod tests {
 
     /// The verdict on `main` as it is now, approved by `by`.
     fn approved_by(r: &Repo, by: &[(&str, &Keypair)], key: &Keypair) -> Verdict {
+        approved_without(r, None, by, key)
+    }
+
+    /// The same with an operation that is not in the history.
+    fn approved_without(
+        r: &Repo,
+        out: Option<&str>,
+        by: &[(&str, &Keypair)],
+        key: &Keypair,
+    ) -> Verdict {
         let tree = fold_view(&r.store, "main", &FoldOptions::default()).unwrap();
         let statuses = &tree.reduction.statuses;
-        let ops: Vec<&str> = statuses.keys().map(String::as_str).collect();
+        let ops = statuses.keys().map(String::as_str);
+        let ops: Vec<&str> = ops.filter(|op| Some(*op) != out).collect();
         let checkpoint = r.checkpoint(&ops, &tree.reduction.tree_hash);
         let parent = r.store.get_ref("head:main").unwrap();
         for (by, key) in by {
@@ -3588,6 +3599,46 @@ mod tests {
         let unclear = matches!(refused, Verdict::Refused(Refusal::Unclear { .. }));
         assert!(unclear, "{refused:?}");
         assert_eq!(within(None), Verdict::Finalized);
+    }
+
+    /// What leaves is looked at in the history and in the whole view, if that has more.
+    #[test]
+    fn what_leaves_is_looked_at_twice_with_a_share_for_each() {
+        for more in [false, true] {
+            let r = Repo::new();
+            r.protection(json!({ "requiredApprovals": 1 }));
+            let ai = r.member("ai:a", "proposer");
+            let [reviewer, second] = ["human:r", "human:w"].map(|by| r.member(by, "reviewer"));
+            let maintainer = r.member("human:m", "maintainer");
+            let leaves = r.write("a", "ai:a", Some(&ai), json!({}));
+            let stays = r.write("b", "ai:a", Some(&ai), json!({}));
+            let start = approved_by(&r, &[("human:m", &maintainer)], &maintainer);
+            assert_eq!(start, Verdict::Finalized);
+            let out = more.then(|| r.risky("c", "ai:a", Some(&ai)));
+            r.put(
+                json!({ "type": "decision", "conflictId": "c", "chosenOps": [],
+                    "rejectedOps": [leaves], "decidedBy": { "kind": "human", "id": "human:w" },
+                    "reason": "r", "createdAt": "1" }),
+                Some(&second),
+            );
+            r.passes(&stays, "human:r", Some(&reviewer));
+            SHARED.take();
+            let by = [("human:r", &reviewer)];
+            let verdict = approved_without(&r, out.as_deref(), &by, &maintainer);
+            assert_eq!(verdict, Verdict::Finalized);
+            let shared = SHARED.take();
+            if !more {
+                assert_eq!((shared.len(), shared[0].0), (2, WORK / 2));
+                continue;
+            }
+            let [(first, left), (then, last), (review, _)] = shared[..] else {
+                panic!("{shared:?}");
+            };
+            assert_eq!(first, WORK / 4);
+            // Each is there for the next as far as it is not used.
+            assert_eq!(then, WORK / 4 + left);
+            assert_eq!(review, WORK / 2 + last);
+        }
     }
 
     /// All that is asked for one judgment, which is not about whoever is known already.

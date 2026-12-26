@@ -452,3 +452,130 @@ fn lines_of(content: &[u8]) -> Vec<String> {
     let text = String::from_utf8_lossy(content);
     text.split('\n').map(str::to_owned).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use avcs_core::Value;
+    use avcs_objects::Decision;
+
+    use super::*;
+    use crate::policy::default_policy;
+    use crate::{ReduceInput, SynthBlob, materialize_losing};
+
+    fn typed<T: serde::de::DeserializeOwned>(json: &str) -> T {
+        Value::from_json(json).unwrap().to_typed().unwrap()
+    }
+
+    /// An edit `oid` that was built on `deps`: what it made of which lines.
+    fn edit(oid: &str, deps: &[&str], lamport: i64, [from, to]: [&str; 2]) -> Operation {
+        let body = format!(r#""kind":"edit_file","baseBlobOid":"{from}","blobOid":"{to}""#);
+        written(oid, deps, lamport, &body)
+    }
+
+    fn written(oid: &str, deps: &[&str], lamport: i64, body: &str) -> Operation {
+        typed(&format!(
+            r#"{{"oid":"{oid}","sessionOid":"s","intentOid":"i","declaredPurpose":"p",
+            "actor":{{"kind":"ai_agent","id":"ai:a"}},"causalDeps":{deps:?},
+            "target":{{"entityKind":"file","entityId":"f"}},"body":{{{body},"path":"f"}},
+            "lamport":{lamport},"createdAt":"t"}}"#
+        ))
+    }
+
+    /// What the file holds after `first` wrote it and `edits` of it, but not those that are
+    /// `rejected`, and which of the edits but the last lose lines.
+    fn lost(
+        first: &str,
+        edits: Vec<Operation>,
+        rejected: &[&str],
+    ) -> (Option<String>, Vec<String>) {
+        let body = format!(r#""kind":"put_file","blobOid":"{first}""#);
+        let mut ops = vec![written("first", &[], 1, &body)];
+        ops.extend(edits);
+        let blobs = ops.iter().flat_map(|op| {
+            let body = &op.body;
+            [&body.blob_oid, &body.base_blob_oid].into_iter().flatten()
+        });
+        let blobs = blobs.map(|text| (text.clone(), text.replace(' ', "\n").into_bytes()));
+        let blobs: HashMap<String, Vec<u8>> = blobs.collect();
+        let decision: Decision = typed(&format!(
+            r#"{{"conflictId":"c","chosenOps":[],"rejectedOps":{rejected:?},"reason":"r",
+            "decidedBy":{{"kind":"human","id":"human:r"}},"createdAt":"t"}}"#
+        ));
+        let input = ReduceInput {
+            ops: &ops,
+            evidence: &[],
+            decisions: &[decision],
+            intents: &HashMap::new(),
+            policy: &default_policy("t"),
+            project: &[OperationStatus::Accepted],
+            blobs: &blobs,
+            reliability: &HashMap::new(),
+            authority: &[0],
+            lifting: &[],
+        };
+        let of = ops[1..ops.len() - 1].iter().filter_map(|op| op.oid.clone());
+        let of: HashSet<String> = of.collect();
+        let (now, _, found) =
+            materialize_losing(input, &|_| u64::MAX, &|| false, Some(&of)).unwrap();
+        let held = now.tree.get("f").map(|oid| match now.synth_blobs.get(oid) {
+            Some(SynthBlob::Merged(content)) => content.clone(),
+            Some(SynthBlob::Same(oid)) => blobs[oid].clone(),
+            None => blobs[oid].clone(),
+        });
+        let held = held.map(|text| String::from_utf8(text).unwrap().replace('\n', " "));
+        let mut found: Vec<String> = found.into_iter().map(|loss| loss.op).collect();
+        found.sort();
+        found.dedup();
+        (held, found)
+    }
+
+    #[test]
+    fn edits_that_are_all_there_lose_nothing() {
+        let edits = vec![
+            edit("a", &["first"], 2, ["1 2 3 4 5", "1 a 3 4 5"]),
+            edit("b", &["first"], 2, ["1 2 3 4 5", "1 2 3 b 5"]),
+        ];
+        let expected = (Some("1 a 3 b 5".to_owned()), vec![]);
+        assert_eq!(lost("1 2 3 4 5", edits, &[]), expected);
+    }
+
+    #[test]
+    fn an_edit_is_lost_with_the_last_that_was_built_on_it() {
+        let edits = || {
+            vec![
+                edit("a", &["first"], 2, ["1 2 3 4 5", "1 a 3 4 5"]),
+                edit("b", &["a"], 3, ["1 a 3 4 5", "1 a 3 b 5"]),
+                edit("c", &["first"], 4, ["1 2 3 4 5", "1 2 3 4 c"]),
+            ]
+        };
+        let (held, found) = lost("1 2 3 4 5", edits(), &[]);
+        assert_eq!((held.as_deref(), found), (Some("1 a 3 b c"), vec![]));
+        let (held, found) = lost("1 2 3 4 5", edits(), &["b"]);
+        assert_eq!(held.as_deref(), Some("1 2 3 4 c"));
+        assert_eq!(found, ["a"]);
+    }
+
+    #[test]
+    fn what_an_edit_was_built_on_is_lost_where_the_file_has_older_lines() {
+        let edits = vec![
+            edit("a", &["first"], 2, ["1 2 3 4 5", "1 a 3 4 5"]),
+            edit("b", &["first"], 3, ["1 2 3 4 5", "b 2 3 4 5"]),
+            edit("c", &["a"], 4, ["1 a 3 4 5", "1 a 3 4 c"]),
+        ];
+        let (held, found) = lost("1 2 3 4 5", edits, &[]);
+        assert_eq!(held.as_deref(), Some("b 2 3 4 c"));
+        assert_eq!(found, ["a"]);
+    }
+
+    #[test]
+    fn lines_that_are_alike_are_lost_whoever_wrote_them() {
+        let edits = vec![
+            edit("a", &["first"], 2, ["1 2 3 4 5", "1 x 2 3 4 5"]),
+            edit("b", &["first"], 3, ["1 2 3 4 5", "1 2 3 4 b"]),
+            edit("c", &["first"], 4, ["1 x 2 3 4 5", "1 2 3 4 5"]),
+        ];
+        let (held, found) = lost("1 2 3 4 5", edits, &[]);
+        assert_eq!(held.as_deref(), Some("1 2 3 4 b"));
+        assert_eq!(found, ["a"]);
+    }
+}
