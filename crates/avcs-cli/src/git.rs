@@ -14,6 +14,8 @@ enum Found {
     Named,
     /// The closest directory with a `.git`.
     At(PathBuf),
+    /// None, as git could take this other directory for one.
+    Unclear(PathBuf),
 }
 
 /// The repository of git that `dir` belongs to: only a `.git` makes a directory one, not what else is
@@ -25,7 +27,7 @@ fn find(dir: &Path) -> Option<Found> {
     let dir = fs::canonicalize(dir).ok()?;
     for at in dir.ancestors() {
         if is_like_a_git_dir(at) {
-            return None;
+            return Some(Found::Unclear(at.to_path_buf()));
         }
         // Git goes on above a directory `.git` that is no repository.
         let git = at.join(".git");
@@ -44,9 +46,20 @@ fn is_like_a_git_dir(dir: &Path) -> bool {
     head.is_ok_and(|head| !head.is_dir()) && (is_there("refs") || is_there("commondir"))
 }
 
+/// Why git is not asked.
+enum Refused {
+    /// The directory belongs to no repository.
+    NoRepo,
+    /// Git could take this directory for one, which it is not.
+    Unclear(PathBuf),
+}
+
 /// `git` in `dir`, unless it belongs to no repository. Every call has to start here.
-fn command(dir: &Path) -> Option<Command> {
-    let found = find(dir)?;
+fn command(dir: &Path) -> Result<Command, Refused> {
+    let found = match find(dir).ok_or(Refused::NoRepo)? {
+        Found::Unclear(other) => return Err(Refused::Unclear(other)),
+        found => found,
+    };
     let mut git = Command::new("git");
     // `find` is enough for a git that does not know this setting, which is any before 2.38.
     git.args(["-c", "safe.bareRepository=explicit"])
@@ -64,11 +77,14 @@ fn command(dir: &Path) -> Option<Command> {
                 git.env("GIT_CEILING_DIRECTORIES", all);
             }
             // A name with a `:` can not be told to git. Then nothing may be there that it could take.
-            Err(_) if above.ancestors().any(is_like_a_git_dir) => return None,
-            Err(_) => {}
+            Err(_) => {
+                if let Some(other) = above.ancestors().find(|above| is_like_a_git_dir(above)) {
+                    return Err(Refused::Unclear(other.to_path_buf()));
+                }
+            }
         }
     }
-    Some(git)
+    Ok(git)
 }
 
 /// What `git <args>` prints in `dir`, if it succeeds.
@@ -77,7 +93,7 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
 }
 
 fn output(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let git = command(dir)?.args(args).output().ok()?;
+    let git = command(dir).ok()?.args(args).output().ok()?;
     git.status.success().then_some(git.stdout)
 }
 
@@ -153,7 +169,7 @@ pub fn write_files(dir: &Path, commit: &str, to: &Path) -> Result<PathBuf, CliEr
     ];
     for step in steps {
         let done = command(dir)
-            .ok_or_else(failed)?
+            .map_err(|_| failed())?
             .args(step)
             .env("GIT_INDEX_FILE", to.join("index"))
             .stdout(Stdio::null())
@@ -176,9 +192,15 @@ impl Ignored {
         if inside.as_deref() != Some("true") {
             let is_there = dir.ancestors().any(|above| above.join(".git").exists());
             return match inside.is_none() && is_there {
-                true => Err(CliError::told(
-                    "this is a working tree of git, but git does not tell which files it ignores",
-                )),
+                true => Err(CliError::told(match command(dir) {
+                    Err(Refused::Unclear(other)) => format!(
+                        "git does not tell which files it ignores: {} has a HEAD and refs or commondir, \
+                         so git could take it for a repository — rename one of them, or move it",
+                        other.display()
+                    ),
+                    _ => "this is a working tree of git, but git does not tell which files it ignores"
+                        .to_owned(),
+                })),
                 false => Ok(Self(HashSet::new())),
             };
         }

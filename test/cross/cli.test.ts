@@ -849,11 +849,23 @@ test("commit 과 import 는 .git 이 있는 폴더만 git 저장소로 본다", 
     await symlink("refs/heads/topic", join(work, "sub/shared/HEAD"));
     await writeFile(join(work, "sub/shared/commondir"), "../bare\n");
     assert.equal(rust(["init"], work, env).code, 0);
-    for (const from of ["sub/bare", "sub/bare/deep/er", "sub/shared"]) {
+    // 어느 폴더 때문인지 알린다.
+    const names = async (err: string, dir: string): Promise<void> =>
+      assert.ok(err.includes(`git does not tell which files it ignores: ${await realpath(dir)} has a HEAD`), err);
+    for (const [from, other] of [
+      ["sub/bare", "sub/bare"],
+      ["sub/bare/deep/er", "sub/bare"],
+      ["sub/shared", "sub/shared"],
+    ] as const) {
       const refused = rust(["import", from], work, env);
       assert.deepEqual([refused.code, refused.out], [1, ""], from);
-      assert.match(refused.err, /git does not tell which files it ignores/);
+      await names(refused.err, join(work, other));
     }
+    await writeFile(join(work, "HEAD"), "1\n");
+    await mkdir(join(work, "refs"));
+    const refused = rust(["commit", "-m", "x"], work, env);
+    assert.deepEqual([refused.code, refused.out], [1, ""]);
+    await names(refused.err, work);
   }
   assert.equal(existsSync(old.missed), false);
 });
