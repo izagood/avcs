@@ -644,8 +644,15 @@ fn put(
 /// some leave out characters or endings, so that another name is `.git`.
 pub(crate) fn is_safe(path: &str) -> bool {
     let is_ignored = |c: &char| matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}');
+    // Where case does not matter, these are the letters outside of ASCII that equal one of it.
+    let folded = |c: char| match c {
+        '\u{17f}' => 's',
+        '\u{212a}' => 'k',
+        c => c,
+    };
     let is_own = |name: &str| {
-        let name: String = name.chars().filter(|c| !is_ignored(c)).collect();
+        let name = name.chars().filter(|c| !is_ignored(c));
+        let name: String = name.map(folded).collect();
         let name = name.split(':').next().unwrap_or_default();
         let name = name.trim_end_matches(['.', ' ']).to_ascii_lowercase();
         [".git", ".avcs", "git~1", "avcs~1", MARKER].contains(&name.as_str())
