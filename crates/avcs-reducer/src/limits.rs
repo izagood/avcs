@@ -35,8 +35,9 @@ pub enum Limit {
     /// Bytes of the contents of files with concurrent edits, as the text a conflict may quote,
     /// and of the lists of who changed what.
     ConflictBytes,
-    /// Bytes that the records of a view take up in memory: its operations and what was said about
-    /// them, without contents. The reduction itself does not count them; whoever reads them does.
+    /// Bytes that what is read of a view takes up in memory, all together: its operations, what was
+    /// said about them, and the contents that they name. The reduction itself does not count them;
+    /// whoever reads them does.
     ObjectBytes,
     /// Edits looked at to settle lines that a later one changes too, counted for each place.
     SettledEdits,

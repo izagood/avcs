@@ -11,6 +11,7 @@ use avcs_objects::{
 };
 use avcs_reducer::policy::compute_reliability_with;
 use avcs_reducer::{FileConflict, Limit, ReduceError, ReduceInput, Reduction, materialize_within};
+use avcs_store::membership::Voucher;
 use avcs_store::{ObjectStore, StoreError};
 
 use crate::head;
@@ -121,8 +122,9 @@ pub struct Unknown {
 ///   [`Fold::unknown`]. If it was promoted or is part of a protected head this is
 ///   [`ReduceError::UnknownKind`].
 /// - Of evidence only what the reduction needs is kept, and counts as memory: what it says about
-///   operations that are reduced here. If the records take too much all the same, the error names
-///   the keys that most of it is signed with: [`RepoError::TooMuch`].
+///   operations that are reduced here. If the records and the contents that operations name take
+///   too much together all the same, the error names the keys that most of it is signed with:
+///   [`RepoError::TooMuch`].
 /// - For the same reason everything that the protected head of this view was built on has to be
 ///   here, and so has what any operation of this view was built on that is part of the protected
 ///   head of another one. If not, this is [`RepoError::Incomplete`]. Whatever else the heads of
@@ -310,8 +312,10 @@ pub(crate) fn gather<'a>(
 }
 
 /// An operation of a view.
-struct Found {
+struct Found<'a> {
     oid: String,
+    /// Who signed it.
+    by: Option<Voucher<'a>>,
     /// What it was built on, unless it is `overlong`. Those with the same share it, see
     /// [`place_of`].
     deps: Oids,
@@ -368,12 +372,12 @@ impl HeldBack {
 
 /// The operations that `query` asks for. They are looked at one by one, so that no more than what
 /// is needed of each is held at a time.
-fn select(
-    records: &mut Records,
+fn select<'a>(
+    records: &mut Records<'a>,
     query: &ViewQuery,
     workspace: Option<&str>,
     within: Option<&HashSet<String>>,
-) -> Result<Vec<Found>, RepoError> {
+) -> Result<Vec<Found<'a>>, RepoError> {
     let store = records.store;
     let line = query.line.as_deref().unwrap_or("main");
     let landed = landed(store)?;
@@ -436,6 +440,7 @@ fn select(
             };
             found.push(Found {
                 oid,
+                by,
                 deps,
                 overlong: false,
                 op: kept,
@@ -736,9 +741,9 @@ pub(crate) fn is_unclear(op: &Operation, intents: &Intents) -> bool {
 /// unless it is part of a protected head: then this is an error. The same goes for one of a kind that
 /// is not known, whose contents are not looked at, except that it may not be promoted either.
 #[allow(clippy::type_complexity)]
-fn contents(
-    records: &mut Records,
-    found: &mut [Found],
+fn contents<'a>(
+    records: &mut Records<'a>,
+    found: &mut [Found<'a>],
 ) -> Result<(Contents, Vec<usize>, Vec<Missing>, Vec<Unknown>), RepoError> {
     let mut contents = Contents::default();
     let (mut waiting, mut missing, mut unknown) = (Vec::new(), Vec::new(), Vec::new());
@@ -758,7 +763,7 @@ fn contents(
             });
             continue;
         }
-        match contents.add(records.store, op)? {
+        match contents.add(records, op, f.by)? {
             Reading::Read => {}
             Reading::Malformed => {
                 f.op = None;
@@ -1291,6 +1296,128 @@ mod tests {
         // Nobody has less for what somebody else did before, nor more.
         assert_eq!(of_both["ai:a"], size + own);
         assert_eq!(of_both["ai:b"], size + own);
+    }
+
+    /// Fold `r` with `max` for what is held in memory; if that is too much, returns how much it was
+    /// by then and whose.
+    fn held_within(r: &Repo, max: u64) -> Result<Fold, (u64, HashMap<String, u64>)> {
+        OTHER_MAX.set(Some((Limit::ObjectBytes, max)));
+        let fold = fold_view(&r.store, "main", &FoldOptions::default());
+        OTHER_MAX.set(None);
+        fold.map_err(|e| {
+            let RepoError::TooMuch { source, shares } = e else {
+                panic!("{e}")
+            };
+            let ReduceError::LimitExceeded { limit, actual, .. } = source else {
+                panic!("{source}")
+            };
+            assert_eq!(limit, Limit::ObjectBytes);
+            let shares = shares.into_iter().map(|s| (s.actor, s.bytes));
+            (actual, shares.collect())
+        })
+    }
+
+    /// The least that [`held_within`] has to allow.
+    fn least_held(r: &Repo) -> u64 {
+        let (mut low, mut high) = (0, 1 << 24);
+        assert!(held_within(r, high).is_ok());
+        while low < high {
+            let mid = (low + high) / 2;
+            match held_within(r, mid) {
+                Ok(_) => high = mid,
+                Err(_) => low = mid + 1,
+            }
+        }
+        low
+    }
+
+    fn put_file(r: &Repo, n: usize, blob: &str, (by, key): (&str, &Keypair)) {
+        r.put(
+            json!({ "type": "operation", "sessionOid": "s", "intentOid": "i",
+                "actor": { "kind": "ai_agent", "id": by },
+                "target": { "entityKind": "file", "entityId": "f" },
+                "body": { "kind": "put_file", "path": format!("f{n}"), "blobOid": blob },
+                "causalDeps": [], "declaredPurpose": "p", "lamport": n, "createdAt": "t" }),
+            Some(key),
+        );
+    }
+
+    fn blob(r: &Repo, bytes: usize) -> String {
+        let data = "YWJj".repeat(bytes / 3);
+        r.put(
+            json!({ "type": "blob", "data": data, "encoding": "base64" }),
+            None,
+        )
+    }
+
+    #[test]
+    fn contents_count_together_with_the_records() {
+        const SIZE: usize = 60_000;
+        let folded = |by: &[(usize, usize)]| {
+            let r = Repo::new();
+            let keys = ["ai:a", "ai:b"].map(|m| (m, r.member(m, "proposer")));
+            let blobs = [blob(&r, SIZE), blob(&r, 3)];
+            for (n, &(who, content)) in by.iter().enumerate() {
+                put_file(&r, n, &blobs[content], (keys[who].0, &keys[who].1));
+            }
+            // Counted last, when it is known whose everything else is.
+            let ops = r.store.list_oids(Some("operation")).unwrap();
+            let said = json!({ "type": "evidence", "forOps": ops, "kind": "unit_test",
+                "result": "pass", "producedBy": { "kind": "human", "id": "ai:b" },
+                "createdAt": "t" });
+            r.put(said, Some(&keys[1].1));
+            let least = least_held(&r);
+            // What nobody can hold more of once everything was counted.
+            let (most, shares) = held_within(&r, least - 1).unwrap_err();
+            assert_eq!(most, least);
+            (least, shares)
+        };
+        let (small, _) = folded(&[(0, 1), (0, 1)]);
+        let (one, of_one) = folded(&[(0, 0), (0, 0)]);
+        let more = SIZE as u64 - 3;
+        // One content, however many name it, and for each who does.
+        assert_eq!(one, small + more);
+        let of_a = of_one["ai:a"];
+        assert!((SIZE as u64..one).contains(&of_a), "{of_a}");
+        let (both, of_both) = folded(&[(0, 0), (1, 0)]);
+        assert_eq!(both, one);
+        assert!(of_both.values().all(|b| *b > SIZE as u64));
+        assert_eq!(of_both.len(), 2);
+    }
+
+    #[test]
+    fn a_content_that_is_too_much_is_refused_before_it_is_put_together() {
+        let r = Repo::new();
+        let key = r.member("ai:a", "proposer");
+        let part = blob(&r, 60_000);
+        let whole = r.in_parts(&[part.as_str(); 50]);
+        put_file(&r, 0, &whole, ("ai:a", &key));
+        let least = least_held(&r);
+        assert!(least > 50 * 60_000);
+        // It is known after the second part, and whose it is.
+        let (seen, shares) = held_within(&r, 100_000).unwrap_err();
+        assert!((120_000..180_000).contains(&seen), "{seen}");
+        assert_eq!(shares["ai:a"], seen);
+        // How it is stored makes no difference.
+        r.store.pack().unwrap();
+        assert_eq!(held_within(&r, 100_000).unwrap_err(), (seen, shares));
+        assert_eq!(least_held(&r), least);
+    }
+
+    #[test]
+    fn a_content_that_is_not_kept_does_not_count() {
+        let r = Repo::new();
+        let key = r.member("ai:a", "proposer");
+        for n in 0..3 {
+            // Half of it is here, and different each time.
+            let part = blob(&r, 60_000 + 3 * n);
+            let lost = format!("blob_{n:032}");
+            let whole = r.in_parts(&[part.as_str(), lost.as_str()]);
+            put_file(&r, n, &whole, ("ai:a", &key));
+        }
+        // There has to be room for one at a time.
+        let least = least_held(&r);
+        assert!((60_000..100_000).contains(&least), "{least}");
     }
 
     #[test]
