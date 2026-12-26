@@ -536,23 +536,33 @@ fn judge(store: Source, request: &Finalize, basis: &Basis) -> Result<Option<Refu
             .is_some_and(|p| !p.required_checks.is_empty());
         let mut work = head::Work::new();
         if leaves {
-            let asked = head::Asked {
-                first: &approvers,
-                others,
-                known: &authors,
-            };
             let left = head::Left {
                 ops: &gone.all,
                 files: &files,
             };
-            let scope = folds.scope(!change.by_view(), None);
             let view = request.view;
             let mut part = work.half();
-            let found = head::leaving_by(store, trust, view, scope, &left, asked, &mut part)?;
+            // What is not in the history can have made the difference as well.
+            let scopes: &[bool] = match change.by_view() {
+                true => &[false],
+                false if folds.is_all()? => &[true],
+                false => &[true, false],
+            };
+            for own in scopes {
+                let asked = head::Asked {
+                    first: &approvers,
+                    others,
+                    known: &authors,
+                };
+                let scope = folds.scope(*own, None);
+                let found = head::leaving_by(store, trust, view, scope, &left, asked, &mut part)?;
+                authors.extend(found.decided);
+                passers.extend(found.passed);
+                for (who, decides) in found.unknown {
+                    *unclear.entry(who).or_default() |= decides;
+                }
+            }
             work.give_back(part);
-            authors.extend(found.decided);
-            passers = found.passed;
-            unclear = found.unknown;
         }
         let asked = head::Asked {
             first: &approvers,
@@ -926,6 +936,12 @@ impl Folds<'_> {
             gaps: true,
             lenient: false,
         }
+    }
+
+    /// Whether all operations there are, are in the history.
+    fn is_all(&self) -> Result<bool, RepoError> {
+        let ops = self.store.oids("operation")?;
+        Ok(ops.iter().all(|oid| self.within.contains(oid)))
     }
 
     /// The state that `proposed` stands for, if the operations in its history give its tree, and

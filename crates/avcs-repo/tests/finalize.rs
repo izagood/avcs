@@ -3594,15 +3594,20 @@ fn leaves(t: &Team) -> (Vec<String>, bool) {
 
 #[test]
 fn whoever_makes_others_lines_win_does_not_approve_that() {
-    for (rejects, both) in (0..4).map(|n| (n & 1 > 0, n & 2 > 0)) {
-        let case = format!("{rejects} {both}");
+    for (rejects, both, known) in (0..8).map(|n| (n & 1 > 0, n & 2 > 0, n & 4 > 0)) {
+        let case = format!("{rejects} {both} {known}");
         let (t, second, ai, [first, old]) = edited();
         let other = t.write("b");
         for op in [&old, &other] {
             t.r.passes(op, "ci:x", Some(&t.ci));
         }
+        let new = || edit(&t, [LINES, &with("2", "new")], &[&first], ("ai:b", &ai));
+        // The head can have both.
+        if known {
+            new();
+        }
         advance(&t);
-        let new = edit(&t, [LINES, &with("2", "new")], &[&first], ("ai:b", &ai));
+        let new = new();
         t.r.passes(&new, "ci:x", Some(&t.ci));
         assert!(
             content(&t, "a").contains("ours"),
@@ -3622,7 +3627,8 @@ fn whoever_makes_others_lines_win_does_not_approve_that() {
         }
         assert!(content(&t, "a").contains("new"), "{case}");
         let gone = leaves(&t);
-        assert!(gone.0.contains(&old) && gone.1, "{case}: {gone:?}");
+        // What the head has by itself does not leave it, but its tree is another one.
+        assert!(gone.0.contains(&old) != known && gone.1, "{case}: {gone:?}");
         let head = t.head().unwrap();
         let expected = if both { "approvals" } else { "finalized" };
         for (by, key, expected) in [
@@ -3790,6 +3796,46 @@ fn whoever_makes_an_operation_leave_does_not_approve_that_whatever_the_files_hol
         }
     }
     assert_eq!(tree(&t), before);
+    assert_eq!(leaves(&t), (vec![old], true));
+    assert_eq!(approved_by(&t, "human:r", &t.reviewer), "approvals");
+    assert_eq!(approved_by(&t, "human:w", &second), "finalized");
+}
+
+#[test]
+fn whoever_decides_about_what_is_not_in_the_history_answers_for_the_lines_too() {
+    let (t, second, ai, [first, old]) = edited();
+    t.r.passes(&old, "ci:x", Some(&t.ci));
+    advance(&t);
+    let new = edit(&t, [LINES, &with("2", "new")], &[&first], ("ai:b", &ai));
+    let other = t.write("b");
+    for (op, kinds) in [
+        (&new, &["unit_test", "lint"][..]),
+        (&other, &["unit_test", "lint"]),
+    ] {
+        for kind in kinds {
+            t.result(op, "ci:x", Some(&t.ci), json!({ "kind": kind }));
+        }
+    }
+    assert!(content(&t, "a").contains("ours"), "{}", content(&t, "a"));
+    reject(&t, "human:r", &t.reviewer, &[&other]);
+    assert!(content(&t, "a").contains("new"), "{}", content(&t, "a"));
+    assert_eq!(leaves(&t), (vec![old], true));
+    assert_eq!(approved_by(&t, "human:r", &t.reviewer), "approvals");
+    assert_eq!(approved_by(&t, "human:w", &second), "finalized");
+}
+
+#[test]
+fn whoever_makes_one_edit_of_the_head_win_over_another_answers_for_it() {
+    let (t, second, ai, [first, old]) = edited();
+    let new = edit(&t, [LINES, &with("2", "new")], &[&first], ("ai:b", &ai));
+    for op in [&old, &new, &t.write("b")] {
+        t.r.passes(op, "ci:x", Some(&t.ci));
+    }
+    advance(&t);
+    assert!(content(&t, "a").contains("ours"), "{}", content(&t, "a"));
+    let other = t.write("c");
+    reject(&t, "human:r", &t.reviewer, &[&other]);
+    assert!(content(&t, "a").contains("new"), "{}", content(&t, "a"));
     assert_eq!(leaves(&t), (vec![old], true));
     assert_eq!(approved_by(&t, "human:r", &t.reviewer), "approvals");
     assert_eq!(approved_by(&t, "human:w", &second), "finalized");

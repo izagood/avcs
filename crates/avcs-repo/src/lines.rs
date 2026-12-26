@@ -435,3 +435,62 @@ impl Look<'_> {
 fn contains(lines: &[String], part: &[String]) -> bool {
     part.is_empty() || lines.windows(part.len()).any(|some| some == part)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::finalize::common::Repo;
+    use crate::{FoldOptions, fold_view};
+
+    /// Lines are lost also if nobody else changed exactly those: here whoever built on them lost.
+    #[test]
+    fn lines_are_lost_whoever_took_their_place() {
+        let r = Repo::new();
+        let text = |lines: &[&str]| r.blob(&lines.join("\n"));
+        let base = text(&["0", "1", "2", "3", "4", "5"]);
+        let edit = |op: &str, blob: &str| Edit {
+            op: op.to_owned(),
+            base: Some(base.clone()),
+            blob: Some(blob.to_owned()),
+            whole: false,
+        };
+        let own = edit("own", &text(&["own", "0", "1", "2", "3", "4", "5"]));
+        let next = Edit {
+            base: own.blob.clone(),
+            ..edit("next", &text(&["own", "1", "2", "3", "4", "5"]))
+        };
+        let other = edit("other", &text(&["0", "x", "2", "x", "4", "5"]));
+        let file = Edited {
+            paths: BTreeSet::from(["a".to_owned()]),
+            edits: vec![own, next, other],
+        };
+        let deps = |of: &[&str]| -> Oids { serde_json::from_value(of.into()).unwrap() };
+        let edits = Edits {
+            files: vec![file],
+            deps: [
+                ("own", deps(&[])),
+                ("next", deps(&["own"])),
+                ("other", deps(&[])),
+            ]
+            .map(|(op, deps)| (op.to_owned(), deps))
+            .into(),
+        };
+        let options = FoldOptions::default();
+        let holding = |lines: &[&str]| {
+            let mut r = fold_view(&r.store, "main", &options).unwrap().reduction;
+            r.tree.insert("a".to_owned(), text(lines));
+            r
+        };
+        let before = holding(&["own", "0", "x", "2", "x", "4", "5"]);
+        let head = HashSet::from(["own".to_owned()]);
+        for (now, lost) in [
+            (&["x", "y", "x", "4", "5"][..], true),
+            (&["own", "y", "x", "4", "5"], false),
+        ] {
+            let now = holding(now);
+            let store = Source::new(&r.store);
+            let outdone = edits.outdone(store, &head, [&before, &now]).unwrap();
+            assert_eq!(outdone.contains("own"), lost, "{outdone:?}");
+        }
+    }
+}

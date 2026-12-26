@@ -2034,19 +2034,11 @@ fn favouring_matters(
             }
         }
     }
-    // Those that do the same do not contend, unless there is something else that somebody rejected,
-    // or that only they reported what a rule demands about.
-    let found = trials.found;
-    let does = |op: &usize| {
-        let body = &found.ops[*op].body;
-        (body.kind.as_str(), &body.path, &body.blob_oid)
-    };
+    // Those that do the same do not contend, unless there is something else that somebody rejected.
     won.retain(|group, ops| {
-        let all = &index.groups[*group];
+        let mut all = index.groups[*group].iter();
         let rejected = |op| favouring.rejected.binary_search(op).is_ok();
-        let another = |op| demanded.contains_key(op) && ops.iter().any(|one| does(one) != does(op));
-        ops.len() > 1
-            && (alone.contains(group) || all.iter().any(rejected) || all.iter().any(another))
+        ops.len() > 1 && (alone.contains(group) || all.any(rejected))
     });
     if won.is_empty() {
         return Ok(Some(false));
