@@ -48,7 +48,11 @@ pub fn config_home() -> Result<PathBuf, StoreError> {
     }
     std::env::home_dir()
         .map(|h| h.join(".avcs"))
-        .ok_or_else(|| StoreError::Invalid("no home directory; set AVCS_CONFIG_HOME".into()))
+        .ok_or_else(|| {
+            StoreError::Invalid(
+                "no home directory; set AVCS_CONFIG_HOME to a directory outside of the repo".into(),
+            )
+        })
 }
 
 /// A keystore under an explicit config home, so that tests cannot reach the real one.

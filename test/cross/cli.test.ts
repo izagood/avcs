@@ -1260,7 +1260,10 @@ test("저장소마다 키가 다르면 안내대로 해서 두 키를 모두 쓴
         const commands = (said: string): string[] => said.split("\n").filter((line) => line.startsWith("    AVCS_CONFIG_HOME="));
         const [take, trust, ...more] = commands(err);
         assert.deepEqual([commands(refused), more], [[take, trust], []]);
-        for (const said of [err, refused]) assert.ok(said.includes(`then delete ${file} and run every avcs command`), said);
+        for (const said of [err, refused]) {
+          assert.ok(said.includes(`then delete ${file} and run every avcs command`), said);
+          assert.match(said, /It must be outside of the repo and of every directory that you commit from/);
+        }
         assert.equal(shell(take!, dir).code, 0, take);
         repo.env = { AVCS_CONFIG_HOME: shell(`${take!.trim().split(" avcs ")[0]}; printf %s "$AVCS_CONFIG_HOME"`, dir).out };
         assert.ok(!repo.env.AVCS_CONFIG_HOME!.startsWith(dir));

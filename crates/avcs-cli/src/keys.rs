@@ -281,7 +281,8 @@ impl<'s> Keys<'s> {
         };
         lines.push(format!(
             "    then {delete}run every avcs command in this repo with that AVCS_CONFIG_HOME. \
-             Each such directory has its own keys and root keys: what else this repo needs has to be \
+             It must be outside of the repo and of every directory that you commit from, since it \
+             holds private keys. Each such directory has its own keys and root keys: what else this repo needs has to be \
              added there too, with `avcs key import` and `avcs root add`"
         ));
         lines
