@@ -93,6 +93,8 @@ pub struct Fold {
     pub unverified_memberships: Vec<String>,
     /// Edits that were accepted together.
     pub(crate) edits: Edits,
+    /// The operations about each of `unmerged`.
+    pub(crate) unmerged_ops: Vec<Vec<String>>,
 }
 
 /// An operation that waits for a content.
@@ -279,6 +281,7 @@ pub(crate) fn fold(
         file_conflicts: filtered.file_conflicts,
         set_aside,
         unmerged,
+        unmerged_ops: filtered.unmerged_ops,
         pending: found.pending,
         missing: found.missing,
         weakened: Listed::default(),

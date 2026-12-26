@@ -16,7 +16,8 @@ use avcs_reducer::merge3::{OnConflict, diff_hunks, merge3};
 use avcs_reducer::policy::{MATERIALIZER_VERSION, compute_reliability, default_policy, owners_for};
 use avcs_reducer::{ReduceInput, Reduction, SynthBlob, materialize, reduce};
 use avcs_repo::{
-    Contention, Finalize, FoldOptions, Signer, Verdict, Writer, contention, finalize, fold_view,
+    Concern, Finalize, FoldOptions, Integrate, Integrated, Signer, Verdict, Writer, contention,
+    finalize, fold_view, integrate,
 };
 use avcs_store::keystore::{KeyFile, Keystore};
 use avcs_store::lock::LockOptions;
@@ -297,7 +298,7 @@ fn run(req: &Json) -> Res<Json> {
         "write" => write(req)?,
         "contention" => json!(contention(
             &rooted(req)?,
-            &Contention {
+            &Concern {
                 keys: typed(&req["keys"])?,
                 session: req["sessionOid"].as_str(),
                 actor: req["actorId"].as_str(),
@@ -321,6 +322,47 @@ fn run(req: &Json) -> Res<Json> {
                 Verdict::Refused(why) => {
                     json!({ "finalized": false, "code": why.code(), "reason": why.to_string() })
                 }
+            }
+        }
+        "integrate" => {
+            let answer = integrate(
+                &rooted(req)?,
+                &Integrate {
+                    view: text("view")?,
+                    checkpoint: text("checkpoint")?,
+                    by: text("by")?,
+                    signature: req["signature"].as_str(),
+                    ticket: req["ticketId"].as_str(),
+                    dry_run: req["dryRun"] == true,
+                },
+            )?;
+            match answer {
+                Integrated::Advanced { head, integration } => {
+                    json!({ "verdict": "advanced", "head": head, "integration": integration })
+                }
+                Integrated::Conflict {
+                    conflicts,
+                    integration,
+                } => {
+                    json!({ "verdict": "conflict", "packet": { "conflicts": conflicts }, "integration": integration })
+                }
+                Integrated::NeedsEvidence {
+                    ticket,
+                    checkpoint,
+                    tree_hash,
+                    required_checks,
+                    missing_locally,
+                    integration,
+                } => json!({ "verdict": "needs_evidence", "integratedCheckpoint": checkpoint,
+                    "treeHash": tree_hash, "requiredChecks": required_checks,
+                    "missingLocally": missing_locally, "ticketId": ticket, "integration": integration }),
+                Integrated::Refused { why, integration } => json!({ "verdict": "rejected",
+                    "code": why.code(), "reason": why.to_string(), "integration": integration }),
+                Integrated::Queued {
+                    behind,
+                    retry_after,
+                } => json!({ "verdict": "queued",
+                    "behindTicket": behind, "retryAfterMs": retry_after.as_millis() as u64 }),
             }
         }
         "fsck" => {

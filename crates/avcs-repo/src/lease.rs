@@ -126,7 +126,7 @@ impl Writer<'_> {
 
 /// Whose work to compare with that of others, and where.
 #[derive(Debug, Clone, Default)]
-pub struct Contention<'a> {
+pub struct Concern<'a> {
     /// What to look at, e.g. `file:src/a.ts`; besides what the session worked on. If there is
     /// neither this nor a session, everything that the actor worked on.
     pub keys: Vec<String>,
@@ -190,7 +190,7 @@ pub struct LeaseHolder {
 /// Nothing is folded.
 ///
 /// If the repository has members, only what a reviewer rejected is left out for that.
-pub fn contention(store: &ObjectStore, asked: &Contention) -> Result<Vec<Warning>, RepoError> {
+pub fn contention(store: &ObjectStore, asked: &Concern) -> Result<Vec<Warning>, RepoError> {
     let store = Source::new(store);
     let mut me = asked.actor.map(str::to_owned);
     let mut keys: BTreeSet<String> = asked.keys.iter().cloned().collect();

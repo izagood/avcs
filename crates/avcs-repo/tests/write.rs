@@ -11,7 +11,7 @@ use avcs_objects::{
     Operation, OperationKind, RoleName, Session,
 };
 use avcs_repo::{
-    Contention, RepoError, Signer, WriteError, Writer, active_leases, contention, fold_view,
+    Concern, RepoError, Signer, WriteError, Writer, active_leases, contention, fold_view,
     scopes_overlap,
 };
 use avcs_store::ObjectStore;
@@ -336,7 +336,7 @@ fn others_are_told_of_until_somebody_answers() {
     let repo = Repo::new();
     let (a, b) = (repo.member("a", "proposer"), repo.member("b", "reviewer"));
     let as_a = || Writer::new(&repo.store).signed_by(signer(&a));
-    let asked = Contention {
+    let asked = Concern {
         keys: vec!["file:a.ts".into()],
         actor: Some("b"),
         ..Default::default()

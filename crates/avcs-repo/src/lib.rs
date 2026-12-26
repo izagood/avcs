@@ -11,6 +11,7 @@ extern crate self as avcs_repo;
 mod error;
 mod finalize;
 mod head;
+mod integrate;
 mod lease;
 mod line;
 mod lines;
@@ -25,9 +26,12 @@ pub use finalize::{
     Finalize, Leaving, Named, Refusal, Verdict, finalize, finalize_message, finalize_until,
     leaving, leaving_until,
 };
+pub use integrate::{
+    Contention, Contestant, Integrate, Integrated, Ruling, integrate, integrate_message,
+    integrate_until, ticket_of,
+};
 pub use lease::{
-    Contention, LeaseConflict, LeaseHolder, Rival, Warning, active_leases, contention,
-    scopes_overlap,
+    Concern, LeaseConflict, LeaseHolder, Rival, Warning, active_leases, contention, scopes_overlap,
 };
 pub use read::{active_policy, get_view, landed_workspaces};
 pub use trust::Trust;
