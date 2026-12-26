@@ -11,6 +11,7 @@ extern crate self as avcs_repo;
 mod error;
 mod finalize;
 mod head;
+mod lines;
 mod read;
 mod trust;
 mod view;

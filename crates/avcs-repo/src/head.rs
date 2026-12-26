@@ -59,6 +59,19 @@ impl Work {
         let work = OTHER_WORK.get().unwrap_or(WORK);
         Self(work)
     }
+
+    /// Set half of it apart. So whoever is asked about next is looked at although others said a lot
+    /// that matters for this.
+    pub fn half(&mut self) -> Self {
+        let half = self.0 / 2;
+        self.0 -= half;
+        Self(half)
+    }
+
+    /// Take back what is left of a part.
+    pub fn give_back(&mut self, part: Self) {
+        self.0 += part.0;
+    }
 }
 
 /// Operations of a protected head that leave its files, and the paths they are about.
@@ -2157,15 +2170,22 @@ impl<'a> Rivals<'a> {
                     // They do not contend with each other unless there is another one.
                     Some(Between::Together) => {
                         let others = ops.iter().copied().filter(|op| {
-                            self.votes.rejected.contains_key(op) && two.iter().all(|t| t.0 != *op)
+                            let said = self.votes.rejected.contains_key(op)
+                                || self.demanded.contains_key(op);
+                            said && two.iter().all(|t| t.0 != *op)
                         });
                         for op in self.unlike(trials.found, others, 1) {
-                            let without = self.demanded.get(&op).unwrap_or(&nothing);
-                            let three = [two[0], two[1], (op, without)];
-                            match self.between(trials, heard, group, &three, more)? {
-                                Some(Between::Differs) => return Ok(Some(true)),
-                                Some(_) => {}
-                                None => return Ok(None),
+                            // With what was reported about it, and without it.
+                            let without = self.demanded.get(&op);
+                            let rejected = self.votes.rejected.contains_key(&op);
+                            let without = without.filter(|_| rejected);
+                            for without in [Some(&nothing), without].into_iter().flatten() {
+                                let three = [two[0], two[1], (op, without)];
+                                match self.between(trials, heard, group, &three, more)? {
+                                    Some(Between::Differs) => return Ok(Some(true)),
+                                    Some(_) => {}
+                                    None => return Ok(None),
+                                }
                             }
                         }
                     }
@@ -2996,7 +3016,26 @@ mod tests {
         type Written<'a> = (&'a str, &'a str, &'a str, &'a str);
         // Those that are about no file of the tree lack a test.
         let more = |oid: &'static str, by| (oid, by, "", "");
-        let ways: [(Vec<Written>, Vec<&str>); 4] = [
+        let ways: [(Vec<Written>, Vec<&str>); 5] = [
+            (
+                vec![
+                    ("w", "ai:c", "risky", "2"),
+                    ("x", "ai:b", "put", "1"),
+                    ("y", "ai:a", "put", "1"),
+                    more("a", "ai:a"),
+                    more("b", "ai:b"),
+                    more("c", "ai:c"),
+                ],
+                vec![
+                    "p unit_test w",
+                    "q - c",
+                    "q unit_test x",
+                    "p unit_test y",
+                    "q unit_test a",
+                    "q unit_test b",
+                    "p lint x",
+                ],
+            ),
             (
                 vec![
                     ("w", "ai:a", "put", "1"),
@@ -3078,7 +3117,7 @@ mod tests {
                     "actor": { "kind": "ai_agent", "id": by },
                     "target": { "entityKind": "file", "entityId": path }, "body": body,
                     "causalDeps": [], "declaredPurpose": "p", "lamport": 1, "createdAt": "t",
-                    "effects": { "changesBehavior": how.is_empty() } });
+                    "effects": { "changesBehavior": how.is_empty() || *how == "risky" } });
                 let mut op: Operation = serde_json::from_value(op).unwrap();
                 op.oid = Some(oid.to_string());
                 op
@@ -3102,7 +3141,8 @@ mod tests {
             let found = Gathered::of(records, ops, blobs);
             let mut heard = Heard::of(evidence, decisions);
             let told = told(&found, &mut heard, &["human:p"]);
-            assert!(told.decided.contains("human:p"), "{n}: {told:?}");
+            let mut who = told.decided.iter().chain(&told.passed);
+            assert!(who.any(|name| name == "human:p"), "{n}: {told:?}");
         }
     }
 
@@ -3420,8 +3460,9 @@ mod tests {
         let [(before, between), (then, after)] = shared[..] else {
             panic!("{shared:?}");
         };
-        assert_eq!((before, between), (WORK, then));
-        assert!(before > between && between > after, "{shared:?}");
+        // What the first one leaves of its half is there for the second one.
+        assert_eq!((before, WORK / 2 + between), (WORK / 2, then));
+        assert!(before > between && then > after, "{shared:?}");
         // Whoever is found by what leaves is not looked at again.
         let [(before, between), (then, last)] = spent(true)[..] else {
             panic!();
