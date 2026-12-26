@@ -1,6 +1,6 @@
 //! Reducing where too many concurrent edits of a file are set aside, instead of an error.
 //!
-//! Nothing uses this yet. The files are taken in groups that renames connect, each by itself:
+//! The files are taken in groups that renames connect, each by itself:
 //!
 //! 1. Of the edits of one file that nobody has built on, everybody keeps a few. What is settled,
 //!    that is, part of the protected head, stays in any case.
@@ -13,7 +13,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
-use avcs_objects::{Oids, OperationKind, OperationStatus};
+use avcs_objects::{Decision, Oids, OperationKind, OperationStatus};
 
 use crate::aliases::Aliases;
 use crate::cmp_utf16;
@@ -22,14 +22,17 @@ use crate::limits::{Cost, Limit, Meter, Shape, comparison, lines_times_edits};
 use crate::merge3::{MAX_LINES, diff_bytes};
 use crate::reducer::{
     AutoDecision, Conflict, ReduceError, ReduceInput, Reduction, Run, SynthBlob, groups,
-    path_or_target, verdicts,
+    path_or_target, verdicts, verdicts_of,
 };
 use crate::regions::{FileConflict, LOOKUP, file_conflicts_of, replay, settle, synth_oid};
 
 /// How many edits of one file that nobody has built on count of each person.
 pub const EDITS_EACH: usize = 8;
-/// How often what is left of a file is looked at again after some of its edits were set aside.
+/// How often some edits of one person in one file are set aside, and what is left is looked at again.
+/// After that it is all of theirs.
 const ROUNDS: usize = 8;
+/// The same for everybody together. After that the file is not merged.
+const ALL_ROUNDS: usize = 64;
 /// What edits of one person alone may take together before those of others: one part in this many.
 const SHARE: u64 = 8;
 /// Contended places in one file that an estimate reckons with.
@@ -96,6 +99,20 @@ pub struct Filtered {
     pub merged: Vec<(String, Cost, Cost)>,
 }
 
+impl Filtered {
+    /// A result where nothing was left out, and it was not looked at what it took.
+    pub fn whole(reduction: Reduction, file_conflicts: Vec<FileConflict>) -> Self {
+        Self {
+            reduction,
+            file_conflicts,
+            set_aside: Vec::new(),
+            unmerged: Vec::new(),
+            used: Cost::default(),
+            merged: Vec::new(),
+        }
+    }
+}
+
 /// The names of `people` as numbers, in order and each once.
 type People = Rc<[u32]>;
 
@@ -116,6 +133,25 @@ struct Side<'a> {
     projected: Vec<usize>,
     /// What is accepted, ascending.
     accepted: Vec<usize>,
+}
+
+/// Why there is no result.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Failed {
+    /// Why.
+    pub source: ReduceError,
+    /// If merging what is settled takes too much, about how much of that is in files where each
+    /// person has edits, the most first. Files count for everybody who does.
+    pub shares: Vec<(String, u64)>,
+}
+
+impl From<ReduceError> for Failed {
+    fn from(source: ReduceError) -> Self {
+        Self {
+            source,
+            shares: Vec::new(),
+        }
+    }
 }
 
 /// Files that renames connect.
@@ -156,6 +192,8 @@ struct Work<'a> {
     run: Run<'a>,
     settled: Vec<bool>,
     people: Vec<People>,
+    /// Their names, by number.
+    names: Vec<&'a str>,
     groups: Vec<(String, Vec<usize>)>,
     /// The group of each operation that is not a rename.
     group_of: Vec<usize>,
@@ -176,7 +214,7 @@ pub fn materialize_filtered(
     filter: Filter,
     max: &dyn Fn(Limit) -> u64,
     stop: &dyn Fn() -> bool,
-) -> Result<Filtered, ReduceError> {
+) -> Result<Filtered, Failed> {
     let mut work = Work::new(input, filter, max, stop)?;
     let settled = work.only_settled()?;
     let files = work.files();
@@ -209,7 +247,7 @@ pub fn settled_cost(
     filter: Filter,
     max: &dyn Fn(Limit) -> u64,
     stop: &dyn Fn() -> bool,
-) -> Result<Cost, ReduceError> {
+) -> Result<Cost, Failed> {
     let mut work = Work::new(input, filter, max, stop)?;
     let settled = work.only_settled()?;
     // As if there were nothing else, which could connect more files.
@@ -217,7 +255,8 @@ pub fn settled_cost(
     let bundles = work.bundles(&sides[SETTLED..], &[]);
     let (mut used, mut slack) = (Cost::default(), 0);
     for b in &bundles {
-        let folded = work.fold(b, &sides[SETTLED], 0, work.most().less(used))?;
+        let folded = work.fold(b, &sides[SETTLED], 0, work.most().less(used));
+        let folded = folded.map_err(|e| work.failed(e, &bundles, &sides[SETTLED]))?;
         slack = slack.max(folded.slack);
         used = used.and(folded.spent());
     }
@@ -260,10 +299,13 @@ impl<'a> Work<'a> {
                 group_of[i] = at;
             }
         }
+        let mut names: Vec<&'a str> = Vec::new();
         let mut numbers: HashMap<&str, u32> = HashMap::new();
         let mut number = |name: &'a str| {
-            let next = numbers.len() as u32;
-            *numbers.entry(name).or_insert(next)
+            *numbers.entry(name).or_insert_with(|| {
+                names.push(name);
+                names.len() as u32 - 1
+            })
         };
         let mut people: Vec<People> = Vec::with_capacity(run.g.ops.len());
         for op in &run.g.ops {
@@ -288,6 +330,7 @@ impl<'a> Work<'a> {
         Ok(Self {
             settled,
             people,
+            names,
             groups,
             group_of,
             verdicts: verdicts(input.decisions, input.authority),
@@ -307,16 +350,26 @@ impl<'a> Work<'a> {
         self.run.g.ops[i].body.kind == OperationKind::EditFile
     }
 
+    /// Whether a decision chose operation `i`.
+    fn is_chosen(&self, i: usize) -> bool {
+        self.verdicts.get(oid(self.run.g.ops[i])) == Some(&true)
+    }
+
     /// Whether operation `i` counts where edits are counted.
     fn stands(&self, i: usize) -> bool {
         use OperationStatus::{Accepted, Superseded};
         self.aside[i].is_none() && matches!(self.all.status[i], Accepted | Superseded)
     }
 
-    /// Decide as if there were only what is settled.
+    /// Decide as if there were only what is settled. A decision that chose something else is left
+    /// out as a whole: what it says about the rest was said next to that.
     fn only_settled(&mut self) -> Result<State, ReduceError> {
-        let nothing = HashMap::new();
         let n = self.run.g.ops.len();
+        let ops = self.run.g.ops.iter().zip(&self.settled);
+        let open: HashSet<&str> = ops.filter(|(_, s)| !**s).map(|(op, _)| oid(op)).collect();
+        let input = self.run.input;
+        let holds = |d: &Decision| !d.chosen_ops.iter().any(|op| open.contains(op.as_str()));
+        let verdicts = verdicts_of(input.decisions, input.authority, holds);
         self.run.status = vec![OperationStatus::Proposed; n];
         for (key, group) in &self.groups {
             let settled = group.iter().copied().filter(|&i| self.settled[i]);
@@ -325,12 +378,7 @@ impl<'a> Work<'a> {
                 continue;
             }
             self.run.meter.go_on()?;
-            // Where a choice fell on something else, that something else was turned down says
-            // nothing about it alone.
-            let chosen = |i: &usize| self.verdicts.get(oid(self.run.g.ops[*i])) == Some(&true);
-            let elsewhere = group.iter().any(chosen) && !settled.iter().any(chosen);
-            let verdicts = if elsewhere { &nothing } else { &self.verdicts };
-            self.run.decide(key, &settled, verdicts)?;
+            self.run.decide(key, &settled, &verdicts)?;
         }
         Ok(State::take(&mut self.run))
     }
@@ -414,19 +462,26 @@ impl<'a> Work<'a> {
         let edits = writes.iter().filter(|&&i| self.is_edit(i)).count();
         if edits > EDITS_EACH {
             let limit = Limit::ConcurrentEdits;
-            let mut round = 0;
+            let mut rounds: BTreeMap<u32, usize> = BTreeMap::new();
+            let mut left = ALL_ROUNDS;
             loop {
                 self.run.meter.go_on()?;
                 let heads = self.heads(writes);
                 let counted = self.links.not_followed(&self.run.g, &heads);
-                let over = match self.set_aside(writes, &heads, &counted, EDITS_EACH, limit)? {
+                let whose = match self.set_aside(writes, &heads, &counted, EDITS_EACH, limit)? {
                     Trimmed::Fits => break,
                     Trimmed::Chosen => return Ok(Some(limit)),
-                    Trimmed::Less(over) => over,
+                    Trimmed::Less(whose) => whose,
                 };
-                round += 1;
-                if round >= ROUNDS {
-                    self.set_all_aside(writes, over, round >= 2 * ROUNDS, limit)?;
+                left -= 1;
+                if left == 0 {
+                    return Ok(Some(limit));
+                }
+                for who in whose {
+                    *rounds.entry(who).or_default() += 1;
+                }
+                if rounds.values().any(|&n| n >= ROUNDS) {
+                    self.set_all_aside(writes, |who| rounds.get(who) >= Some(&ROUNDS), limit)?;
                 }
             }
         }
@@ -481,7 +536,7 @@ impl<'a> Work<'a> {
         // For how many of those who answer for it each is too much.
         let mut excess: BTreeMap<usize, usize> = BTreeMap::new();
         for edits in of.values_mut() {
-            edits.sort_by_key(|&i| (!self.settled[i], !leaned_on[i], i));
+            edits.sort_by_key(|&i| (!self.settled[i], !self.is_chosen(i), !leaned_on[i], i));
             for &i in edits[each..].iter().filter(|&&i| !self.settled[i]) {
                 *excess.entry(i).or_default() += 1;
             }
@@ -489,13 +544,11 @@ impl<'a> Work<'a> {
         let gone = excess.into_iter();
         let gone = gone.filter(|&(i, n)| n == self.people[i].len());
         let gone: Vec<usize> = gone.map(|(i, _)| i).collect();
-        let who = of.into_keys().collect();
         if gone.is_empty() {
             self.leaned_on = Some(leaned_on);
             return Ok(Trimmed::Fits);
         }
-        let chosen = |i: &usize| self.verdicts.get(oid(self.run.g.ops[*i])) == Some(&true);
-        if gone.iter().any(chosen) {
+        if gone.iter().any(|&i| self.is_chosen(i)) {
             self.leaned_on = Some(leaned_on);
             return Ok(Trimmed::Chosen);
         }
@@ -512,7 +565,7 @@ impl<'a> Work<'a> {
         let kept: HashSet<usize> = heads.iter().copied().collect();
         let built_on = |&i: &usize| {
             let own = below.get(&self.people[i]).is_some_and(|b| has(b, i));
-            own && !self.settled[i] && !leaned_on[i] && !kept.contains(&i)
+            own && !self.settled[i] && !self.is_chosen(i) && !leaned_on[i] && !kept.contains(&i)
         };
         let gone_now: HashSet<usize> = gone.iter().copied().collect();
         let left = writes.iter().copied();
@@ -529,35 +582,25 @@ impl<'a> Work<'a> {
                 more.push(i);
             }
         }
+        let whose = gone.iter().flat_map(|&i| self.people[i].iter().copied());
+        let whose = whose.collect();
         self.leaned_on = Some(leaned_on);
         self.put_aside(gone.into_iter().chain(more), limit)?;
-        Ok(Trimmed::Less(who))
+        Ok(Trimmed::Less(whose))
     }
 
-    /// Set aside all that `people` alone answer for among `writes`; if `everybody`, also what those
-    /// answer for who have more than a few there.
+    /// Set aside all among `writes` that nobody answers for but `those`, unless a decision chose it.
     fn set_all_aside(
         &mut self,
         writes: &[usize],
-        mut people: BTreeSet<u32>,
-        everybody: bool,
+        those: impl Fn(&u32) -> bool,
         limit: Limit,
     ) -> Result<(), ReduceError> {
-        let left: Vec<usize> = writes.iter().copied().filter(|&i| self.stands(i)).collect();
-        if everybody {
-            let mut count: HashMap<u32, usize> = HashMap::new();
-            for &i in &left {
-                for &who in self.people[i].iter() {
-                    *count.entry(who).or_default() += 1;
-                }
-            }
-            let many = count.into_iter().filter(|&(_, n)| n > EDITS_EACH);
-            people.extend(many.map(|(who, _)| who));
-        }
-        let theirs = |i: &usize| self.people[*i].iter().all(|who| people.contains(who));
-        let chosen = |i: &usize| self.verdicts.get(oid(self.run.g.ops[*i])) == Some(&true);
-        let gone = left.into_iter().filter(|&i| !self.settled[i]);
-        let gone: Vec<usize> = gone.filter(|i| theirs(i) && !chosen(i)).collect();
+        let left = writes.iter().copied();
+        let left = left.filter(|&i| self.stands(i) && !self.settled[i] && !self.is_chosen(i));
+        let gone: Vec<usize> = left
+            .filter(|&i| self.people[i].iter().all(&those))
+            .collect();
         self.put_aside(gone, limit)
     }
 
@@ -771,14 +814,13 @@ impl<'a> Work<'a> {
         sides: [Side<'a>; 2],
         bundles: Vec<Bundle>,
         parts: Vec<Bundle>,
-    ) -> Result<Filtered, ReduceError> {
+    ) -> Result<Filtered, Failed> {
         let most = self.most();
         let mut used = Cost::default();
         let mut out = Output::default();
         // First what is settled: it is never left out, so there has to be room for it.
         let mut open: Vec<Open> = Vec::new();
         let mut reserved = Cost::default();
-        let mut slack = 0;
         for (n, b) in bundles.iter().enumerate() {
             let as_settled =
                 |&i: &usize| self.settled[i] && self.all.status[i] == settled.status[i];
@@ -790,18 +832,19 @@ impl<'a> Work<'a> {
                     .chain(&b.accepted[ALL])
                     .all(as_settled);
             let share = most.less(used).less(reserved);
-            let folded = self.fold_settled(b, &parts, &sides[SETTLED], share)?;
+            let folded = self.fold_settled(b, &parts, &sides[SETTLED], share);
+            let folded = folded.map_err(|e| self.failed(e, &parts, &sides[SETTLED]))?;
             if same {
                 used = used.and(folded.spent());
                 out.add(folded);
                 continue;
             }
             reserved = reserved.and(folded.spent());
-            slack = slack.max(folded.slack);
+            self.run.meter.go_on()?;
             let estimate = self.estimate(b, &sides[ALL]);
             open.push(Open {
                 bundle: n,
-                reserve: folded.spent(),
+                settled: folded,
                 size: size(estimate, most),
                 estimate,
                 alone: self.alone(b, &sides[ALL]),
@@ -834,8 +877,7 @@ impl<'a> Work<'a> {
                 queue.push_back(o);
                 continue;
             }
-            let mut left = most.less(used).less(reserved);
-            left.held_bytes = left.held_bytes.saturating_sub(slack);
+            let left = most.less(used).less(reserved);
             let refused = b.refused.or_else(|| {
                 let merging = o.estimate.merging_bytes > most.held_bytes;
                 let merging = merging.then_some(Limit::MergedBytes);
@@ -847,17 +889,20 @@ impl<'a> Work<'a> {
                 false => MARGIN,
             };
             let own = o.estimate.and(margin).at_most(left);
+            // Whether it is merged or not, whoever it is for had this of their share.
+            let mut spend = |spent: Cost| {
+                used = used.and(spent);
+                for who in &o.alone {
+                    let sum = each.entry(*who).or_default();
+                    *sum = sum.and(spent);
+                }
+            };
             let refused = match refused {
                 Some(limit) => limit,
                 None => match self.fold(b, &sides[ALL], ALL, own) {
                     Ok(folded) => {
-                        let spent = folded.spent();
-                        used = used.and(spent);
-                        for who in &o.alone {
-                            let sum = each.entry(*who).or_default();
-                            *sum = sum.and(spent);
-                        }
-                        reserved = reserved.less(o.reserve);
+                        spend(folded.spent());
+                        reserved = reserved.less(o.settled.spent());
                         merged.push((b.path.clone(), o.estimate, folded.used));
                         out.add(folded);
                         continue;
@@ -870,21 +915,69 @@ impl<'a> Work<'a> {
                             *sum = (*sum).min(own.get(limit));
                         }
                         done.held_bytes = 0;
-                        used = used.and(done);
+                        spend(done);
                         limit
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => return Err(e.into()),
                 },
             };
-            reserved = reserved.less(o.reserve);
-            let share = most.less(used).less(reserved);
-            let folded = self.fold_settled(b, &parts, &sides[SETTLED], share)?;
-            used = used.and(folded.spent());
-            out.add(folded);
+            // That was reserved, and is not done again.
+            let spent = o.settled.spent();
+            reserved = reserved.less(spent);
+            used = used.and(spent);
+            out.add(o.settled);
             out.unmerged.push((b.path.clone(), refused));
             self.fall_back(b, &settled, &sides[ALL], refused, &mut out);
         }
-        self.finish(out, used, merged)
+        Ok(self.finish(out, used, merged)?)
+    }
+
+    /// `source`, the error that `side` was not merged for, with whoever has edits in the files that
+    /// take the most of it. `bundles` are all of them.
+    fn failed(&self, source: ReduceError, bundles: &[Bundle], side: &Side<'a>) -> Failed {
+        let ReduceError::LimitExceeded { limit, .. } = source else {
+            return source.into();
+        };
+        let mut shares: BTreeMap<u32, u64> = BTreeMap::new();
+        let mut one_file = |heads: &[usize]| {
+            let mut count: HashMap<u32, usize> = HashMap::new();
+            let whose = heads.iter().flat_map(|&i| self.people[i].iter());
+            whose.for_each(|&who| *count.entry(who).or_default() += 1);
+            let all = match limit {
+                Limit::ConcurrentEdits => heads.len() as u64,
+                _ => lines_times_edits(&self.run.shapes, &self.run.g, heads),
+            };
+            for (who, n) in count {
+                let part = all * n as u64 / heads.len() as u64;
+                let most = shares.entry(who).or_default();
+                *most = part.max(*most);
+            }
+        };
+        if matches!(limit, Limit::ConcurrentEdits | Limit::LinesTimesEdits) {
+            for b in bundles {
+                let files = self.contended(b, side);
+                files.iter().for_each(|(_, heads)| one_file(heads));
+            }
+        } else {
+            for b in bundles {
+                let cost = self.estimate(b, side);
+                let part = match limit {
+                    Limit::MergedBytes => cost.held_bytes.max(cost.merging_bytes),
+                    limit => cost.get(limit),
+                };
+                let edits = b.projected[ALL].iter().filter(|&&i| self.is_edit(i));
+                let whose = edits.flat_map(|&i| self.people[i].iter());
+                for who in whose.collect::<BTreeSet<_>>() {
+                    let sum = shares.entry(*who).or_default();
+                    *sum = sum.saturating_add(part);
+                }
+            }
+        }
+        let name = |who: u32| self.names[who as usize].to_owned();
+        let shares = shares.into_iter().filter(|(_, n)| *n > 0);
+        let mut shares: Vec<(String, u64)> = shares.map(|(who, n)| (name(who), n)).collect();
+        shares.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| cmp_utf16(&a.0, &b.0)));
+        Failed { source, shares }
     }
 
     /// Whoever answers for all that overlaps in `b` and is not settled.
@@ -954,7 +1047,6 @@ impl<'a> Work<'a> {
                 out.show(path, blob, put, self.run.input.blobs);
             }
         }
-        let projected: HashSet<usize> = b.projected[ALL].iter().copied().collect();
         for &i in &b.ops {
             if self.settled[i] {
                 self.all.status[i] = settled.status[i].clone();
@@ -967,8 +1059,8 @@ impl<'a> Work<'a> {
             }
             let status = &self.all.status[i];
             let covered = *status == Superseded && shown.iter().any(|&s| self.run.g.descends(s, i));
-            // What waits for a choice can be in the tree too, if that was asked for.
-            let there = matches!(status, Accepted | Superseded) || projected.contains(&i);
+            // What waits for a choice is among the conflicts already.
+            let there = matches!(status, Accepted | Superseded);
             if there && !covered && !shown.contains(&i) {
                 self.all.status[i] = NeedsDecision;
                 self.aside[i] = Some(limit);
@@ -1036,15 +1128,15 @@ enum Trimmed {
     Fits,
     /// Something would have to go that a decision chose.
     Chosen,
-    /// Some were set aside, because these had too many.
+    /// Some were set aside, which these answer for.
     Less(BTreeSet<u32>),
 }
 
 /// A bundle with something that is not settled.
 struct Open {
     bundle: usize,
-    /// What it takes to show it as it was settled.
-    reserve: Cost,
+    /// How it was settled. There is room for that in any case.
+    settled: Folded,
     estimate: Cost,
     /// The largest part of a limit that the estimate is, in billionths.
     size: u128,
@@ -1237,10 +1329,15 @@ enum Holds<'a> {
 #[derive(Default)]
 struct Path<'a> {
     holds: Option<Holds<'a>>,
-    /// The contents that were written there.
-    applied: Vec<Option<&'a str>>,
-    /// The base of the last edit that was merged, and how many of `applied` it was compared with.
-    seen: (Option<&'a str>, usize),
+    /// How many edits it is made of.
+    edits: u64,
+    /// The contents that were written there, and what they are together.
+    applied: HashSet<&'a str>,
+    all: Texts,
+    /// The most lines, and bytes, of those of them that are too long to be merged by line.
+    long: Option<[u64; 2]>,
+    /// By base, what `all` was when an edit of it was compared with them last.
+    seen: HashMap<Option<&'a str>, Texts>,
     /// The most lines and bytes of a content, and how much edits added.
     longest: [u64; 2],
     grown: [u64; 2],
@@ -1248,9 +1345,45 @@ struct Path<'a> {
     merged: u64,
 }
 
+/// How many contents, and their lines and bytes.
+#[derive(Default, Clone, Copy)]
+struct Texts {
+    count: u64,
+    lines: u64,
+    bytes: u64,
+}
+
+impl<'a> Path<'a> {
+    /// Account for the content `blob`, of this many `lines` and `bytes`, that is written there.
+    fn apply(&mut self, blob: &'a str, [lines, bytes]: [u64; 2]) {
+        self.edits += 1;
+        if !self.applied.insert(blob) {
+            return;
+        }
+        self.all.count += 1;
+        self.all.lines += lines;
+        self.all.bytes += bytes;
+        if lines > MAX_LINES as u64 {
+            let long = self.long.unwrap_or_default();
+            self.long = Some([long[0].max(lines), long[1].max(bytes)]);
+        }
+    }
+
+    /// Those of the contents that an edit of `base` was not compared with yet. Now it is.
+    fn unseen(&mut self, base: Option<&'a str>) -> Texts {
+        let seen = self.seen.insert(base, self.all).unwrap_or_default();
+        Texts {
+            count: self.all.count - seen.count,
+            lines: self.all.lines - seen.lines,
+            bytes: self.all.bytes - seen.bytes,
+        }
+    }
+}
+
 impl<'a> Work<'a> {
     /// What it takes to merge `b`, about, by the sizes of what it names. It goes the way that
-    /// [`replay`] goes, without the contents.
+    /// [`replay`] goes, without the contents, and takes about the same time for each operation
+    /// however many there are.
     fn estimate(&self, b: &Bundle, side: &Side<'a>) -> Cost {
         let (g, blobs) = (&self.run.g, self.run.input.blobs);
         let mut cost = Cost::default();
@@ -1294,7 +1427,6 @@ impl<'a> Work<'a> {
         }
 
         let mut paths: HashMap<&str, Path> = HashMap::new();
-        let mut pairs: HashSet<[Option<&str>; 2]> = HashSet::new();
         // Results of merges that are named are kept although they left the tree.
         let missing = b.projected[ALL].iter().flat_map(|&i| {
             let body = &g.ops[i].body;
@@ -1314,12 +1446,13 @@ impl<'a> Work<'a> {
             match body.kind {
                 OperationKind::PutFile => {
                     if let (Some(path), Some(blob)) = (path, named(&body.blob_oid)) {
-                        let put = Path {
+                        let size = sizes(&shape(Some(blob)));
+                        let mut put = Path {
                             holds: Some(Holds::Blob(blob)),
-                            applied: vec![Some(blob)],
-                            longest: sizes(&shape(Some(blob))),
+                            longest: size,
                             ..Path::default()
                         };
+                        put.apply(blob, size);
                         paths.insert(at(path), put);
                     }
                 }
@@ -1369,7 +1502,7 @@ impl<'a> Work<'a> {
                             true => Holds::Blob(blob),
                             false => Holds::Merged(1, 0, false),
                         });
-                        path.applied.push(Some(blob));
+                        path.apply(blob, [n_lines, n_bytes]);
                         continue;
                     }
                     cost.read_bytes += b_bytes + n_bytes + c_bytes;
@@ -1378,7 +1511,7 @@ impl<'a> Work<'a> {
                             cost.merging_bytes = cost.merging_bytes.max(n_bytes);
                             path.holds = Some(Holds::Merged(n_lines, n_bytes, true));
                             path.merged = path.merged.max(n_bytes);
-                            path.applied = vec![Some(blob)];
+                            path.apply(blob, [n_lines, n_bytes]);
                         }
                         continue;
                     }
@@ -1393,24 +1526,17 @@ impl<'a> Work<'a> {
                     if by_line.iter().all(|&n| n <= MAX_LINES as u64) {
                         cost.compared_lines += comparison(b_lines, c_lines);
                         cost.compared_lines += comparison(b_lines, n_lines);
-                        let applied = path.applied.len();
-                        let looked = if path.seen.0 == name { path.seen.1 } else { 0 };
-                        cost.settled_edits += places(b_lines, n_lines) * applied as u64;
-                        cost.settled_edits += (LOOKUP * applied) as u64;
-                        for &other in &path.applied[looked.min(applied)..] {
-                            if !pairs.insert([name, other]) {
-                                continue;
-                            }
-                            let [lines, bytes] = sizes(&shape(other));
-                            cost.read_bytes += b_bytes + bytes;
-                            cost.compared_lines += comparison(b_lines, lines);
-                            if lines > MAX_LINES as u64 {
-                                let diff = diff_bytes(b_lines as usize, lines as usize);
-                                let held = texts + bytes + diff;
-                                cost.merging_bytes = cost.merging_bytes.max(held);
-                            }
+                        let each = places(b_lines, n_lines) + LOOKUP as u64;
+                        cost.settled_edits += each * path.edits;
+                        // Each is compared with a base once.
+                        let new = path.unseen(name);
+                        cost.read_bytes += new.count * b_bytes + new.bytes;
+                        cost.compared_lines += b_lines.saturating_mul(new.lines) / 256;
+                        cost.compared_lines += new.count * (b_lines + 16) + new.lines;
+                        if let Some([lines, bytes]) = path.long.filter(|_| new.count > 0) {
+                            let diff = diff_bytes(b_lines as usize, lines as usize);
+                            cost.merging_bytes = cost.merging_bytes.max(texts + bytes + diff);
                         }
-                        path.seen = (name, applied);
                     }
                     // Where edits contend not all that one leaves out is gone.
                     path.grown[0] += n_lines.saturating_sub(b_lines) + 16;
@@ -1418,7 +1544,7 @@ impl<'a> Work<'a> {
                     let result = [0, 1].map(|n| (path.longest[n] + path.grown[n]) * 5 / 4);
                     path.merged = path.merged.max(result[1]);
                     path.holds = Some(Holds::Merged(result[0], result[1], false));
-                    path.applied.push(Some(blob));
+                    path.apply(blob, [n_lines, n_bytes]);
                 }
                 OperationKind::Note | OperationKind::Other(_) => {}
             }

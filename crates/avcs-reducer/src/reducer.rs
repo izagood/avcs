@@ -323,8 +323,18 @@ impl<'a> Evaluator<'a> {
 
 /// What `decisions` come down to, by operation: `true` accepts. See [`ReduceInput::authority`].
 pub fn verdicts<'a>(decisions: &'a [Decision], authority: &[i64]) -> HashMap<&'a str, bool> {
+    verdicts_of(decisions, authority, |_| true)
+}
+
+/// [`verdicts`] of those that are to `count`.
+pub(crate) fn verdicts_of<'a>(
+    decisions: &'a [Decision],
+    authority: &[i64],
+    count: impl Fn(&Decision) -> bool,
+) -> HashMap<&'a str, bool> {
     let weights = authority.iter().copied().chain(std::iter::repeat(0));
-    let mut decisions: Vec<(i64, &Decision)> = weights.zip(decisions).collect();
+    let decisions = weights.zip(decisions).filter(|(_, d)| count(d));
+    let mut decisions: Vec<(i64, &Decision)> = decisions.collect();
     // The strongest claim comes last and overwrites the others: weight, then time, then
     // accepting over rejecting. Equal claims say the same thing.
     decisions.sort_by(|(v, a), (w, b)| {

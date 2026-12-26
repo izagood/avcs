@@ -11,8 +11,8 @@ use avcs_objects::{
 };
 use avcs_reducer::policy::compute_reliability_with;
 use avcs_reducer::{
-    FileConflict, Filter, Limit, ReduceError, ReduceInput, Reduction, materialize_filtered,
-    materialize_within,
+    Failed, FileConflict, Filter, Filtered, Limit, ReduceError, ReduceInput, Reduction,
+    materialize_filtered, materialize_within,
 };
 use avcs_store::membership::Voucher;
 use avcs_store::{ObjectStore, StoreError};
@@ -23,7 +23,7 @@ use crate::read::{
     is_oid_of, is_unusable, landed, max_of, read, read_typed, size_of_names,
 };
 use crate::trust::{Records, Said};
-use crate::{Absent, Listed, RepoError, Share, Trust};
+use crate::{Absent, Listed, RepoError, SettledShare, Share, Trust};
 
 /// How to look at a view.
 #[derive(Debug, Clone, Default)]
@@ -42,6 +42,13 @@ pub struct Fold {
     pub reduction: Reduction,
     /// Files with edits that overlap.
     pub file_conflicts: Vec<FileConflict>,
+    /// Operations that are not in the tree although nothing speaks against them, because there would
+    /// be too much to merge. They wait for a decision, but not between the sides of a conflict:
+    /// once somebody builds on what is there instead, or there is less, they may fit. Tell the user.
+    pub set_aside: Vec<SetAside>,
+    /// The files that were not merged for the same reason and are shown as they were settled. There
+    /// can be some although `set_aside` is empty. Tell the user.
+    pub unmerged: Vec<Unmerged>,
     /// Operations left out for now because something has not arrived: an operation they were
     /// built on, or a content that they name or that one they were built on does. Also those that
     /// this version does not know, with what was built on them.
@@ -95,6 +102,29 @@ pub struct Missing {
     pub blob: String,
 }
 
+/// An operation that is not in the tree although nothing speaks against it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetAside {
+    /// The operation. Its status is `needs_decision`.
+    pub operation: String,
+    /// The path that it names.
+    pub file: String,
+    /// Who answers for it: its author, or whoever promoted it if no member signed it. Of several
+    /// names of one person only one.
+    pub by: Vec<String>,
+    /// What there would have been too much of.
+    pub limit: Limit,
+}
+
+/// Files that were not merged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unmerged {
+    /// The path, or the first one of several that renames connect.
+    pub file: String,
+    /// What there would have been too much of.
+    pub limit: Limit,
+}
+
 /// An operation of a kind that this version does not know.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unknown {
@@ -146,6 +176,11 @@ pub struct Unknown {
 /// - What somebody passed counts no more once their key is revoked, also for the protected head.
 ///   [`Fold::weakened`] lists the operations whose files are others for that. If there is too much
 ///   to look at for it, that is no error here: see [`Fold::unchecked`].
+/// - Of the concurrent edits of one file only a few of each person count, but always those that are
+///   part of the protected head. If merging files takes too much all the same, those that take the
+///   most are shown as the head has them. What is left out for this is listed in
+///   [`Fold::set_aside`] and [`Fold::unmerged`]. Only what the head itself takes can be too much for
+///   there to be an answer: [`RepoError::TooMuchSettled`].
 /// - Nothing is written, not even what the reference implementation fills in on the way.
 ///
 /// A store that another implementation writes to has to be prepared first; see
@@ -205,7 +240,7 @@ pub fn fold_view_until(
 
 /// Whether edits are set aside where one file has too many, see [`Scope::filter`]. Whatever folds a
 /// view has to do the same.
-pub(crate) const FILTER: bool = false;
+pub(crate) const FILTER: bool = true;
 
 /// What to take for given in a [`fold`].
 #[derive(Clone, Copy, Default)]
@@ -233,10 +268,13 @@ pub(crate) fn fold(
 ) -> Result<Fold, RepoError> {
     let mut found = gather(store, trust, name, options, scope)?;
     let heard = hear(&mut found)?;
-    let (reduction, file_conflicts) = found.reduce(&heard)?;
+    let filtered = found.reduce_all(&heard, &heard.standing(&found.ops))?;
+    let (set_aside, unmerged) = found.left_out(&filtered);
     let mut fold = Fold {
-        reduction,
-        file_conflicts,
+        reduction: filtered.reduction,
+        file_conflicts: filtered.file_conflicts,
+        set_aside,
+        unmerged,
         pending: found.pending,
         missing: found.missing,
         weakened: Listed::default(),
@@ -284,7 +322,7 @@ struct Known {
 impl Known {
     /// Find out who answers for each of `ops`, and which of them are part of the protected head.
     fn of(
-        records: &mut Records,
+        records: &Records,
         ops: &[Operation],
         held: HashMap<String, Oids>,
     ) -> Result<Self, RepoError> {
@@ -292,7 +330,7 @@ impl Known {
             held,
             ..Self::default()
         };
-        let trust = records.trust;
+        let (trust, head) = (records.trust, records.own_head()?);
         // One name for each person, and the one that stands for each name.
         let mut people: Vec<String> = Vec::new();
         let mut names: HashMap<String, usize> = HashMap::new();
@@ -313,7 +351,7 @@ impl Known {
             let Some(oid) = op.oid.as_deref() else {
                 continue;
             };
-            if records.is_settled(oid)? && records.in_head(oid) {
+            if head.contains(oid) {
                 known.settled.insert(oid.to_owned());
             }
             // Whoever promoted what no member signed answers for it.
@@ -372,7 +410,7 @@ pub(crate) fn gather<'a>(
         }
     }
     let filter = match scope.filter {
-        true => Some(Known::of(&mut records, &ops, held)?),
+        true => Some(Known::of(&records, &ops, held)?),
         false => None,
     };
 
@@ -935,6 +973,35 @@ impl Gathered<'_> {
         heard: &Heard,
         reliability: &HashMap<String, i64>,
     ) -> Result<(Reduction, Vec<FileConflict>), RepoError> {
+        let filtered = self.reduce_all(heard, reliability)?;
+        Ok((filtered.reduction, filtered.file_conflicts))
+    }
+
+    /// What `filtered` leaves out.
+    fn left_out(&self, filtered: &Filtered) -> (Vec<SetAside>, Vec<Unmerged>) {
+        let people = self.filter.as_ref().map(|known| &known.people);
+        let set_aside = filtered.set_aside.iter().map(|a| SetAside {
+            operation: a.op.clone(),
+            file: a.file.clone(),
+            by: people
+                .and_then(|p| p.get(&a.op))
+                .cloned()
+                .unwrap_or_default(),
+            limit: a.limit,
+        });
+        let unmerged = filtered.unmerged.iter().map(|(file, limit)| Unmerged {
+            file: file.clone(),
+            limit: *limit,
+        });
+        (set_aside.collect(), unmerged.collect())
+    }
+
+    /// [`reduce_with`](Self::reduce_with), with what is left out.
+    fn reduce_all(
+        &self,
+        heard: &Heard,
+        reliability: &HashMap<String, i64>,
+    ) -> Result<Filtered, RepoError> {
         let input = ReduceInput {
             ops: &self.ops,
             evidence: &heard.evidence,
@@ -949,7 +1016,9 @@ impl Gathered<'_> {
         };
         let stop = self.records.store.stop();
         let reduced = match &self.filter {
-            None => materialize_within(input, &max_of, stop),
+            None => materialize_within(input, &max_of, stop)
+                .map(|(reduction, file_conflicts)| Filtered::whole(reduction, file_conflicts))
+                .map_err(Failed::from),
             Some(known) => {
                 let filter = Filter {
                     settled: &known.settled,
@@ -957,17 +1026,24 @@ impl Gathered<'_> {
                     held: &known.held,
                 };
                 materialize_filtered(input, filter, &max_of, stop)
-                    .map(|f| (f.reduction, f.file_conflicts))
             }
         };
-        reduced.map_err(|e| match e {
+        reduced.map_err(|Failed { source, shares }| match source {
             // Of the limits that only the reduction finds out about, the one where what is
             // counted of each key tells whose it is.
             ReduceError::LimitExceeded {
                 limit: Limit::MergedAncestorBytes,
                 ..
-            } => self.records.too_much(e.into()),
-            e => e.into(),
+            } => self.records.too_much(source.into()),
+            source if shares.is_empty() => source.into(),
+            source => {
+                let shares = shares.into_iter().take(RepoError::MAX_SHARES);
+                let shares = shares.map(|(actor, amount)| SettledShare { actor, amount });
+                RepoError::TooMuchSettled {
+                    source,
+                    shares: shares.collect(),
+                }
+            }
         })
     }
 }
@@ -1276,6 +1352,91 @@ mod tests {
         // It stays if it is not too much for all of them.
         r.promote(&ops[8], "human:s", &two);
         assert_eq!(aside(&r, &ops), [0; 0]);
+    }
+
+    #[test]
+    fn what_is_left_out_is_listed() {
+        let r = Repo::new();
+        let key = r.member("ai:a", "proposer");
+        let base = r.blob("1\n2");
+        let ops: Vec<String> = (0..9)
+            .map(|n| edit(&r, n, &base, &[], ("ai:a", Some(&key))))
+            .collect();
+        let view = folded(&r);
+        let aside = SetAside {
+            operation: ops[8].clone(),
+            file: "f".into(),
+            by: vec!["ai:a".into()],
+            limit: Limit::ConcurrentEdits,
+        };
+        assert_eq!((view.set_aside, view.unmerged), (vec![aside], vec![]));
+        // It is not a side of the conflict that the others are in.
+        assert_eq!(view.file_conflicts[0].ops, ops[..8]);
+        let options: Vec<&String> = view.reduction.conflicts[0]
+            .options
+            .iter()
+            .map(|o| &o.op_oid)
+            .collect();
+        assert_eq!(options, ops[..8].iter().collect::<Vec<_>>());
+
+        // Nothing waits, but what was decided since takes room that there is not.
+        let r = Repo::new();
+        let (key, reviewer) = (
+            r.member("ai:a", "proposer"),
+            r.member("human:r", "reviewer"),
+        );
+        let base = r.blob("1\n2");
+        let ops: Vec<String> = (0..4)
+            .map(|n| edit(&r, n, &base, &[], ("ai:a", Some(&key))))
+            .collect();
+        r.protect(&[&ops[0], &ops[1], &ops[2]]);
+        let decide = |chosen: &[&String], rejected: &[&String], at: &str| {
+            r.put(
+                json!({ "type": "decision", "conflictId": "c", "chosenOps": chosen,
+                    "rejectedOps": rejected, "reason": "r", "createdAt": at,
+                    "decidedBy": { "kind": "human", "id": "human:r" } }),
+                Some(&reviewer),
+            );
+        };
+        decide(&[&ops[3]], &[&ops[1]], "1");
+        decide(&[], &[&ops[3]], "2");
+        let before = folded(&r);
+        assert_eq!((before.set_aside, before.unmerged), (vec![], vec![]));
+        assert_eq!(
+            before.reduction.statuses[&ops[1]],
+            OperationStatus::Rejected
+        );
+
+        // The least that what is settled takes. Below that is an error, which tells whose it is.
+        let mut most = 0;
+        let view = loop {
+            OTHER_MAX.set(Some((Limit::ComparedLines, most)));
+            match fold_view(&r.store, "main", &FoldOptions::default()) {
+                Ok(view) => break view,
+                Err(e) => {
+                    assert_eq!(e.limit(), Some(Limit::ComparedLines));
+                    let RepoError::TooMuchSettled { source, shares } = &e else {
+                        panic!("{e}");
+                    };
+                    assert_eq!(shares.len(), 1);
+                    assert_eq!(shares[0].actor, "ai:a");
+                    assert!(e.to_string().contains("that ai:a edited"), "{e}");
+                    let ReduceError::LimitExceeded { max, actual, .. } = source else {
+                        panic!("{e}");
+                    };
+                    assert_eq!(*max, most);
+                    most = *actual;
+                }
+            }
+        };
+        OTHER_MAX.set(None);
+        assert!(most > 0);
+        let unmerged = Unmerged {
+            file: "f".into(),
+            limit: Limit::ComparedLines,
+        };
+        assert_eq!((view.set_aside, view.unmerged), (vec![], vec![unmerged]));
+        assert_eq!(view.reduction.statuses[&ops[1]], OperationStatus::Accepted);
     }
 
     #[test]
@@ -1834,7 +1995,7 @@ mod tests {
         assert_eq!((whole.pending.len(), whole.missing.len()), (2, 1));
         let all = asked.get();
         // For every object that it reads or looks for, and in every step.
-        assert_eq!(all, 49);
+        assert_eq!(all, 57);
         for times in 0..all {
             let e = fold(times).unwrap_err();
             assert!(e.is_stopped(), "{times}: {e}");

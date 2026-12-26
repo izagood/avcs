@@ -1285,6 +1285,64 @@ fn content(t: &Team, path: &str) -> String {
 }
 
 #[test]
+fn what_is_set_aside_stays_so_when_the_rest_becomes_the_head() {
+    let t = Team::new(json!({}));
+    let other = t.r.member("ai:b", "proposer");
+    let admin = t.r.member("human:z", "admin");
+    let line = |n: usize| format!("line {n}");
+    let text = |at: usize, new: &str| {
+        let lines = (0..30).map(|n| if n == at { new.to_owned() } else { line(n) });
+        lines.collect::<Vec<_>>().join("\n")
+    };
+    let base = t.r.blob(&text(30, ""));
+    let first = t.r.write_blob("a", &base, &[], &t.ai);
+    advance(&t);
+    let edit = |by: &str, key: &Keypair, n: usize| {
+        let blob = t.r.blob(&text(n, by));
+        let op = t.r.put(
+            json!({ "type": "operation", "sessionOid": "s", "intentOid": t.r.intent(),
+                "actor": { "kind": "ai_agent", "id": by },
+                "target": { "entityKind": "file", "entityId": "a" },
+                "body": { "kind": "edit_file", "path": "a", "blobOid": blob, "baseBlobOid": base },
+                "causalDeps": [first], "declaredPurpose": "p", "lamport": n, "createdAt": "t" }),
+            Some(key),
+        );
+        (op, blob)
+    };
+    let mine: Vec<(String, String)> = (0..10).map(|n| edit("ai:a", &t.ai, 2 * n)).collect();
+    let theirs = edit("ai:b", &other, 25).0;
+    let look = || {
+        let fold = fold_view(&t.r.store, "main", &FoldOptions::default()).unwrap();
+        assert_eq!(fold.unmerged, []);
+        let aside = fold.set_aside.into_iter().map(|a| a.operation);
+        (content(&t, "a"), aside.collect::<Vec<_>>(), fold.reduction)
+    };
+    let before = look();
+    assert_eq!(before.1, [mine[8].0.clone(), mine[9].0.clone()]);
+    assert_eq!(before.0.lines().filter(|l| *l == "ai:a").count(), 8);
+    assert!(before.0.contains("ai:b"));
+    for op in &before.1 {
+        assert!(!before.2.head_ops.contains(op));
+    }
+    assert!(before.2.head_ops.contains(&theirs));
+
+    let checkpoint = advance(&t);
+    assert_eq!(look(), before);
+    assert_eq!(t.head(), Some(checkpoint));
+    t.r.store.pack().unwrap();
+    assert_eq!(look(), before);
+    redact(&t, &mine[9].1, &admin);
+    assert_eq!(look(), before);
+    // More of the same person changes nothing about what is settled, nor does it if their key goes.
+    edit("ai:a", &t.ai, 21);
+    let after = look();
+    assert_eq!((&after.0, after.1.len()), (&before.0, 3));
+    t.r.revoke("ai:a", "proposer", &t.ai);
+    let after = look();
+    assert_eq!((after.0, after.1.len()), (before.0, 0));
+}
+
+#[test]
 fn whoever_promoted_an_operation_does_not_make_its_lines_win() {
     for before in [true, false] {
         let t = Team::new(json!({ "requiredApprovals": 1 }));
