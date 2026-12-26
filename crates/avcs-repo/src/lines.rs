@@ -5,8 +5,8 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use avcs_objects::{Oids, Operation, OperationKind, OperationStatus};
-use avcs_reducer::Reduction;
 use avcs_reducer::merge3::diff_hunks;
+use avcs_reducer::{Reduction, SynthBlob};
 
 use crate::RepoError;
 use crate::read::{Contents, Source};
@@ -95,9 +95,9 @@ impl Edits {
         Self { files, deps }
     }
 
-    /// Whether an edit of the operations `head` may have lost lines to one that is not among them.
+    /// Whether an edit of the operations `head` may have lost lines to another one.
     pub fn may_lose(&self, head: &HashSet<String>) -> bool {
-        self.files.iter().any(|file| file.is_mixed(head))
+        self.files.iter().any(|file| file.is_of(head))
     }
 
     /// The edits among `head` whose lines the files had `before`, but do not have `now`, as others
@@ -112,7 +112,7 @@ impl Edits {
         let mut outdone = HashSet::new();
         let mut above: Option<HashMap<&str, Vec<&str>>> = None;
         let mut left = WORK;
-        for file in self.files.iter().filter(|file| file.is_mixed(head)) {
+        for file in self.files.iter().filter(|file| file.is_of(head)) {
             store.go_on()?;
             let held = |r: &Reduction| -> Vec<String> {
                 let blobs = file.paths.iter().filter_map(|path| r.tree.get(path));
@@ -159,10 +159,9 @@ impl Edits {
 }
 
 impl Edited {
-    /// Whether some of the edits are among `head` and others are not.
-    fn is_mixed(&self, head: &HashSet<String>) -> bool {
-        let own = |e: &Edit| head.contains(&e.op);
-        self.edits.iter().any(|e| own(e) && !e.whole) && !self.edits.iter().all(own)
+    /// Whether some of the edits are among `head`. Those of the head can lose to each other as well.
+    fn is_of(&self, head: &HashSet<String>) -> bool {
+        self.edits.iter().any(|e| !e.whole && head.contains(&e.op))
     }
 }
 
@@ -204,6 +203,16 @@ const WORK: u64 = 2_000_000_000;
 struct Change {
     base: Range<usize>,
     new: Range<usize>,
+}
+
+impl Change {
+    /// Whether it is one of the lines `span` of the base, or next to it where nothing is replaced.
+    fn touches(&self, span: &Range<usize>) -> bool {
+        match self.base.is_empty() || span.is_empty() {
+            true => self.base.start <= span.end && span.start <= self.base.end,
+            false => self.base.start < span.end && span.start < self.base.end,
+        }
+    }
 }
 
 /// Compares the contents of one file.
@@ -302,7 +311,7 @@ impl Look<'_> {
                 }
                 let known =
                     contains(lines, &wrote) && !(wrote.is_empty() && others.contains(lines));
-                !known && !others.is_empty() && !later.iter().any(|l| contains(lines, l))
+                !known && !later.iter().any(|l| contains(lines, l))
             };
             if has.iter().all(is_lost) {
                 return Ok(Some(true));
@@ -344,11 +353,7 @@ impl Look<'_> {
         let Some(changes) = self.changes(base, blob)? else {
             return Ok(None);
         };
-        let touches = |c: &&Change| match c.base.is_empty() || span.is_empty() {
-            true => c.base.start <= span.end && span.start <= c.base.end,
-            false => c.base.start < span.end && span.start < c.base.end,
-        };
-        let mut touching = changes.iter().filter(touches);
+        let mut touching = changes.iter().filter(|c| c.touches(span));
         let Some(first) = touching.next() else {
             return Ok(Some(None));
         };
@@ -394,13 +399,17 @@ impl Look<'_> {
         if let Some(known) = self.texts.get(blob) {
             return Ok(known.clone());
         }
-        let merged = self.trees.iter().find_map(|r| r.synth_blobs.get(blob));
+        let left = self.trees.iter().find_map(|r| r.synth_blobs.get(blob));
         let read;
-        let bytes = match merged {
-            Some(merged) => merged,
-            None if blob.is_empty() => &Vec::new(),
-            None => {
-                read = self.contents.content(self.store, blob)?;
+        let bytes: &[u8] = match left {
+            Some(SynthBlob::Merged(merged)) => merged,
+            None if blob.is_empty() => &[],
+            _ => {
+                let stored = match left {
+                    Some(SynthBlob::Same(stored)) => stored,
+                    _ => blob,
+                };
+                read = self.contents.content(self.store, stored)?;
                 &read
             }
         };

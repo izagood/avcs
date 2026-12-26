@@ -138,6 +138,8 @@ pub(crate) fn merge3_metered<E>(
             }
         }
     }
+    // It holds the text of every hunk once more.
+    drop(by_key);
     // Sides are pushed in ascending order, so the first is the lowest.
     hunks.sort_by_key(|(h, sides)| (h.start, h.end, sides[0]));
 
@@ -352,6 +354,13 @@ impl LcsTable {
             _ => full + (!row[whole] & ((1 << rest) - 1)).count_ones(),
         }
     }
+}
+
+/// About how many bytes [`diff_hunks`] takes for files of `a` and `b` lines, where `b` is the longer
+/// one: what it notes of each line, and a bit for each pair.
+pub(crate) fn diff_bytes(a: usize, b: usize) -> u64 {
+    let (a, b) = (a as u64, b as u64);
+    (b.saturating_mul(128)).saturating_add(a.saturating_mul(b) / 8)
 }
 
 /// The changed segments that turn `a` into `b`, by longest common subsequence.

@@ -14,7 +14,7 @@ use crate::cmp_utf16;
 use crate::graph::{Graph, has, oid};
 use crate::limits::{Limit, Meter, Shapes};
 use crate::policy::{Evaluation, evaluate, owners_for};
-use crate::regions::{Projection, file_conflicts, project};
+use crate::regions::{Projection, SynthContent, file_conflicts, project};
 
 /// Everything a reduction depends on. The order of the slices does not matter.
 #[derive(Debug, Clone, Copy)]
@@ -172,6 +172,26 @@ pub struct AutoDecision {
     pub option_scores: Option<Vec<OptionScore>>,
 }
 
+/// The content of a file in the tree that no operation names by this oid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SynthBlob {
+    /// The result of a merge, which no store holds.
+    Merged(Vec<u8>),
+    /// The content of the blob with this oid, one of [`ReduceInput::blobs`]: there was nothing to
+    /// merge.
+    Same(String),
+}
+
+impl SynthBlob {
+    /// The content. `blobs` are those that were reduced.
+    pub fn content<'a>(&'a self, blobs: &'a HashMap<String, Vec<u8>>) -> &'a [u8] {
+        match self {
+            Self::Merged(content) => content,
+            Self::Same(blob) => blobs.get(blob).map_or(&[], |b| b),
+        }
+    }
+}
+
 /// The result of a reduction.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Reduction {
@@ -189,8 +209,8 @@ pub struct Reduction {
     pub head_ops: Vec<String>,
     /// Why each blocked operation was rejected.
     pub blocked_reasons: BTreeMap<String, String>,
-    /// Content of the blobs in the tree that a merge produced and no store holds.
-    pub synth_blobs: BTreeMap<String, Vec<u8>>,
+    /// The blobs in the tree that edits left there. Their oids are made from the content alone.
+    pub synth_blobs: BTreeMap<String, SynthBlob>,
 }
 
 /// The things an operation contends for: a rename for both of its paths, a note for nothing.
@@ -393,7 +413,6 @@ impl<'a> Run<'a> {
         let named = input.ops.iter().map(|op| op.causal_deps.len() as u64);
         meter.check(Limit::CausalDeps, named.sum())?;
         let shapes = Shapes::new(&input, &meter)?;
-        meter.check_contents(&shapes)?;
         let g = Graph::new(input.ops, &meter)?;
         meter.check_edits(&shapes, &g)?;
         let mut run = Run {
@@ -683,7 +702,7 @@ impl<'a> Run<'a> {
             synth_blobs: tree
                 .values()
                 .filter_map(|o| synth.remove_entry(o))
-                .map(|(oid, merged)| (oid, merged.content))
+                .map(|(oid, synth)| (oid, synth.content.into()))
                 .collect(),
             tree,
             head_ops,
@@ -692,6 +711,15 @@ impl<'a> Run<'a> {
             auto_decisions: self.auto_decisions,
             blocked_reasons: self.blocked,
         })
+    }
+}
+
+impl From<SynthContent<'_>> for SynthBlob {
+    fn from(content: SynthContent) -> Self {
+        match content {
+            SynthContent::Merged(content) => Self::Merged(content),
+            SynthContent::Edit(blob, _) => Self::Same(blob.to_owned()),
+        }
     }
 }
 

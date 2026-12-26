@@ -28,6 +28,11 @@ fn run(ops: &[Operation], blobs: &HashMap<String, Vec<u8>>) -> Reduction {
     materialize_all(ops, blobs).0
 }
 
+/// What the tree holds at `path`.
+fn content<'a>(r: &'a Reduction, path: &str, blobs: &'a HashMap<String, Vec<u8>>) -> &'a [u8] {
+    r.synth_blobs[&r.tree[path]].content(blobs)
+}
+
 fn materialize_all(
     ops: &[Operation],
     blobs: &HashMap<String, Vec<u8>>,
@@ -155,11 +160,11 @@ fn concurrent_edits_of_different_lines_merge_and_of_the_same_line_conflict() {
 
     let r = run(&[edit("o1", "top"), edit("o2", "end")], &blobs);
     assert!(r.conflicts.is_empty());
-    assert_eq!(r.synth_blobs[&r.tree["a"]], b"X\n2\nY");
+    assert_eq!(content(&r, "a", &blobs), b"X\n2\nY");
 
     let r = run(&[edit("o1", "top"), edit("o2", "top2")], &blobs);
     assert_eq!(r.conflicts.len(), 1);
-    assert_eq!(r.synth_blobs[&r.tree["a"]], b"X\n2\n3");
+    assert_eq!(content(&r, "a", &blobs), b"X\n2\n3");
 }
 
 fn edit_of(oid: &str, lamport: usize, path: &str, blob: &str, base: &str) -> Operation {
@@ -249,7 +254,7 @@ fn a_merge_result_that_a_later_edit_names_is_still_there() {
         edit_of("o4", 4, "a", "last", &merged),
     ];
     let r = run(&ops, &blobs);
-    assert_eq!(r.synth_blobs[&r.tree["a"]], b"X\nM\nY\nend");
+    assert_eq!(content(&r, "a", &blobs), b"X\nM\nY\nend");
     assert_eq!(r.synth_blobs.len(), 1);
 }
 
@@ -262,9 +267,10 @@ fn a_merge_result_that_two_files_share_outlives_one_of_them() {
         edit_of("o4", 4, "b", "end", "base"),
         edit_of("o5", 5, "a", "mid", "base"),
     ];
-    let r = run(&ops, &three_lines());
-    assert_eq!(r.synth_blobs[&r.tree["a"]], b"X\nM\nY");
-    assert_eq!(r.synth_blobs[&r.tree["b"]], b"X\n2\nY");
+    let blobs = three_lines();
+    let r = run(&ops, &blobs);
+    assert_eq!(content(&r, "a", &blobs), b"X\nM\nY");
+    assert_eq!(content(&r, "b", &blobs), b"X\n2\nY");
 }
 
 #[test]

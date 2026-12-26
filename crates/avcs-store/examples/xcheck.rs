@@ -8,12 +8,13 @@ use std::io::{BufRead, Write};
 use std::path::Path;
 use std::time::Duration;
 
+use avcs_core::base64::decode_lenient;
 use avcs_core::identity::PublicKey;
 use avcs_core::{Value, assert_interop_safe, canonicalize, decode_cbor, encode_cbor, identity};
 use avcs_objects::{AnyObject, Decision};
 use avcs_reducer::merge3::{OnConflict, diff_hunks, merge3};
 use avcs_reducer::policy::{MATERIALIZER_VERSION, compute_reliability, default_policy, owners_for};
-use avcs_reducer::{ReduceInput, Reduction, materialize, reduce};
+use avcs_reducer::{ReduceInput, Reduction, SynthBlob, materialize, reduce};
 use avcs_repo::{Finalize, FoldOptions, Verdict, finalize, fold_view};
 use avcs_store::keystore::{KeyFile, Keystore};
 use avcs_store::lock::LockOptions;
@@ -65,13 +66,24 @@ fn typed<T: serde::de::DeserializeOwned>(v: &Json) -> Res<T> {
     Ok(serde_json::from_value(v.clone())?)
 }
 
-fn show(r: Reduction) -> Json {
-    let synth: HashMap<_, _> = r.synth_blobs.iter().map(|(k, v)| (k, hex(v))).collect();
+fn show(r: Reduction, blobs: &HashMap<String, Vec<u8>>) -> Json {
+    let synth = r.synth_blobs.iter();
+    let synth: HashMap<_, _> = synth.map(|(k, v)| (k, hex(v.content(blobs)))).collect();
     json!({
         "tree": r.tree, "treeHash": r.tree_hash, "statuses": r.statuses,
         "conflicts": r.conflicts, "autoDecisions": r.auto_decisions, "headOps": r.head_ops,
         "blockedReasons": r.blocked_reasons, "synthBlobs": synth,
     })
+}
+
+/// What the blob `oid` holds, which may be stored in parts.
+fn content(store: &ObjectStore, oid: &str) -> Res<Vec<u8>> {
+    let blob = store.get(oid)?;
+    let mut out = decode_lenient(blob.str_field("data").unwrap_or_default());
+    for part in typed::<Option<Vec<String>>>(&Json::from(&blob)["chunks"])?.unwrap_or_default() {
+        out.extend(content(store, &part)?);
+    }
+    Ok(out)
 }
 
 /// The store of the request, with the root keys it lists.
@@ -114,8 +126,8 @@ fn reduction(req: &Json) -> Res<Json> {
     };
     let (full, files) = materialize(input)?;
     Ok(json!({
-        "reliability": reliability, "reduced": show(reduce(input)?),
-        "materialized": show(full), "fileConflicts": files,
+        "reliability": reliability, "reduced": show(reduce(input)?, &blobs),
+        "materialized": show(full, &blobs), "fileConflicts": files,
     }))
 }
 
@@ -227,9 +239,16 @@ fn run(req: &Json) -> Res<Json> {
                     statuses => Some(typed(statuses)?),
                 },
             };
-            let fold = fold_view(&rooted(req)?, text("view")?, &options)?;
+            let store = rooted(req)?;
+            let fold = fold_view(&store, text("view")?, &options)?;
+            let mut blobs = HashMap::new();
+            for synth in fold.reduction.synth_blobs.values() {
+                if let SynthBlob::Same(oid) = synth {
+                    blobs.insert(oid.clone(), content(&store, oid)?);
+                }
+            }
             json!({
-                "result": show(fold.reduction), "fileConflicts": fold.file_conflicts,
+                "result": show(fold.reduction, &blobs), "fileConflicts": fold.file_conflicts,
                 "pending": fold.pending, "untrusted": fold.untrusted,
             })
         }

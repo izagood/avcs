@@ -177,20 +177,28 @@ pub fn fold_view_until(
         lenient: true,
         ..Scope::default()
     };
-    let mut fold = fold(source, &trust, name, options, scope)?;
-    if trust.has_revoked()
-        && let Some(oid) = store.get_ref(&format!("head:{name}"))?
-    {
+    let weakened = || -> Result<_, RepoError> {
+        if !trust.has_revoked() {
+            return Ok((Listed::default(), None));
+        }
+        let Some(oid) = store.get_ref(&format!("head:{name}"))? else {
+            return Ok((Listed::default(), None));
+        };
         let heads = checkpoint(source, &oid)?.head_ops;
         let head = closure(source, heads, false, &HashSet::new())?;
         match head::review(source, &trust, name, &head, None, true) {
-            Ok(review) => fold.weakened = review.weakened,
+            Ok(review) => Ok((review.weakened, None)),
             // Whoever signed too much must not be able to stop everybody else with it.
-            Err(RepoError::TooMuch { shares, .. }) => fold.unchecked = Some(shares),
-            Err(e) if e.limit().is_some() => fold.unchecked = Some(Vec::new()),
-            Err(e) => return Err(e),
+            Err(RepoError::TooMuch { shares, .. }) => Ok((Listed::default(), Some(shares))),
+            Err(e) if e.limit().is_some() => Ok((Listed::default(), Some(Vec::new()))),
+            Err(e) => Err(e),
         }
-    }
+    };
+    // First, so that the files of the view are not held all the while. What is wrong with the view
+    // itself is still what is reported.
+    let weakened = weakened();
+    let mut fold = fold(source, &trust, name, options, scope)?;
+    (fold.weakened, fold.unchecked) = weakened?;
     Ok(fold)
 }
 

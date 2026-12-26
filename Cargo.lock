@@ -43,6 +43,7 @@ dependencies = [
  "avcs-objects",
  "avcs-reducer",
  "avcs-store",
+ "peak_alloc",
  "serde",
  "serde_json",
  "thiserror",
@@ -233,6 +234,12 @@ name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
+
+[[package]]
+name = "peak_alloc"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ccc90935a8dd139fdf341762773687a1e361d3f54b396a55d9dd1f7001e484bb"
 
 [[package]]
 name = "proc-macro2"
