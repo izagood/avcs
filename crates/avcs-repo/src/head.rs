@@ -2279,7 +2279,7 @@ mod tests {
         let r = Repo::new();
         let trust = Trust::load(&r.store).unwrap();
         let more = |name: &'static str, by| (name, name, by, Some("1"), true);
-        let ways: [(Vec<Written>, Vec<&str>); 3] = [
+        let ways: [(Vec<Written>, Vec<&str>); 4] = [
             (
                 vec![
                     ("v", "f", "ai:b", None, false),
@@ -2316,6 +2316,24 @@ mod tests {
                     "p lint w",
                     "p - a",
                     "p - c",
+                ],
+            ),
+            (
+                vec![
+                    ("v", "f", "ai:b", Some("2"), false),
+                    ("w", "f", "ai:a", Some("2"), false),
+                    ("x", "f", "ai:a", Some("1"), false),
+                    more("a", "ai:a"),
+                    more("b", "ai:b"),
+                    more("c", "ai:a"),
+                ],
+                vec![
+                    "q build v",
+                    "p typecheck w",
+                    "q unit_test w",
+                    "q unit_test v",
+                    "p lint a",
+                    "p build w",
                 ],
             ),
         ];
@@ -2358,9 +2376,20 @@ mod tests {
             let records = Records::new(Source::new(&r.store), &trust, "main");
             let found = Gathered::of(records, ops.collect(), blobs.into());
             let mut heard = Heard::of(evidence, decisions);
+            // It is found by that alone, whatever else is looked at.
+            let (now, open) = found.reduce(&heard).unwrap();
+            let index = Index::new(&found, &heard, &overlapping(&now, &open)).unwrap();
+            let limits = (KNOWN_BYTES, WORK);
+            let mut trials = Trials::new(&found, &heard, &index, &now.tree_hash, limits);
+            let mut people = index.people.iter();
+            let who = people.position(|names| names.iter().any(|name| name == "human:p"));
+            let who = who.unwrap();
+            let favouring = Favouring::of(who, &heard, &index);
+            let alone = favouring_matters(&mut trials, &mut heard, who, &favouring, TRIALS);
+            assert_eq!(alone.unwrap(), Some(true), "{n}");
             let told = told(&found, &mut heard, &["human:p"]);
-            let who = told.decided.contains("human:p");
-            assert!(who, "{n}: {told:?}");
+            let mut who = told.decided.iter().chain(&told.passed);
+            assert!(who.any(|name| name == "human:p"), "{n}: {told:?}");
         }
     }
 
