@@ -3964,6 +3964,37 @@ fn whoever_makes_one_edit_of_the_head_win_over_another_answers_for_it() {
     assert_eq!(approved_by(&t, "human:w", &second), "finalized");
 }
 
+#[test]
+fn what_leaves_is_told_line_by_line_where_edits_are_set_aside() {
+    let (t, _, ai, [first, old]) = edited();
+    t.r.passes(&old, "ci:x", Some(&t.ci));
+    advance(&t);
+    // More than count of one person.
+    let many: Vec<String> = (0..10)
+        .map(|n| {
+            let to = with("5", &format!("5\n{n}"));
+            edit(&t, [LINES, &to], &[&first], ("ai:b", &ai))
+        })
+        .collect();
+    let fold = || fold_view(&t.r.store, "main", &FoldOptions::default()).unwrap();
+    let aside =
+        |fold: &avcs_repo::Fold| fold.set_aside.iter().map(|a| a.operation.clone()).collect();
+    let before: Vec<String> = aside(&fold());
+    assert_eq!(before.len(), 2);
+    assert!(before.iter().all(|op| many.contains(op)));
+    assert!(content(&t, "a").contains("ours"));
+    assert_eq!(leaves(&t), (vec![], false));
+
+    let c = t.r.member("ai:c", "proposer");
+    let new = edit(&t, [LINES, &with("2", "new")], &[&first], ("ai:c", &c));
+    for kind in ["unit_test", "lint"] {
+        t.result(&new, "human:r", Some(&t.reviewer), json!({ "kind": kind }));
+    }
+    assert_eq!(aside(&fold()), before);
+    assert!(content(&t, "a").contains("new"), "{}", content(&t, "a"));
+    assert_eq!(leaves(&t), (vec![old], true));
+}
+
 /// Another edit of `path` by `by`, which takes a passing test if it is `risky`.
 fn edit_of(
     t: &Team,

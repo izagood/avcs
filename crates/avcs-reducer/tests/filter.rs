@@ -6,8 +6,9 @@ use avcs_core::Value;
 use avcs_objects::{Decision, Oids, Operation, OperationStatus};
 use avcs_reducer::policy::default_policy;
 use avcs_reducer::{
-    Cost, Failed, FileConflict, Filter, Filtered, Limit, ReduceError, ReduceInput, Reduction,
-    materialize_filtered, materialize_within, settled_cost,
+    Cost, Failed, FileConflict, Filter, Filtered, Limit, Loss, ReduceError, ReduceInput, Reduction,
+    materialize_filtered, materialize_filtered_losing, materialize_losing, materialize_within,
+    settled_cost,
 };
 use serde_json::json;
 
@@ -99,6 +100,23 @@ impl Case {
 
     fn whole(&self, max: Max) -> Result<(Reduction, Vec<FileConflict>), ReduceError> {
         self.input(|i, _| materialize_within(i, max, &|| false))
+    }
+
+    /// What is lost of the settled operations, without the filter if there is no `max`.
+    fn losses(&self, max: Option<Max>) -> (HashSet<Loss>, Filtered) {
+        let of = Some(&self.settled);
+        let r = self.input(|i, f| match max {
+            Some(max) => materialize_filtered_losing(i, f, max, &|| false, of).unwrap(),
+            None => {
+                let (reduction, found, losses) =
+                    materialize_losing(i, USUAL, &|| false, of).unwrap();
+                Filtered {
+                    losses,
+                    ..Filtered::whole(reduction, found)
+                }
+            }
+        });
+        (r.losses.iter().cloned().collect(), r)
     }
 
     fn cost(&self, max: Max) -> Result<Cost, Failed> {
@@ -978,4 +996,113 @@ fn an_estimate_counts_each_comparison_once() {
         expected.read_bytes < 6 * used.read_bytes,
         "{expected:?} {used:?}"
     );
+}
+
+#[test]
+fn what_is_lost_is_told_as_if_there_were_only_what_is_left() {
+    let mut state = 1_u64;
+    let mut below = |n: usize| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        (state >> 33) as usize % n
+    };
+    // How often everything is there, some is set aside, or a file is not merged; and how often
+    // something is lost then.
+    let mut seen = [[0; 2]; 3];
+    for _ in 0..1_500 {
+        let mut case = Case::default();
+        let mut texts: Vec<(String, &str, String)> = Vec::new();
+        for path in ["f", "g"] {
+            let blob = format!("base {path}");
+            case.blob(&blob, &lines(6, &[]));
+            let body = json!({ "kind": "put_file", "path": path, "blobOid": blob });
+            let first = case.op("a", &[], body);
+            case.settle(&first);
+            texts.push((first, path, blob));
+        }
+        let settled = 1 + below(4);
+        for n in 0..settled + 1 + below(7) {
+            // Mostly built on the first of a file, else on any that may be.
+            let known = if n < settled {
+                texts.len()
+            } else {
+                texts.len() - below(2)
+            };
+            let from = if below(3) > 0 { below(2) } else { below(known) };
+            let (on, path, base) = texts[from].clone();
+            let text = String::from_utf8(case.blobs[&base].clone()).unwrap();
+            let mut text: Vec<String> = text.split('\n').map(str::to_owned).collect();
+            let at = below(text.len());
+            match below(4) {
+                0 => text.insert(at, format!("new {n}")),
+                1 if text.len() > 1 => drop(text.remove(at)),
+                _ => text[at] = format!("own {n}"),
+            }
+            let by = ["a", "b", "c"][below(3)];
+            let op = case.edit(by, path, &base, &text.join("\n"), &[&on]);
+            if n < settled {
+                case.settle(&op);
+            }
+            let blob = case.ops.last().unwrap().body.blob_oid.clone().unwrap();
+            texts.push((op, path, blob));
+        }
+        for _ in 0..below(4) {
+            let (op, ..) = &texts[2 + below(texts.len() - 2)];
+            case.decide(&[], &[op]);
+        }
+        let (edits, compared) = (2 + below(3) as u64, 60 + below(300) as u64);
+        let tight = below(3);
+        let max = |l: Limit| match l {
+            Limit::ConcurrentEdits if tight == 1 => edits,
+            Limit::ComparedLines if tight == 2 => compared,
+            l => l.max(),
+        };
+        if case.cost(&max).is_err() {
+            continue;
+        }
+
+        let (losses, r) = case.losses(Some(&max));
+        assert_eq!(r.reduction, case.filtered(&max).reduction);
+        // What is set aside does nothing to a file, like a note.
+        let mut rest = case.clone();
+        let aside: HashSet<&str> = aside(&r).into_iter().collect();
+        for op in &mut rest.ops {
+            if aside.contains(op.oid.as_deref().unwrap()) {
+                let note = Value::from_json(r#"{"kind":"note"}"#).unwrap();
+                op.body = note.to_typed().unwrap();
+            }
+        }
+        let shown_settled = |path: &str| r.unmerged.iter().any(|(file, _)| file == path);
+        let mut expected = rest.losses(None).0;
+        expected.retain(|loss| !shown_settled(&loss.path));
+        let alone = case.alone().losses(None).0.into_iter();
+        expected.extend(alone.filter(|loss| shown_settled(&loss.path)));
+        assert_eq!(losses, expected);
+        let kind = match (aside.is_empty(), r.unmerged.is_empty()) {
+            (_, false) => 2,
+            (false, _) => 1,
+            _ => 0,
+        };
+        seen[kind][usize::from(!losses.is_empty())] += 1;
+    }
+    assert!(seen.iter().flatten().all(|n| *n > 15), "{seen:?}");
+}
+
+#[test]
+fn what_is_lost_of_edits_that_are_not_merged_is_unknown() {
+    let mut case = Case::default();
+    case.blob("base", &lines(4, &[]));
+    let edits = ["a", "b"].map(|by| case.edit(by, "f", "base", &lines(4, &[(1, by)]), &[]));
+    let max = |l| match l {
+        Limit::ComparedLines => 1,
+        l => l.max(),
+    };
+    let of: HashSet<String> = edits.into_iter().collect();
+    let r = case.input(|i, f| materialize_filtered_losing(i, f, &max, &|| false, Some(&of)));
+    let r = r.unwrap();
+    assert_eq!(r.unmerged.len(), 1);
+    assert!(r.losses.iter().all(|l| l.place.is_none() && !l.certain));
+    let lost: HashSet<String> = r.losses.into_iter().map(|l| l.op).collect();
+    assert_eq!(lost, of);
 }
