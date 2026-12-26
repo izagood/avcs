@@ -17,6 +17,7 @@ use crate::commands::{here, text, trunk_of};
 use crate::error::CliError;
 use crate::git::branch;
 use crate::open::{open, settle_and_tell, tell_no_root};
+use crate::worktree;
 
 /// What a working tree writes into: the base view, a line or a workspace over the base view.
 #[derive(Debug, Default)]
@@ -58,7 +59,7 @@ impl Scope {
 }
 
 /// The store here, ready for its views to be folded.
-fn ready(output: &mut Output) -> Result<ObjectStore, CliError> {
+pub fn ready(output: &mut Output) -> Result<ObjectStore, CliError> {
     let store = open(&here()?)?;
     // Who counts is judged only where there are members. Another implementation writes here too, so
     // the best copy of what they signed has to be found first, each time.
@@ -243,13 +244,12 @@ pub fn attributed(store: &ObjectStore, option: &ConflictOption) -> (String, Stri
 
 /// `avcs materialize`
 pub fn materialize(args: &Args, output: &mut Output) -> Result<(), CliError> {
-    if args.has("--out") {
-        return Err(CliError::told(
-            "`avcs materialize --out` is not in the Rust version yet",
-        ));
-    }
+    let out = args.needed_value("--out")?;
     let store = ready(output)?;
     let fold = fold(&store, args.name(1).unwrap_or("main"), None, output)?;
+    if let Some(out) = out {
+        return worktree::export_to(&store, out, &fold, output);
+    }
     for path in in_order(fold.reduction.tree.keys()) {
         output.say(path);
     }

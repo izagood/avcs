@@ -20,7 +20,8 @@ use crate::{RepoError, Trust, missing_role};
 #[derive(Debug, thiserror::Error)]
 pub enum WriteError {
     /// A file would be put where no file of a repository can be. A path is relative, with `/`
-    /// between its parts, none of which is empty, `.` or `..`.
+    /// between its parts, none of which is empty, `.`, `..`, `.git` or `.avcs`, and has no more than
+    /// 4096 bytes.
     #[error("not a path inside a repository: {0:?}")]
     Path(String),
     /// It would not count, for want of a signature by a key that goes with this role.
@@ -344,17 +345,44 @@ fn blob(data: String, chunks: Option<Vec<String>>) -> Blob {
     }
 }
 
+/// The oid of the blob that [`Writer::blob`] writes for `content`.
+pub(crate) fn oid_of_content(content: &[u8]) -> Result<String, StoreError> {
+    let oid = |blob: Blob| -> Result<String, StoreError> {
+        let value = AnyObject::from(blob).to_value()?;
+        let fields = value.as_obj().expect("an object has fields");
+        Ok(compute_oid("blob", fields)?)
+    };
+    if content.len() <= Writer::CHUNK_THRESHOLD {
+        return oid(blob(base64::encode(content), None));
+    }
+    let parts = content.chunks(Writer::CHUNK_SIZE);
+    let parts = parts.map(|part| oid(blob(base64::encode(part), None)));
+    oid(blob(String::new(), Some(parts.collect::<Result<_, _>>()?)))
+}
+
 /// Fail unless a file can be at `path`. `\` is looked at as well, since it separates the parts of a
 /// path on some systems.
 fn check_path(path: &str) -> Result<(), WriteError> {
-    let is_part = |p: &str| !matches!(p, "" | "." | "..");
-    match path.split('/').all(is_part)
-        && path.split(['/', '\\']).all(|p| p != "..")
-        && !path.contains('\0')
-    {
+    match is_path(path) && path.split(['/', '\\']).all(|p| p != "..") {
         true => Ok(()),
         false => Err(WriteError::Path(path.to_owned())),
     }
+}
+
+/// How long a path may be, in bytes.
+const PATH_BYTES: usize = 4096;
+
+/// Whether a server takes a file with this path: it stays within the directory of whoever writes the
+/// files, and out of what git and AVCS keep there. Some file systems do not tell upper from lower
+/// case.
+pub(crate) fn is_path(path: &str) -> bool {
+    let is_own = |name: &str| {
+        [".git", ".avcs"]
+            .iter()
+            .any(|n| name.eq_ignore_ascii_case(n))
+    };
+    let is_name = |name: &str| !matches!(name, "" | "." | "..") && !is_own(name);
+    path.len() <= PATH_BYTES && !path.contains('\0') && path.split('/').all(is_name)
 }
 
 /// The highest time of an operation of `store`, or 0.

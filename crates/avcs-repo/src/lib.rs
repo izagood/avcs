@@ -18,6 +18,7 @@ mod lines;
 mod read;
 mod trust;
 mod view;
+mod worktree;
 mod write;
 
 pub use avcs_store::Listed;
@@ -38,4 +39,5 @@ pub use trust::{Trust, missing_role};
 pub use view::{
     Fold, FoldOptions, Missing, SetAside, Unknown, Unmerged, fold_view, fold_view_until,
 };
+pub use worktree::{CheckoutError, Written, check_out, export};
 pub use write::{Signer, WriteError, Writer};

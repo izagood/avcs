@@ -13,7 +13,7 @@ use crate::args::Args;
 use crate::error::CliError;
 use crate::open::{open, settle, settle_and_tell, tell_no_root, tell_unverified};
 use crate::roots::{Root, Roots, read_key};
-use crate::{decide, keys, setup, views};
+use crate::{decide, keys, setup, views, worktree};
 
 const HELP: &str = "\
 avcs <command>
@@ -37,7 +37,8 @@ avcs <command>
   trunk [<branch>]            show/set the branch that carries the base view (docs/20)
   diff <viewA> <viewB>        added/removed/modified paths
   log                         operation history
-  materialize [view]          list the files of a view
+  materialize [view] [--out d]  list the files of a view, or write them into a directory of their own
+  checkout [view] [--force]   write a view's files here (--force also over uncommitted changes)
   checkpoint <view> [-m msg]  freeze a verified state
   metrics [view]              fold a view and print how long it took
   show <oid>                  dump an object
@@ -46,10 +47,9 @@ avcs <command>
 ";
 
 /// Commands of the reference that this version does not have yet.
-const MISSING: [&str; 26] = [
+const MISSING: [&str; 25] = [
     "blame",
     "bundle",
-    "checkout",
     "clone",
     "commit",
     "gc",
@@ -96,6 +96,7 @@ pub fn run(args: &Args, output: &mut Output) -> Result<(), CliError> {
         Some("status") => views::status(args, output)?,
         Some("conflicts") => views::conflicts(args, output)?,
         Some("materialize") => views::materialize(args, output)?,
+        Some("checkout") => worktree::checkout(args, output)?,
         Some("diff") => views::diff(args, output)?,
         Some("metrics") => views::metrics(args, output)?,
         Some("reindex") => views::reindex(output)?,
