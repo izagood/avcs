@@ -148,6 +148,20 @@ AVCS_CROSS_SEED=<seed> npm run cross   # 차분 시험이 어긋났을 때 그 s
 - 접는 동안 저장소에 아무것도 쓰지 않는다. `view:main` 이 없으면 기본 뷰로 접고 저장하지 않는다.
 - 작업 목록은 `oplog` 가 아니라 저장된 오브젝트에서 구한다. `oplog` 는 볼 필요가 없는 작업을 거르는 데만 쓴다.
 
+허브와 주고받을 때(`avcs-hub` 의 `Hub`):
+
+- `pull` 과 `push`, 그 아래의 요청 서명과 재시도만 있다. 허브의 `finalize`·`integrate` 를 부르는 것과 명령은 아직 없다.
+- 부르는 쪽이 할 일:
+  - 저장소에 root 키를 먼저 준다(`ObjectStore::with_roots`).
+  - `pull` 이 오류로 끝나면 다시 부른다. 성공하기 전에는 저장소의 내용을 보여 주거나 작업 폴더에 쓰지 않는다.
+  - `pull` 이 성공해도 결과의 `redactions`·`withheld`·`unusable`·`missing`·`unreadable` 을 사람에게 알린다.
+  - `Pulled::max_lamport` 보다 뒤의 시각으로 새 작업을 만든다.
+  - `fsck` 가 손상을 알린 오브젝트는 `PullOptions::again` 으로 다시 받는다.
+- 받은 것은 청한 oid 와 내용이 맞을 때만 저장한다. 못 받은 것은 `.avcs/hub-pending.json` 에 적고 다음 `pull` 에서 다시 청한다.
+- 요청마다, 다시 보낼 때마다 새로 서명한다. 408·429 와 `Retry-After` 가 있는 503, 끊긴 연결만 다시 시도한다(`Retry`).
+- 토큰(`AVCS_HUB_TOKEN`)은 읽을 때만 보낸다. 리다이렉트를 따르지 않고 프록시 설정을 읽지 않는다.
+- 커서(`sync-cursors.json`)와 보낸 작업의 기록(`pushed-ops.json`)은 TS 와 같은 파일이다. 보냈는지 분명하지 않은 작업도 보낸 것으로 적는다.
+
 체크포인트를 뷰의 보호된 head 로 만들 때(`avcs-repo` 의 `finalize`):
 
 - 요청한 사람이 `finalize_message` 에 서명해야 한다. 보호 설정이 있으면 거기 적힌 역할, 없으면 maintainer 이상의 키여야 한다.
