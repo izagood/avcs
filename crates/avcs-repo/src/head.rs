@@ -767,6 +767,13 @@ impl<'a> Index<'a> {
         )
     }
 
+    /// Whether `decision` is about an operation in one of these [`files`](Self::files).
+    fn any_in(&self, decision: &Decision, files: &HashSet<usize>) -> bool {
+        let ops = [&decision.chosen_ops, &decision.rejected_ops];
+        let mut ops = ops.into_iter().flat_map(|ops| self.places(ops));
+        !files.is_empty() && ops.any(|op| files.contains(&self.files[op]))
+    }
+
     /// The places of `ops`, as far as they have one.
     fn places<'s>(&'s self, ops: &'s [String]) -> impl Iterator<Item = usize> + 's {
         ops.iter()
@@ -1727,6 +1734,7 @@ fn answerable_within(
     trials.first = first_of(now, &index);
     let mut answerable = Answerable::default();
     let trust = found.records.trust;
+    let crowded = crowded(found, heard, &index, &trials.standing)?;
     let mut people = Vec::new();
     for (who, names) in index.people.iter().enumerate() {
         let mut first = asked.first.iter();
@@ -1739,6 +1747,11 @@ fn answerable_within(
             continue;
         }
         found.records.store.go_on()?;
+        let (mut decisions, _) = index.said_by(who, heard);
+        if decisions.any(|d| index.any_in(d, &crowded)) {
+            answerable.decided.extend(names.iter().cloned());
+            continue;
+        }
         let said = Words::of(who, heard, &index);
         // A rejection also lowers the standing of an author.
         let (mut decisions, mut evidence) = index.said_by(who, heard);
@@ -1775,6 +1788,48 @@ fn answerable_within(
         place.extend(names);
     }
     Ok((answerable, trials.left))
+}
+
+/// The files, by [`Index::files`], of which something is left out because there is too much to merge,
+/// or would be if nobody had decided anything. There a decision about one edit tells which others
+/// are part of the file as well, also if it contends with none. So whoever decided about any of them
+/// answers for all of the file.
+fn crowded(
+    found: &Gathered,
+    heard: &mut Heard,
+    index: &Index,
+    standing: &HashMap<String, i64>,
+) -> Result<HashSet<usize>, RepoError> {
+    let mut crowded = HashSet::new();
+    let any: HashSet<usize> = index.files.iter().copied().collect();
+    if !heard.decisions.iter().any(|d| index.any_in(d, &any)) {
+        return Ok(crowded);
+    }
+    let (mut ops, mut paths) = found.without(heard, standing)?;
+    let decisions = std::mem::take(&mut heard.decisions);
+    let authority = std::mem::take(&mut heard.authority);
+    let undecided = found.without(heard, standing);
+    (heard.decisions, heard.authority) = (decisions, authority);
+    match undecided {
+        // Then there is no telling.
+        Err(e) if e.limit().is_some() => return Ok(any),
+        undecided => {
+            let undecided = undecided?;
+            ops.extend(undecided.0);
+            paths.extend(undecided.1);
+        }
+    }
+    let ops = ops.iter().filter_map(|op| index.ops.get(op.as_str()));
+    crowded.extend(ops.map(|op| index.files[*op]));
+    if !paths.is_empty() {
+        let keys: HashSet<String> = paths.iter().map(|path| format!("file:{path}")).collect();
+        for (i, op) in found.ops.iter().enumerate() {
+            if keys_of(op)?.iter().any(|key| keys.contains(key)) {
+                crowded.insert(index.files[i]);
+            }
+        }
+    }
+    Ok(crowded)
 }
 
 /// Whether the tree would be another one without all that `who` says, or without all of it that

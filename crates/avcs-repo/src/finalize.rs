@@ -197,6 +197,20 @@ pub enum Refusal {
     /// No maintainer is among those who approved the checkpoint.
     #[error("needs the approval of a maintainer")]
     OwnerApproval,
+    /// There is more to merge than is merged at once, so the tree is without something that nothing
+    /// speaks against; see [`Fold::set_aside`] and [`Fold::unmerged`]. Decide about it, or build on
+    /// what is there.
+    #[error(
+        "{} operation(s) are left out and {} file(s) are not merged because there is too much to merge",
+        operations.count,
+        files.count
+    )]
+    Unmerged {
+        /// The operations that are set aside.
+        operations: Listed<String>,
+        /// The files that are not merged.
+        files: Listed<String>,
+    },
     /// The operations of the head give other files than when it was finalized, and it takes too much
     /// to find out whether those who gave `others` brought that about. So these do not count, and
     /// without them there are too few approvals, or none of a maintainer. Somebody who said less
@@ -216,6 +230,17 @@ pub enum Refusal {
 }
 
 impl Refusal {
+    /// If `fold` is without something because there is too much to merge.
+    pub(crate) fn unmerged(fold: &Fold) -> Option<Self> {
+        if fold.set_aside.is_empty() && fold.unmerged.is_empty() {
+            return None;
+        }
+        Some(Refusal::Unmerged {
+            operations: fold.set_aside.iter().map(|s| s.operation.clone()).collect(),
+            files: fold.unmerged.iter().map(|u| u.file.clone()).collect(),
+        })
+    }
+
     /// A name for programs to go by.
     pub fn code(&self) -> &'static str {
         match self {
@@ -241,6 +266,7 @@ impl Refusal {
             Refusal::Replaces { .. } => "replaces",
             Refusal::Unclear { .. } => "unclear",
             Refusal::OwnerApproval => "owner_approval",
+            Refusal::Unmerged { .. } => "unmerged",
         }
     }
 }
@@ -288,6 +314,9 @@ const ATTEMPTS: usize = 5;
 ///     answers for what of it counts now.
 /// - As many people as the approvals that it takes can agree to approve what one of them did. If no
 ///   approval is required, a maintainer finalizes alone.
+/// - The state that the checkpoint stands for has to be [complete](Refusal::Unmerged). If operations of
+///   the head leave, whoever decided about a file with more edits than are merged is taken for one of
+///   the authors.
 /// - If operations of the head [leave](leaving), or do not give its tree any more, and the protection
 ///   does not allow to force, an approval counts only if its `replaces` is the head. One that does
 ///   not count takes nothing back that was said before it. A request for changes always counts.
@@ -735,6 +764,9 @@ fn compare(
         Ok(found) => found,
         Err(refusal) => return Ok(Err(refusal)),
     };
+    if let Some(refusal) = Refusal::unmerged(&fold) {
+        return Ok(Err(refusal));
+    }
     let mut other = None;
     // What the whole view gives can leave out something of the head although the history names it.
     if !whole && !replaced.is_subset(&within) {
