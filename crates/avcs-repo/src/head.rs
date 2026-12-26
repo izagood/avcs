@@ -2030,11 +2030,19 @@ fn favouring_matters(
             }
         }
     }
-    // Those that do the same do not contend, unless there is something else that somebody rejected.
+    // Those that do the same do not contend, unless there is something else that somebody rejected,
+    // or that only they reported what a rule demands about.
+    let found = trials.found;
+    let does = |op: &usize| {
+        let body = &found.ops[*op].body;
+        (body.kind.as_str(), &body.path, &body.blob_oid)
+    };
     won.retain(|group, ops| {
-        let mut all = index.groups[*group].iter();
+        let all = &index.groups[*group];
         let rejected = |op| favouring.rejected.binary_search(op).is_ok();
-        ops.len() > 1 && (alone.contains(group) || all.any(rejected))
+        let another = |op| demanded.contains_key(op) && ops.iter().any(|one| does(one) != does(op));
+        ops.len() > 1
+            && (alone.contains(group) || all.iter().any(rejected) || all.iter().any(another))
     });
     if won.is_empty() {
         return Ok(Some(false));
@@ -2163,15 +2171,22 @@ impl<'a> Rivals<'a> {
                     // They do not contend with each other unless there is another one.
                     Some(Between::Together) => {
                         let others = ops.iter().copied().filter(|op| {
-                            self.votes.rejected.contains_key(op) && two.iter().all(|t| t.0 != *op)
+                            let said = self.votes.rejected.contains_key(op)
+                                || self.demanded.contains_key(op);
+                            said && two.iter().all(|t| t.0 != *op)
                         });
                         for op in self.unlike(trials.found, others, 1) {
-                            let without = self.demanded.get(&op).unwrap_or(&nothing);
-                            let three = [two[0], two[1], (op, without)];
-                            match self.between(trials, heard, group, &three, more)? {
-                                Some(Between::Differs) => return Ok(Some(true)),
-                                Some(_) => {}
-                                None => return Ok(None),
+                            // With what was reported about it, and without it.
+                            let without = self.demanded.get(&op);
+                            let rejected = self.votes.rejected.contains_key(&op);
+                            let without = without.filter(|_| rejected);
+                            for without in [Some(&nothing), without].into_iter().flatten() {
+                                let three = [two[0], two[1], (op, without)];
+                                match self.between(trials, heard, group, &three, more)? {
+                                    Some(Between::Differs) => return Ok(Some(true)),
+                                    Some(_) => {}
+                                    None => return Ok(None),
+                                }
                             }
                         }
                     }
@@ -3002,7 +3017,26 @@ mod tests {
         type Written<'a> = (&'a str, &'a str, &'a str, &'a str);
         // Those that are about no file of the tree lack a test.
         let more = |oid: &'static str, by| (oid, by, "", "");
-        let ways: [(Vec<Written>, Vec<&str>); 4] = [
+        let ways: [(Vec<Written>, Vec<&str>); 5] = [
+            (
+                vec![
+                    ("w", "ai:c", "risky", "2"),
+                    ("x", "ai:b", "put", "1"),
+                    ("y", "ai:a", "put", "1"),
+                    more("a", "ai:a"),
+                    more("b", "ai:b"),
+                    more("c", "ai:c"),
+                ],
+                vec![
+                    "p unit_test w",
+                    "q - c",
+                    "q unit_test x",
+                    "p unit_test y",
+                    "q unit_test a",
+                    "q unit_test b",
+                    "p lint x",
+                ],
+            ),
             (
                 vec![
                     ("w", "ai:a", "put", "1"),
@@ -3084,7 +3118,7 @@ mod tests {
                     "actor": { "kind": "ai_agent", "id": by },
                     "target": { "entityKind": "file", "entityId": path }, "body": body,
                     "causalDeps": [], "declaredPurpose": "p", "lamport": 1, "createdAt": "t",
-                    "effects": { "changesBehavior": how.is_empty() } });
+                    "effects": { "changesBehavior": how.is_empty() || *how == "risky" } });
                 let mut op: Operation = serde_json::from_value(op).unwrap();
                 op.oid = Some(oid.to_string());
                 op
@@ -3108,7 +3142,8 @@ mod tests {
             let found = Gathered::of(records, ops, blobs);
             let mut heard = Heard::of(evidence, decisions);
             let told = told(&found, &mut heard, &["human:p"]);
-            assert!(told.decided.contains("human:p"), "{n}: {told:?}");
+            let mut who = told.decided.iter().chain(&told.passed);
+            assert!(who.any(|name| name == "human:p"), "{n}: {told:?}");
         }
     }
 
