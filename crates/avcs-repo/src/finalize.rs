@@ -197,18 +197,19 @@ pub enum Refusal {
     /// No maintainer is among those who approved the checkpoint.
     #[error("needs the approval of a maintainer")]
     OwnerApproval,
-    /// There is more to merge than is merged at once, so the tree is without something that nothing
-    /// speaks against; see [`Fold::set_aside`] and [`Fold::unmerged`]. Decide about it, or build on
-    /// what is there.
+    /// There is more to merge than is merged at once, so the tree is without something of the history
+    /// that nothing speaks against; see [`Fold::set_aside`] and [`Fold::unmerged`]. Decide about it,
+    /// or build on what is there.
     #[error(
         "{} operation(s) are left out and {} file(s) are not merged because there is too much to merge",
         operations.count,
         files.count
     )]
     Unmerged {
-        /// The operations that are set aside.
+        /// The operations of the history that are set aside.
         operations: Listed<String>,
-        /// The files that are not merged.
+        /// The files that are not merged and where something of the history waits for a decision
+        /// that was not part of the head.
         files: Listed<String>,
     },
     /// The operations of the head give other files than when it was finalized, and it takes too much
@@ -230,14 +231,30 @@ pub enum Refusal {
 }
 
 impl Refusal {
-    /// If `fold` is without something because there is too much to merge.
-    pub(crate) fn unmerged(fold: &Fold) -> Option<Self> {
-        if fold.set_aside.is_empty() && fold.unmerged.is_empty() {
+    /// If `fold` is without something of the history `within` because there is too much to merge.
+    /// `replaced` are the operations of the head: a file that is not merged is as they left it.
+    pub(crate) fn unmerged(
+        fold: &Fold,
+        within: &HashSet<String>,
+        replaced: &HashSet<String>,
+    ) -> Option<Self> {
+        let waits = |oid: &String| {
+            let status = fold.reduction.statuses.get(oid);
+            within.contains(oid)
+                && !replaced.contains(oid)
+                && status == Some(&OperationStatus::NeedsDecision)
+        };
+        let aside = fold.set_aside.iter().map(|s| &s.operation);
+        let aside: Vec<String> = aside.filter(|oid| within.contains(*oid)).cloned().collect();
+        let files = fold.unmerged.iter().zip(&fold.unmerged_ops);
+        let files = files.filter(|(_, ops)| ops.iter().any(waits));
+        let files: Vec<String> = files.map(|(u, _)| u.file.clone()).collect();
+        if aside.is_empty() && files.is_empty() {
             return None;
         }
         Some(Refusal::Unmerged {
-            operations: fold.set_aside.iter().map(|s| s.operation.clone()).collect(),
-            files: fold.unmerged.iter().map(|u| u.file.clone()).collect(),
+            operations: aside.into_iter().collect(),
+            files: files.into_iter().collect(),
         })
     }
 
@@ -281,7 +298,7 @@ const LOCK: LockOptions = LockOptions {
 /// How long to wait for the lock. That is done in steps of `LOCK.max_wait`, to be able to stop.
 const PATIENCE: Duration = Duration::from_secs(10);
 /// How often to judge again when the members or the rules have changed meanwhile.
-const ATTEMPTS: usize = 5;
+pub(crate) const ATTEMPTS: usize = 5;
 
 /// Make a checkpoint the protected head of a view, if the rules of the repository allow it.
 ///
@@ -429,12 +446,10 @@ pub fn leaving_until(
 ) -> Result<Result<Leaving, Refusal>, RepoError> {
     let store = Source::until(store, stop);
     let basis = Basis::read(&store, view)?;
-    let force = match &basis.protection {
-        Some(oid) => protection(store, oid)?.allow_force_push,
-        None => false,
-    };
+    let force = basis.rules(store)?.is_some_and(|p| p.allow_force_push);
+    let checkpoint = crate::read::checkpoint(store, checkpoint)?;
     let (mut operations, mut needs_replaces) = (Listed::default(), false);
-    match compare(store, view, checkpoint, &basis, force)? {
+    match compare(store, view, &checkpoint, &basis, force)? {
         Ok(Some(change)) => {
             let folds = change.folds(store, &basis.trust, view);
             let mut gone: Vec<String> = change.gone(&folds)?.all.into_iter().collect();
@@ -455,7 +470,7 @@ pub fn leaving_until(
 }
 
 /// Take the lock `name`, as long as `store` goes on.
-fn lock(store: Source, name: &str) -> Result<LockGuard, RepoError> {
+pub(crate) fn lock(store: Source, name: &str) -> Result<LockGuard, RepoError> {
     let since = Instant::now();
     loop {
         store.go_on()?;
@@ -468,16 +483,22 @@ fn lock(store: Source, name: &str) -> Result<LockGuard, RepoError> {
 
 /// What a judgment rests on that must not change before it is carried out.
 #[derive(PartialEq)]
-struct Basis {
-    trust: Trust,
-    head: Option<String>,
+pub(crate) struct Basis {
+    pub trust: Trust,
+    pub head: Option<String>,
     protection: Option<String>,
-    policy: Option<String>,
-    view: Option<String>,
+    pub policy: Option<String>,
+    pub view: Option<String>,
 }
 
 impl Basis {
-    fn read(store: &ObjectStore, view: &str) -> Result<Self, RepoError> {
+    /// The rules of the view.
+    pub fn rules(&self, store: Source) -> Result<Option<Protection>, RepoError> {
+        let oid = self.protection.as_ref();
+        oid.map(|oid| protection(store, oid)).transpose()
+    }
+
+    pub fn read(store: &ObjectStore, view: &str) -> Result<Self, RepoError> {
         Ok(Self {
             head: store.get_ref(&format!("head:{view}"))?,
             protection: store.get_ref(&format!("protection:{view}"))?,
@@ -491,11 +512,7 @@ impl Basis {
 
 fn judge(store: Source, request: &Finalize, basis: &Basis) -> Result<Option<Refusal>, RepoError> {
     let trust = &basis.trust;
-    let protection = match &basis.protection {
-        Some(oid) => Some(protection(store, oid)?),
-        None => None,
-    };
-
+    let protection = basis.rules(store)?;
     let force = protection.as_ref().is_some_and(|p| p.allow_force_push);
     // A signature must not be readable as one of something else.
     let readable = !request.parent.is_some_and(|p| p.contains(':'));
@@ -515,15 +532,47 @@ fn judge(store: Source, request: &Finalize, basis: &Basis) -> Result<Option<Refu
         }
     }
 
-    let change = match compare(store, request.view, request.checkpoint, basis, force)? {
+    let proposal = Proposal {
+        view: request.view,
+        checkpoint: &checkpoint(store, request.checkpoint)?,
+        approved: request.checkpoint,
+    };
+    weigh(store, &proposal, basis, protection.as_ref(), None)
+}
+
+/// A checkpoint that is to become the head of a view.
+pub(crate) struct Proposal<'a> {
+    pub view: &'a str,
+    pub checkpoint: &'a Checkpoint,
+    /// The oid of the checkpoint whose approvals count. It has the same new operations.
+    pub approved: &'a str,
+}
+
+/// Looks at the checks once there are enough approvals.
+pub(crate) type Last<'l> =
+    &'l mut dyn FnMut(&Case, &Change, &[Said<Approval>]) -> Result<Option<Refusal>, RepoError>;
+
+/// Whether `proposal` may become the head, whoever asks for it. If `last` is given, it is called
+/// after everything else instead of looking at the checks before the approvals. It is not called if
+/// the view has no `protection`.
+pub(crate) fn weigh(
+    store: Source,
+    proposal: &Proposal,
+    basis: &Basis,
+    protection: Option<&Protection>,
+    last: Option<Last>,
+) -> Result<Option<Refusal>, RepoError> {
+    let (trust, view) = (&basis.trust, proposal.view);
+    let force = protection.is_some_and(|p| p.allow_force_push);
+    let change = match compare(store, view, proposal.checkpoint, basis, force)? {
         Ok(Some(change)) => change,
         Ok(None) => return Ok(None),
         Err(refusal) => return Ok(Some(refusal)),
     };
-    let folds = change.folds(store, trust, request.view);
+    let folds = change.folds(store, trust, view);
     let (mut authors, mut passers) = (BTreeSet::<String>::new(), BTreeSet::new());
     let mut unclear = BTreeMap::new();
-    let gone = match &protection {
+    let gone = match protection {
         Some(_) => change.gone(&folds)?,
         None => Gone::default(),
     };
@@ -541,11 +590,11 @@ fn judge(store: Source, request: &Finalize, basis: &Basis) -> Result<Option<Refu
         whole,
         ..
     } = &change;
-    let mut case = protection.as_ref().map(|protection| Case {
+    let mut case = protection.map(|protection| Case {
         store,
         trust,
-        view: request.view,
-        checkpoint: request.checkpoint,
+        view,
+        checkpoint: proposal.approved,
         protection,
         authors: BTreeSet::new(),
         passers: BTreeSet::new(),
@@ -560,16 +609,13 @@ fn judge(store: Source, request: &Finalize, basis: &Basis) -> Result<Option<Refu
         // If that failed, it is told where they are counted.
         let approvers = said.iter().flatten().flatten().map(|a| a.what.by.clone());
         let approvers = approvers.collect();
-        let others = protection
-            .as_ref()
-            .is_some_and(|p| !p.required_checks.is_empty());
+        let others = protection.is_some_and(|p| !p.required_checks.is_empty());
         let mut work = head::Work::new();
         if leaves {
             let left = head::Left {
                 ops: &gone.all,
                 files: &files,
             };
-            let view = request.view;
             let mut part = work.half();
             // What is not in the history can have made the difference as well.
             let scopes: &[bool] = match change.by_view() {
@@ -598,9 +644,8 @@ fn judge(store: Source, request: &Finalize, basis: &Basis) -> Result<Option<Refu
             others,
             known: &authors,
         };
-        let tree = protection.as_ref();
-        let tree = tree.map(|_| (head.tree_hash.as_str(), asked, &mut work));
-        let review = head::review(store, trust, request.view, replaced, tree, false)?;
+        let tree = protection.map(|_| (head.tree_hash.as_str(), asked, &mut work));
+        let review = head::review(store, trust, view, replaced, tree, false)?;
         if !review.weakened.is_empty() {
             return Ok(Some(Refusal::Weakened(review.weakened)));
         }
@@ -611,7 +656,7 @@ fn judge(store: Source, request: &Finalize, basis: &Basis) -> Result<Option<Refu
         }
         leaves |= review.differs;
     }
-    let (Some(protection), Some(case), Some(said)) = (&protection, &mut case, said) else {
+    let (Some(protection), Some(case), Some(said)) = (protection, &mut case, said) else {
         return folds.as_head(fold, *whole);
     };
 
@@ -650,22 +695,29 @@ fn judge(store: Source, request: &Finalize, basis: &Basis) -> Result<Option<Refu
     }
     (case.authors, case.passers, case.unclear) = (authors, passers, unclear);
     case.replaces = basis.head.as_deref().filter(|_| leaves && !force);
-    if let Some(refusal) = case.checks(history, fold)? {
-        return Ok(Some(refusal));
+    let Some(last) = last else {
+        if let Some(refusal) = case.checks(history, fold)? {
+            return Ok(Some(refusal));
+        }
+        return case.approvals(&said?);
+    };
+    let said = said?;
+    match case.approvals(&said)? {
+        None => last(case, &change, &said),
+        refusal => Ok(refusal),
     }
-    case.approvals(&said?)
 }
 
 /// What a checkpoint would make of the head.
-struct Change {
-    history: History,
+pub(crate) struct Change {
+    pub history: History,
     /// The operations in `history`.
     within: HashSet<String>,
     head: Option<Checkpoint>,
     /// The operations in the history of the head.
     replaced: HashSet<String>,
     /// The state that the checkpoint stands for.
-    fold: Fold,
+    pub fold: Fold,
     /// Whether it took the whole view to get `fold`.
     whole: bool,
     /// The whole view if `fold` is not, and the history lacks something of the head.
@@ -726,12 +778,11 @@ struct Gone {
 fn compare(
     store: Source,
     view: &str,
-    proposed: &str,
+    proposed: &Checkpoint,
     basis: &Basis,
     force: bool,
 ) -> Result<Result<Option<Change>, Refusal>, RepoError> {
     let trust = &basis.trust;
-    let proposed = checkpoint(store, proposed)?;
     if let Some(workspace) = proposed.workspace.as_ref().filter(|w| !w.is_empty()) {
         return Ok(Err(Refusal::Workspace(workspace.clone())));
     }
@@ -760,11 +811,11 @@ fn compare(
         view,
         within: &within,
     };
-    let (fold, whole) = match folds.matching(&proposed)? {
+    let (fold, whole) = match folds.matching(proposed)? {
         Ok(found) => found,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    if let Some(refusal) = Refusal::unmerged(&fold) {
+    if let Some(refusal) = Refusal::unmerged(&fold, &within, &replaced) {
         return Ok(Err(refusal));
     }
     let mut other = None;
@@ -831,7 +882,7 @@ fn protection(store: Source, oid: &str) -> Result<Protection, RepoError> {
 }
 
 /// Who answers for an operation.
-struct Written {
+pub(crate) struct Written {
     /// The author that it names.
     by: String,
     /// See [`Records::promoters`].
@@ -839,11 +890,11 @@ struct Written {
 }
 
 /// The operations of a history.
-type History = HashMap<String, Written>;
+pub(crate) type History = HashMap<String, Written>;
 
 /// Every operation that `heads` were built on, and `heads` themselves, with who answers for each.
 /// They, their intents and their contents have to be here and in order.
-fn history(
+pub(crate) fn history(
     store: Source,
     trust: &Trust,
     view: &str,
@@ -942,18 +993,18 @@ fn history(
 }
 
 /// Folds the view that a checkpoint is for.
-struct Folds<'a> {
-    store: Source<'a>,
-    trust: &'a Trust,
-    view: &'a str,
+pub(crate) struct Folds<'a> {
+    pub store: Source<'a>,
+    pub trust: &'a Trust,
+    pub view: &'a str,
     /// The operations in the history of the checkpoint.
-    within: &'a HashSet<String>,
+    pub within: &'a HashSet<String>,
 }
 
 impl Folds<'_> {
     /// The view, or if not `whole` only what is in the history. `head` is taken for the operations
     /// of the protected head, if given.
-    fn fold(&self, whole: bool, head: Option<&HashSet<String>>) -> Result<Fold, RepoError> {
+    pub fn fold(&self, whole: bool, head: Option<&HashSet<String>>) -> Result<Fold, RepoError> {
         let options = FoldOptions::default();
         let scope = self.scope(!whole, head);
         fold(self.store, self.trust, self.view, &options, scope)
@@ -979,7 +1030,10 @@ impl Folds<'_> {
 
     /// The state that `proposed` stands for, if the operations in its history give its tree, and
     /// whether it took the whole view for that.
-    fn matching(&self, proposed: &Checkpoint) -> Result<Result<(Fold, bool), Refusal>, RepoError> {
+    pub fn matching(
+        &self,
+        proposed: &Checkpoint,
+    ) -> Result<Result<(Fold, bool), Refusal>, RepoError> {
         let own = self.fold(false, None)?;
         if own.reduction.tree_hash == proposed.tree_hash {
             return Ok(Ok((own, false)));
@@ -1132,13 +1186,22 @@ impl Folds<'_> {
     }
 }
 
+/// What a check said.
+pub(crate) struct Checked {
+    pub check: EvidenceKind,
+    pub result: EvidenceResult,
+    pub evidence: String,
+    /// Whether it was obtained for this very tree.
+    pub bound: bool,
+}
+
 /// A checkpoint that is to become the head of a protected view.
-struct Case<'a> {
+pub(crate) struct Case<'a> {
     store: Source<'a>,
     trust: &'a Trust,
     view: &'a str,
     checkpoint: &'a str,
-    protection: &'a Protection,
+    pub protection: &'a Protection,
     /// Who wrote what is new in it, or promoted it if no member signed it, or changed what is not.
     authors: BTreeSet<String>,
     /// Who changed what is not new by no more than reporting that something passes. They do not
@@ -1164,13 +1227,18 @@ impl Case<'_> {
         people.any(|a| self.trust.same_person(a, actor))
     }
 
-    /// Whether the required checks passed. Of several results of one kind the last one counts,
-    /// but one that was obtained for this very tree goes before the others.
-    fn checks(&self, history: &History, fold: &Fold) -> Result<Option<Refusal>, RepoError> {
-        let required = &self.protection.required_checks;
-        if required.is_empty() {
+    /// Whether the required checks passed.
+    pub fn checks(&self, history: &History, fold: &Fold) -> Result<Option<Refusal>, RepoError> {
+        if self.protection.required_checks.is_empty() {
             return Ok(None);
         }
+        let results = self.results(history, fold)?;
+        Ok(self.unmet(&self.required()?, &results))
+    }
+
+    /// What the checks of the state `fold` said, which `history` gives. Of several results of one
+    /// kind the last one counts, but one that was obtained for this very tree goes before the others.
+    pub fn results(&self, history: &History, fold: &Fold) -> Result<Vec<Checked>, RepoError> {
         let mut records = Records::new(self.store, self.trust, self.view);
         let signed = active_policy(&self.store)?.require_signed_evidence == Some(true);
         let tree = &fold.reduction.tree_hash;
@@ -1213,23 +1281,44 @@ impl Case<'_> {
             }
         }
 
-        let waived = self.waived(&mut records)?;
-        for check in required.iter().filter(|c| !waived.contains(c)) {
+        let results = results.into_iter().map(|(check, (bound, said))| Checked {
+            check: check.clone(),
+            result: said.what.result.clone(),
+            evidence: said.oid.clone(),
+            bound,
+        });
+        Ok(results.collect())
+    }
+
+    /// The checks that the view requires and nobody waived.
+    pub fn required(&self) -> Result<Vec<EvidenceKind>, RepoError> {
+        let mut required = self.protection.required_checks.clone();
+        if !required.is_empty() {
+            let waived = self.waived(&mut Records::new(self.store, self.trust, self.view))?;
+            required.retain(|check| !waived.contains(check));
+        }
+        Ok(required)
+    }
+
+    /// The first of the checks `required` that did not pass by these `results`.
+    pub fn unmet(&self, required: &[EvidenceKind], results: &[Checked]) -> Option<Refusal> {
+        for check in required {
+            let found = results.iter().find(|r| r.check == *check);
             let check = check.clone();
-            match results.get(&check) {
-                Some((bound, said)) if said.what.result == EvidenceResult::Pass => {
-                    if !bound && self.protection.require_bound_evidence == Some(true) {
-                        let evidence = said.oid.clone();
-                        return Ok(Some(Refusal::Unbound { check, evidence }));
+            match found {
+                Some(r) if r.result == EvidenceResult::Pass => {
+                    if !r.bound && self.protection.require_bound_evidence == Some(true) {
+                        let evidence = r.evidence.clone();
+                        return Some(Refusal::Unbound { check, evidence });
                     }
                 }
                 other => {
-                    let evidence = other.map(|(_, said)| said.oid.clone());
-                    return Ok(Some(Refusal::Check { check, evidence }));
+                    let evidence = other.map(|r| r.evidence.clone());
+                    return Some(Refusal::Check { check, evidence });
                 }
             }
         }
-        Ok(None)
+        None
     }
 
     /// What members reported to have failed about any of `ops` in the evidence `unread`, which is in a
@@ -1487,7 +1576,7 @@ fn in_order<T>(a: &Said<T>, b: &Said<T>, at: impl Fn(&T) -> &String) -> Ordering
 }
 
 /// `at` as `2026-01-31T23:59:59.999Z`.
-fn timestamp(at: SystemTime) -> String {
+pub(crate) fn timestamp(at: SystemTime) -> String {
     let ms = at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
     let (days, ms) = ((ms / 86_400_000) as i64, ms % 86_400_000);
     // Years that begin in March, so that a leap day comes last; eras of 400 of them.
@@ -1505,7 +1594,7 @@ fn timestamp(at: SystemTime) -> String {
 }
 
 /// Whether `text` has the form that [`timestamp`] gives.
-fn is_timestamp(text: &str) -> bool {
+pub(crate) fn is_timestamp(text: &str) -> bool {
     let form = b"0000-00-00T00:00:00.000Z";
     text.len() == form.len()
         && text.bytes().zip(form).all(|(b, f)| match f {
@@ -1521,10 +1610,12 @@ pub(crate) mod common;
 #[cfg(test)]
 mod tests {
     use avcs_core::identity::{Keypair, sign_message};
+    use avcs_reducer::Limit;
     use serde_json::json;
 
     use super::common::Repo;
     use super::*;
+    use crate::read::OTHER_MAX;
 
     #[test]
     fn times_are_written_as_the_reference_implementation_does() {
@@ -1618,6 +1709,83 @@ mod tests {
             verdict.unwrap(),
             Verdict::Refused(Refusal::HeadMoved { current: head })
         );
+    }
+
+    #[test]
+    fn a_file_that_is_not_merged_holds_up_only_what_waits_in_it() {
+        let r = Repo::new();
+        let (ai, m) = (
+            r.member("ai:a", "proposer"),
+            r.member("human:m", "maintainer"),
+        );
+        r.protection(json!({}));
+        let text = |n: usize| -> String {
+            let lines = (0..9).map(|i| format!("{}{i}\n", if i == n { "new " } else { "" }));
+            lines.collect()
+        };
+        let base = r.blob(&text(99));
+        let first = r.write_blob("f", &base, &[], &ai);
+        let edit = |n: usize| {
+            r.put(
+                json!({ "type": "operation", "sessionOid": "s", "intentOid": r.intent(),
+                    "actor": { "kind": "ai_agent", "id": "ai:a" },
+                    "target": { "entityKind": "file", "entityId": "f" },
+                    "body": { "kind": "edit_file", "path": "f", "baseBlobOid": base,
+                        "blobOid": r.blob(&text(n)) },
+                    "causalDeps": [first], "declaredPurpose": "p", "lamport": 2 + n,
+                    "createdAt": "t" }),
+                Some(&ai),
+            )
+        };
+        let ask = |checkpoint: &str| {
+            let parent = r.store.get_ref("head:main").unwrap();
+            let message = finalize_message("main", checkpoint, parent.as_deref());
+            let signature = sign_message(&m.private_key, &message).unwrap();
+            let request = Finalize {
+                view: "main",
+                checkpoint,
+                parent: parent.as_deref(),
+                by: "human:m",
+                signature: Some(&signature),
+            };
+            finalize(&r.store, &request).unwrap()
+        };
+        assert_eq!(
+            ask(&r.checkpoint(&[&first], &r.tree_hash())),
+            Verdict::Finalized
+        );
+        let edits = [edit(1), edit(7)];
+        // Something else waits for a decision, so it takes the whole view to get the tree.
+        let [x, _] = ["1", "2"].map(|text| r.write_blob("x", &r.blob(text), &[], &ai));
+        let other = r.write_blob("c", &r.blob("3"), &[&x], &ai);
+
+        OTHER_MAX.set(Some((Limit::ComparedLines, 0)));
+        let fold = crate::fold_view(&r.store, "main", &FoldOptions::default()).unwrap();
+        let files: Vec<&str> = fold.unmerged.iter().map(|u| u.file.as_str()).collect();
+        assert_eq!(files, ["f"]);
+        assert_eq!(fold.set_aside.len(), 2);
+        let tree = &fold.reduction.tree_hash;
+        let refused = Refusal::Unmerged {
+            operations: [edits[0].clone()].into_iter().collect(),
+            files: ["f".to_owned()].into_iter().collect(),
+        };
+        let with = r.checkpoint(&[&first, &other, &edits[0]], tree);
+        assert_eq!(ask(&with), Verdict::Refused(refused));
+        let without = r.checkpoint(&[&first, &other], tree);
+        assert_eq!(ask(&without), Verdict::Finalized);
+
+        // What waits for a choice is not set aside.
+        let set: HashSet<String> = [first.clone(), edits[0].clone()].into();
+        let mut fold = fold;
+        fold.set_aside.clear();
+        let head: HashSet<String> = [first].into();
+        let files = |refusal| match refusal {
+            Some(Refusal::Unmerged { operations, files }) => (operations.count, files.count),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(files(Refusal::unmerged(&fold, &set, &head)), (0, 1));
+        assert_eq!(Refusal::unmerged(&fold, &set, &set), None);
+        OTHER_MAX.set(None);
     }
 
     #[test]

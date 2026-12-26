@@ -4022,3 +4022,35 @@ fn nothing_is_left_out_of_what_becomes_the_head() {
     reject(&t, "human:r", &t.reviewer, &[&aside[0]]);
     assert_eq!(t.refusal(&cp), None);
 }
+
+#[test]
+fn what_is_left_out_beside_the_history_holds_nobody_up() {
+    let t = Team::new(json!({}));
+    let first = t.r.write_blob("a", &t.r.blob(&long(LONG, "")), &[], &t.ai);
+    advance(&t);
+    let edits = many(&t, &first, ("ai:a", &t.ai), 0..9);
+    // Something else waits for a decision, so it takes the whole view to get the tree.
+    let [x, _] = ["1", "2"].map(|text| t.r.write_blob("x", &t.r.blob(text), &[], &t.ai));
+    t.after("c", &[&x], Some(&t.ai));
+    let fold = fold_view(&t.r.store, "main", &FoldOptions::default()).unwrap();
+    let aside: Vec<String> = fold.set_aside.into_iter().map(|a| a.operation).collect();
+    assert_eq!(aside, edits[8..]);
+    assert!(!fold.reduction.conflicts.is_empty());
+    let mut heads: Vec<&str> = fold.reduction.head_ops.iter().map(String::as_str).collect();
+    assert!(!heads.contains(&aside[0].as_str()));
+    let own = t.r.checkpoint(&heads, "");
+    let Some(Refusal::Tree { actual }) = t.refusal(&own) else {
+        panic!()
+    };
+    assert_ne!(actual, fold.reduction.tree_hash);
+
+    // Not if the history names it.
+    heads.push(&aside[0]);
+    let cp = t.r.checkpoint(&heads, &fold.reduction.tree_hash);
+    let expected = Refusal::Unmerged {
+        operations: aside.iter().cloned().collect(),
+        files: Listed::default(),
+    };
+    assert_eq!(t.refusal(&cp), Some(expected));
+    assert_eq!(t.code(&t.now()), "finalized");
+}
