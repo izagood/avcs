@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { computeOid } from "../../src/core/canonical.ts";
 import { generateKeypair, signMessage, verifyMessage } from "../../src/core/identity.ts";
 import { Repo } from "../../src/api/repo.ts";
-import type { Actor, AnyObject } from "../../src/objects/types.ts";
+import type { Actor, AnyObject, Intent, Operation } from "../../src/objects/types.ts";
 
 const RUST = process.env.AVCS_BIN ?? fileURLToPath(new URL("../../target/debug/avcs", import.meta.url));
 const TS = fileURLToPath(new URL("../../src/cli.ts", import.meta.url));
@@ -650,12 +650,12 @@ test("commit 과 import 는 두 구현이 같은 작업을 쓴다", async () => 
   /** 작업이 말하는 것. 시각과 그것에 딸린 oid 는 빼고 견준다. */
   const said = async (at: string): Promise<unknown> => {
     const repo = await Repo.open(at);
-    const ops = await repo.store.collect<Record<string, unknown>>("operation" as never);
+    const ops = await repo.store.collect<Operation>("operation");
     const parts = ops.map((o) => {
-      const { oid: _o, sig: _s, createdAt: _c, sessionOid: _e, intentOid: _i, causalDeps, ...rest } = o as Record<string, unknown> & { causalDeps: string[] };
+      const { oid: _o, sig: _s, createdAt: _c, sessionOid: _e, intentOid: _i, causalDeps, ...rest } = o;
       return { ...rest, deps: causalDeps.length };
     });
-    const intents = (await repo.store.collect<{ title: string; owner: string }>("intent" as never)).map((i) => [i.title, i.owner]).sort();
+    const intents = (await repo.store.collect<Intent>("intent")).map((i) => [i.title, i.owner]).sort();
     return { ops: parts.sort((a, b) => (JSON.stringify(a) < JSON.stringify(b) ? -1 : 1)), intents, tree: (await repo.materialize()).treeHash };
   };
   const both = async (args: string[], from: string): Promise<{ answer: Ran; rust: string }> => {
