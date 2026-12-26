@@ -905,7 +905,8 @@ fn compare(
 }
 
 /// Fail if a reviewer decided about an operation of the history or of the head in a form that is not
-/// read here: then the tree is not known.
+/// read here: then the tree is not known. Without members nobody is known to be a reviewer, so
+/// nothing fails.
 fn decisions_are_read(
     store: Source,
     trust: &Trust,
@@ -1106,8 +1107,8 @@ impl Folds<'_> {
 
     /// The state that `proposed` stands for, next to the protected head `head`. It is refused if the
     /// view shows other operations than the accepted ones, if those of the history do not give the
-    /// tree, or if the state is not complete. It is an error if a decision about them is not read.
-    /// Only for a repository with members.
+    /// tree, or if the state is not complete. It is an error if a decision of a reviewer about them is
+    /// not read. Without members nobody is known to be one.
     pub fn state(
         &self,
         proposed: &Checkpoint,
