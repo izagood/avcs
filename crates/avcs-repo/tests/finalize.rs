@@ -3497,3 +3497,25 @@ fn whoever_brings_it_about_does_not_approve_that_however_the_head_was_made() {
         }
     }
 }
+
+#[test]
+fn whoever_brings_it_about_does_not_approve_that_if_the_file_stays_the_same() {
+    let t = Team::new(json!({ "requiredApprovals": 1 }));
+    let ai = t.r.member("ai:b", "proposer");
+    let b = t.write("b");
+    let old = write_of(&t, "a", "same", "ai_agent", "ai:a", &t.ai);
+    t.r.passes(&old, "ci:x", Some(&t.ci));
+    advance(&t);
+    let new = write_of(&t, "a", "same", "ai_agent", "ai:b", &ai);
+    let more = write_of(&t, "x", "more", "ai_agent", "ai:b", &ai);
+    for op in [&new, &more] {
+        t.result(op, "human:r", Some(&t.reviewer), json!({}));
+    }
+    assert_eq!(content(&t, "a"), "same");
+    let ops = [&b, &old, &new, &more].map(String::as_str);
+    let people = [
+        ("human:r", &t.reviewer, "approvals"),
+        ("human:m", &t.maintainer, "finalized"),
+    ];
+    alone(&t, &ops, &people);
+}

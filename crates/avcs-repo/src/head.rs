@@ -1588,6 +1588,8 @@ fn answerable(
     work: &mut Work,
 ) -> Result<Answerable, RepoError> {
     let (answer, left) = answerable_within(found, heard, now, seen, asked, (KNOWN_BYTES, work.0))?;
+    #[cfg(test)]
+    SHARED.with_borrow_mut(|shared| shared.push((work.0, left)));
     work.0 = left;
     Ok(answer)
 }
@@ -1596,6 +1598,8 @@ fn answerable(
 thread_local! {
     /// Taken instead of [`WORK`].
     static OTHER_WORK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// How much work was left before and after each [`answerable`].
+    static SHARED: std::cell::RefCell<Vec<(u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// [`answerable`], where the answers that are kept take up at most `room` bytes, and which is at most
@@ -2755,6 +2759,41 @@ mod tests {
         let unclear = matches!(refused, Verdict::Refused(Refusal::Unclear { .. }));
         assert!(unclear, "{refused:?}");
         assert_eq!(within(None), Verdict::Finalized);
+    }
+
+    /// All that is asked for one judgment, which is not about whoever is known already.
+    #[test]
+    fn what_leaves_and_what_changed_the_head_share_the_work() {
+        let spent = |also: bool| {
+            let r = Repo::new();
+            r.protection(json!({ "requiredApprovals": 1 }));
+            let ai = r.member("ai:a", "proposer");
+            let [reviewer, second] = ["human:r", "human:w"].map(|by| r.member(by, "reviewer"));
+            let maintainer = r.member("human:m", "maintainer");
+            let leaves = r.write("a", "ai:a", Some(&ai), json!({}));
+            let stays = r.write("b", "ai:a", Some(&ai), json!({}));
+            let start = approved_by(&r, &[("human:m", &maintainer)], &maintainer);
+            assert_eq!(start, Verdict::Finalized);
+            r.put(
+                json!({ "type": "decision", "conflictId": "c", "chosenOps": [],
+                    "rejectedOps": [leaves], "decidedBy": { "kind": "human", "id": "human:w" },
+                    "reason": "r", "createdAt": "1" }),
+                Some(&second),
+            );
+            r.passes(&stays, "human:r", Some(&reviewer));
+            let mut by = vec![("human:r", &reviewer)];
+            by.extend(also.then_some(("human:w", &second)));
+            SHARED.take();
+            assert_eq!(approved_by(&r, &by, &maintainer), Verdict::Finalized);
+            SHARED.take()
+        };
+        let shared = spent(false);
+        let [(before, between), (then, after)] = shared[..] else {
+            panic!("{shared:?}");
+        };
+        assert_eq!((before, between), (WORK, then));
+        assert!(before > between && between > after, "{shared:?}");
+        assert_eq!(spent(true), shared);
     }
 
     #[test]
