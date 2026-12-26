@@ -21,14 +21,16 @@ pub enum Limit {
     Operations,
     /// Concurrent edits of one file.
     ConcurrentEdits,
-    /// Lines in all the contents that operations name.
+    /// Lines in all the contents that are merged or compared, each counted once.
     TotalLines,
     /// Lines of one file times its concurrent edits.
     LinesTimesEdits,
     /// Lines compared, over all comparisons. Each counts the lines of both files, 16 for itself
     /// and one for every 256 pairs of lines.
     ComparedLines,
-    /// Bytes of merged files held at one time.
+    /// Bytes of merged files held at one time. Also of the three texts that go into one merge: the
+    /// base, the edit and the current file, checked before merging them. The size is
+    /// also checked before comparing an edit from before.
     MergedBytes,
     /// Bytes of the contents read to apply edits, as text, counted each time.
     ReadBytes,
@@ -99,6 +101,7 @@ pub(crate) struct Meter<'a> {
     read: Cell<u64>,
     quoted: Cell<u64>,
     settled: Cell<u64>,
+    split: Cell<u64>,
 }
 
 /// What it takes to read a content as text, where whatever is not UTF-8 is replaced.
@@ -140,12 +143,14 @@ impl TextShape {
 }
 
 /// What the limits need to know about a content.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct Shape {
     pub lines: usize,
     pub text: TextShape,
     /// It can be merged by line: it is text, and not too long.
     pub mergeable: bool,
+    /// Its lines were counted; see [`Meter::split`].
+    split: Cell<bool>,
 }
 
 impl Shape {
@@ -155,6 +160,7 @@ impl Shape {
             lines,
             text: TextShape::of(content),
             mergeable: lines <= MAX_LINES && !content.contains(&0),
+            split: Cell::new(false),
         }
     }
 }
@@ -184,7 +190,7 @@ impl<'a> Shapes<'a> {
     /// The shape of a content; a missing one reads as empty.
     pub fn get(&self, oid: Option<&str>) -> Shape {
         let known = oid.and_then(|o| self.0.get(o));
-        known.copied().unwrap_or_else(|| Shape::of(&[]))
+        known.cloned().unwrap_or_else(|| Shape::of(&[]))
     }
 }
 
@@ -197,6 +203,7 @@ impl<'a> Meter<'a> {
             read: Cell::new(0),
             quoted: Cell::new(0),
             settled: Cell::new(0),
+            split: Cell::new(0),
         }
     }
 
@@ -251,10 +258,14 @@ impl<'a> Meter<'a> {
         self.check(Limit::LinesTimesEdits, lines_times_edits(shapes, g, ops))
     }
 
-    /// Check what can be told from the contents alone.
-    pub fn check_contents(&self, shapes: &Shapes) -> Result<(), ReduceError> {
-        let total = shapes.0.values().map(|s| s.lines as u64).sum();
-        self.check(Limit::TotalLines, total)
+    /// Account for the lines of the content `oid`, before going through them, unless that was done.
+    pub fn split(&self, shapes: &Shapes, oid: &str) -> Result<(), ReduceError> {
+        match shapes.0.get(oid) {
+            Some(s) if !s.split.replace(true) => {
+                self.add(&self.split, s.lines as u64, Limit::TotalLines)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Check the edits of each file that nobody has built on yet.
@@ -304,7 +315,7 @@ mod tests {
 
     use super::*;
     use crate::policy::default_policy;
-    use crate::reducer::{Reduction, reduce_within};
+    use crate::reducer::{Reduction, SynthBlob, reduce_within};
     use crate::regions::materialize_within;
 
     /// Concurrent edits of one file, each from `base` to one of `blobs`.
@@ -389,12 +400,13 @@ mod tests {
             (Limit::ConcurrentEdits, 3),
             (Limit::TotalLines, 12),
             (Limit::LinesTimesEdits, 9),
-            // 3 + 3 lines: once per edit to look for conflicts, then 1 + 2 + 2 to merge them.
-            (Limit::ComparedLines, 8 * (6 + 16)),
-            // Only the latest merge is held, not the ones it replaced.
-            (Limit::MergedBytes, 5),
-            // Base, edit and current file: 3 x 5 bytes each time.
-            (Limit::ReadBytes, 45),
+            // 3 + 3 lines: once per edit to look for conflicts, then 2 + 2 to merge all but the
+            // first.
+            (Limit::ComparedLines, 7 * (6 + 16)),
+            // Base, edit and current file. Only the latest merge is held, not those it replaced.
+            (Limit::MergedBytes, 15),
+            // Base, edit and current file: 3 x 5 bytes each time, but not for the first edit.
+            (Limit::ReadBytes, 30),
             (Limit::ConflictBytes, 20),
         ] {
             assert_limit(&ops, &blobs, limit, actual);
@@ -404,8 +416,8 @@ mod tests {
     #[test]
     fn comparisons_made_to_settle_a_conflict_count() {
         let blobs = contents(&[("base", "1\n2"), ("a", "X\n2"), ("b", "Y\n2")]);
-        // 2 + 2 lines: 2 to look for conflicts, 1 + 2 to merge, 1 to see who changed the line.
-        let actual = 6 * (4 + 16);
+        // 2 + 2 lines: 2 to look for conflicts, 2 to merge, 1 to see who changed the line.
+        let actual = 5 * (4 + 16);
         assert_limit(&edits(&["a", "b"]), &blobs, Limit::ComparedLines, actual);
     }
 
@@ -415,7 +427,7 @@ mod tests {
         let (base, a, b) = (long("0"), long("1"), long("2"));
         let blobs = contents(&[("base", &base), ("a", &a), ("b", &b)]);
         // 100 x 100 pairs make 39.
-        let actual = 6 * (200 + 16 + 39);
+        let actual = 5 * (200 + 16 + 39);
         assert_limit(&edits(&["a", "b"]), &blobs, Limit::ComparedLines, actual);
     }
 
@@ -442,8 +454,8 @@ mod tests {
     #[test]
     fn the_way_to_the_authors_of_a_line_counts_as_reading() {
         let blobs = contents(&[("base", "1\n2"), ("a", "X\n2"), ("b", "Y\n2")]);
-        // 2 x 3 x 3 bytes to merge, 2 x 3 to see who changed the line.
-        assert_limit(&edits(&["a", "b"]), &blobs, Limit::ReadBytes, 24);
+        // 3 x 3 bytes to merge, 2 x 3 to see who changed the line.
+        assert_limit(&edits(&["a", "b"]), &blobs, Limit::ReadBytes, 15);
     }
 
     #[test]
@@ -451,8 +463,9 @@ mod tests {
         let mut blobs = contents(&[("base", "1\n2"), ("a", "1\nZ")]);
         // 4 bytes, and 8 as text.
         blobs.insert("raw".into(), b"\xff\xff\n2".to_vec());
-        // Applied one after the other: base, edit and current file.
-        let (raw_first, raw_last) = ((3 + 8 + 3) + (3 + 3 + 8), (3 + 3 + 3) + (3 + 8 + 3));
+        // Applied one after the other: base, edit and current file. An edit of UTF-8 that comes
+        // first is not merged.
+        let (raw_first, raw_last) = ((3 + 8 + 3) + (3 + 3 + 8), 3 + 8 + 3);
         assert_limit(&edits(&["raw", "a"]), &blobs, Limit::ReadBytes, raw_first);
         assert_limit(&edits(&["a", "raw"]), &blobs, Limit::ReadBytes, raw_last);
         // A merge that has more text than the edit it comes from, and the way to the authors of
@@ -465,11 +478,110 @@ mod tests {
         assert_limit(&edits(&["raw", "b"]), &blobs, Limit::ReadBytes, contended);
         // As a base it counts for the base and, before the first edit, for the current file.
         blobs.insert("base".into(), b"\xff\xff\n2".to_vec());
-        assert_limit(&edits(&["a"]), &blobs, Limit::ReadBytes, 8 + 3 + 8);
+        assert_limit(&edits(&["raw"]), &blobs, Limit::ReadBytes, 8 + 8 + 8);
         // A binary file is not merged, but counts the same way. The first edit puts it there.
         blobs.insert("bin".into(), b"\0\xff".to_vec());
         let binary = (8 + 4 + 8) + (8 + 3 + 4);
         assert_limit(&edits(&["bin", "a"]), &blobs, Limit::ReadBytes, binary);
+    }
+
+    #[test]
+    fn the_size_of_a_merge_is_checked_before_it() {
+        let mut blobs = contents(&[("base", "1\n2"), ("a", "1\nZ"), ("b", "Y")]);
+        // Base, edit and current file, which is the base at first.
+        assert_limit(&edits(&["a", "b"]), &blobs, Limit::MergedBytes, 3 + 1 + 3);
+        assert_limit(&edits(&["b", "a"]), &blobs, Limit::MergedBytes, 3 + 3 + 1);
+        // 4 bytes, and 8 as text.
+        blobs.insert("raw".into(), b"\xff\xff\n2".to_vec());
+        assert_limit(&edits(&["raw"]), &blobs, Limit::MergedBytes, 3 + 8 + 3);
+        // The merges held at the end can still be more than what goes into any one of them.
+        blobs.insert("top".into(), b"0\n2".to_vec());
+        let mut ops = edits(&["n0", "n1", "n2", "n3", "top", "top", "top", "top"]);
+        for (i, op) in ops.iter_mut().enumerate() {
+            op.body.path = Some(format!("f{}", i % 4));
+            blobs.insert(format!("n{i}"), format!("1\n{}", i + 5).into_bytes());
+        }
+        assert_limit(&ops, &blobs, Limit::MergedBytes, 4 * 3);
+    }
+
+    #[test]
+    fn an_edit_that_meets_no_other_is_taken_as_it_is() {
+        let mut blobs = contents(&[("base", "1\n2")]);
+        let mut ops = edits(&["n0", "n1", "n2", "n3"]);
+        for (i, op) in ops.iter_mut().enumerate() {
+            // Two files, each edited twice, one edit built on the other.
+            op.body.path = Some(format!("f{}", i % 2));
+            blobs.insert(format!("n{i}"), format!("1\n{i}").into_bytes());
+            if i >= 2 {
+                op.causal_deps = vec![format!("o{}", i - 2)].into();
+                op.body.base_blob_oid = Some(format!("n{}", i - 2));
+            }
+        }
+        for limit in [
+            Limit::TotalLines,
+            Limit::ComparedLines,
+            Limit::MergedBytes,
+            Limit::ReadBytes,
+            Limit::ConflictBytes,
+        ] {
+            let r = run(&ops, &blobs, limit, 0).unwrap();
+            let left: Vec<_> = r.tree.values().map(|oid| &r.synth_blobs[oid]).collect();
+            // Not copied either.
+            let same = ["n2", "n3"].map(|n| SynthBlob::Same(n.into()));
+            assert_eq!(left, [&same[0], &same[1]]);
+        }
+    }
+
+    #[test]
+    fn a_binary_file_counts_only_for_what_is_held() {
+        // It is not merged, so its base and the way it reads as text do not matter.
+        let mut blobs = contents(&[("base", "1\n2")]);
+        blobs.insert("bin".into(), b"\0\xff\xff\xff".to_vec());
+        assert_limit(&edits(&["bin"]), &blobs, Limit::MergedBytes, 4);
+        assert_limit(&edits(&["bin", "bin"]), &blobs, Limit::MergedBytes, 4);
+    }
+
+    #[test]
+    fn a_file_too_long_to_merge_by_line_is_still_taken_whole() {
+        let long = |last: &str| "\n".repeat(MAX_LINES) + last;
+        let (base, a, b) = (long("0"), long("1"), long("2"));
+        let blobs = contents(&[("base", &base), ("a", &a), ("b", &b)]);
+        let size = MAX_LINES as u64 + 1;
+        assert_limit(&edits(&["a", "b"]), &blobs, Limit::MergedBytes, 3 * size);
+    }
+
+    #[test]
+    fn the_size_of_a_comparison_is_checked_before_it() {
+        let count = |base: &str, lines: usize| {
+            let blobs = contents(&[
+                ("base", base),
+                ("a", &"\n".repeat(lines - 1)),
+                ("b", "Y"),
+                ("other", "Z"),
+                ("c", "W"),
+            ]);
+            let mut ops = edits(&["a", "b", "c"]);
+            ops[2].body.base_blob_oid = Some("other".into());
+            (ops, blobs)
+        };
+        let size = MAX_LINES + 1;
+        // Base, edit and current file, then the text, its lines and the pairs of lines.
+        let (ops, blobs) = count("0", size);
+        let actual = 3 + (size - 1) + size * 128 + size / 8;
+        assert_limit(&ops, &blobs, Limit::MergedBytes, actual as u64);
+        // The lines of the base count too.
+        let (ops, mut blobs) = count("0", size);
+        blobs.insert("other".into(), "\n".repeat(999).into_bytes());
+        let actual = (1 + 1 + 999) + (size - 1) + size * 128 + 1000 * size / 8;
+        assert_limit(&ops, &blobs, Limit::MergedBytes, actual as u64);
+        // One line less can be merged by line, and only what goes into the merge counts.
+        let (ops, blobs) = count("0", MAX_LINES);
+        assert_limit(
+            &ops,
+            &blobs,
+            Limit::MergedBytes,
+            1 + 1 + (MAX_LINES as u64 - 1),
+        );
     }
 
     #[test]
@@ -525,12 +637,12 @@ mod tests {
     #[test]
     fn comparisons_count_for_every_edit_also_when_contents_are_shared() {
         let blobs = contents(&[("base", "1\n2"), ("a", "X\n2")]);
-        // 2 + 2 lines: 3 to look for conflicts, 1 + 2 + 2 to merge.
+        // 2 + 2 lines: 3 to look for conflicts, 2 + 2 to merge.
         assert_limit(
             &edits(&["a", "a", "a"]),
             &blobs,
             Limit::ComparedLines,
-            8 * (4 + 16),
+            7 * (4 + 16),
         );
     }
 
@@ -732,13 +844,13 @@ mod tests {
         // comparison, contended place and list of dependencies, and now and then in a long one.
         let count = |ops: &[Operation]| asked(ops, &blobs);
         assert_eq!(count(&of_kind(OperationKind::PutFile)), 120);
-        assert_eq!(count(&of_kind(OperationKind::EditFile)), 200);
-        assert_eq!(count(&edits(&["a", "c"])), 23);
-        assert_eq!(count(&edits(&["a", "b"])), 29);
+        assert_eq!(count(&of_kind(OperationKind::EditFile)), 160);
+        assert_eq!(count(&edits(&["a", "c"])), 24);
+        assert_eq!(count(&edits(&["a", "b"])), 30);
         let mut long = edits(&["a", "b"]);
         long[1].causal_deps = vec!["o0".to_owned()].into();
-        assert_eq!(count(&long), 14);
+        assert_eq!(count(&long), 12);
         long[1].causal_deps = vec!["o0".to_owned(); 10 * 256].into();
-        assert_eq!(count(&long), 24);
+        assert_eq!(count(&long), 22);
     }
 }

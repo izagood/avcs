@@ -239,7 +239,9 @@ pub(crate) fn review(
     if tree.is_none() && extra.is_none() {
         return Ok(review);
     }
-    let (now, overlaps) = found.reduce(&heard)?;
+    let (mut now, overlaps) = found.reduce(&heard)?;
+    // Only the oids are compared, and more is reduced below.
+    now.synth_blobs.clear();
     match tree {
         Some((tree, _, _)) if tree == now.tree_hash => review.changed_by.clear(),
         Some((_, asked, work)) => {
@@ -252,6 +254,8 @@ pub(crate) fn review(
         }
         None => {}
     }
+    // Not needed below either, where more is reduced.
+    drop(overlaps);
     let Some((results, lifting, more)) = extra else {
         return Ok(review);
     };
