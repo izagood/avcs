@@ -494,11 +494,15 @@ fn judge(store: Source, request: &Finalize, basis: &Basis) -> Result<Option<Refu
     let folds = change.folds(store, trust, request.view);
     let (mut authors, mut passers) = (BTreeSet::<String>::new(), BTreeSet::new());
     let mut unclear = BTreeMap::new();
-    let mut leaves = false;
-    if protection.is_some() {
-        let gone = change.gone(&folds)?;
-        leaves = !gone.all.is_empty();
-        authors = folds.displaced_by(&change.replaced, gone, change.now(), change.by_view())?;
+    let gone = match &protection {
+        Some(_) => change.gone(&folds)?,
+        None => Gone::default(),
+    };
+    let mut leaves = !gone.all.is_empty();
+    let mut files = HashSet::new();
+    if leaves {
+        (authors, files) =
+            folds.displaced_by(&change.replaced, &gone, change.now(), change.by_view())?;
     }
     let Change {
         history,
@@ -527,19 +531,43 @@ fn judge(store: Source, request: &Finalize, basis: &Basis) -> Result<Option<Refu
         // If that failed, it is told where they are counted.
         let approvers = said.iter().flatten().flatten().map(|a| a.what.by.clone());
         let approvers = approvers.collect();
-        let asked = |p: &Protection| head::Asked {
+        let others = protection
+            .as_ref()
+            .is_some_and(|p| !p.required_checks.is_empty());
+        let mut work = head::Work::new();
+        if leaves {
+            let asked = head::Asked {
+                first: &approvers,
+                others,
+                known: &authors,
+            };
+            let left = head::Left {
+                ops: &gone.all,
+                files: &files,
+            };
+            let scope = folds.scope(!change.by_view(), None);
+            let view = request.view;
+            let found = head::leaving_by(store, trust, view, scope, &left, asked, &mut work)?;
+            authors.extend(found.decided);
+            passers = found.passed;
+            unclear = found.unknown;
+        }
+        let asked = head::Asked {
             first: &approvers,
-            others: !p.required_checks.is_empty(),
+            others,
+            known: &authors,
         };
         let tree = protection.as_ref();
-        let tree = tree.map(|p| (head.tree_hash.as_str(), asked(p)));
+        let tree = tree.map(|_| (head.tree_hash.as_str(), asked, &mut work));
         let review = head::review(store, trust, request.view, replaced, tree, false)?;
         if !review.weakened.is_empty() {
             return Ok(Some(Refusal::Weakened(review.weakened)));
         }
         authors.extend(review.changed_by);
-        passers = review.passed_by;
-        unclear = review.unknown;
+        passers.extend(review.passed_by);
+        for (who, decides) in review.unknown {
+            *unclear.entry(who).or_default() |= decides;
+        }
         leaves |= review.differs;
     }
     let (Some(protection), Some(case), Some(said)) = (&protection, &mut case, said) else {
@@ -643,6 +671,7 @@ impl Change {
 }
 
 /// Operations of the head that leave.
+#[derive(Default)]
 struct Gone {
     all: HashSet<String>,
     /// Those of them that the head by itself does without now, whatever else there is.
@@ -881,16 +910,20 @@ impl Folds<'_> {
     /// The view, or if not `whole` only what is in the history. `head` is taken for the operations
     /// of the protected head, if given.
     fn fold(&self, whole: bool, head: Option<&HashSet<String>>) -> Result<Fold, RepoError> {
-        let within = (!whole).then_some(self.within);
-        let scope = Scope {
-            within,
+        let options = FoldOptions::default();
+        let scope = self.scope(!whole, head);
+        fold(self.store, self.trust, self.view, &options, scope)
+    }
+
+    /// What [`fold`](Self::fold) takes for given; `own` if it is only what is in the history.
+    fn scope<'s>(&'s self, own: bool, head: Option<&'s HashSet<String>>) -> Scope<'s> {
+        Scope {
+            within: own.then_some(self.within),
             head,
             // See `history` and `lost`.
             gaps: true,
             lenient: false,
-        };
-        let options = FoldOptions::default();
-        fold(self.store, self.trust, self.view, &options, scope)
+        }
     }
 
     /// The state that `proposed` stands for, if the operations in its history give its tree, and
@@ -941,11 +974,7 @@ impl Folds<'_> {
         head: Option<&Checkpoint>,
         now: &Fold,
     ) -> Result<Gone, RepoError> {
-        let without = |fold: &Fold, oid: &String| {
-            use OperationStatus::{Accepted, Superseded};
-            let status = fold.reduction.statuses.get(oid);
-            !matches!(status, Some(Accepted | Superseded))
-        };
+        let without = |fold: &Fold, oid: &String| !head::is_there(&fold.reduction, oid);
         let out = replaced.iter().filter(|oid| without(now, oid));
         let mut all: HashSet<String> = out.cloned().collect();
         let mut by_head = HashSet::new();
@@ -973,21 +1002,17 @@ impl Folds<'_> {
     /// Who may have brought about that `gone`, operations among `replaced`, those of the head,
     /// [leave](Change::gone): whoever wrote or promoted others in `now` that are about the same
     /// files, and whoever decided about either. If `now` is not the whole view, but what is in the
-    /// history, not who only decided about what the head does without by itself.
+    /// history, not who only decided about what the head does without by itself. Also returns the
+    /// paths of these files. Whose word matters in another way, [`head::leaving_by`] tells.
     fn displaced_by(
         &self,
         replaced: &HashSet<String>,
-        gone: Gone,
+        gone: &Gone,
         now: &Fold,
         by_view: bool,
-    ) -> Result<BTreeSet<String>, RepoError> {
-        let Gone {
-            all: mut gone,
-            by_head,
-        } = gone;
-        if gone.is_empty() {
-            return Ok(BTreeSet::new());
-        }
+    ) -> Result<(BTreeSet<String>, HashSet<String>), RepoError> {
+        let Gone { all, by_head } = gone;
+        let mut gone = all.clone();
         let mut records = Records::new(self.store, self.trust, self.view);
         let mut read_op = |oid: &String| match if_present(read(self.store, oid))? {
             Some(obj) => {
@@ -1027,7 +1052,8 @@ impl Folds<'_> {
                 people.insert(decision.what.decided_by.id);
             }
         }
-        Ok(people)
+        let path = |key: String| key.strip_prefix("file:").map(str::to_owned);
+        Ok((people, files.into_iter().filter_map(path).collect()))
     }
 
     /// Whether the tree of `fold`, made of the `whole` view or not, stays once the checkpoint is

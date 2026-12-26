@@ -3373,3 +3373,127 @@ fn whoever_decides_against_the_head_does_not_approve_that_if_its_history_stays()
         assert_eq!(by("human:w", &second), "finalized", "{n}");
     }
 }
+
+/// Reject `ops` as `by`.
+fn reject(t: &Team, by: &str, key: &Keypair, ops: &[&String]) {
+    t.r.put(decision(by, &[], ops), Some(key));
+}
+
+/// What `people` get who approve alone, each with what is in the history now and with all of `ops`.
+fn alone(t: &Team, ops: &[&str], people: &[(&str, &Keypair, &str)]) {
+    for (by, key, expected) in people {
+        let head = t.head().unwrap();
+        assert_eq!(approved_by(t, by, key), *expected, "{by}");
+        t.r.store.set_ref("head:main", &head).unwrap();
+        assert_eq!(all_approved_by(t, ops, by, key), *expected, "{by}");
+        t.r.store.set_ref("head:main", &head).unwrap();
+    }
+}
+
+#[test]
+fn whoever_brings_about_what_leaves_does_not_approve_that() {
+    for both in [false, true] {
+        let t = Team::new(json!({ "requiredApprovals": 1 }));
+        let second = t.r.member("human:w", "reviewer");
+        let third = t.r.member("human:v", "reviewer");
+        let ai = t.r.member("ai:b", "proposer");
+        let b = t.write("b");
+        let old = t.write("a");
+        t.r.passes(&old, "ci:x", Some(&t.ci));
+        advance(&t);
+        let new = write_of(&t, "a", "new", "ai_agent", "ai:b", &ai);
+        t.r.passes(&new, "ci:x", Some(&t.ci));
+        let more = ["x", "y", "z"].map(|path| t.write(path));
+        // Whoever says what makes no difference may approve.
+        let other = t.write("c");
+        t.result(&other, "human:v", Some(&third), json!({ "kind": "lint" }));
+        let more: Vec<&String> = more.iter().collect();
+        reject(&t, "human:r", &t.reviewer, &more);
+        if both {
+            reject(&t, "human:w", &second, &more);
+        }
+        assert_eq!(content(&t, "a"), "new");
+        let ops = [&b, &old, &new, &other].map(String::as_str);
+        let expected = if both { "approvals" } else { "finalized" };
+        alone(
+            &t,
+            &ops,
+            &[
+                ("human:r", &t.reviewer, "approvals"),
+                ("human:w", &second, expected),
+                ("human:v", &third, "finalized"),
+                ("human:m", &t.maintainer, "finalized"),
+            ],
+        );
+    }
+}
+
+#[test]
+fn whoever_brings_it_about_by_checks_does_not_approve_that_but_these_count() {
+    let checks = [json!([]), json!(["unit_test"])];
+    for (both, checks) in [false, true]
+        .iter()
+        .flat_map(|b| checks.iter().map(move |c| (*b, c)))
+    {
+        let t = Team::new(json!({ "requiredApprovals": 1 }));
+        let second = t.r.member("human:w", "reviewer");
+        let ai = t.r.member("ai:b", "proposer");
+        let b = t.write("b");
+        let old = t.write("a");
+        t.r.passes(&old, "ci:x", Some(&t.ci));
+        advance(&t);
+        let new = write_of(&t, "a", "new", "ai_agent", "ai:b", &ai);
+        let more = write_of(&t, "x", "more", "ai_agent", "ai:b", &ai);
+        for op in [&new, &more] {
+            t.result(op, "human:r", Some(&t.reviewer), json!({}));
+            if both {
+                t.result(op, "human:w", Some(&second), json!({}));
+            }
+        }
+        assert_eq!(content(&t, "a"), "new");
+        let ops = [&b, &old, &new, &more].map(String::as_str);
+        let expected = if both { "approvals" } else { "finalized" };
+        t.r.protection(json!({ "requiredApprovals": 1, "requiredChecks": checks }));
+        alone(
+            &t,
+            &ops,
+            &[
+                ("human:r", &t.reviewer, "approvals"),
+                ("human:w", &second, expected),
+                ("human:m", &t.maintainer, "finalized"),
+            ],
+        );
+    }
+}
+
+#[test]
+fn whoever_brings_it_about_does_not_approve_that_however_the_head_was_made() {
+    for both in [false, true] {
+        let t = Team::new(json!({ "requiredApprovals": 1 }));
+        let second = t.r.member("human:w", "reviewer");
+        let [ai, last] = ["ai:b", "ai:c"].map(|by| t.r.member(by, "proposer"));
+        let first = write_of(&t, "a", "same", "ai_agent", "ai:a", &t.ai);
+        t.r.passes(&first, "ci:x", Some(&t.ci));
+        let twin = write_of(&t, "a", "same", "ai_agent", "ai:c", &last);
+        let b = t.after("b", &[&first, &twin], Some(&t.ai));
+        advance(&t);
+        let new = write_of(&t, "a", "new", "ai_agent", "ai:b", &ai);
+        t.result(&new, "ci:x", Some(&t.ci), json!({ "kind": "lint" }));
+        assert_eq!(content(&t, "a"), "same");
+        reject(&t, "human:r", &t.reviewer, &[&first]);
+        if both {
+            reject(&t, "human:w", &second, &[&first]);
+        }
+        assert_eq!(content(&t, "a"), "new");
+        let expected = if both { "approvals" } else { "finalized" };
+        for (by, key, expected) in [
+            ("human:r", &t.reviewer, "approvals"),
+            ("human:w", &second, expected),
+            ("human:m", &t.maintainer, "finalized"),
+        ] {
+            let head = t.head().unwrap();
+            assert_eq!(all_approved_by(&t, &[&b, &new], by, key), expected, "{by}");
+            t.r.store.set_ref("head:main", &head).unwrap();
+        }
+    }
+}

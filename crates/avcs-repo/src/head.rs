@@ -40,6 +40,29 @@ pub(crate) struct Asked<'a> {
     pub first: &'a BTreeSet<String>,
     /// Whether also about everybody else who decided anything.
     pub others: bool,
+    /// Not about these: they are known to answer for something already.
+    pub known: &'a BTreeSet<String>,
+}
+
+/// How much work is left to find out who answers for something, see [`WORK`]. All that is asked for
+/// one judgment shares it.
+pub(crate) struct Work(u64);
+
+impl Work {
+    pub fn new() -> Self {
+        #[cfg(not(test))]
+        let work = WORK;
+        #[cfg(test)]
+        let work = OTHER_WORK.get().unwrap_or(WORK);
+        Self(work)
+    }
+}
+
+/// Operations of a protected head that leave its files, and the paths they are about.
+#[derive(PartialEq, Eq)]
+pub(crate) struct Left<'a> {
+    pub ops: &'a HashSet<String>,
+    pub files: &'a HashSet<String>,
 }
 
 /// What a passing piece of evidence counts for, by its kind.
@@ -181,7 +204,7 @@ pub(crate) fn review(
     trust: &Trust,
     view: &str,
     head: &HashSet<String>,
-    tree: Option<(&str, Asked)>,
+    tree: Option<(&str, Asked, &mut Work)>,
     lenient: bool,
 ) -> Result<Review, RepoError> {
     let mut held = Records::new(store, trust, view);
@@ -219,10 +242,11 @@ pub(crate) fn review(
     // Only the oids are compared, and more is reduced below.
     now.synth_blobs.clear();
     match tree {
-        Some((tree, _)) if tree == now.tree_hash => review.changed_by.clear(),
-        Some((_, asked)) => {
+        Some((tree, _, _)) if tree == now.tree_hash => review.changed_by.clear(),
+        Some((_, asked, work)) => {
             review.differs = true;
-            let found = answerable(&found, &mut heard, &now, &overlaps, asked)?;
+            let seen = Seen::tree(&now);
+            let found = answerable(&found, &mut heard, (&now, &overlaps), seen, asked, work)?;
             review.changed_by.extend(found.decided);
             review.passed_by = found.passed;
             review.unknown = found.unknown;
@@ -269,6 +293,71 @@ pub(crate) fn review(
     weakened.sort();
     review.weakened = weakened.into_iter().collect();
     Ok(review)
+}
+
+/// Whose word matters for that `left` leaves the files of the view, reduced as `scope` says, or for what
+/// these files hold instead.
+pub(crate) fn leaving_by(
+    store: Source,
+    trust: &Trust,
+    view: &str,
+    scope: Scope,
+    left: &Left,
+    asked: Asked,
+    work: &mut Work,
+) -> Result<Answerable, RepoError> {
+    let mut found = gather(store, trust, view, &FoldOptions::default(), scope)?;
+    let mut heard = hear(&mut found)?;
+    let (now, overlaps) = found.reduce(&heard)?;
+    let seen = Seen::left(left, &now);
+    answerable(&found, &mut heard, (&now, &overlaps), seen, asked, work)
+}
+
+/// What of a reduction it is asked about who answers for it.
+#[derive(Clone, PartialEq, Eq)]
+enum Seen<'a> {
+    /// All files, by the hash of the tree.
+    Tree(String),
+    /// Some operations and files.
+    Left {
+        left: &'a Left<'a>,
+        /// Those of the operations that are part of the files.
+        there: BTreeSet<&'a str>,
+        /// What each of the files holds.
+        files: BTreeMap<&'a str, Option<String>>,
+    },
+}
+
+impl<'a> Seen<'a> {
+    fn tree(now: &Reduction) -> Self {
+        Self::Tree(now.tree_hash.clone())
+    }
+
+    fn left(left: &'a Left, now: &Reduction) -> Self {
+        let ops = left.ops.iter().map(String::as_str);
+        let files = left.files.iter();
+        Self::Left {
+            left,
+            there: ops.filter(|op| is_there(now, op)).collect(),
+            files: files
+                .map(|path| (path.as_str(), now.tree.get(path).cloned()))
+                .collect(),
+        }
+    }
+
+    /// The same of another reduction.
+    fn of(&self, now: &Reduction) -> Self {
+        match self {
+            Self::Tree(_) => Self::tree(now),
+            Self::Left { left, .. } => Self::left(left, now),
+        }
+    }
+}
+
+/// Whether the operation is part of the files, or what replaced it is.
+pub(crate) fn is_there(now: &Reduction, op: &str) -> bool {
+    use avcs_objects::OperationStatus::{Accepted, Superseded};
+    matches!(now.statuses.get(op), Some(Accepted | Superseded))
 }
 
 /// What somebody decided about an operation. The greatest counts: see [`avcs_reducer::verdicts`].
@@ -902,11 +991,11 @@ impl Effect {
     }
 }
 
-/// Tells whether the tree is another one without some of what was heard.
+/// Tells whether what is [`Seen`] is something else without some of what was heard.
 struct Trials<'a> {
     found: &'a Gathered<'a>,
     index: &'a Index<'a>,
-    tree: &'a str,
+    seen: &'a Seen<'a>,
     whole: Effect,
     standing: HashMap<String, i64>,
     /// The answers so far, by what was different, as long as there is `room` for them.
@@ -933,7 +1022,7 @@ impl<'a> Trials<'a> {
         found: &'a Gathered,
         heard: &Heard,
         index: &'a Index,
-        tree: &'a str,
+        seen: &'a Seen<'a>,
         (room, work): (usize, u64),
     ) -> Self {
         let decided = heard.decisions.iter().map(|d| named_in(d).count());
@@ -944,7 +1033,7 @@ impl<'a> Trials<'a> {
         Self {
             found,
             index,
-            tree,
+            seen,
             whole: Effect::of(found, heard, index),
             standing: heard.standing(&found.ops),
             known: HashMap::new(),
@@ -1004,7 +1093,7 @@ impl<'a> Trials<'a> {
                     true => self.found.reduce_with(heard, &self.standing),
                     false => self.found.reduce(heard),
                 };
-                now.map(|(now, open)| Some(Trial::of(&now, &open, self.tree, self.index, those)))
+                now.map(|(now, open)| Some(Trial::of(&now, &open, self.seen, self.index, those)))
             }
         };
         taken.put_back(heard);
@@ -1042,12 +1131,12 @@ impl Trial {
     fn of(
         now: &Reduction,
         open: &[FileConflict],
-        tree: &str,
+        seen: &Seen,
         index: &Index,
         those: &HashSet<usize>,
     ) -> Self {
         let mut trial = Self {
-            differs: now.tree_hash != tree,
+            differs: seen.of(now) != *seen,
             ..Self::default()
         };
         if trial.differs || those.is_empty() {
@@ -1474,17 +1563,17 @@ enum Against {
 
 /// Whose word matters for a tree.
 #[derive(Debug, Default, PartialEq, Eq)]
-struct Answerable {
+pub(crate) struct Answerable {
     /// Those who decided about its operations.
-    decided: BTreeSet<String>,
+    pub decided: BTreeSet<String>,
     /// Those who only reported something about them.
-    passed: BTreeSet<String>,
+    pub passed: BTreeSet<String>,
     /// Those for whom it was not found out, and whether they decided anything.
-    unknown: BTreeMap<String, bool>,
+    pub unknown: BTreeMap<String, bool>,
 }
 
-/// Whose word matters for the tree of `now`, which `found` gives by what was `heard`, of those who
-/// are `asked` about. `open` are its conflicts by lines.
+/// Whose word matters for what is `seen` of `now`, which `found` gives by what was `heard`, of those
+/// who are `asked` about. `open` are its conflicts by lines. Below, that is called its tree.
 ///
 /// That is everybody without whom the tree would be another one. If others say the same as somebody
 /// about an operation, or something else that comes down to it, neither would be missed. So the tree
@@ -1497,35 +1586,38 @@ struct Answerable {
 fn answerable(
     found: &Gathered,
     heard: &mut Heard,
-    now: &Reduction,
-    open: &[FileConflict],
+    now: (&Reduction, &[FileConflict]),
+    seen: Seen,
     asked: Asked,
+    work: &mut Work,
 ) -> Result<Answerable, RepoError> {
-    #[cfg(not(test))]
-    let work = WORK;
+    let (answer, left) = answerable_within(found, heard, now, seen, asked, (KNOWN_BYTES, work.0))?;
     #[cfg(test)]
-    let work = OTHER_WORK.get().unwrap_or(WORK);
-    answerable_within(found, heard, now, open, asked, (KNOWN_BYTES, work))
+    SHARED.with_borrow_mut(|shared| shared.push((work.0, left)));
+    work.0 = left;
+    Ok(answer)
 }
 
 #[cfg(test)]
 thread_local! {
     /// Taken instead of [`WORK`].
     static OTHER_WORK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// How much work was left before and after each [`answerable`].
+    static SHARED: std::cell::RefCell<Vec<(u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// [`answerable`], where the answers that are kept take up at most `room` bytes, and which is at most
-/// that much `work`.
+/// that much `work`. Also returns how much of that is left.
 fn answerable_within(
     found: &Gathered,
     heard: &mut Heard,
-    now: &Reduction,
-    open: &[FileConflict],
+    (now, open): (&Reduction, &[FileConflict]),
+    seen: Seen,
     asked: Asked,
     (room, work): (usize, u64),
-) -> Result<Answerable, RepoError> {
+) -> Result<(Answerable, u64), RepoError> {
     let index = Index::new(found, heard, &overlapping(now, open))?;
-    let mut trials = Trials::new(found, heard, &index, &now.tree_hash, (room, work));
+    let mut trials = Trials::new(found, heard, &index, &seen, (room, work));
     let mut answerable = Answerable::default();
     let trust = found.records.trust;
     let mut people = Vec::new();
@@ -1533,6 +1625,10 @@ fn answerable_within(
         let mut first = asked.first.iter();
         let first = first.any(|name| trust.same_person(name, &names[0]));
         if !first && !asked.others {
+            continue;
+        }
+        let mut known = asked.known.iter();
+        if known.any(|name| trust.same_person(name, &names[0])) {
             continue;
         }
         found.records.store.go_on()?;
@@ -1571,7 +1667,7 @@ fn answerable_within(
         };
         place.extend(names);
     }
-    Ok(answerable)
+    Ok((answerable, trials.left))
 }
 
 /// Whether the tree would be another one without all that `who` says, or without all of it that
@@ -1961,6 +2057,7 @@ mod tests {
         Asked {
             first,
             others: false,
+            known: const { &BTreeSet::new() },
         }
     }
 
@@ -1968,7 +2065,8 @@ mod tests {
     fn told(found: &Gathered, heard: &mut Heard, people: &[&str]) -> Answerable {
         let (now, open) = found.reduce(heard).unwrap();
         let people = people.iter().map(|p| p.to_string()).collect();
-        answerable(found, heard, &now, &open, asked(&people)).unwrap()
+        let (seen, work) = (Seen::tree(&now), &mut Work::new());
+        answerable(found, heard, (&now, &open), seen, asked(&people), work).unwrap()
     }
 
     /// How often somebody would be missed, two would only together, somebody would for a part of
@@ -2068,8 +2166,11 @@ mod tests {
             let everybody = names.map(String::from).into();
             let within = |heard: &mut Heard, room, work| {
                 let open = &open;
-                answerable_within(&found, heard, &now, open, asked(&everybody), (room, work))
+                let seen = Seen::tree(&now);
+                let limits = (room, work);
+                answerable_within(&found, heard, (&now, open), seen, asked(&everybody), limits)
                     .unwrap()
+                    .0
             };
             let all = within(&mut heard, KNOWN_BYTES, WORK);
             assert_eq!(within(&mut heard, 0, WORK), all, "{round}");
@@ -2384,7 +2485,8 @@ mod tests {
             let (now, open) = found.reduce(&heard).unwrap();
             let index = Index::new(&found, &heard, &overlapping(&now, &open)).unwrap();
             let limits = (KNOWN_BYTES, WORK);
-            let mut trials = Trials::new(&found, &heard, &index, &now.tree_hash, limits);
+            let seen = Seen::tree(&now);
+            let mut trials = Trials::new(&found, &heard, &index, &seen, limits);
             let mut people = index.people.iter();
             let who = people.position(|names| names.iter().any(|name| name == "human:p"));
             let who = who.unwrap();
@@ -2435,15 +2537,15 @@ mod tests {
             let told = answerable_within(
                 &found,
                 &mut heard,
-                &now,
-                &open,
+                (&now, &open),
+                Seen::tree(&now),
                 asked(&people),
                 (KNOWN_BYTES, work),
             );
             (told, PUT_TOGETHER.get())
         };
         let (told, count) = within(0, usize::MAX);
-        assert!(told.unwrap().unknown.contains_key("human:p"));
+        assert!(told.unwrap().0.unknown.contains_key("human:p"));
         assert_eq!(count, 0);
         let (told, count) = within(WORK, usize::MAX);
         assert!(told.is_ok() && count > 60, "{count}");
@@ -2469,7 +2571,14 @@ mod tests {
             let records = Records::new(Source::new(&r.store), &trust, "main");
             let found = Gathered::of(records, ops, HashMap::new());
             let index = Index::new(&found, &heard, &[]).unwrap();
-            Trials::new(&found, &heard, &index, "", (0, WORK)).reducing
+            Trials::new(
+                &found,
+                &heard,
+                &index,
+                &Seen::Tree(String::new()),
+                (0, WORK),
+            )
+            .reducing
         };
         assert_eq!(reducing(15), reducing(0) + 15);
     }
@@ -2531,7 +2640,8 @@ mod tests {
         let found = Gathered::of(records, ops, HashMap::new());
         let tree = found.reduce(&heard).unwrap().0.tree_hash;
         let index = Index::new(&found, &heard, &[]).unwrap();
-        let mut trials = Trials::new(&found, &heard, &index, &tree, (2_000, WORK));
+        let seen = Seen::Tree(tree.clone());
+        let mut trials = Trials::new(&found, &heard, &index, &seen, (2_000, WORK));
         for op in 0..20 {
             let own = Words {
                 reported_any: HashSet::from([op]),
@@ -2625,6 +2735,74 @@ mod tests {
         let first = enough(&[&little]);
         assert!(first > 0 && first < alone, "{first} {alone}");
         assert_eq!(within(None, &[]), Verdict::Finalized);
+    }
+
+    #[test]
+    fn whose_word_about_what_leaves_is_not_found_out_does_not_approve_it() {
+        let r = Repo::new();
+        r.protection(json!({ "requiredApprovals": 1 }));
+        let [ai, other, ci] = ["ai:a", "ai:b", "ci:x"].map(|by| r.member(by, "proposer"));
+        let reviewer = r.member("human:r", "reviewer");
+        let maintainer = r.member("human:m", "maintainer");
+        r.write("a", "ai:a", Some(&ai), json!({}));
+        let stays = r.write("b", "ai:a", Some(&ai), json!({}));
+        let start = approved_by(&r, &[("human:m", &maintainer)], &maintainer);
+        assert_eq!(start, Verdict::Finalized);
+        let new = r.write_blob("a", &r.blob("new"), &[], &ai);
+        r.passes(&new, "ci:x", Some(&ci));
+        r.write("c", "ai:b", Some(&other), json!({}));
+        // It makes no difference.
+        r.passes(&stays, "human:r", Some(&reviewer));
+        let within = |work| {
+            OTHER_WORK.set(work);
+            let verdict = approved_by(&r, &[("human:r", &reviewer)], &maintainer);
+            OTHER_WORK.set(None);
+            verdict
+        };
+        let refused = within(Some(0));
+        let unclear = matches!(refused, Verdict::Refused(Refusal::Unclear { .. }));
+        assert!(unclear, "{refused:?}");
+        assert_eq!(within(None), Verdict::Finalized);
+    }
+
+    /// All that is asked for one judgment, which is not about whoever is known already.
+    #[test]
+    fn what_leaves_and_what_changed_the_head_share_the_work() {
+        let spent = |also: bool| {
+            let r = Repo::new();
+            r.protection(json!({ "requiredApprovals": 1 }));
+            let ai = r.member("ai:a", "proposer");
+            let [reviewer, second] = ["human:r", "human:w"].map(|by| r.member(by, "reviewer"));
+            let maintainer = r.member("human:m", "maintainer");
+            let leaves = r.write("a", "ai:a", Some(&ai), json!({}));
+            let stays = r.write("b", "ai:a", Some(&ai), json!({}));
+            let start = approved_by(&r, &[("human:m", &maintainer)], &maintainer);
+            assert_eq!(start, Verdict::Finalized);
+            r.put(
+                json!({ "type": "decision", "conflictId": "c", "chosenOps": [],
+                    "rejectedOps": [leaves], "decidedBy": { "kind": "human", "id": "human:w" },
+                    "reason": "r", "createdAt": "1" }),
+                Some(&second),
+            );
+            r.passes(&stays, "human:r", Some(&reviewer));
+            let mut by = vec![("human:r", &reviewer)];
+            by.extend(also.then_some(("human:w", &second)));
+            SHARED.take();
+            assert_eq!(approved_by(&r, &by, &maintainer), Verdict::Finalized);
+            SHARED.take()
+        };
+        let shared = spent(false);
+        let [(before, between), (then, after)] = shared[..] else {
+            panic!("{shared:?}");
+        };
+        assert_eq!((before, between), (WORK, then));
+        assert!(before > between && between > after, "{shared:?}");
+        // Whoever is found by what leaves is not looked at again.
+        let [(before, between), (then, last)] = spent(true)[..] else {
+            panic!();
+        };
+        assert!(before - between > shared[0].0 - shared[0].1);
+        assert_eq!(then - last, shared[1].0 - after);
     }
 
     #[test]
