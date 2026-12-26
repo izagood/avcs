@@ -132,16 +132,61 @@ impl<'s> Keys<'s> {
         Ok(())
     }
 
-    /// The public half of the key that this device signs as `id` with.
+    /// The public half of the key that this device holds for `id`, to tell others whose it is. It is
+    /// an error if the store has a file for a key of `id`, whatever is in it: a person has to say
+    /// first which key is theirs.
     pub fn public(&self, id: &str) -> Result<Option<PublicKey>, CliError> {
-        let key = match held(&self.own, id)? {
-            Some(key) => Some(key),
-            None => held(&self.machine, id)?,
-        };
+        let key = held(&self.machine, id)?;
+        if let Some(file) = self.in_store(id)? {
+            return Err(self.whose(id, &file, key.as_ref()));
+        }
         let public = key.map(|key| {
             public_key_from_private(&key.private_key).and_then(|pem| PublicKey::from_pem(&pem))
         });
         Ok(public.transpose().map_err(StoreError::from)?)
+    }
+
+    /// The file in the store for a key of `id`, if there is one. The keys of this device are not
+    /// taken for some of the store, even if they are in the same directory.
+    fn in_store(&self, id: &str) -> Result<Option<PathBuf>, CliError> {
+        let Ok(file) = self.own.path(id) else {
+            return Ok(None);
+        };
+        match fs::symlink_metadata(&file) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            found => found.map_err(CliError::at(&file))?,
+        };
+        let real = |keys: &Keystore| fs::canonicalize(keys.dir()).ok();
+        let is_shared = real(&self.own).is_some_and(|dir| real(&self.machine) == Some(dir));
+        Ok((!is_shared).then_some(file))
+    }
+
+    /// What to do about `file`, a key of `id` in the store, when this device holds `key` for them.
+    fn whose(&self, id: &str, file: &Path, key: Option<&KeyFile>) -> CliError {
+        let shown = file.display();
+        let machine = self.machine.path(id).unwrap_or_else(|_| self.machine.dir());
+        let machine = machine.display();
+        let own = held(&self.own, id).ok().flatten();
+        let next = match (key, own) {
+            (_, None) => "it cannot be read as a key: delete it".to_owned(),
+            (None, _) => format!(
+                "if you made this key, move it to this device with `avcs key import '{shown}'` and \
+                 delete the file; if not, only delete the file"
+            ),
+            (Some(key), Some(own)) if key.private_key == own.private_key => format!(
+                "this device holds the same key, in {machine}: if you made it, delete the file in \
+                 the repo; if not, delete both"
+            ),
+            _ => format!(
+                "this device holds another one, in {machine}: if that is yours, delete the file in \
+                 the repo; if the one in the repo is, `avcs key import '{shown}'` puts it in the \
+                 place of the other, and then delete the file"
+            ),
+        };
+        CliError::told(format!(
+            "this repo has a key of {id} in {shown}. A key can come with a repo, so it does not say \
+             whose it is, and nothing was done\n  {next}"
+        ))
     }
 
     /// List `key` in the store as that of `id`, whatever is listed so far.

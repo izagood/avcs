@@ -88,11 +88,20 @@ fn add(args: &Args, output: &mut Output) -> Result<(), CliError> {
     let oid = to.appoint(id, &key, role.clone())?;
     to.flush()?;
     keys.list_member(id, &key)?;
-    output.say(format!("{oid} recorded — {id} is a {role} here"));
+    let (this, others): (Vec<_>, Vec<_>) = held(&memberships(&store)?, |m| m.actor == id)
+        .into_iter()
+        .partition(|(k, _)| k.0 == key);
+    let counts = this.first().map_or(role.as_str(), |(_, role)| role);
+    output.say(format!("{oid} recorded — {id} is a {counts} here"));
     output.say(format!("  key {}", Root(key).fingerprint()));
-    let others = held(&memberships(&store)?, |m| {
-        m.actor == id && m.key != Some(key)
-    });
+    if counts != role.as_str() {
+        output.note(format!(
+            "{id} was a {counts} with this key before, and the highest role of a key counts, so they \
+             did not become a {role} — for that, turn the key off with `avcs member revoke {}` and \
+             appoint them with a new one",
+            &Root(key).fingerprint()[..16]
+        ));
+    }
     for (key, role) in others {
         output.note(format!(
             "{id} also has the key {} with the role {role}, which goes on counting — turn it off with \
@@ -244,13 +253,18 @@ fn resign(args: &Args, output: &mut Output) -> Result<(), CliError> {
     tell_redactions(&store, output)
 }
 
-/// What `m` says, in one line.
+/// What `m` says, in one line. Nobody may have confirmed it, so what is free text is in quotes.
 fn what(m: &Membership) -> String {
     let key = m
         .key
         .map_or("no usable key".into(), |k| Root(k).fingerprint());
     let verb = if m.revokes { "revokes" } else { "appoints" };
-    format!("{}  {verb} {} ({})  key {key}", m.oid, m.actor, m.role)
+    let quoted = |text: &str| serde_json::Value::from(text).to_string();
+    let role = match RoleName::KNOWN.iter().any(|r| r.as_str() == m.role) {
+        true => m.role.clone(),
+        false => quoted(&m.role),
+    };
+    format!("{}  {verb} {} ({role})  key {key}", m.oid, quoted(&m.actor))
 }
 
 fn list(output: &mut Output) -> Result<(), CliError> {
