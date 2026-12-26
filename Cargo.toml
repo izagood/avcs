@@ -19,14 +19,19 @@ avcs-store = { path = "crates/avcs-store", version = "0.1.0" }
 base64 = "0.23"
 ed25519-dalek = "3"
 getrandom = "0.4"
+httpdate = "1"
 # 두 파일을 한 번에 맞바꾸는 호출이 표준 라이브러리에 없다.
 rustix = { version = "1", default-features = false, features = ["fs", "std"] }
+# ring: 다른 암호 구현(aws-lc)은 빌드에 도구가 더 필요하다.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 # float_roundtrip: 기본 파서는 마지막 자리가 틀릴 수 있고, 그러면 같은 수가 다른 oid 가 된다.
 serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.11"
 thiserror = "2"
 unicode-normalization = "0.1"
+# gzip 은 켜지 않는다. 읽는 양의 상한은 받은 바이트로 센다.
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
