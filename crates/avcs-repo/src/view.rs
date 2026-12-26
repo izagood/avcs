@@ -981,6 +981,18 @@ impl Gathered<'_> {
         Ok((filtered.reduction, filtered.file_conflicts))
     }
 
+    /// The operations and the files that are left out because there is too much to merge.
+    pub fn without(
+        &self,
+        heard: &Heard,
+        reliability: &HashMap<String, i64>,
+    ) -> Result<(Vec<String>, Vec<String>), RepoError> {
+        let filtered = self.reduce_all(heard, reliability)?;
+        let ops = filtered.set_aside.into_iter().map(|a| a.op);
+        let files = filtered.unmerged.into_iter().map(|(file, _)| file);
+        Ok((ops.collect(), files.collect()))
+    }
+
     /// What `filtered` leaves out.
     fn left_out(&self, filtered: &Filtered) -> (Vec<SetAside>, Vec<Unmerged>) {
         let people = self.filter.as_ref().map(|known| &known.people);
