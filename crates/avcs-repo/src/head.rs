@@ -3160,6 +3160,145 @@ mod tests {
         }
     }
 
+    /// Whatever part of what somebody said is left out, it is found that the lines of a file are others
+    /// then, or it is not found out about them.
+    #[test]
+    fn whoever_spoke_about_edits_answers_for_every_order_of_them() {
+        // What is about another file lacks a test.
+        type Written<'a> = (&'a str, &'a str, &'a str, &'a str);
+        let more = |oid: &'static str, by| (oid, by, "", "");
+        let ways: [(Vec<Written>, Vec<&str>); 3] = [
+            (
+                vec![
+                    ("761", "ai:0", "edit_file risky", "x\nx\n"),
+                    ("233", "ai:1", "edit_file risky", "1\ny\n"),
+                    ("664", "ai:1", "edit_file", "x\nx\n"),
+                    ("419", "ai:2", "edit_file", "x\nx\n"),
+                    ("650", "ai:0", "edit_file", "x\n2\n"),
+                    ("507", "ai:0", "edit_file", "y\n2\n"),
+                    more("969", "ai:1"),
+                    more("774", "ai:0"),
+                ],
+                vec![
+                    "p lint 650",
+                    "r lint 761",
+                    "r - 650",
+                    "r lint 969",
+                    "q - 774",
+                    "r unit_test 761",
+                    "q e2e_test 761",
+                    "q lint 664",
+                    "r lint 761",
+                    "r - 650",
+                ],
+            ),
+            (
+                vec![
+                    ("195", "ai:1", "edit_file", "1\ny\n"),
+                    ("840", "ai:1", "edit_file risky", "x\nx\n"),
+                    ("960", "ai:2", "edit_file risky", "1\ny\n"),
+                    ("423", "ai:0", "edit_file", "1\ny\n"),
+                    ("650", "ai:2", "edit_file", "1\nx\n"),
+                    ("338", "ai:1", "edit_file", "1\nx\n"),
+                    ("373", "ai:0", "edit_file", "1\ny\n"),
+                    ("940", "ai:0", "edit_file", "y\n2\n"),
+                ],
+                vec![
+                    "r unit_test 195",
+                    "r - 960",
+                    "r lint 423",
+                    "r - 338",
+                    "r e2e_test 840",
+                    "r - 195",
+                ],
+            ),
+            (
+                vec![
+                    ("234", "ai:1", "edit_file risky", "1\nx\n"),
+                    ("883", "ai:1", "edit_file", "1\ny\n"),
+                    ("578", "ai:0", "edit_file", "1\ny\n"),
+                    ("700", "ai:1", "edit_file", "y\n2\n"),
+                    ("262", "ai:0", "edit_file", "y\n2\n"),
+                    more("373", "ai:0"),
+                ],
+                vec![
+                    "q lint 578",
+                    "r - 700",
+                    "r - 234",
+                    "p - 578",
+                    "r lint 234",
+                    "r - 373",
+                ],
+            ),
+        ];
+        let r = Repo::new();
+        let trust = Trust::load(&r.store).unwrap();
+        for (n, (written, said)) in ways.into_iter().enumerate() {
+            let base = "1\n2\n";
+            let mut blobs = HashMap::from([(base.to_owned(), base.into())]);
+            let mut ops = Vec::new();
+            for (oid, by, how, content) in written {
+                let (kind, content, path) = match how.split(' ').next().unwrap() {
+                    "" => ("put_file", base, oid),
+                    kind => (kind, content, "f"),
+                };
+                blobs.insert(content.to_owned(), content.into());
+                let mut body = json!({ "kind": kind, "path": path, "blobOid": content });
+                if kind == "edit_file" {
+                    body["baseBlobOid"] = json!(base);
+                }
+                let op = json!({ "type": "operation", "sessionOid": "s", "intentOid": "i",
+                    "actor": { "kind": "ai_agent", "id": by },
+                    "target": { "entityKind": "file", "entityId": path }, "body": body,
+                    "causalDeps": [], "declaredPurpose": "p", "lamport": ops.len() + 1,
+                    "createdAt": "t",
+                    "effects": { "changesBehavior": how.is_empty() || how.ends_with("risky") } });
+                let mut op: Operation = serde_json::from_value(op).unwrap();
+                op.oid = Some(oid.to_owned());
+                ops.push(op);
+            }
+            let (mut evidence, mut decisions) = (Vec::new(), Vec::new());
+            for (at, said) in said.iter().enumerate() {
+                let words: Vec<&str> = said.split(' ').collect();
+                let by = json!({ "kind": "human", "id": format!("human:{}", words[0]) });
+                if words[1] == "-" {
+                    let d = json!({ "conflictId": "c", "chosenOps": [], "rejectedOps": [words[2]],
+                        "decidedBy": by, "reason": "r", "createdAt": format!("{at:02}") });
+                    decisions.push(serde_json::from_value::<Decision>(d).unwrap());
+                } else {
+                    let e = json!({ "forOps": [words[2]], "result": "pass", "kind": words[1],
+                        "producedBy": by, "createdAt": format!("{at:02}") });
+                    evidence.push(serde_json::from_value::<Evidence>(e).unwrap());
+                }
+            }
+            let records = Records::new(Source::new(&r.store), &trust, "main");
+            let found = Gathered::of(records, ops, blobs);
+            let mut heard = Heard::of(evidence, decisions);
+            let result = told(&found, &mut heard, &["human:r"]);
+            let mut who = result.decided.iter().chain(&result.passed);
+            assert!(who.any(|name| name == "human:r"), "{n}: {result:?}");
+
+            // It is not found out with less to look at than that takes, nor with less work.
+            let (now, open) = found.reduce(&heard).unwrap();
+            let index = Index::new(&found, &heard, &overlapping(&now, &open)).unwrap();
+            let seen = Seen::tree(&now);
+            let edited = orders::Edited::of(&now, &heard, &index);
+            let mut trials = Trials::new(&found, &heard, &index, (&seen, &edited), (0, WORK));
+            let who = index.people.iter().position(|names| names[0] == "human:r");
+            let mut within = |work: u64, more: usize| {
+                trials.left = work;
+                let matters =
+                    orders::orders_matter(&mut trials, &mut heard, who.unwrap(), &mut { more });
+                (matters.unwrap(), work - trials.left)
+            };
+            let (matters, took) = within(WORK, TRIALS);
+            assert_eq!(matters, Some(true), "{n}");
+            assert_eq!(within(took, TRIALS).0, Some(true), "{n}");
+            assert_eq!(within(took - 1, TRIALS).0, None, "{n}");
+            assert_eq!(within(WORK, 0).0, None, "{n}");
+        }
+    }
+
     /// Nothing is put together for whom there is no work left, and it stops where it is told to.
     #[test]
     fn what_somebody_said_is_put_together_only_to_look_at_it() {
