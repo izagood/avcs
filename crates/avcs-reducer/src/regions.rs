@@ -131,26 +131,52 @@ impl Incumbent {
     }
 }
 
-/// The content of a merged file.
-pub(crate) struct Synth {
-    pub content: Vec<u8>,
+/// The content of a file that an edit left in the tree.
+pub(crate) struct Synth<'a> {
+    pub content: SynthContent<'a>,
     text: TextShape,
-    /// How many times a merge put it in the tree and nothing replaced it since.
+    /// How many times an edit put it in the tree and nothing replaced it since.
     holders: usize,
+}
+
+pub(crate) enum SynthContent<'a> {
+    /// The result of a merge.
+    Merged(Vec<u8>),
+    /// What an edit says, as it is: the oid and the content of its blob.
+    Edit(&'a str, &'a [u8]),
+}
+
+impl SynthContent<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Merged(content) => content,
+            Self::Edit(_, content) => content,
+        }
+    }
+
+    /// The bytes it takes itself.
+    fn held(&self) -> u64 {
+        match self {
+            Self::Merged(content) => content.len() as u64,
+            Self::Edit(..) => 0,
+        }
+    }
 }
 
 /// A tree under construction.
 pub(crate) struct Projection<'a> {
     pub tree: BTreeMap<String, String>,
-    /// Merged files, by oid: those in the tree, and those an operation names.
-    pub synth: HashMap<String, Synth>,
-    /// The size of `synth`.
+    /// What edits left, by oid: what is in the tree, and what an operation names.
+    pub synth: HashMap<String, Synth<'a>>,
+    /// The size of what was merged in `synth`.
     synth_bytes: u64,
+    /// The oids in `synth` of the blobs that edits left as they are, so that each is hashed once.
+    edit_oids: HashMap<&'a str, String>,
     /// The oids that the projected operations name. Any of them may still be read.
     named: HashSet<&'a str>,
 }
 
-impl Projection<'_> {
+impl<'a> Projection<'a> {
     /// Set the content of `path`.
     fn put(&mut self, path: String, oid: String) {
         if let Some(old) = self.tree.insert(path, oid) {
@@ -165,13 +191,41 @@ impl Projection<'_> {
         let new = || {
             *size += content.len() as u64;
             Synth {
-                content,
+                content: SynthContent::Merged(content),
                 text,
                 holders: 0,
             }
         };
         self.synth.entry(oid.clone()).or_insert_with(new).holders += 1;
         self.put(path, oid);
+    }
+
+    /// Set the content of `path` to that of the blob `blob`, which reads as `text`. Gives the same
+    /// tree as [`Self::put_merged`] with a copy of it.
+    fn put_edit(&mut self, path: String, blob: &'a str, content: &'a [u8], text: TextShape) {
+        let known = self.edit_oids.entry(blob);
+        let oid = known.or_insert_with(|| synth_oid(content)).clone();
+        let new = || Synth {
+            content: SynthContent::Edit(blob, content),
+            text,
+            holders: 0,
+        };
+        let synth = self.synth.entry(oid.clone()).or_insert_with(new);
+        synth.holders += 1;
+        // The copy that a merge made of the same content is not needed any more.
+        self.synth_bytes -= synth.content.held();
+        if let SynthContent::Merged(_) = synth.content {
+            synth.content = SynthContent::Edit(blob, content);
+        }
+        self.put(path, oid);
+    }
+
+    /// The blob that has the content of `oid`: contents of the same blob are the same.
+    fn source<'s>(&'s self, oid: &'s str) -> &'s str {
+        match self.synth.get(oid).map(|s| &s.content) {
+            Some(SynthContent::Edit(blob, _)) => blob,
+            _ => oid,
+        }
     }
 
     fn remove(&mut self, path: &str) {
@@ -190,7 +244,7 @@ impl Projection<'_> {
         if let Some(s) = self.synth.get_mut(oid) {
             s.holders -= 1;
             if s.holders == 0 {
-                self.synth_bytes -= s.content.len() as u64;
+                self.synth_bytes -= s.content.held();
                 self.synth.remove(oid);
             }
         }
@@ -251,6 +305,7 @@ pub(crate) fn project<'a>(
         tree: BTreeMap::new(),
         synth: HashMap::new(),
         synth_bytes: 0,
+        edit_oids: HashMap::new(),
         named: projected
             .iter()
             .flat_map(names)
@@ -276,9 +331,10 @@ pub(crate) fn project<'a>(
                 }
             }
             OperationKind::EditFile => {
+                let blob = body.blob_oid.as_deref().filter(|b| !b.is_empty());
                 if let (Some(path), Some(blob)) = (path, blob) {
                     let path = at(&path);
-                    edit(run, &mut p, &mut trails, &mut memo, i, path, &blob)?;
+                    edit(run, &mut p, &mut trails, &mut memo, i, path, blob)?;
                 }
             }
             OperationKind::DeleteFile => {
@@ -313,18 +369,18 @@ pub(crate) fn project<'a>(
 /// Apply the change of operation `i` on top of what `path` already holds.
 fn edit<'a>(
     run: &Run<'a>,
-    p: &mut Projection,
+    p: &mut Projection<'a>,
     trails: &mut HashMap<String, Trail<'a>>,
     memo: &mut SpanMemo<'a>,
     i: usize,
     path: String,
-    blob: &str,
+    blob: &'a str,
 ) -> Result<(), ReduceError> {
-    let find = |oid: &str| {
-        let merged = p.synth.get(oid).map(|s| &s.content);
-        merged.or_else(|| run.input.blobs.get(oid))
+    let find = |oid: &str| -> Option<&[u8]> {
+        let left = p.synth.get(oid).map(|s| s.content.bytes());
+        left.or_else(|| run.input.blobs.get(oid).map(|b| &b[..]))
     };
-    let content = |oid: &str| -> &[u8] { find(oid).map_or(&[], |b| b) };
+    let content = |oid: &str| find(oid).unwrap_or_default();
     let shape = |oid: &str| {
         let merged = p.synth.get(oid).map(|s| s.text);
         merged.unwrap_or_else(|| run.shapes.get(Some(oid)).text)
@@ -339,10 +395,31 @@ fn edit<'a>(
     let base_shape = base_oid.map_or(TextShape::EMPTY, shape);
     let new_shape = shape(blob);
     let current_shape = held.map_or(base_shape, |oid| shape(oid));
-    run.meter
-        .read(base_shape.bytes + new_shape.bytes + current_shape.bytes)?;
+    let binary = [base, new, current].into_iter().any(is_binary);
+    // Nobody else changed the file, so there is nothing to merge: the result is what the edit says.
+    let same_blob = held.is_none_or(|h| base_oid.map(|b| p.source(b)) == Some(p.source(h)));
+    let as_it_is = !binary && new_shape.utf8;
+    if !(as_it_is && same_blob) {
+        run.meter
+            .read(base_shape.bytes + new_shape.bytes + current_shape.bytes)?;
+    }
+    if as_it_is && (same_blob || base == current) {
+        let trail = trails.entry(path.clone()).or_default();
+        trail.seen.take_if(|(base, _)| *base != base_oid);
+        trail.ops.push(i);
+        // Reading what another edit left, it is there under this oid already.
+        if let Some(synth) = p.synth.get_mut(blob) {
+            synth.holders += 1;
+            p.put(path, blob.to_owned());
+        } else if let Some(content) = run.input.blobs.get(blob) {
+            p.put_edit(path, blob, content, new_shape);
+        } else {
+            p.put_merged(path, Vec::new(), TextShape::EMPTY);
+        }
+        return Ok(());
+    }
 
-    let (merged, merged_shape) = if [base, new, current].into_iter().any(is_binary) {
+    let (merged, merged_shape) = if binary {
         // Bytes cannot be merged by line. What is there stays.
         if held.is_some() {
             return Ok(());
@@ -352,6 +429,10 @@ fn edit<'a>(
         trails.insert(path.clone(), Trail::default());
         (new.to_vec(), new_shape)
     } else {
+        let named = [base_oid, Some(blob), held.map(|h| p.source(h))];
+        for oid in named.into_iter().flatten() {
+            run.meter.split(&run.shapes, oid)?;
+        }
         // Merging holds each of them as text, and the result next to them.
         let texts = base_shape.bytes + new_shape.bytes + current_shape.bytes;
         run.meter.check(Limit::MergedBytes, texts)?;
@@ -510,6 +591,10 @@ fn contended_files<'a>(run: &Run<'a>) -> Result<Vec<Contended<'a>>, ReduceError>
 fn check_contended(run: &Run, files: &[Contended]) -> Result<(), ReduceError> {
     for f in files {
         run.meter.check_file(&run.shapes, &run.g, &f.ops)?;
+        let named = f.variants.iter().map(|v| v.blob);
+        for oid in named.chain([f.base]).flatten() {
+            run.meter.split(&run.shapes, oid)?;
+        }
         // A conflict quotes each distinct content at most once.
         let base = content(run, f.base);
         let shape = |b: &Option<String>| run.shapes.get(b.as_deref());

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use avcs_core::identity::{Keypair, sign_message};
 use avcs_objects::OperationStatus::{Accepted, NeedsDecision, Quarantined, Rejected, Superseded};
-use avcs_reducer::ReduceError;
+use avcs_reducer::{ReduceError, SynthBlob};
 use avcs_repo::{
     Finalize, FoldOptions, Leaving, Listed, Named, Refusal, RepoError, Verdict, finalize,
     finalize_message, finalize_until, fold_view, leaving,
@@ -1272,12 +1272,14 @@ fn overlap(t: &Team, effects: &Json) -> [String; 2] {
 fn content(t: &Team, path: &str) -> String {
     let fold = fold_view(&t.r.store, "main", &FoldOptions::default()).unwrap();
     let blob = &fold.reduction.tree[path];
+    let stored = |oid: &str| {
+        let blob = t.r.store.get(oid).unwrap();
+        avcs_core::base64::decode_lenient(blob.str_field("data").unwrap())
+    };
     let bytes = match fold.reduction.synth_blobs.get(blob) {
-        Some(merged) => merged.clone(),
-        None => {
-            let blob = t.r.store.get(blob).unwrap();
-            avcs_core::base64::decode_lenient(blob.str_field("data").unwrap())
-        }
+        Some(SynthBlob::Merged(content)) => content.clone(),
+        Some(SynthBlob::Same(blob)) => stored(blob),
+        None => stored(blob),
     };
     String::from_utf8(bytes).unwrap()
 }
