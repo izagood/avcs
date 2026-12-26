@@ -15,6 +15,8 @@ use crate::trust::Records;
 use crate::view::{FoldOptions, Gathered, Heard, Lifting, Scope, by_others, cut, gather, hear};
 use crate::{Listed, RepoError, Trust};
 
+mod orders;
+
 /// What there is to say about a protected head.
 #[derive(Default)]
 pub(crate) struct Review {
@@ -56,6 +58,19 @@ impl Work {
         #[cfg(test)]
         let work = OTHER_WORK.get().unwrap_or(WORK);
         Self(work)
+    }
+
+    /// Set half of it apart. So whoever is asked about next is looked at although others said a lot
+    /// that matters for this.
+    pub fn half(&mut self) -> Self {
+        let half = self.0 / 2;
+        self.0 -= half;
+        Self(half)
+    }
+
+    /// Take back what is left of a part.
+    pub fn give_back(&mut self, part: Self) {
+        self.0 += part.0;
     }
 }
 
@@ -767,6 +782,8 @@ struct Words {
     but: HashMap<usize, usize>,
     /// What was reported about them, by [`Index::kinds`].
     reported: HashSet<(usize, usize)>,
+    /// The same by [`Index::exact`].
+    exactly: HashSet<(usize, usize)>,
     /// About these, everything that was.
     reported_any: HashSet<usize>,
 }
@@ -800,7 +817,8 @@ impl Words {
     /// The operations it is about.
     fn ops(&self) -> impl Iterator<Item = usize> + '_ {
         let decided = self.rejected.iter().chain(&self.chosen);
-        let reported = self.reported.iter().map(|(op, _)| op);
+        let reported = self.reported.iter().chain(&self.exactly);
+        let reported = reported.map(|(op, _)| op);
         decided.chain(&self.reported_any).chain(reported).copied()
     }
 
@@ -813,19 +831,21 @@ impl Words {
             but: HashMap::new(),
             chosen: others(&self.chosen),
             reported: reported.filter(|(o, _)| *o != op).collect(),
+            exactly: HashSet::new(),
             reported_any: others(&self.reported_any),
         }
     }
 
     fn is_empty(&self) -> bool {
         let said = [&self.chosen, &self.rejected, &self.reported_any];
-        self.reported.is_empty() && said.iter().all(|ops| ops.is_empty())
+        self.reported.is_empty() && self.exactly.is_empty() && said.iter().all(|ops| ops.is_empty())
     }
 
     fn add(&mut self, other: &Words) {
         self.chosen.extend(&other.chosen);
         self.rejected.extend(&other.rejected);
         self.reported.extend(&other.reported);
+        self.exactly.extend(&other.exactly);
         self.reported_any.extend(&other.reported_any);
     }
 
@@ -899,7 +919,7 @@ impl Taken {
         }
         let reported = |i: usize, op: &String| {
             of(index.evidence[i]).is_none_or(|w| {
-                if w.reported.is_empty() && w.reported_any.is_empty() {
+                if w.reported.is_empty() && w.exactly.is_empty() && w.reported_any.is_empty() {
                     return false;
                 }
                 place(op).is_some_and(|op| {
@@ -907,6 +927,7 @@ impl Taken {
                     let any = index.evidence[i] == who || index.kinds[i].is_some();
                     (any && w.reported_any.contains(&op))
                         || index.kinds[i].is_some_and(|kind| w.reported.contains(&(op, kind)))
+                        || index.exact[i].is_some_and(|kind| w.exactly.contains(&(op, kind)))
                 })
             })
         };
@@ -1011,6 +1032,7 @@ struct Trials<'a> {
     found: &'a Gathered<'a>,
     index: &'a Index<'a>,
     seen: &'a Seen<'a>,
+    edited: &'a orders::Edited,
     whole: Effect,
     standing: Rc<HashMap<String, i64>>,
     /// What came first where the tree is what it is.
@@ -1039,7 +1061,7 @@ impl<'a> Trials<'a> {
         found: &'a Gathered,
         heard: &Heard,
         index: &'a Index,
-        seen: &'a Seen<'a>,
+        (seen, edited): (&'a Seen<'a>, &'a orders::Edited),
         (room, work): (usize, u64),
     ) -> Self {
         let decided = heard.decisions.iter().map(|d| named_in(d).count());
@@ -1051,6 +1073,7 @@ impl<'a> Trials<'a> {
             found,
             index,
             seen,
+            edited,
             whole: Effect::of(found, heard, index),
             standing: Rc::new(heard.standing(&found.ops)),
             first: First::new(),
@@ -1536,6 +1559,7 @@ impl Favouring {
             but: HashMap::new(),
             chosen: others(&self.chosen),
             reported: HashSet::new(),
+            exactly: HashSet::new(),
             reported_any: others(&self.passed),
         }
     }
@@ -1707,7 +1731,8 @@ fn answerable_within(
     (room, work): (usize, u64),
 ) -> Result<(Answerable, u64), RepoError> {
     let index = Index::new(found, heard, &overlapping(now, open))?;
-    let mut trials = Trials::new(found, heard, &index, &seen, (room, work));
+    let edited = orders::Edited::of(now, heard, &index);
+    let mut trials = Trials::new(found, heard, &index, (&seen, &edited), (room, work));
     trials.first = first_of(now, &index);
     let mut answerable = Answerable::default();
     let trust = found.records.trust;
@@ -1813,6 +1838,10 @@ fn matters(
         found => return Ok(found),
     }
     match selected_matters(trials, heard, who, &own, false)? {
+        Some(false) => {}
+        found => return Ok(found),
+    }
+    match orders::orders_matter(trials, heard, who, &mut more)? {
         Some(false) => {}
         found => return Ok(found),
     }
@@ -2154,15 +2183,22 @@ impl<'a> Rivals<'a> {
                     // They do not contend with each other unless there is another one.
                     Some(Between::Together) => {
                         let others = ops.iter().copied().filter(|op| {
-                            self.votes.rejected.contains_key(op) && two.iter().all(|t| t.0 != *op)
+                            let said = self.votes.rejected.contains_key(op)
+                                || self.demanded.contains_key(op);
+                            said && two.iter().all(|t| t.0 != *op)
                         });
                         for op in self.unlike(trials.found, others, 1) {
-                            let without = self.demanded.get(&op).unwrap_or(&nothing);
-                            let three = [two[0], two[1], (op, without)];
-                            match self.between(trials, heard, group, &three, more)? {
-                                Some(Between::Differs) => return Ok(Some(true)),
-                                Some(_) => {}
-                                None => return Ok(None),
+                            // With what was reported about it, and without it.
+                            let without = self.demanded.get(&op);
+                            let rejected = self.votes.rejected.contains_key(&op);
+                            let without = without.filter(|_| rejected);
+                            for without in [Some(&nothing), without].into_iter().flatten() {
+                                let three = [two[0], two[1], (op, without)];
+                                match self.between(trials, heard, group, &three, more)? {
+                                    Some(Between::Differs) => return Ok(Some(true)),
+                                    Some(_) => {}
+                                    None => return Ok(None),
+                                }
                             }
                         }
                     }
@@ -2951,7 +2987,8 @@ mod tests {
             let index = Index::new(&found, &heard, &overlapping(&now, &open)).unwrap();
             let limits = (KNOWN_BYTES, WORK);
             let seen = Seen::tree(&now);
-            let mut trials = Trials::new(&found, &heard, &index, &seen, limits);
+            let edited = orders::Edited::default();
+            let mut trials = Trials::new(&found, &heard, &index, (&seen, &edited), limits);
             let mut people = index.people.iter();
             let who = people.position(|names| names.iter().any(|name| name == "human:p"));
             let who = who.unwrap();
@@ -2993,7 +3030,26 @@ mod tests {
         type Written<'a> = (&'a str, &'a str, &'a str, &'a str);
         // Those that are about no file of the tree lack a test.
         let more = |oid: &'static str, by| (oid, by, "", "");
-        let ways: [(Vec<Written>, Vec<&str>); 4] = [
+        let ways: [(Vec<Written>, Vec<&str>); 5] = [
+            (
+                vec![
+                    ("w", "ai:c", "risky", "2"),
+                    ("x", "ai:b", "put", "1"),
+                    ("y", "ai:a", "put", "1"),
+                    more("a", "ai:a"),
+                    more("b", "ai:b"),
+                    more("c", "ai:c"),
+                ],
+                vec![
+                    "p unit_test w",
+                    "q - c",
+                    "q unit_test x",
+                    "p unit_test y",
+                    "q unit_test a",
+                    "q unit_test b",
+                    "p lint x",
+                ],
+            ),
             (
                 vec![
                     ("w", "ai:a", "put", "1"),
@@ -3075,7 +3131,7 @@ mod tests {
                     "actor": { "kind": "ai_agent", "id": by },
                     "target": { "entityKind": "file", "entityId": path }, "body": body,
                     "causalDeps": [], "declaredPurpose": "p", "lamport": 1, "createdAt": "t",
-                    "effects": { "changesBehavior": how.is_empty() } });
+                    "effects": { "changesBehavior": how.is_empty() || *how == "risky" } });
                 let mut op: Operation = serde_json::from_value(op).unwrap();
                 op.oid = Some(oid.to_string());
                 op
@@ -3099,7 +3155,147 @@ mod tests {
             let found = Gathered::of(records, ops, blobs);
             let mut heard = Heard::of(evidence, decisions);
             let told = told(&found, &mut heard, &["human:p"]);
-            assert!(told.decided.contains("human:p"), "{n}: {told:?}");
+            let mut who = told.decided.iter().chain(&told.passed);
+            assert!(who.any(|name| name == "human:p"), "{n}: {told:?}");
+        }
+    }
+
+    /// Whatever part of what somebody said is left out, it is found that the lines of a file are others
+    /// then, or it is not found out about them.
+    #[test]
+    fn whoever_spoke_about_edits_answers_for_every_order_of_them() {
+        // What is about another file lacks a test.
+        type Written<'a> = (&'a str, &'a str, &'a str, &'a str);
+        let more = |oid: &'static str, by| (oid, by, "", "");
+        let ways: [(Vec<Written>, Vec<&str>); 3] = [
+            (
+                vec![
+                    ("761", "ai:0", "edit_file risky", "x\nx\n"),
+                    ("233", "ai:1", "edit_file risky", "1\ny\n"),
+                    ("664", "ai:1", "edit_file", "x\nx\n"),
+                    ("419", "ai:2", "edit_file", "x\nx\n"),
+                    ("650", "ai:0", "edit_file", "x\n2\n"),
+                    ("507", "ai:0", "edit_file", "y\n2\n"),
+                    more("969", "ai:1"),
+                    more("774", "ai:0"),
+                ],
+                vec![
+                    "p lint 650",
+                    "r lint 761",
+                    "r - 650",
+                    "r lint 969",
+                    "q - 774",
+                    "r unit_test 761",
+                    "q e2e_test 761",
+                    "q lint 664",
+                    "r lint 761",
+                    "r - 650",
+                ],
+            ),
+            (
+                vec![
+                    ("195", "ai:1", "edit_file", "1\ny\n"),
+                    ("840", "ai:1", "edit_file risky", "x\nx\n"),
+                    ("960", "ai:2", "edit_file risky", "1\ny\n"),
+                    ("423", "ai:0", "edit_file", "1\ny\n"),
+                    ("650", "ai:2", "edit_file", "1\nx\n"),
+                    ("338", "ai:1", "edit_file", "1\nx\n"),
+                    ("373", "ai:0", "edit_file", "1\ny\n"),
+                    ("940", "ai:0", "edit_file", "y\n2\n"),
+                ],
+                vec![
+                    "r unit_test 195",
+                    "r - 960",
+                    "r lint 423",
+                    "r - 338",
+                    "r e2e_test 840",
+                    "r - 195",
+                ],
+            ),
+            (
+                vec![
+                    ("234", "ai:1", "edit_file risky", "1\nx\n"),
+                    ("883", "ai:1", "edit_file", "1\ny\n"),
+                    ("578", "ai:0", "edit_file", "1\ny\n"),
+                    ("700", "ai:1", "edit_file", "y\n2\n"),
+                    ("262", "ai:0", "edit_file", "y\n2\n"),
+                    more("373", "ai:0"),
+                ],
+                vec![
+                    "q lint 578",
+                    "r - 700",
+                    "r - 234",
+                    "p - 578",
+                    "r lint 234",
+                    "r - 373",
+                ],
+            ),
+        ];
+        let r = Repo::new();
+        let trust = Trust::load(&r.store).unwrap();
+        for (n, (written, said)) in ways.into_iter().enumerate() {
+            let base = "1\n2\n";
+            let mut blobs = HashMap::from([(base.to_owned(), base.into())]);
+            let mut ops = Vec::new();
+            for (oid, by, how, content) in written {
+                let (kind, content, path) = match how.split(' ').next().unwrap() {
+                    "" => ("put_file", base, oid),
+                    kind => (kind, content, "f"),
+                };
+                blobs.insert(content.to_owned(), content.into());
+                let mut body = json!({ "kind": kind, "path": path, "blobOid": content });
+                if kind == "edit_file" {
+                    body["baseBlobOid"] = json!(base);
+                }
+                let op = json!({ "type": "operation", "sessionOid": "s", "intentOid": "i",
+                    "actor": { "kind": "ai_agent", "id": by },
+                    "target": { "entityKind": "file", "entityId": path }, "body": body,
+                    "causalDeps": [], "declaredPurpose": "p", "lamport": ops.len() + 1,
+                    "createdAt": "t",
+                    "effects": { "changesBehavior": how.is_empty() || how.ends_with("risky") } });
+                let mut op: Operation = serde_json::from_value(op).unwrap();
+                op.oid = Some(oid.to_owned());
+                ops.push(op);
+            }
+            let (mut evidence, mut decisions) = (Vec::new(), Vec::new());
+            for (at, said) in said.iter().enumerate() {
+                let words: Vec<&str> = said.split(' ').collect();
+                let by = json!({ "kind": "human", "id": format!("human:{}", words[0]) });
+                if words[1] == "-" {
+                    let d = json!({ "conflictId": "c", "chosenOps": [], "rejectedOps": [words[2]],
+                        "decidedBy": by, "reason": "r", "createdAt": format!("{at:02}") });
+                    decisions.push(serde_json::from_value::<Decision>(d).unwrap());
+                } else {
+                    let e = json!({ "forOps": [words[2]], "result": "pass", "kind": words[1],
+                        "producedBy": by, "createdAt": format!("{at:02}") });
+                    evidence.push(serde_json::from_value::<Evidence>(e).unwrap());
+                }
+            }
+            let records = Records::new(Source::new(&r.store), &trust, "main");
+            let found = Gathered::of(records, ops, blobs);
+            let mut heard = Heard::of(evidence, decisions);
+            let result = told(&found, &mut heard, &["human:r"]);
+            let mut who = result.decided.iter().chain(&result.passed);
+            assert!(who.any(|name| name == "human:r"), "{n}: {result:?}");
+
+            // It is not found out with less to look at than that takes, nor with less work.
+            let (now, open) = found.reduce(&heard).unwrap();
+            let index = Index::new(&found, &heard, &overlapping(&now, &open)).unwrap();
+            let seen = Seen::tree(&now);
+            let edited = orders::Edited::of(&now, &heard, &index);
+            let mut trials = Trials::new(&found, &heard, &index, (&seen, &edited), (0, WORK));
+            let who = index.people.iter().position(|names| names[0] == "human:r");
+            let mut within = |work: u64, more: usize| {
+                trials.left = work;
+                let matters =
+                    orders::orders_matter(&mut trials, &mut heard, who.unwrap(), &mut { more });
+                (matters.unwrap(), work - trials.left)
+            };
+            let (matters, took) = within(WORK, TRIALS);
+            assert_eq!(matters, Some(true), "{n}");
+            assert_eq!(within(took, TRIALS).0, Some(true), "{n}");
+            assert_eq!(within(took - 1, TRIALS).0, None, "{n}");
+            assert_eq!(within(WORK, 0).0, None, "{n}");
         }
     }
 
@@ -3197,7 +3393,7 @@ mod tests {
                 &found,
                 &heard,
                 &index,
-                &Seen::Tree(String::new()),
+                (&Seen::Tree(String::new()), &orders::Edited::default()),
                 (0, WORK),
             )
             .reducing
@@ -3263,7 +3459,8 @@ mod tests {
         let tree = found.reduce(&heard).unwrap().0.tree_hash;
         let index = Index::new(&found, &heard, &[]).unwrap();
         let seen = Seen::Tree(tree.clone());
-        let mut trials = Trials::new(&found, &heard, &index, &seen, (2_000, WORK));
+        let edited = orders::Edited::default();
+        let mut trials = Trials::new(&found, &heard, &index, (&seen, &edited), (2_000, WORK));
         for op in 0..20 {
             let own = Words {
                 reported_any: HashSet::from([op]),
@@ -3417,8 +3614,9 @@ mod tests {
         let [(before, between), (then, after)] = shared[..] else {
             panic!("{shared:?}");
         };
-        assert_eq!((before, between), (WORK, then));
-        assert!(before > between && between > after, "{shared:?}");
+        // What the first one leaves of its half is there for the second one.
+        assert_eq!((before, WORK / 2 + between), (WORK / 2, then));
+        assert!(before > between && then > after, "{shared:?}");
         // Whoever is found by what leaves is not looked at again.
         let [(before, between), (then, last)] = spent(true)[..] else {
             panic!();

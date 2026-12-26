@@ -536,21 +536,33 @@ fn judge(store: Source, request: &Finalize, basis: &Basis) -> Result<Option<Refu
             .is_some_and(|p| !p.required_checks.is_empty());
         let mut work = head::Work::new();
         if leaves {
-            let asked = head::Asked {
-                first: &approvers,
-                others,
-                known: &authors,
-            };
             let left = head::Left {
                 ops: &gone.all,
                 files: &files,
             };
-            let scope = folds.scope(!change.by_view(), None);
             let view = request.view;
-            let found = head::leaving_by(store, trust, view, scope, &left, asked, &mut work)?;
-            authors.extend(found.decided);
-            passers = found.passed;
-            unclear = found.unknown;
+            let mut part = work.half();
+            // What is not in the history can have made the difference as well.
+            let scopes: &[bool] = match change.by_view() {
+                true => &[false],
+                false if folds.is_all()? => &[true],
+                false => &[true, false],
+            };
+            for own in scopes {
+                let asked = head::Asked {
+                    first: &approvers,
+                    others,
+                    known: &authors,
+                };
+                let scope = folds.scope(*own, None);
+                let found = head::leaving_by(store, trust, view, scope, &left, asked, &mut part)?;
+                authors.extend(found.decided);
+                passers.extend(found.passed);
+                for (who, decides) in found.unknown {
+                    *unclear.entry(who).or_default() |= decides;
+                }
+            }
+            work.give_back(part);
         }
         let asked = head::Asked {
             first: &approvers,
@@ -926,6 +938,12 @@ impl Folds<'_> {
         }
     }
 
+    /// Whether all operations there are, are in the history.
+    fn is_all(&self) -> Result<bool, RepoError> {
+        let ops = self.store.oids("operation")?;
+        Ok(ops.iter().all(|oid| self.within.contains(oid)))
+    }
+
     /// The state that `proposed` stands for, if the operations in its history give its tree, and
     /// whether it took the whole view for that.
     fn matching(&self, proposed: &Checkpoint) -> Result<Result<(Fold, bool), Refusal>, RepoError> {
@@ -966,8 +984,8 @@ impl Folds<'_> {
         Ok(lost.into_iter().collect())
     }
 
-    /// The operations among `replaced`, those of `head`, that `now`, the whole view, does without. Not
-    /// those that the files of the head were already without.
+    /// The operations among `replaced`, those of `head`, that `now`, the whole view, does without, or
+    /// without lines that they wrote. Not those that the files of the head were already without.
     fn left_out(
         &self,
         replaced: &HashSet<String>,
@@ -978,13 +996,19 @@ impl Folds<'_> {
         let out = replaced.iter().filter(|oid| without(now, oid));
         let mut all: HashSet<String> = out.cloned().collect();
         let mut by_head = HashSet::new();
-        if let Some(head) = head.filter(|_| !all.is_empty()) {
+        let lines = now.edits.may_lose(replaced);
+        if let Some(head) = head.filter(|_| lines || !all.is_empty()) {
             let before = self.itself(replaced)?;
             if before.reduction.tree_hash == head.tree_hash {
                 all.retain(|oid| !without(&before, oid));
             } else {
                 let by_itself = all.iter().filter(|oid| without(&before, oid));
                 by_head = by_itself.cloned().collect();
+            }
+            // The status of an edit is about all of it, and not about each line.
+            if lines {
+                let trees = [&before.reduction, &now.reduction];
+                all.extend(now.edits.outdone(self.store, replaced, trees)?);
             }
         }
         Ok(Gone { all, by_head })
