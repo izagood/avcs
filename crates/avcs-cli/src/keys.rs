@@ -372,15 +372,27 @@ fn key_file(source: &str, named: Option<&str>) -> Result<PathBuf, CliError> {
 }
 
 fn list(keys: &Keys, output: &mut Output) -> Result<(), CliError> {
-    let (all, machine) = (keys.all()?, keys.machine.list()?);
-    output.say(format!("signable on this machine ({}):", all.len()));
-    for (id, is_own) in &all {
-        let place = match (is_own, machine.contains(id)) {
-            (false, _) => "machine keystore",
-            (true, true) => "this repo's override — shadows the machine key for this actor",
-            (true, false) => "this repo only — not in the machine keystore",
+    let machine = keys.machine.list()?;
+    let (mut signs, mut idle) = (Vec::new(), Vec::new());
+    for (id, is_own) in keys.all()? {
+        let can_sign = matches!(keys.signer(&id), Ok(Some(_)));
+        let place = match (can_sign, is_own, machine.contains(&id)) {
+            (true, false, _) => "machine keystore",
+            (true, true, _) => "machine keystore — this repo has the same key",
+            (false, true, true) => {
+                "this repo has something else for this actor than the machine keystore"
+            }
+            (false, true, false) => "this repo only — not in the machine keystore",
+            (false, false, _) => "machine keystore — holds no key that can be read",
         };
-        output.say(format!("  {id}  ({place})"));
+        let to = if can_sign { &mut signs } else { &mut idle };
+        to.push(format!("  {id}  ({place})"));
+    }
+    output.say(format!("signable on this machine ({}):", signs.len()));
+    signs.iter().for_each(|line| output.say(line));
+    if !idle.is_empty() {
+        output.say(format!("not used to sign ({}):", idle.len()));
+        idle.iter().for_each(|line| output.say(line));
     }
     output.say(format!("  keystore: {}", keys.machine.dir().display()));
     let dir = keys.store.root().join("keys");

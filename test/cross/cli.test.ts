@@ -460,7 +460,6 @@ test("key 는 두 구현이 같다", async () => {
   const before = await mode(both.rust, ".avcs");
   assert.match(both.same(["key", "import", second, "--repo"]).err, /DIFFERENT public key/);
   assert.equal(await mode(both.rust, ".avcs"), before);
-  assert.match(both.same(["key", "ls"]).out, /ai:i {2}\(this repo's override/);
   assert.match(rust(["key", "provision", "ai:i"], both.rust, { AVCS_CONFIG_HOME: both.homes[0]! }).err, /holds another one/);
   // 저장소에서 가져오기
   const from = await pair((await sample()).dir);
@@ -874,6 +873,72 @@ test("이 기기의 키로만 서명하고, 저장소의 키를 옮기지 않는
   assert.equal(rust(["key", "import", file], dir, home).code, 0);
   const decided = rust(["decide", conflict, "--choose", a!], dir, home);
   assert.match(decided.out, /settled by human:h/, decided.err);
+});
+
+test("저장소의 키는 다른 저장소에서도 이 기기의 키가 되지 않는다", async () => {
+  const s = await sample();
+  const root = { keyId: "root", ...generateKeypair() };
+  const rootFile = fresh();
+  await writeFile(rootFile, root.publicKey);
+  const id = "human:h";
+  const inRepo = generateKeypair();
+  const people = { "ai:a": generateKeypair(), "ai:b": generateKeypair(), [id]: inRepo };
+  for (const [actorId, { publicKey }] of Object.entries(people)) {
+    await s.repo.registerMembership({ actorId, publicKey, role: actorId === id ? "admin" : "proposer", actorKind: "ai_agent", root });
+  }
+  const signed = (by: "ai:a" | "ai:b") => ({ by, signWith: { keyId: by, privateKey: people[by].privateKey } });
+  const [a] = await contested({ ...s, ops: [] }, [signed("ai:a"), signed("ai:b")]);
+  await mkdir(join(s.dir, ".avcs", "private"), { recursive: true });
+  await writeFile(join(s.dir, ".avcs", "private", `${id}.json`), JSON.stringify({ actorId: id, privateKey: inRepo.privateKey }));
+  const other = (await sample()).dir;
+
+  // 명령마다 새 기기에서, 이름을 줄 때와 주지 않을 때.
+  for (const command of ["provision", "decide", "approve"]) {
+    for (const as of command === "provision" ? [[]] : [["--as", id], []]) {
+      const dir = await copyOf(s.dir);
+      const home = { AVCS_CONFIG_HOME: fresh() };
+      const go = (...args: string[]): Ran => rust(args, dir, home);
+      assert.equal(go("root", "add", rootFile).code, 0);
+      const conflict = /● (\S+)/.exec(go("conflicts").out)![1]!;
+      const point = /checkpoint_[0-9a-f]+/.exec(go("checkpoint").out)![0];
+      const args = {
+        provision: ["key", "provision", id],
+        decide: ["decide", conflict, "--choose", a!, ...as],
+        approve: ["approve", point, "--replaces", "none", ...as],
+      }[command]!;
+      const what = args.join(" ");
+      assert.equal(go(...args).code, 1, what);
+      const shown = rust(["key", "show", id], other, home);
+      assert.deepEqual([shown.code, shown.out], [1, ""], what);
+      assert.match(shown.err, /no local signing key/, what);
+      assert.match(rust(["key", "ls"], other, home).out, /signable on this machine \(0\):/, what);
+    }
+  }
+});
+
+test("key ls 는 서명할 수 있는 키와 아닌 키를 나눈다", async () => {
+  const { dir } = await sample();
+  const home = { AVCS_CONFIG_HOME: fresh() };
+  const own = join(dir, ".avcs", "private");
+  const machine = join(home.AVCS_CONFIG_HOME, "private");
+  for (const at of [own, machine]) await mkdir(at, { recursive: true });
+  const put = (at: string, id: string, key: { privateKey: string }): Promise<void> =>
+    writeFile(join(at, `${id}.json`), JSON.stringify({ actorId: id, privateKey: key.privateKey }));
+  const [one, two] = [generateKeypair(), generateKeypair()];
+  await put(machine, "ai:machine", one);
+  for (const at of [own, machine]) await put(at, "ai:same", one);
+  await put(machine, "ai:differs", one);
+  await put(own, "ai:differs", two);
+  await put(own, "ai:repo", one);
+
+  const { out } = rust(["key", "ls"], dir, home);
+  const [can, not] = out.split("  keystore: ")[0]!.split("not used to sign (2):\n");
+  assert.equal(can, "signable on this machine (2):\n  ai:machine  (machine keystore)\n  ai:same  (machine keystore — this repo has the same key)\n");
+  assert.equal(not, "  ai:differs  (this repo has something else for this actor than the machine keystore)\n  ai:repo  (this repo only — not in the machine keystore)\n");
+  // 나눈 대로 서명한다.
+  for (const [id, code] of [["ai:machine", 0], ["ai:same", 0], ["ai:differs", 1], ["ai:repo", 1]] as const) {
+    assert.equal(rust(["key", "provision", id], dir, home).code, code, id);
+  }
 });
 
 test("이 기기의 키 저장소가 저장소의 private/ 와 같은 폴더이면 그 키를 쓴다", async () => {
