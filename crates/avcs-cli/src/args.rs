@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use crate::error::CliError;
 
 /// Every option that takes the word after it, in all commands of the reference and of this tool.
-const VALUED: [&str; 30] = [
+const VALUED: [&str; 31] = [
     "--as",
     "--at",
     "--author",
@@ -25,6 +25,7 @@ const VALUED: [&str; 30] = [
     "--public-key",
     "--reason",
     "--remote",
+    "--replaces",
     "--repo",
     "--role",
     "--root-key",

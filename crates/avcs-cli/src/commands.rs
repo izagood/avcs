@@ -13,7 +13,7 @@ use crate::args::Args;
 use crate::error::CliError;
 use crate::open::{open, settle, settle_and_tell, tell_no_root, tell_redactions, tell_unverified};
 use crate::roots::{Root, Roots, is_inside, read_key};
-use crate::{decide, keys, members, setup, views};
+use crate::{approve, decide, keys, members, setup, views};
 
 const HELP: &str = "\
 avcs <command>
@@ -44,6 +44,8 @@ avcs <command>
   log                         operation history
   materialize [view]          list the files of a view
   checkpoint <view> [-m msg]  freeze a verified state
+  approve <checkpoint> [--view v] [--replaces <head>] [--as <id>] [--reason r] [--request-changes]
+                              show what a checkpoint changes in the protected head; with --replaces, sign an approval
   metrics [view]              fold a view and print how long it took
   show <oid>                  dump an object
   version | --version | -v    print the avcs version
@@ -90,6 +92,7 @@ pub fn run(args: &Args, output: &mut Output) -> Result<(), CliError> {
         Some("decide") => decide::decide(args, output)?,
         Some("checkpoint") => decide::checkpoint(args, output)?,
         Some("root") => root(args, output)?,
+        Some("approve") => approve::approve(args, output)?,
         Some("member") => members::member(args, output)?,
         Some("pack") => pack(output)?,
         Some("compact") => compact(args, output)?,

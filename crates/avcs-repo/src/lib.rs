@@ -24,8 +24,8 @@ mod write;
 pub use avcs_store::Listed;
 pub use error::{Absent, RepoError, SettledShare, Share};
 pub use finalize::{
-    Finalize, Leaving, Named, Refusal, Verdict, finalize, finalize_message, finalize_until,
-    leaving, leaving_until,
+    FileChange, Files, Finalize, Leaving, Named, Refusal, Verdict, finalize, finalize_message,
+    finalize_until, leaving, leaving_until, proposal,
 };
 pub use integrate::{
     Contention, Contestant, Integrate, Integrated, Ruling, integrate, integrate_message,

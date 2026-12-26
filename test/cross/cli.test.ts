@@ -694,3 +694,71 @@ test("admin 이 서명하지 않은 redaction 이 있으면 멤버를 정할 때
   assert.equal(made.code, 0);
   assert.match(made.err, /has to redact the same content again/);
 });
+
+test("approve 는 바뀌는 것을 보여 주고, 본 head 에만 서명한다", async () => {
+  const s = await sample();
+  const home = { AVCS_CONFIG_HOME: fresh() };
+  const root = fresh();
+  const go = (...args: string[]): Ran => rust(args, s.dir, home);
+  const ok = (...args: string[]): Ran => {
+    const ran = go(...args);
+    assert.equal(ran.code, 0, `${args.join(" ")}: ${ran.err}`);
+    return ran;
+  };
+  assert.match(go("approve", ok("checkpoint").out.trim()).err, /has no members/);
+  ok("root", "new", root);
+  ok("root", "add", `${root}.pub`);
+  const keys: Record<string, { keyId: string; privateKey: string }> = {};
+  for (const [id, role] of [["ai:a", "proposer"], ["human:r", "reviewer"]] as const) {
+    ok("key", "provision", id);
+    ok("member", "add", id, "--role", role, "--root-key", root);
+    keys[id] = { keyId: id, privateKey: (await json(home.AVCS_CONFIG_HOME, "private", `${id}.json`)).privateKey as string };
+  }
+  const repo = await Repo.open(s.dir);
+  const intentOid = await repo.createIntent({ title: "t", owner: "human:h" });
+  const sessionOid = await repo.startSession({ intentOid, actor });
+  const put = async (path: string, causalDeps: string[]): Promise<string> => repo.proposeOperation({
+    sessionOid, intentOid, actor: { kind: "ai_agent", id: "ai:a" }, target: { entityKind: "file", entityId: path },
+    body: { kind: "put_file", path, blobOid: await repo.putBlob(path) }, declaredPurpose: `write\n${path}`, causalDeps, signWith: keys["ai:a"]!,
+  });
+  const one = await put("one.txt", []);
+  const first = ok("checkpoint").out.trim();
+  const approvals = async (): Promise<string[]> => (await repo.store.listOids("approval")).sort();
+
+  // 보기만 하면 아무것도 쓰지 않는다.
+  const shown = ok("approve", first).out;
+  assert.match(shown, /head of main now: none[^]*files that change \(1\):\n {2}\+ one\.txt[^]*--replaces none/);
+  assert.deepEqual(await approvals(), []);
+  assert.match(go("approve", first, "--replaces", "none", "--as", "ai:a").err, /reviewer/);
+  assert.deepEqual(await approvals(), []);
+  ok("approve", first, "--replaces", "none", "--as", "human:r");
+  assert.equal((await approvals()).length, 1);
+
+  // 본 뒤에 head 가 바뀌면 서명하지 않는다.
+  await repo.store.setRef("head:main", first);
+  assert.match(go("approve", first, "--replaces", "none", "--as", "human:r").err, new RegExp(`is ${first} now`));
+  await put("two.txt", [one]);
+  const second = ok("checkpoint").out.trim();
+  assert.match(ok("approve", second).out, new RegExp(`files that change \\(1\\):\\n {2}\\+ two\\.txt[^]*--replaces ${first}`));
+  ok("approve", second, "--replaces", first, "--as", "human:r", "--reason", "good");
+  const [made] = (await Promise.all((await approvals()).map((oid) => repo.store.get(oid)))).filter((a) => (a as unknown as Record<string, unknown>).checkpointOid === second) as unknown as Record<string, unknown>[];
+  assert.deepEqual([made!.verdict, made!.replaces, made!.reason], ["approve", first, "good"]);
+
+  await repo.store.setRef("head:main", second);
+  // head 의 것을 잃는 체크포인트에는 서명하지 않는다.
+  const back = go("approve", first, "--replaces", second, "--as", "human:r");
+  assert.equal(back.code, 1);
+  assert.match(back.err, /cannot become the head of main\n[^\n]*would be lost/);
+  assert.equal((await approvals()).length, 2);
+
+  // 빠지는 작업을 보여 준다.
+  const two = (await repo.store.listOids("operation")).find((oid) => oid !== one && !s.ops.includes(oid))!;
+  const decision = { type: "decision", conflictId: "c", chosenOps: [], rejectedOps: [two], reason: "r", decidedBy: { kind: "human", id: "human:r" }, createdAt: new Date().toISOString() };
+  await repo.store.put({ ...decision, sig: { keyId: "human:r", alg: "ed25519", sig: signMessage(keys["human:r"]!.privateKey, computeOid("decision", decision)) } } as unknown as AnyObject);
+  const third = ok("checkpoint").out.trim();
+  const less = ok("approve", third).out;
+  assert.match(less, new RegExp(`files that change \\(1\\):\n {2}- two\\.txt[^]*that leave \\(1\\):\n {2}${two} {2}two\\.txt {2}ai:a :: write\\\\ntwo\\.txt\n`));
+  ok("approve", first, "--request-changes", "--as", "human:r");
+  assert.equal((await approvals()).length, 3);
+  assert.match(go("approve", one).err, /is not a checkpoint/);
+});

@@ -3,6 +3,7 @@
 //! Names, options, output and exit codes are those of the reference, `src/cli.ts`;
 //! `test/cross/cli.test.ts` compares the two.
 
+mod approve;
 mod args;
 mod commands;
 mod decide;

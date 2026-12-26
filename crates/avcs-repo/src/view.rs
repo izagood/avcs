@@ -261,6 +261,8 @@ pub(crate) struct Scope<'a> {
     pub lenient: bool,
     /// Set concurrent edits of a file aside where there are too many, instead of failing.
     pub filter: bool,
+    /// See [`Records::until`].
+    pub until: Option<&'a str>,
 }
 
 /// [`fold_view`], by the word of `trust`.
@@ -383,6 +385,7 @@ pub(crate) fn gather<'a>(
     let query = get_view(&store, name)?.query;
     let mut records = Records::new(store, trust, name);
     (records.head, records.lenient) = (scope.head, scope.lenient);
+    records.until = scope.until;
     let workspace = options.workspace.as_deref();
     let mut found = select(&mut records, &query, workspace, scope.within)?;
     let mut pending = Vec::new();
@@ -935,10 +938,14 @@ pub(crate) fn hear(found: &mut Gathered) -> Result<Heard, RepoError> {
     let (records, ops) = (&mut found.records, &found.ops);
     let policy: Policy = active_policy(&records.store)?;
     let signed = policy.require_signed_evidence == Some(true);
-    let (evidence, no_evidence) = evidence_for(records, ops, signed)?;
+    let (mut evidence, no_evidence) = evidence_for(records, ops, signed)?;
     let signed = policy.require_signed_decisions == Some(true);
-    let (decisions, no_decisions) =
+    let (mut decisions, no_decisions) =
         records.read::<Decision>("decision", &RoleName::Reviewer, signed)?;
+    if let Some(until) = records.until {
+        evidence.retain(|e| e.what.created_at.as_str() <= until);
+        decisions.retain(|d| d.what.created_at.as_str() <= until);
+    }
 
     let authority: Vec<i64> = decisions.iter().map(|d| d.weight).collect();
     let decisions: Vec<Decision> = decisions.into_iter().map(|d| d.what).collect();
