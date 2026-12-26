@@ -18,6 +18,7 @@ use crate::finalize::{
     ATTEMPTS, Basis, Case, Change, Checked, Folds, Proposal, history, is_timestamp, lock,
     timestamp, weigh,
 };
+use crate::memo::Memo;
 use crate::read::{Source, active_policy, checkpoint, closure, if_present, read_typed};
 use crate::trust::{Records, Said};
 use crate::{Fold, Refusal, RepoError, Trust};
@@ -200,7 +201,8 @@ fn integrate_with(
         store.go_on()?;
         let basis = Basis::read(&store, request.view)?;
         let mut queue = Queue::new(store, request)?;
-        let answer = answer(store, request, &basis, &mut queue)?;
+        let memo = Memo::default();
+        let answer = answer(store.with(&memo), request, &basis, &mut queue)?;
         judged();
         if Basis::read(&store, request.view)? != basis {
             continue;
@@ -794,7 +796,7 @@ mod tests {
         r.protection(json!({}));
         let ai = r.member("ai:a", "proposer");
         let maintainer = r.member("human:m", "maintainer");
-        r.write("a", "ai:a", Some(&ai), json!({}));
+        let op = r.write("a", "ai:a", Some(&ai), json!({}));
         let fold = crate::fold_view(&r.store, "main", &Default::default()).unwrap();
         let ops: Vec<&str> = fold.reduction.head_ops.iter().map(String::as_str).collect();
         let cp = r.checkpoint(&ops, &fold.reduction.tree_hash);
@@ -823,6 +825,21 @@ mod tests {
         assert_eq!(r.store.get_ref("head:main").unwrap(), None);
         // Only the answer that was given is on record.
         assert_eq!(r.store.list_oids(Some("integration")).unwrap().len(), 1);
+
+        // The operations are read again, too.
+        r.protection(json!({}));
+        let mut judged = 0;
+        let answer = integrate_with(store, &request, || {
+            judged += 1;
+            if judged == 1 {
+                r.alter(&op, "declaredPurpose", json!("another"));
+                r.member("ai:b", "proposer");
+            }
+        });
+        let Ok(Integrated::Refused { why, .. }) = answer else {
+            panic!("{answer:?}")
+        };
+        assert_eq!((why.code(), judged), ("quarantined", 2));
 
         let mut n = 0;
         let answer = integrate_with(store, &request, || {
