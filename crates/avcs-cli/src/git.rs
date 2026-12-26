@@ -7,19 +7,24 @@ use std::process::{Command, Stdio};
 
 use crate::error::CliError;
 
+/// `git` in `dir`. Every call has to start here: only a `.git` makes a directory a repository, not
+/// what else is in it. Git before 2.38 does not know this setting and ignores it.
+fn command(dir: &Path) -> Command {
+    let mut git = Command::new("git");
+    git.args(["-c", "safe.bareRepository=explicit"])
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    git
+}
+
 /// What `git <args>` prints in `dir`, if it succeeds.
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
     String::from_utf8(output(dir, args)?).ok()
 }
 
 fn output(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let git = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let git = command(dir).args(args).output().ok()?;
     git.status.success().then_some(git.stdout)
 }
 
@@ -94,13 +99,10 @@ pub fn write_files(dir: &Path, commit: &str, to: &Path) -> Result<PathBuf, CliEr
         &["checkout-index".as_ref(), "-a".as_ref(), prefix.as_ref()],
     ];
     for step in steps {
-        let done = Command::new("git")
+        let done = command(dir)
             .args(step)
-            .current_dir(dir)
             .env("GIT_INDEX_FILE", to.join("index"))
-            .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
             .status();
         if !done.is_ok_and(|status| status.success()) {
             return Err(failed());

@@ -579,6 +579,7 @@ CLI(`avcs-cli`): 명령 이름·옵션·출력·종료 코드는 TS 와 같고, 
 - `commit` 과 `import` 가 폴더를 읽는 규칙은 `Writer::capture` 에 있다.
   - 심볼릭 링크는 따라가지도 담지도 않는다. 모든 깊이의 `.git`, 맨 위의 `.avcs*`, `.avcsignore` 와 git 이 무시하는 것은 뺀다.
     git 저장소인데 git 이 답하지 않으면 1 로 끝난다.
+  - `.git` 이 있는 폴더와 그 아래만 git 저장소로 본다. git 을 부를 때마다 `safe.bareRepository=explicit` 를 준다(git 2.38 부터).
   - `checkout` 이 쓰지 않는 경로는 담지 않는다. 나머지는 담고, 빠진 것을 알리고 1 로 끝난다.
   - `checkout` 이 여기에 쓸 수 없던 파일은 폴더에 없어도 지운 것으로 보지 않는다. 도중에 끊긴 `checkout` 이 아직 쓰지 않은 것도 그렇다.
   - 지워진(redaction, purge) 내용이 든 파일이 있으면 아무것도 쓰지 않고 1 로 끝난다. 라이브러리에서는 `evicted` 로 묻는다.

@@ -738,6 +738,29 @@ test("commit 은 git 의 브랜치와 무시 규칙을 따른다", async () => {
   assert.deepEqual([again.code, /caught up/.test(again.err)], [0, false]);
 });
 
+test("commit 과 import 는 .git 이 있는 폴더만 git 저장소로 본다", async () => {
+  const git = (cwd: string, ...args: string[]): void => {
+    const ran = run("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], cwd);
+    assert.equal(ran.code, 0, `${args.join(" ")}: ${ran.err}`);
+  };
+  const work = fresh();
+  await mkdir(work);
+  git(work, "init", "-q", "-b", "topic");
+  git(work, "commit", "-q", "--allow-empty", "-m", "one");
+  const bare = fresh();
+  git(work, "clone", "-q", "--bare", ".", bare);
+  assert.equal(rust(["init"], bare).code, 0);
+  const done = rust(["commit", "-m", "x"], bare);
+  assert.deepEqual([done.code, /into base view as/.test(done.out)], [0, true], done.out + done.err);
+
+  // git 저장소 안에 있으면 무시하는 파일을 알 수 없으니 담지 않는다.
+  await cp(bare, join(work, "bare"), { recursive: true, filter: (from) => !from.endsWith(".avcs") });
+  assert.equal(rust(["init"], work).code, 0);
+  const refused = rust(["import", "bare"], work);
+  assert.deepEqual([refused.code, refused.out], [1, ""]);
+  assert.match(refused.err, /git does not tell which files it ignores/);
+});
+
 test("키 파일은 --force 없이 다른 것으로 바뀌지 않는다", async () => {
   const { dir } = await sample();
   const home = { AVCS_CONFIG_HOME: fresh() };
