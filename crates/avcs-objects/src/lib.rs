@@ -9,6 +9,8 @@
 //! from a newer version does not silently drop them.
 #![allow(missing_docs)] // see above: one description per field, not two that can drift
 
+mod new;
+
 use std::borrow::Borrow;
 use std::collections::BTreeMap;
 use std::ops::Deref;
