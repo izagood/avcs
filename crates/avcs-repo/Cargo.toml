@@ -21,3 +21,7 @@ avcs-store = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+# Tells the most memory that was taken at one time. Without it a test would need unsafe code.
+peak_alloc = "0.3"

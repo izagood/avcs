@@ -228,6 +228,8 @@ pub(crate) fn review(
         }
         None => {}
     }
+    // Not needed below either, where more is reduced.
+    drop(overlaps);
     let Some((results, lifting, more)) = extra else {
         return Ok(review);
     };
