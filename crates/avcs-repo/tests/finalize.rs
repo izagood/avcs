@@ -3905,3 +3905,144 @@ fn whoever_makes_one_edit_of_the_head_win_over_another_answers_for_it() {
     assert_eq!(approved_by(&t, "human:r", &t.reviewer), "approvals");
     assert_eq!(approved_by(&t, "human:w", &second), "finalized");
 }
+
+/// Another edit of `path` by `by`, which takes a passing test if it is `risky`.
+fn edit_of(
+    t: &Team,
+    path: &str,
+    [from, to]: [&str; 2],
+    deps: &[&str],
+    ((by, key), lamport, risky): ((&str, &Keypair), i64, bool),
+) -> String {
+    let [base, blob] = [from, to].map(|content| t.r.blob(content));
+    t.r.put(
+        json!({ "type": "operation", "sessionOid": "s", "intentOid": t.r.intent(),
+            "actor": { "kind": "ai_agent", "id": by },
+            "target": { "entityKind": "file", "entityId": path },
+            "body": { "kind": "edit_file", "path": path, "blobOid": blob, "baseBlobOid": base },
+            "causalDeps": deps, "declaredPurpose": "p", "lamport": lamport, "createdAt": "t",
+            "effects": { "changesBehavior": risky } }),
+        Some(key),
+    )
+}
+
+/// `human:r` makes the lines of `new` win over those of `old`, which is part of the head, and only
+/// somebody else can approve that.
+fn answered_for(t: &Team, second: &Keypair, [old, new]: [&str; 2], case: &str) {
+    let before = content(t, "a");
+    for kind in ["unit_test", "lint"] {
+        t.result(new, "human:r", Some(&t.reviewer), json!({ "kind": kind }));
+    }
+    let now = content(t, "a");
+    assert_ne!(now, before, "{case}");
+    let gone = leaves(t);
+    assert!(
+        gone.0.contains(&old.to_owned()) && gone.1,
+        "{case}: {gone:?} {now:?}"
+    );
+    let head = t.head().unwrap();
+    assert_eq!(
+        approved_by(t, "human:r", &t.reviewer),
+        "approvals",
+        "{case}"
+    );
+    assert_eq!(approved_by(t, "human:w", second), "finalized", "{case}");
+    t.r.store.set_ref("head:main", &head).unwrap();
+}
+
+#[test]
+fn whoever_makes_lines_win_answers_for_it_whatever_other_files_hold() {
+    for (n, ours) in [with("2", "ours"), with("2\n", "")].iter().enumerate() {
+        for other in [LINES, &with("2", "ours"), "else"] {
+            let t = Team::new(json!({ "requiredApprovals": 1 }));
+            let second = t.r.member("human:w", "reviewer");
+            let ai = t.r.member("ai:b", "proposer");
+            let first = t.r.write_blob("a", &t.r.blob(other), &[], &t.ai);
+            let moved = t.r.put(
+                json!({ "type": "operation", "sessionOid": "s", "intentOid": t.r.intent(),
+                    "actor": { "kind": "ai_agent", "id": "ai:a" },
+                    "target": { "entityKind": "file", "entityId": "a" },
+                    "body": { "kind": "rename_file", "fromPath": "a", "path": "q" },
+                    "causalDeps": [first], "declaredPurpose": "p", "lamport": 2,
+                    "createdAt": "t" }),
+                Some(&t.ai),
+            );
+            let again = t.r.write_blob("a", &t.r.blob(LINES), &[&moved], &t.ai);
+            let by = (("ai:a", &t.ai), 3, false);
+            let old = edit_of(&t, "a", [LINES, ours], &[&again], by);
+            t.r.passes(&old, "ci:x", Some(&t.ci));
+            advance(&t);
+            let by = (("ai:b", &ai), 3, false);
+            let new = edit_of(&t, "a", [LINES, &with("2", "new")], &[&again], by);
+            assert_eq!(content(&t, "q"), other);
+            assert_eq!(&content(&t, "a"), ours);
+            answered_for(&t, &second, [&old, &new], &format!("{n} {other:?}"));
+        }
+    }
+}
+
+#[test]
+fn whoever_makes_lines_win_answers_for_it_whatever_they_are() {
+    let texts = [
+        ("check\nrun", "check\nlog\nrun", "log\nrun"),
+        ("check\nrun", "log\ncheck\nrun", "log\nrun"),
+        ("{\n}\n}\n", "{\n}\n}\n}\n", "{\n}\n;\n"),
+        ("\n\nx\n\n", "\n\n\nx\n\n", "\nx\n\n"),
+        ("1\n2\n3", "1\n3", "1\n2\n2\n3"),
+    ];
+    for (base, ours, theirs) in texts {
+        for order in [2, 3] {
+            let t = Team::new(json!({ "requiredApprovals": 1 }));
+            let second = t.r.member("human:w", "reviewer");
+            let ai = t.r.member("ai:b", "proposer");
+            let first = t.r.write_blob("a", &t.r.blob(base), &[], &t.ai);
+            let by = (("ai:a", &t.ai), 2, false);
+            let old = edit_of(&t, "a", [base, ours], &[&first], by);
+            t.r.passes(&old, "ci:x", Some(&t.ci));
+            advance(&t);
+            let by = (("ai:b", &ai), order, true);
+            let new = edit_of(&t, "a", [base, theirs], &[&first], by);
+            assert_eq!(content(&t, "a"), ours);
+            answered_for(
+                &t,
+                &second,
+                [&old, &new],
+                &format!("{ours:?} {theirs:?} {order}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn whoever_makes_lines_win_answers_for_it_however_the_others_were_written() {
+    for (n, order) in (0..6).map(|n| (n % 3, [2, 5][n / 3])) {
+        let t = Team::new(json!({ "requiredApprovals": 1 }));
+        let second = t.r.member("human:w", "reviewer");
+        let ai = t.r.member("ai:b", "proposer");
+        let first = t.r.write_blob("a", &t.r.blob(LINES), &[], &t.ai);
+        let ours = with("2", "ours");
+        let old = match n {
+            2 => edit_of(
+                &t,
+                "a",
+                [LINES, &ours],
+                &[&first],
+                (("ai:a", &t.ai), 2, false),
+            ),
+            _ => t.r.write_blob("a", &t.r.blob(&ours), &[&first], &t.ai),
+        };
+        let mut last = old.clone();
+        // Others that were built on it say the same about the line.
+        for line in ["5", "4"].iter().take(if n == 1 { 2 } else { 1 }) {
+            let from = content(&t, "a");
+            let to = from.replace(line, "far");
+            last = edit_of(&t, "a", [&from, &to], &[&last], (("ai:a", &t.ai), 3, false));
+        }
+        t.r.passes(&last, "ci:x", Some(&t.ci));
+        advance(&t);
+        let by = (("ai:b", &ai), order, true);
+        let new = edit_of(&t, "a", [LINES, &with("2", "new")], &[&first], by);
+        assert!(content(&t, "a").contains("ours"));
+        answered_for(&t, &second, [&old, &new], &format!("{n} {order}"));
+    }
+}
