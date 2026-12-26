@@ -116,8 +116,13 @@ impl<'s> Keys<'s> {
                     ..key.clone()
                 };
                 // The store can go on signing without the copy.
-                output.note(match self.machine.save(&copy) {
-                    Ok(path) => format!(
+                output.note(match self.machine.save_new(&copy) {
+                    Ok(None) => format!(
+                        "{id}: could not adopt this checkout's key into the machine keystore ({}), where there is \
+                         a file for it that holds no key; this repo still signs with its own copy",
+                        self.machine.dir().display()
+                    ),
+                    Ok(Some(path)) => format!(
                         "{id}: private key adopted from this checkout into the machine keystore ({}); \
                          other repos on this machine can now sign as {id}. The copy in this repo still takes precedence.",
                         path.display()
@@ -195,13 +200,25 @@ fn provision(keys: &Keys, args: &Args, output: &mut Output) -> Result<(), CliErr
         ));
         return Ok(());
     }
+    let unreadable = |path: &Path| {
+        CliError::told(format!(
+            "no key was made: {} is there, but holds no key that can be read — repair it, or move it away",
+            path.display()
+        ))
+    };
+    if keys.own.is_taken(id)? {
+        return Err(unreadable(&keys.own.path(id)?));
+    }
     let private_key = generate_keypair().map_err(StoreError::from)?.private_key;
     // The key first: without the public half in the store this can be run again.
-    keys.machine.save(&KeyFile {
+    let made = keys.machine.save_new(&KeyFile {
         actor_id: id.to_owned(),
         private_key: private_key.clone(),
         actor_kind: Some(kind.clone()),
     })?;
+    if made.is_none() {
+        return Err(unreadable(&path));
+    }
     keys.list_public(id, &kind, &private_key, true, output)?;
     output.say(format!(
         "provisioned signing key for {id} in the machine keystore ({})",
@@ -213,7 +230,9 @@ fn provision(keys: &Keys, args: &Args, output: &mut Output) -> Result<(), CliErr
 
 fn import(keys: &Keys, args: &Args, output: &mut Output) -> Result<(), CliError> {
     let source = args.name(2).ok_or_else(|| {
-        CliError::told("usage: avcs key import <repo-dir | key-file> [--as <actor-id>] [--repo]")
+        CliError::told(
+            "usage: avcs key import <repo-dir | key-file> [--as <actor-id>] [--repo] [--force]",
+        )
     })?;
     let named = args.value("--as");
     let file = key_file(source, named)?;
@@ -238,7 +257,7 @@ fn import(keys: &Keys, args: &Args, output: &mut Output) -> Result<(), CliError>
             file.display()
         )));
     };
-    public_key_from_private(private_key)
+    let public = public_key_from_private(private_key)
         .map_err(|e| CliError::told(format!("{}: {e}", file.display())))?;
     let kind = json["actorKind"]
         .as_str()
@@ -248,11 +267,26 @@ fn import(keys: &Keys, args: &Args, output: &mut Output) -> Result<(), CliError>
     } else {
         &keys.machine
     };
-    let path = to.save(&KeyFile {
+    let key = KeyFile {
         actor_id: id.to_owned(),
         private_key: private_key.to_owned(),
         actor_kind: Some(kind.clone()),
-    })?;
+    };
+    let path = to.path(id)?;
+    // One that cannot even be read is another one.
+    let held = to.load(id).ok().flatten();
+    let held = held.and_then(|key| public_key_from_private(&key.private_key).ok());
+    if held.as_ref() != Some(&public) {
+        if args.has("--force") {
+            to.save(&key)?;
+        } else if to.save_new(&key)?.is_none() {
+            return Err(CliError::told(format!(
+                "nothing was imported: {} already holds something else for {id} — keep a copy of it if it may \
+                 still be needed, and replace it with --force",
+                path.display()
+            )));
+        }
+    }
     keys.list_public(id, &kind, private_key, false, output)?;
     output.say(match args.has("--repo") {
         true => format!("imported signing key for {id} into this repo only"),

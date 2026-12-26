@@ -21,7 +21,7 @@ avcs <command>
   init [dir] [--mode m]       create a repo (--mode sidecar|committed, default sidecar)
   config [user.name|user.email|actor] [value] [--unset]  author identity (git-style; name/email are attribution, not identity)
   status [view]               operation/conflict summary
-  key provision <actor-id> | key import <src> | key ls
+  key provision <actor-id> | key import <src> [--force] | key ls
                               machine-level signing identity (~/.avcs/private; decisions, hub writes)
   conflicts [view] [--workspace w]  list decisions a human owes (defaults to this branch's scope)
   decide <conflict-id> [--choose <op-oid>] [--reason r] [--as <id>] [--policy p]

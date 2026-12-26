@@ -4,7 +4,7 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -436,7 +436,8 @@ test("key 는 두 구현이 같다", async () => {
   assert.match(both.same(["key", "provision", "human:h"]).out, /unchanged/);
   both.same(["key", "provision", "x", "--kind", "ci_bot"]);
   both.same(["key", "ls"]);
-  for (const args of [["provision"], ["import"], ["import", "none"], ["nope"]]) assert.equal(both.same(["key", ...args]).code, 1);
+  for (const args of [["provision"], ["import", "none"], ["nope"]]) assert.equal(both.same(["key", ...args]).code, 1);
+  assert.match(rust(["key", "import"], both.rust).err, /usage: .*--force/);
   for (const [at, home] of [[both.rust, both.homes[0]!], [both.ts, both.homes[1]!]] as const) {
     const [file, listed] = [await json(home, "private", "x.json"), await json(at, ".avcs", "keys", "x.json")];
     assert.deepEqual([file.actorId, file.actorKind, listed.actorId, listed.keyId, listed.actorKind], ["x", "ci_bot", "x", "x", "ci_bot"]);
@@ -581,4 +582,44 @@ test("효력이 없을 결정은 쓰지 않는다", async () => {
   const made = rust(["decide", id, "--choose", a!, "--as", "human:r"], s.dir, home);
   assert.equal(made.code, 0, made.err);
   assert.match(rust(["conflicts"], s.dir, home).out, /no open conflicts/);
+});
+
+test("키 파일은 --force 없이 다른 것으로 바뀌지 않는다", async () => {
+  const { dir } = await sample();
+  const home = { AVCS_CONFIG_HOME: fresh() };
+  const at = join(home.AVCS_CONFIG_HOME, "private", "ai:i.json");
+  const [one, other] = [fresh(), fresh()];
+  for (const file of [one, other]) await writeFile(file, JSON.stringify({ actorId: "ai:i", privateKey: generateKeypair().privateKey }));
+  const key = async (file: string): Promise<unknown> => JSON.parse(await readFile(file, "utf8")).privateKey;
+
+  assert.equal(rust(["key", "import", one], dir, home).code, 0);
+  const held = await readFile(at, "utf8");
+  assert.equal(rust(["key", "import", one], dir, home).code, 0);
+  const refused = rust(["key", "import", other], dir, home);
+  assert.equal(refused.code, 1);
+  assert.match(refused.err, /nothing was imported: .*--force/);
+  assert.equal(await readFile(at, "utf8"), held);
+  assert.equal(rust(["key", "import", other, "--force"], dir, home).code, 0);
+  assert.equal(await key(at), await key(other));
+  assert.deepEqual(await readdir(join(at, "..")), ["ai:i.json"]);
+  if (process.platform !== "win32") assert.equal((await stat(at)).mode & 0o777, 0o600);
+
+  // 읽을 수 없는 키 파일도 그대로 둔다.
+  await writeFile(at, "{");
+  for (const args of [["import", one], ["provision", "ai:i"]]) {
+    assert.equal(rust(["key", ...args], dir, home).code, 1, args[0]);
+    assert.equal(await readFile(at, "utf8"), "{", args[0]);
+  }
+  await rm(at);
+  await mkdir(join(dir, ".avcs", "private"), { recursive: true });
+  await writeFile(join(dir, ".avcs", "private", "ai:i.json"), "{");
+  assert.equal(rust(["key", "provision", "ai:i"], dir, home).code, 1);
+  assert.deepEqual(await readdir(join(at, "..")), []);
+
+  // 링크가 가리키는 파일은 바뀌지 않는다.
+  await symlink(one, at);
+  const target = await readFile(one, "utf8");
+  assert.equal(rust(["key", "import", other, "--force"], dir, home).code, 0);
+  assert.equal(await readFile(one, "utf8"), target);
+  assert.equal(await key(at), await key(other));
 });
