@@ -257,6 +257,21 @@ fn intent_satisfied(op: &Operation, intents: &HashMap<String, Intent>) -> bool {
     !(text.contains("api") && forbids.iter().any(|w| text.contains(w)))
 }
 
+/// What policy says about `op`, given the evidence that counts for everything and what only satisfies
+/// a rule, see [`ReduceInput::lifting`]; for whoever has to know what a reduction would make of it.
+#[doc(hidden)]
+pub fn weigh(
+    policy: &Policy,
+    intents: &HashMap<String, Intent>,
+    op: &Operation,
+    evidence: [&[&Evidence]; 2],
+    in_conflict: bool,
+    reliability: i64,
+) -> Evaluation {
+    let satisfied = intent_satisfied(op, intents);
+    evaluate(policy, op, evidence, in_conflict, satisfied, reliability)
+}
+
 /// Memoized policy evaluation of the operations of one reduction.
 pub(crate) struct Evaluator<'a> {
     input: ReduceInput<'a>,

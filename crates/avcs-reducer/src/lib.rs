@@ -14,6 +14,8 @@ mod reducer;
 mod regions;
 
 pub use limits::Limit;
+#[doc(hidden)]
+pub use reducer::weigh;
 pub use reducer::{
     AutoDecision, Conflict, ConflictKind, ConflictOption, OptionScore, ReduceError, ReduceInput,
     Reduction, RegionSpan, SynthBlob, conflict_id_for, contenders, keys_of, reduce, verdicts,

@@ -9,7 +9,7 @@ use avcs_objects::{
     Actor, Checkpoint, Decision, Evidence, EvidenceResult, Intent, Line, Oids, Operation,
     OperationKind, OperationStatus, Policy, RoleName, ViewQuery,
 };
-use avcs_reducer::policy::compute_reliability_with;
+use avcs_reducer::policy::{Evaluation, compute_reliability_with};
 use avcs_reducer::{FileConflict, Limit, ReduceError, ReduceInput, Reduction, materialize_within};
 use avcs_store::membership::Voucher;
 use avcs_store::{ObjectStore, StoreError};
@@ -849,6 +849,19 @@ impl Gathered<'_> {
     pub fn content_bytes(&self) -> u64 {
         let sizes = self.contents.blobs.values();
         sizes.map(|bytes| bytes.len() as u64).sum()
+    }
+
+    /// See [`avcs_reducer::weigh`].
+    pub fn weigh(
+        &self,
+        policy: &Policy,
+        op: &Operation,
+        evidence: [&[&Evidence]; 2],
+        in_conflict: bool,
+        reliability: i64,
+    ) -> Evaluation {
+        let intents = &self.intents;
+        avcs_reducer::weigh(policy, intents, op, evidence, in_conflict, reliability)
     }
 
     /// Reduce the operations by what was `heard` about them.

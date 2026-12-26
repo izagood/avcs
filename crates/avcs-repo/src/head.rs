@@ -15,6 +15,8 @@ use crate::trust::Records;
 use crate::view::{FoldOptions, Gathered, Heard, Lifting, Scope, by_others, cut, gather, hear};
 use crate::{Listed, RepoError, Trust};
 
+mod orders;
+
 /// What there is to say about a protected head.
 #[derive(Default)]
 pub(crate) struct Review {
@@ -780,6 +782,8 @@ struct Words {
     but: HashMap<usize, usize>,
     /// What was reported about them, by [`Index::kinds`].
     reported: HashSet<(usize, usize)>,
+    /// The same by [`Index::exact`].
+    exactly: HashSet<(usize, usize)>,
     /// About these, everything that was.
     reported_any: HashSet<usize>,
 }
@@ -813,7 +817,8 @@ impl Words {
     /// The operations it is about.
     fn ops(&self) -> impl Iterator<Item = usize> + '_ {
         let decided = self.rejected.iter().chain(&self.chosen);
-        let reported = self.reported.iter().map(|(op, _)| op);
+        let reported = self.reported.iter().chain(&self.exactly);
+        let reported = reported.map(|(op, _)| op);
         decided.chain(&self.reported_any).chain(reported).copied()
     }
 
@@ -826,19 +831,21 @@ impl Words {
             but: HashMap::new(),
             chosen: others(&self.chosen),
             reported: reported.filter(|(o, _)| *o != op).collect(),
+            exactly: HashSet::new(),
             reported_any: others(&self.reported_any),
         }
     }
 
     fn is_empty(&self) -> bool {
         let said = [&self.chosen, &self.rejected, &self.reported_any];
-        self.reported.is_empty() && said.iter().all(|ops| ops.is_empty())
+        self.reported.is_empty() && self.exactly.is_empty() && said.iter().all(|ops| ops.is_empty())
     }
 
     fn add(&mut self, other: &Words) {
         self.chosen.extend(&other.chosen);
         self.rejected.extend(&other.rejected);
         self.reported.extend(&other.reported);
+        self.exactly.extend(&other.exactly);
         self.reported_any.extend(&other.reported_any);
     }
 
@@ -912,7 +919,7 @@ impl Taken {
         }
         let reported = |i: usize, op: &String| {
             of(index.evidence[i]).is_none_or(|w| {
-                if w.reported.is_empty() && w.reported_any.is_empty() {
+                if w.reported.is_empty() && w.exactly.is_empty() && w.reported_any.is_empty() {
                     return false;
                 }
                 place(op).is_some_and(|op| {
@@ -920,6 +927,7 @@ impl Taken {
                     let any = index.evidence[i] == who || index.kinds[i].is_some();
                     (any && w.reported_any.contains(&op))
                         || index.kinds[i].is_some_and(|kind| w.reported.contains(&(op, kind)))
+                        || index.exact[i].is_some_and(|kind| w.exactly.contains(&(op, kind)))
                 })
             })
         };
@@ -1024,6 +1032,7 @@ struct Trials<'a> {
     found: &'a Gathered<'a>,
     index: &'a Index<'a>,
     seen: &'a Seen<'a>,
+    edited: &'a orders::Edited,
     whole: Effect,
     standing: Rc<HashMap<String, i64>>,
     /// What came first where the tree is what it is.
@@ -1052,7 +1061,7 @@ impl<'a> Trials<'a> {
         found: &'a Gathered,
         heard: &Heard,
         index: &'a Index,
-        seen: &'a Seen<'a>,
+        (seen, edited): (&'a Seen<'a>, &'a orders::Edited),
         (room, work): (usize, u64),
     ) -> Self {
         let decided = heard.decisions.iter().map(|d| named_in(d).count());
@@ -1064,6 +1073,7 @@ impl<'a> Trials<'a> {
             found,
             index,
             seen,
+            edited,
             whole: Effect::of(found, heard, index),
             standing: Rc::new(heard.standing(&found.ops)),
             first: First::new(),
@@ -1549,6 +1559,7 @@ impl Favouring {
             but: HashMap::new(),
             chosen: others(&self.chosen),
             reported: HashSet::new(),
+            exactly: HashSet::new(),
             reported_any: others(&self.passed),
         }
     }
@@ -1720,7 +1731,8 @@ fn answerable_within(
     (room, work): (usize, u64),
 ) -> Result<(Answerable, u64), RepoError> {
     let index = Index::new(found, heard, &overlapping(now, open))?;
-    let mut trials = Trials::new(found, heard, &index, &seen, (room, work));
+    let edited = orders::Edited::of(now, heard, &index);
+    let mut trials = Trials::new(found, heard, &index, (&seen, &edited), (room, work));
     trials.first = first_of(now, &index);
     let mut answerable = Answerable::default();
     let trust = found.records.trust;
@@ -1826,6 +1838,10 @@ fn matters(
         found => return Ok(found),
     }
     match selected_matters(trials, heard, who, &own, false)? {
+        Some(false) => {}
+        found => return Ok(found),
+    }
+    match orders::orders_matter(trials, heard, who, &mut more)? {
         Some(false) => {}
         found => return Ok(found),
     }
@@ -2971,7 +2987,8 @@ mod tests {
             let index = Index::new(&found, &heard, &overlapping(&now, &open)).unwrap();
             let limits = (KNOWN_BYTES, WORK);
             let seen = Seen::tree(&now);
-            let mut trials = Trials::new(&found, &heard, &index, &seen, limits);
+            let edited = orders::Edited::default();
+            let mut trials = Trials::new(&found, &heard, &index, (&seen, &edited), limits);
             let mut people = index.people.iter();
             let who = people.position(|names| names.iter().any(|name| name == "human:p"));
             let who = who.unwrap();
@@ -3237,7 +3254,7 @@ mod tests {
                 &found,
                 &heard,
                 &index,
-                &Seen::Tree(String::new()),
+                (&Seen::Tree(String::new()), &orders::Edited::default()),
                 (0, WORK),
             )
             .reducing
@@ -3303,7 +3320,8 @@ mod tests {
         let tree = found.reduce(&heard).unwrap().0.tree_hash;
         let index = Index::new(&found, &heard, &[]).unwrap();
         let seen = Seen::Tree(tree.clone());
-        let mut trials = Trials::new(&found, &heard, &index, &seen, (2_000, WORK));
+        let edited = orders::Edited::default();
+        let mut trials = Trials::new(&found, &heard, &index, (&seen, &edited), (2_000, WORK));
         for op in 0..20 {
             let own = Words {
                 reported_any: HashSet::from([op]),
