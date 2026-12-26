@@ -3552,3 +3552,291 @@ fn whoever_brings_it_about_does_not_approve_that_however_the_head_was_made() {
         }
     }
 }
+
+/// An edit of the file "a", built on `deps`, that makes `[from, to]` of its contents.
+fn edit(t: &Team, [from, to]: [&str; 2], deps: &[&str], (by, key): (&str, &Keypair)) -> String {
+    let [base, blob] = [from, to].map(|content| t.r.blob(content));
+    // What knows of more comes later.
+    let lamport = 2 + i64::from(from != LINES);
+    t.r.put(
+        json!({ "type": "operation", "sessionOid": "s", "intentOid": t.r.intent(),
+            "actor": { "kind": "ai_agent", "id": by },
+            "target": { "entityKind": "file", "entityId": "a" },
+            "body": { "kind": "edit_file", "path": "a", "blobOid": blob, "baseBlobOid": base },
+            "causalDeps": deps, "declaredPurpose": "p", "lamport": lamport, "createdAt": "t" }),
+        Some(key),
+    )
+}
+
+const LINES: &str = "1\n2\n3\n4\n5\n";
+
+/// `LINES` where `n` is something else.
+fn with(n: &str, to: &str) -> String {
+    LINES.replace(n, to)
+}
+
+/// A head with an edit of the second line, which passed, and the operation that it was built on.
+fn edited() -> (Team, Keypair, Keypair, [String; 2]) {
+    let t = Team::new(json!({ "requiredApprovals": 1 }));
+    let second = t.r.member("human:w", "reviewer");
+    let ai = t.r.member("ai:b", "proposer");
+    let first = t.r.write_blob("a", &t.r.blob(LINES), &[], &t.ai);
+    let old = edit(&t, [LINES, &with("2", "ours")], &[&first], ("ai:a", &t.ai));
+    (t, second, ai, [first, old])
+}
+
+/// The operations of the head that leave it with a checkpoint of `main` as it is, and whether an
+/// approval has to name it.
+fn leaves(t: &Team) -> (Vec<String>, bool) {
+    let leaving = leaving(&t.r.store, "main", &t.now()).unwrap().unwrap();
+    (leaving.operations.first, leaving.needs_replaces)
+}
+
+#[test]
+fn whoever_makes_others_lines_win_does_not_approve_that() {
+    for (rejects, both, known) in (0..8).map(|n| (n & 1 > 0, n & 2 > 0, n & 4 > 0)) {
+        let case = format!("{rejects} {both} {known}");
+        let (t, second, ai, [first, old]) = edited();
+        let other = t.write("b");
+        for op in [&old, &other] {
+            t.r.passes(op, "ci:x", Some(&t.ci));
+        }
+        let new = || edit(&t, [LINES, &with("2", "new")], &[&first], ("ai:b", &ai));
+        // The head can have both.
+        if known {
+            new();
+        }
+        advance(&t);
+        let new = new();
+        t.r.passes(&new, "ci:x", Some(&t.ci));
+        assert!(
+            content(&t, "a").contains("ours"),
+            "{case}: {}",
+            content(&t, "a")
+        );
+        let mut people = vec![("human:r", &t.reviewer)];
+        people.extend(both.then_some(("human:w", &second)));
+        for (by, key) in people {
+            if rejects {
+                reject(&t, by, key, &[&other]);
+            } else {
+                for kind in ["unit_test", "lint"] {
+                    t.result(&new, by, Some(key), json!({ "kind": kind }));
+                }
+            }
+        }
+        assert!(content(&t, "a").contains("new"), "{case}");
+        let gone = leaves(&t);
+        // What the head has by itself does not leave it, but its tree is another one.
+        assert!(gone.0.contains(&old) != known && gone.1, "{case}: {gone:?}");
+        let head = t.head().unwrap();
+        let expected = if both { "approvals" } else { "finalized" };
+        for (by, key, expected) in [
+            ("human:r", &t.reviewer, "approvals"),
+            ("human:w", &second, expected),
+            ("human:m", &t.maintainer, "finalized"),
+        ] {
+            assert_eq!(approved_by(&t, by, key), expected, "{case} {by}");
+            t.r.store.set_ref("head:main", &head).unwrap();
+        }
+        // An approval has to name the head.
+        t.write("c");
+        let cp = t.now();
+        t.r.put(
+            approval(&cp, "human:m", "approve", "1"),
+            Some(&t.maintainer),
+        );
+        assert_eq!(t.code(&cp), "replaces", "{case}");
+    }
+}
+
+#[test]
+fn whoever_changes_no_lines_of_the_head_may_approve() {
+    for n in 0..5 {
+        let (t, _, ai, [first, old]) = edited();
+        t.r.passes(&old, "ci:x", Some(&t.ci));
+        let by = ("ai:b", &ai);
+        let on_first = [first.as_str()];
+        let edit = |from: &str, to: &str, deps: &[&str]| edit(&t, [from, to], deps, by);
+        let ours = with("2", "ours");
+        if n == 0 {
+            // The head did without it already.
+            let won = edit(LINES, &with("2", "won"), &on_first);
+            for by in ["ci:x", "human:m"] {
+                let key = if by == "ci:x" { &t.ci } else { &t.maintainer };
+                t.r.passes(&won, by, Some(key));
+            }
+            assert!(content(&t, "a").contains("won"));
+        }
+        advance(&t);
+        let new = match n {
+            0 => edit(LINES, &with("4", "next"), &on_first),
+            // Next to it.
+            1 => edit(LINES, &with("3", "next"), &on_first),
+            2 => edit(LINES, &with("4\n", "4\nnext\n"), &on_first),
+            // Another one of the same line, that does not win.
+            3 => edit(LINES, &with("2", "next"), &on_first),
+            // Whoever knew of it changes it, and somebody else something else.
+            _ => {
+                edit(&ours, &ours.replace('5', "far"), &[&old]);
+                edit(&ours, &ours.replace("ours", "next"), &[&old])
+            }
+        };
+        t.result(
+            &new,
+            "human:r",
+            Some(&t.reviewer),
+            json!({ "kind": "lint" }),
+        );
+        if n == 3 {
+            assert!(content(&t, "a").contains("ours"));
+        } else {
+            assert!(
+                content(&t, "a").contains("next"),
+                "{n}: {}",
+                content(&t, "a")
+            );
+        }
+        assert_eq!(leaves(&t), (vec![], false), "{n}");
+        assert_eq!(approved_by(&t, "human:r", &t.reviewer), "finalized", "{n}");
+    }
+}
+
+#[test]
+fn lines_of_the_head_are_looked_at_whatever_is_built_on_them() {
+    for n in 0..2 {
+        let (t, _, ai, [first, old]) = edited();
+        advance(&t);
+        let ours = with("2", "ours");
+        let to = if n == 0 { "5" } else { "ours" };
+        let next = edit(
+            &t,
+            [&ours, &ours.replace(to, "next")],
+            &[&old],
+            ("ai:a", &t.ai),
+        );
+        assert_eq!(leaves(&t), (vec![], false), "{n}");
+        // Its author knew nothing of the head.
+        let new = edit(&t, [LINES, &with("2", "new")], &[&first], ("ai:b", &ai));
+        t.r.passes([&next, &new][n], "ci:x", Some(&t.ci));
+        let now = content(&t, "a");
+        let stays = now.contains("ours") || now.contains("next") && n == 1;
+        assert!(!stays, "{n}: {now}");
+        assert_eq!(leaves(&t), (vec![old], true), "{n}: {now}");
+    }
+}
+
+#[test]
+fn whoever_moves_the_standing_of_authors_does_not_approve_by_that_alone() {
+    let t = Team::new(json!({ "requiredApprovals": 1 }));
+    let second = t.r.member("human:w", "reviewer");
+    let [b, c] = ["ai:b", "ai:c"].map(|by| t.r.member(by, "proposer"));
+    let write = |path: &str, content: &str, by: &str, key: &Keypair, risky: bool| {
+        t.r.put(
+            json!({ "type": "operation", "sessionOid": "s", "intentOid": t.r.intent(),
+                "actor": { "kind": "ai_agent", "id": by },
+                "target": { "entityKind": "file", "entityId": path },
+                "body": { "kind": "put_file", "path": path, "blobOid": t.r.blob(content) },
+                "causalDeps": [], "declaredPurpose": "p", "lamport": 1, "createdAt": "t",
+                "effects": { "changesBehavior": risky } }),
+            Some(key),
+        )
+    };
+    let one = write("a", "same", "ai:a", &t.ai, false);
+    let other = write("a", "same", "ai:b", &b, false);
+    let third = write("a", "third", "ai:c", &c, true);
+    let next = [("ai:a", &t.ai), ("ai:b", &b), ("ai:c", &c)]
+        .map(|(by, key)| write(by, by, by, key, false));
+    let all: Vec<&str> = [&one, &other, &third].map(String::as_str).into();
+    t.after("b", &all, Some(&t.ai));
+    let lint = || json!({ "kind": "lint" });
+    let own = |op: &str, fields| t.result(op, "human:r", Some(&t.reviewer), fields);
+    own(&third, json!({}));
+    own(&one, json!({}));
+    t.result(&other, "ci:x", Some(&t.ci), json!({}));
+    for op in &next[..2] {
+        t.result(op, "ci:x", Some(&t.ci), lint());
+    }
+    reject(&t, "human:m", &t.maintainer, &[&next[2]]);
+    assert!(!paths(&t).contains(&"a".to_owned()));
+    advance(&t);
+    own(&other, lint());
+    assert_eq!(content(&t, "a"), "same");
+    assert_eq!(approved_by(&t, "human:r", &t.reviewer), "approvals");
+    assert_eq!(approved_by(&t, "human:w", &second), "finalized");
+}
+
+#[test]
+fn whoever_makes_an_operation_leave_does_not_approve_that_whatever_the_files_hold() {
+    let t = Team::new(json!({ "requiredApprovals": 1 }));
+    let second = t.r.member("human:w", "reviewer");
+    let b = t.r.member("ai:b", "proposer");
+    let first = t.write("z");
+    let rename = |to: &str, by: &str, key: &Keypair| {
+        t.r.put(
+            json!({ "type": "operation", "sessionOid": "s", "intentOid": t.r.intent(),
+                "actor": { "kind": "ai_agent", "id": by },
+                "target": { "entityKind": "file", "entityId": "y" },
+                "body": { "kind": "rename_file", "fromPath": "y", "path": to },
+                "causalDeps": [], "declaredPurpose": "p", "lamport": 2, "createdAt": "t" }),
+            Some(key),
+        )
+    };
+    let old = rename("x", "ai:a", &t.ai);
+    t.r.passes(&first, "ci:x", Some(&t.ci));
+    advance(&t);
+    rename("w", "ai:b", &b);
+    let elsewhere = ["b", "c"].map(|path| t.r.write(path, "ai:b", Some(&b), json!({})));
+    let tree = |t: &Team| paths(t);
+    let before = tree(&t);
+    assert_eq!(leaves(&t).0, Vec::<String>::new());
+    for op in &elsewhere {
+        for kind in ["unit_test", "lint"] {
+            t.result(op, "human:r", Some(&t.reviewer), json!({ "kind": kind }));
+        }
+    }
+    assert_eq!(tree(&t), before);
+    assert_eq!(leaves(&t), (vec![old], true));
+    assert_eq!(approved_by(&t, "human:r", &t.reviewer), "approvals");
+    assert_eq!(approved_by(&t, "human:w", &second), "finalized");
+}
+
+#[test]
+fn whoever_decides_about_what_is_not_in_the_history_answers_for_the_lines_too() {
+    let (t, second, ai, [first, old]) = edited();
+    t.r.passes(&old, "ci:x", Some(&t.ci));
+    advance(&t);
+    let new = edit(&t, [LINES, &with("2", "new")], &[&first], ("ai:b", &ai));
+    let other = t.write("b");
+    for (op, kinds) in [
+        (&new, &["unit_test", "lint"][..]),
+        (&other, &["unit_test", "lint"]),
+    ] {
+        for kind in kinds {
+            t.result(op, "ci:x", Some(&t.ci), json!({ "kind": kind }));
+        }
+    }
+    assert!(content(&t, "a").contains("ours"), "{}", content(&t, "a"));
+    reject(&t, "human:r", &t.reviewer, &[&other]);
+    assert!(content(&t, "a").contains("new"), "{}", content(&t, "a"));
+    assert_eq!(leaves(&t), (vec![old], true));
+    assert_eq!(approved_by(&t, "human:r", &t.reviewer), "approvals");
+    assert_eq!(approved_by(&t, "human:w", &second), "finalized");
+}
+
+#[test]
+fn whoever_makes_one_edit_of_the_head_win_over_another_answers_for_it() {
+    let (t, second, ai, [first, old]) = edited();
+    let new = edit(&t, [LINES, &with("2", "new")], &[&first], ("ai:b", &ai));
+    for op in [&old, &new, &t.write("b")] {
+        t.r.passes(op, "ci:x", Some(&t.ci));
+    }
+    advance(&t);
+    assert!(content(&t, "a").contains("ours"), "{}", content(&t, "a"));
+    let other = t.write("c");
+    reject(&t, "human:r", &t.reviewer, &[&other]);
+    assert!(content(&t, "a").contains("new"), "{}", content(&t, "a"));
+    assert_eq!(leaves(&t), (vec![old], true));
+    assert_eq!(approved_by(&t, "human:r", &t.reviewer), "approvals");
+    assert_eq!(approved_by(&t, "human:w", &second), "finalized");
+}

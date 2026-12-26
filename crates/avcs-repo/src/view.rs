@@ -18,6 +18,7 @@ use avcs_store::membership::Voucher;
 use avcs_store::{ObjectStore, StoreError};
 
 use crate::head;
+use crate::lines::Edits;
 use crate::read::{
     Contents, Reading, Source, active_policy, checkpoint, closure, deps, get_view, if_present,
     is_oid_of, is_unusable, landed, max_of, read, read_typed, size_of_names,
@@ -83,6 +84,8 @@ pub struct Fold {
     /// Memberships and revocations without effect. A revocation among them may still have to be
     /// signed by a root, so tell the user.
     pub unverified_memberships: Vec<String>,
+    /// Edits that were accepted together.
+    pub(crate) edits: Edits,
 }
 
 /// An operation that waits for a content.
@@ -235,6 +238,7 @@ pub(crate) fn fold(
     let heard = hear(&mut found)?;
     let (reduction, file_conflicts) = found.reduce(&heard)?;
     let mut fold = Fold {
+        edits: Edits::of(&found.ops, &reduction),
         reduction,
         file_conflicts,
         pending: found.pending,
