@@ -12,7 +12,7 @@ use avcs_objects::{
 use avcs_reducer::policy::{Evaluation, compute_reliability_with};
 use avcs_reducer::{
     Failed, FileConflict, Filter, Filtered, Limit, Loss, ReduceError, ReduceInput, Reduction,
-    materialize_filtered_losing, materialize_losing,
+    Written, materialize_filtered_losing, materialize_losing, written,
 };
 use avcs_store::membership::Voucher;
 use avcs_store::{ObjectStore, StoreError};
@@ -92,6 +92,8 @@ pub struct Fold {
     pub unverified_memberships: Vec<String>,
     /// What is lost of the operations that [`Scope::losses`] names.
     pub(crate) losses: HashSet<Loss>,
+    /// What is written in the files, if there are such operations.
+    pub(crate) written: Vec<Written>,
 }
 
 /// An operation that waits for a content.
@@ -276,7 +278,12 @@ pub(crate) fn fold(
     let heard = hear(&mut found)?;
     let filtered = found.reduce_all(&heard, &heard.standing(&found.ops), scope_losses)?;
     let (set_aside, unmerged) = found.left_out(&filtered);
+    let written = match scope_losses {
+        Some(_) => written(&found.ops, &filtered.reduction, store.stop())?,
+        None => Vec::new(),
+    };
     let mut fold = Fold {
+        written,
         reduction: filtered.reduction,
         file_conflicts: filtered.file_conflicts,
         losses: filtered.losses.into_iter().collect(),

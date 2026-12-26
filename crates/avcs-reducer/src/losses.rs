@@ -641,6 +641,22 @@ mod tests {
     }
 
     #[test]
+    fn what_counts_as_the_same_is_told_apart() {
+        for [one, two] in [["1 3 4", "1  3 4"], ["1  3 4", "1 3 4"]] {
+            for (order, expected) in [(2, vec!["a"]), (4, vec![])] {
+                let edits = vec![
+                    edit("a", &["first"], 3, ["1 2 3 4", one]),
+                    edit("b", &["first"], order, ["1 2 3 4", two]),
+                ];
+                let (held, found) = lost("1 2 3 4", edits, &[]);
+                let first = if order == 2 { two } else { one };
+                assert_eq!(held.as_deref(), Some(first));
+                assert_eq!(found, expected);
+            }
+        }
+    }
+
+    #[test]
     fn what_can_still_be_there_is_not_certainly_lost() {
         // What was written before a file was moved is part of it by itself.
         let moved = |deps: &[&str], more: Vec<Operation>| {

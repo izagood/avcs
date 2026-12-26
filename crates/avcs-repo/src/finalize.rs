@@ -10,15 +10,15 @@ use avcs_objects::{
     Actor, ActorKind, Approval, Checkpoint, Decision, Evidence, EvidenceKind, EvidenceResult,
     Operation, OperationKind, OperationStatus, Override, Protection, RoleName,
 };
-use avcs_reducer::{Loss, ReduceError, cmp_utf16, keys_of};
+use avcs_reducer::{Loss, ReduceError, cmp_utf16, displaced, keys_of};
 use avcs_store::lock::{LockGuard, LockOptions};
 use avcs_store::membership::role_weight;
 use avcs_store::{ObjectStore, StoreError};
 
 use crate::head::{self, named_in};
 use crate::read::{
-    Condition, Inspection, Source, active_policy, as_typed, check_oid, checkpoint, closure, deps,
-    get_view, if_present, read, read_typed,
+    Condition, Inspection, Source, active_policy, as_typed, check_oid, checkpoint, closure,
+    content, deps, get_view, if_present, read, read_typed,
 };
 use crate::trust::{Records, Said};
 use crate::view::{FILTER, Scope, cut, fold, intents, is_unclear};
@@ -1006,7 +1006,9 @@ impl Folds<'_> {
         let out = replaced.iter().filter(|oid| without(now, oid));
         let mut all: HashSet<String> = out.cloned().collect();
         let mut by_head = HashSet::new();
-        if let Some(head) = head.filter(|_| !now.losses.is_empty() || !all.is_empty()) {
+        let same = |head: &&Checkpoint| head.tree_hash == now.reduction.tree_hash;
+        let nothing = now.losses.is_empty() && all.is_empty();
+        if let Some(head) = head.filter(|head| !nothing || !same(head)) {
             let before = self.itself(replaced)?;
             if before.reduction.tree_hash == head.tree_hash {
                 all.retain(|oid| !without(&before, oid));
@@ -1030,6 +1032,11 @@ impl Folds<'_> {
                 let new = now.losses.iter();
                 let new = new.filter(|l| l.place.is_none() || !old(l));
                 all.extend(new.map(|l| l.op.clone()));
+                // Which of several equal lines is whose, it does not tell.
+                let sides = [&before, now].map(|fold| (&fold.reduction, &fold.written[..]));
+                all.extend(displaced(sides, replaced, &mut |oid| {
+                    content(self.store, oid)
+                })?);
             }
         }
         Ok(Gone { all, by_head })

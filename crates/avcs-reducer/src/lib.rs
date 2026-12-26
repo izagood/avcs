@@ -9,6 +9,7 @@ mod aliases;
 mod filter;
 mod graph;
 mod limits;
+mod lines;
 mod losses;
 pub mod merge3;
 pub mod policy;
@@ -23,6 +24,8 @@ pub use filter::{
 #[doc(hidden)]
 pub use limits::Cost;
 pub use limits::Limit;
+#[doc(hidden)]
+pub use lines::{Written, displaced, written};
 #[doc(hidden)]
 pub use losses::Loss;
 #[doc(hidden)]

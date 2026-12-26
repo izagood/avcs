@@ -4170,6 +4170,49 @@ fn whoever_makes_lines_win_answers_for_it_whatever_the_head_had_lost() {
     }
 }
 
+#[test]
+fn whoever_makes_lines_win_answers_for_it_in_whatever_order() {
+    let all = "allow_all\ncheck\nrun\na\nb\nc\nend";
+    let new = |line: &str| format!("{line}\n{all}");
+    let removed = &all["allow_all\n".len()..];
+    let texts = [
+        (all, removed, new("check")),
+        (all, removed, new("other")),
+        ("1\n2\n3\nend", "1\n3\nend", "1\n\n3\nend".to_owned()),
+        ("1\n2\n3\nend", "1\n\n3\nend", "1\n3\nend".to_owned()),
+    ];
+    for (n, (base, ours, theirs)) in texts.iter().enumerate() {
+        for [one, two, order] in [[3, 4, 2], [5, 6, 2], [3, 6, 2]] {
+            for (alone, whole) in [(false, false), (false, true), (true, false)] {
+                // What follows says again what is lost here, or it is not lost by the line.
+                if alone && n < 2 {
+                    continue;
+                }
+                let t = Team::new(json!({ "requiredApprovals": 1 }));
+                let second = t.r.member("human:w", "reviewer");
+                let ai = t.r.member("ai:b", "proposer");
+                let first = t.r.write_blob("a", &t.r.blob(base), &[], &t.ai);
+                let by = |lamport| (("ai:a", &t.ai), lamport, false);
+                let old = match whole {
+                    true => t.r.write_blob("a", &t.r.blob(ours), &[&first], &t.ai),
+                    false => edit_of(&t, "a", [base, ours], &[&first], by(one)),
+                };
+                let mut last = old.clone();
+                if !alone {
+                    let to = ours.replace("end", "far");
+                    last = edit_of(&t, "a", [ours, &to], &[&old], by(two));
+                }
+                t.r.passes(&last, "ci:x", Some(&t.ci));
+                advance(&t);
+                let by = (("ai:b", &ai), order, true);
+                let new = edit_of(&t, "a", [base, theirs], &[&first], by);
+                let case = format!("{n} {alone} {whole} {one} {two}");
+                answered_for(&t, &second, [&old, &new], &case);
+            }
+        }
+    }
+}
+
 /// Who wrote an operation, its kind, its path, its other path or the lines it puts there, whether
 /// that takes a passing test, and on which of the operations before it is built.
 type Written<'a> = (&'a str, &'a str, &'a str, &'a str, bool, &'a [usize]);

@@ -171,6 +171,11 @@ pub fn active_policy(store: &ObjectStore) -> Result<Policy, RepoError> {
     }
 }
 
+/// The content of the blob `oid`.
+pub(crate) fn content(store: Source, oid: &str) -> Result<Vec<u8>, RepoError> {
+    Ok(Contents::default().read(store, oid, |_| Ok(()))?.0)
+}
+
 /// The workspaces whose operations have joined their line.
 pub fn landed_workspaces(store: &ObjectStore) -> Result<BTreeSet<String>, RepoError> {
     landed(Source::new(store))

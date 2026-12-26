@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
+use std::ops::Range;
 
 use serde::Serialize;
 
@@ -83,20 +84,29 @@ pub fn merge3(
     mut arbitrate: impl FnMut(&ConflictRegion) -> Option<usize>,
 ) -> Merged {
     let free = |_, _| Ok::<_, Infallible>(());
-    match merge3_metered(base, variants, on_conflict, |r| Ok(arbitrate(r)), free) {
+    match merge3_metered(
+        base,
+        variants,
+        on_conflict,
+        |r| Ok(arbitrate(r)),
+        free,
+        |_| (),
+    ) {
         Ok(merged) => merged,
         Err(never) => match never {},
     }
 }
 
 /// [`merge3`], calling `compare` with the line counts of two files before comparing them. An
-/// error of either callback ends the merge.
+/// error of either callback ends the merge. `alike` gets the spans that two variants replaced with
+/// what counts as the same but is not: those of the first are there.
 pub(crate) fn merge3_metered<E>(
     base: &str,
     variants: &[&str],
     on_conflict: OnConflict,
     mut arbitrate: impl FnMut(&ConflictRegion) -> Result<Option<usize>, E>,
     mut compare: impl FnMut(usize, usize) -> Result<(), E>,
+    mut alike: impl FnMut(Range<usize>),
 ) -> Result<Merged, E> {
     let clean = |text: &str, atomic| Merged {
         merged: text.to_owned(),
@@ -134,6 +144,9 @@ pub(crate) fn merge3_metered<E>(
             if at == hunks.len() {
                 hunks.push((h, vec![side]));
             } else {
+                if hunks[at].0.lines.len() != h.lines.len() {
+                    alike(h.start..h.end);
+                }
                 hunks[at].1.push(side);
             }
         }

@@ -568,7 +568,13 @@ fn edit<'a>(
             });
             Ok(chosen)
         };
-        let m = merge3_metered(&base, &sides, OnConflict::First, arbitrate, compare)?;
+        let mut same = Vec::new();
+        let alike = |lines| same.push(lines);
+        let m = merge3_metered(&base, &sides, OnConflict::First, arbitrate, compare, alike)?;
+        contests.extend(same.into_iter().map(|lines| Contest {
+            lines,
+            taken: false,
+        }));
         if let Some(losses) = losses {
             let contests = (!m.atomic || m.conflicts.is_empty()).then_some(&contests[..]);
             losses.merged(run, merging(applied), contests, &content)?;
@@ -747,7 +753,8 @@ fn file_conflict(
     } else {
         // What it takes was counted before.
         let go_on = |_, _| run.meter.go_on();
-        let mut merged = merge3_metered(&base, &texts, OnConflict::Base, |_| Ok(None), go_on)?;
+        let mut merged =
+            merge3_metered(&base, &texts, OnConflict::Base, |_| Ok(None), go_on, |_| ())?;
         // Merged by line, the sides are variants. The conflict is between their edits.
         // Compared whole, they index the distinct texts and stay as they are.
         if !merged.atomic {
