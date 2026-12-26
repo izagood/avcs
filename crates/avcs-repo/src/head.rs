@@ -655,6 +655,8 @@ impl<'a> Index<'a> {
 struct Words {
     chosen: HashSet<usize>,
     rejected: HashSet<usize>,
+    /// By operation, the decision that is no part of this where it rejects it, once.
+    but: HashMap<usize, usize>,
     /// What was reported about them, by [`Index::kinds`].
     reported: HashSet<(usize, usize)>,
     /// About these, everything that was.
@@ -700,6 +702,7 @@ impl Words {
         let reported = self.reported.iter().copied();
         Self {
             rejected: self.rejected.get(&op).copied().into_iter().collect(),
+            but: HashMap::new(),
             chosen: others(&self.chosen),
             reported: reported.filter(|(o, _)| *o != op).collect(),
             reported_any: others(&self.reported_any),
@@ -769,9 +772,18 @@ impl Taken {
                     !those(w).is_empty() && place(op).is_some_and(|op| those(w).contains(&op))
                 })
             };
+            // A decision can name an operation more than once.
+            let mut stay = HashSet::new();
+            let mut stays = |op: &String| {
+                let but = words.map(|w| &w.but).filter(|but| !but.is_empty());
+                but.zip(place(op))
+                    .is_some_and(|(but, op)| but.get(&op) == Some(&i) && stay.insert(op))
+            };
             let out = [
                 move_out(&mut d.chosen_ops, |op| is(op, |w| &w.chosen)),
-                move_out(&mut d.rejected_ops, |op| is(op, |w| &w.rejected)),
+                move_out(&mut d.rejected_ops, |op| {
+                    is(op, |w| &w.rejected) && !stays(op)
+                }),
             ];
             if out.iter().any(|ops| !ops.is_empty()) {
                 taken.decisions.push((i, out));
@@ -820,7 +832,7 @@ impl Taken {
 }
 
 /// Move those of `ops` that are `out` out of it.
-fn move_out(ops: &mut Vec<String>, out: impl Fn(&String) -> bool) -> Vec<String> {
+fn move_out(ops: &mut Vec<String>, mut out: impl FnMut(&String) -> bool) -> Vec<String> {
     let mut moved = Vec::new();
     let mut i = 0;
     while i < ops.len() {
@@ -1307,6 +1319,8 @@ fn selections(
 /// looked at together, and so are all those who are not named.
 struct Favouring {
     rejected: Vec<usize>,
+    /// The decision that counts most of those that reject an operation.
+    rejects: HashMap<usize, usize>,
     chosen: Vec<usize>,
     passed: Vec<usize>,
     /// The place of each author who is named among those who share files with them.
@@ -1316,6 +1330,20 @@ struct Favouring {
 impl Favouring {
     fn of(who: usize, heard: &Heard, index: &Index) -> Self {
         let mut said = [BTreeSet::new(), BTreeSet::new(), BTreeSet::new()];
+        let mut rejects: HashMap<usize, usize> = HashMap::new();
+        let counts = |i: usize| (heard.authority.get(i), &heard.decisions[i].created_at);
+        let more = |a: usize, b: usize| {
+            let ((a, at), (b, before)) = (counts(a), counts(b));
+            a.cmp(&b).then_with(|| cmp_utf16(at, before)).is_gt()
+        };
+        for i in index.said[who][0].iter().copied() {
+            for op in index.places(&heard.decisions[i].rejected_ops) {
+                let most = rejects.entry(op).or_insert(i);
+                if more(i, *most) {
+                    *most = i;
+                }
+            }
+        }
         let (decisions, evidence) = index.said_by(who, heard);
         for d in decisions {
             said[0].extend(index.places(&d.rejected_ops));
@@ -1340,6 +1368,7 @@ impl Favouring {
         }
         Self {
             rejected,
+            rejects,
             chosen,
             passed,
             places,
@@ -1357,6 +1386,7 @@ impl Favouring {
         let others = |ops: &[usize]| ops.iter().filter(|op| !is_there(op)).copied().collect();
         Words {
             rejected: self.rejected.iter().filter(is_there).copied().collect(),
+            but: HashMap::new(),
             chosen: others(&self.chosen),
             reported: HashSet::new(),
             reported_any: others(&self.passed),
@@ -1379,6 +1409,7 @@ impl Favouring {
     fn next(&self, op: usize, before: Option<Against>, demanded: &Demanded) -> Option<Against> {
         let said = |ops: &[usize]| ops.binary_search(&op).is_ok();
         let all = [
+            (Against::Unchosen, said(&self.chosen)),
             (Against::Rejected, said(&self.rejected)),
             (Against::Unasked, demanded.contains_key(&op)),
             (Against::Alone, said(&self.chosen) || said(&self.passed)),
@@ -1403,8 +1434,9 @@ impl Favouring {
                 words.chosen.insert(*op);
             }
             match how {
+                Against::Unchosen => {}
                 Against::Rejected => {
-                    words.rejected.remove(op);
+                    words.but.insert(*op, self.rejects[op]);
                 }
                 Against::Unasked => {
                     let kinds = demanded.get(op).into_iter().flatten();
@@ -1426,7 +1458,9 @@ type Demanded = HashMap<usize, BTreeSet<usize>>;
 /// the same author, whose standing is to suffer little by that.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Against {
-    /// Its rejection stays.
+    /// Nobody chose it.
+    Unchosen,
+    /// Its rejection stays, once however often it was said.
     Rejected,
     /// Without the results that a rule demands.
     Unasked,
@@ -1670,11 +1704,8 @@ fn favouring_matters(
                 };
                 let (accepted, open) = (here(&trial.accepted), here(&trial.open));
                 // One of those that are left open can come first without the others.
+                let but = open.clone();
                 let among = if accepted.is_empty() { open } else { accepted };
-                let but = match trial.accepted.iter().any(|op| among.contains(op)) {
-                    true => Vec::new(),
-                    false => among.clone(),
-                };
                 for but in std::iter::once(None).chain(but.into_iter().map(Some)) {
                     let mut rivals = before.clone();
                     for op in among.iter().filter(|op| Some(**op) != but) {
