@@ -8,6 +8,7 @@
 #[cfg(test)]
 extern crate self as avcs_repo;
 
+mod capture;
 mod error;
 mod finalize;
 mod head;
@@ -18,9 +19,11 @@ mod lines;
 mod read;
 mod trust;
 mod view;
+mod worktree;
 mod write;
 
 pub use avcs_store::Listed;
+pub use capture::{Capture, CaptureError, Captured, evicted};
 pub use error::{Absent, RepoError, SettledShare, Share};
 pub use finalize::{
     Finalize, Leaving, Named, Refusal, Verdict, finalize, finalize_message, finalize_until,
@@ -36,6 +39,8 @@ pub use lease::{
 pub use read::{active_policy, get_view, landed_workspaces};
 pub use trust::{Trust, missing_role};
 pub use view::{
-    Fold, FoldOptions, Missing, SetAside, Unknown, Unmerged, fold_view, fold_view_until,
+    Fold, FoldOptions, Missing, SetAside, Unknown, Unmerged, fold_checkpoint, fold_view,
+    fold_view_until,
 };
+pub use worktree::{CheckoutError, Written, check_out, export};
 pub use write::{Signer, WriteError, Writer};

@@ -120,6 +120,10 @@ impl Writer<'_> {
         if self.store.get_ref(&format!("line:{name}"))?.is_some() {
             return Err(WriteError::LineExists(name.to_owned()));
         }
+        // Every repository has `main`. Another view would lose what it is.
+        if name == "main" || self.store.get_ref(&format!("view:{name}"))?.is_some() {
+            return Err(WriteError::ViewExists(name.to_owned()));
+        }
         let fork = match checkpoint {
             Some(oid) => {
                 read_typed::<Checkpoint>(Source::new(self.store), oid, "checkpoint")?;

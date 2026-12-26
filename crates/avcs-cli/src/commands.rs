@@ -13,7 +13,7 @@ use crate::args::Args;
 use crate::error::CliError;
 use crate::open::{open, settle, settle_and_tell, tell_no_root, tell_unverified};
 use crate::roots::{Root, Roots, read_key};
-use crate::{decide, keys, setup, views};
+use crate::{decide, keys, setup, views, worktree};
 
 const HELP: &str = "\
 avcs <command>
@@ -37,7 +37,13 @@ avcs <command>
   trunk [<branch>]            show/set the branch that carries the base view (docs/20)
   diff <viewA> <viewB>        added/removed/modified paths
   log                         operation history
-  materialize [view]          list the files of a view
+  materialize [view] [--out d]  list the files of a view, or write them into a directory of their own
+  checkout [view] [--at <checkpoint>] [--force]
+                              write a view's files here (--force also over uncommitted changes)
+  commit -m <msg> [--author <id>] [--line <l>] [--intent <oid>] [--allow-mass-delete]
+                              record what was changed here as operations
+  import <dir> [-m msg] [--author id]
+                              record the files of another directory in the base view
   checkpoint <view> [-m msg]  freeze a verified state
   metrics [view]              fold a view and print how long it took
   show <oid>                  dump an object
@@ -46,17 +52,14 @@ avcs <command>
 ";
 
 /// Commands of the reference that this version does not have yet.
-const MISSING: [&str; 26] = [
+const MISSING: [&str; 23] = [
     "blame",
     "bundle",
-    "checkout",
     "clone",
-    "commit",
     "gc",
     "git-hook",
     "git-mode",
     "git-sync",
-    "import",
     "install-hooks",
     "land",
     "mcp",
@@ -96,6 +99,9 @@ pub fn run(args: &Args, output: &mut Output) -> Result<(), CliError> {
         Some("status") => views::status(args, output)?,
         Some("conflicts") => views::conflicts(args, output)?,
         Some("materialize") => views::materialize(args, output)?,
+        Some("checkout") => worktree::checkout(args, output)?,
+        Some("commit") => worktree::commit(args, output)?,
+        Some("import") => worktree::import(args, output)?,
         Some("diff") => views::diff(args, output)?,
         Some("metrics") => views::metrics(args, output)?,
         Some("reindex") => views::reindex(output)?,

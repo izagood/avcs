@@ -27,7 +27,7 @@ pub use reducer::{
 };
 #[doc(hidden)]
 pub use regions::materialize_within;
-pub use regions::{FileConflict, materialize, materialize_until};
+pub use regions::{FileConflict, materialize, materialize_until, synth_oid};
 
 /// Order two strings by UTF-16 code units, as the reference implementation does.
 ///
