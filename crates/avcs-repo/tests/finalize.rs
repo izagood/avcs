@@ -2765,6 +2765,64 @@ fn whoever_rejects_things_in_several_files_answers_for_each_of_them() {
 }
 
 #[test]
+fn whoever_moves_the_standing_of_authors_answers_for_what_comes_of_it() {
+    let ways = [
+        (3, false),
+        (4, false),
+        (5, false),
+        (3, true),
+        (4, true),
+        (5, true),
+        (0, false),
+    ];
+    for (n, contends) in ways {
+        let t = Team::new(json!({ "requiredApprovals": 1 }));
+        let second = t.r.member("human:w", "reviewer");
+        let ai = t.r.member("ai:b", "proposer");
+        let first = write_of(&t, "a", "one", "ai_agent", "ai:a", &t.ai);
+        let other = write_of(&t, "a", "other", "ai_agent", "ai:b", &ai);
+        let same = write_of(&t, "a", "other", "ai_agent", "ai:a", &t.ai);
+        let elsewhere = |by: &str, key, n: usize| -> Vec<String> {
+            let path = |i| format!("{by}{i}");
+            (0..n).map(|i| t.r.risky(&path(i), by, Some(key))).collect()
+        };
+        let (theirs, own) = (elsewhere("ai:b", &ai, 4), elsewhere("ai:a", &t.ai, n));
+        let mut all = vec![&first, &other, &same];
+        all.extend(theirs.iter().chain(&own));
+        let rivals: Vec<String> = (0..if contends { n } else { 0 })
+            .map(|i| write_of(&t, &format!("ai:a{i}"), "rival", "ai_agent", "ai:b", &ai))
+            .collect();
+        all.extend(&rivals);
+        let all: Vec<&str> = all.into_iter().map(String::as_str).collect();
+        t.after("b", &all, Some(&t.ai));
+        t.result(&same, "ci:x", Some(&t.ci), json!({}));
+        let member = t.r.member("ci:y", "proposer");
+        for op in &theirs[..2] {
+            t.result(op, "ci:y", Some(&member), json!({ "kind": "lint" }));
+        }
+        let reject = |ops: &[String]| {
+            for op in ops {
+                t.r.put(decision("human:r", &[], &[op]), Some(&t.reviewer));
+            }
+        };
+        reject(std::slice::from_ref(&same));
+        reject(&theirs);
+        assert_eq!(content(&t, "a"), "one", "{n} {contends}");
+        advance(&t);
+        reject(&own);
+        for at in ["1", "2", "3"].into_iter().filter(|_| n == 0) {
+            let mut again = decision("human:r", &[], &[&same]);
+            again["createdAt"] = json!(at);
+            t.r.put(again, Some(&t.reviewer));
+        }
+        assert_eq!(content(&t, "a"), "other", "{n} {contends}");
+        let by = |by, key| approved_by(&t, by, key);
+        assert_eq!(by("human:r", &t.reviewer), "approvals", "{n} {contends}");
+        assert_eq!(by("human:w", &second), "finalized", "{n} {contends}");
+    }
+}
+
+#[test]
 fn results_that_a_rule_demands_are_answered_for_whatever_they_are() {
     for demanded in ["fail", "pass"] {
         let (t, risky, second) = without_a();
