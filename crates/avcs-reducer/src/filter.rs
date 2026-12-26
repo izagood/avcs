@@ -727,7 +727,7 @@ impl<'a> Work<'a> {
                 *at = first[fc.file.as_str()];
             }
         }
-        let mut p = replay(run, &b.projected[n], projected)?;
+        let (mut p, _) = replay(run, &b.projected[n], projected, None)?;
         let mut kept = 0;
         let mut synth = Vec::new();
         for o in p.tree.values() {

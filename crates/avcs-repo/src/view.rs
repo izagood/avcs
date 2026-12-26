@@ -9,10 +9,10 @@ use avcs_objects::{
     Actor, Checkpoint, Decision, Evidence, EvidenceResult, Intent, Line, Oids, Operation,
     OperationKind, OperationStatus, Policy, RoleName, ViewQuery,
 };
-use avcs_reducer::policy::compute_reliability_with;
+use avcs_reducer::policy::{Evaluation, compute_reliability_with};
 use avcs_reducer::{
-    FileConflict, Filter, Limit, ReduceError, ReduceInput, Reduction, materialize_filtered,
-    materialize_within,
+    FileConflict, Filter, Limit, Loss, ReduceError, ReduceInput, Reduction, materialize_filtered,
+    materialize_losing,
 };
 use avcs_store::membership::Voucher;
 use avcs_store::{ObjectStore, StoreError};
@@ -83,6 +83,8 @@ pub struct Fold {
     /// Memberships and revocations without effect. A revocation among them may still have to be
     /// signed by a root, so tell the user.
     pub unverified_memberships: Vec<String>,
+    /// What is lost of the operations that [`Scope::losses`] names.
+    pub(crate) losses: HashSet<Loss>,
 }
 
 /// An operation that waits for a content.
@@ -175,6 +177,7 @@ pub fn fold_view_until(
     let trust = Trust::load(store)?;
     let scope = Scope {
         lenient: true,
+        losses: None,
         filter: FILTER,
         ..Scope::default()
     };
@@ -219,6 +222,8 @@ pub(crate) struct Scope<'a> {
     pub gaps: bool,
     /// See [`Records::lenient`].
     pub lenient: bool,
+    /// Tell which of these operations lose lines to others that were not built on them.
+    pub losses: Option<&'a HashSet<String>>,
     /// Set concurrent edits of a file aside where there are too many, instead of failing.
     pub filter: bool,
 }
@@ -231,10 +236,14 @@ pub(crate) fn fold(
     options: &FoldOptions,
     scope: Scope,
 ) -> Result<Fold, RepoError> {
+    let scope_losses = scope.losses;
     let mut found = gather(store, trust, name, options, scope)?;
     let heard = hear(&mut found)?;
-    let (reduction, file_conflicts) = found.reduce(&heard)?;
+    let standing = heard.standing(&found.ops);
+    let (reduction, file_conflicts, losses) =
+        found.reduce_losing(&heard, &standing, scope_losses)?;
     let mut fold = Fold {
+        losses: losses.into_iter().collect(),
         reduction,
         file_conflicts,
         pending: found.pending,
@@ -924,6 +933,19 @@ impl Gathered<'_> {
         sizes.map(|bytes| bytes.len() as u64).sum()
     }
 
+    /// See [`avcs_reducer::weigh`].
+    pub fn weigh(
+        &self,
+        policy: &Policy,
+        op: &Operation,
+        evidence: [&[&Evidence]; 2],
+        in_conflict: bool,
+        reliability: i64,
+    ) -> Evaluation {
+        let intents = &self.intents;
+        avcs_reducer::weigh(policy, intents, op, evidence, in_conflict, reliability)
+    }
+
     /// Reduce the operations by what was `heard` about them.
     pub fn reduce(&self, heard: &Heard) -> Result<(Reduction, Vec<FileConflict>), RepoError> {
         self.reduce_with(heard, &heard.standing(&self.ops))
@@ -935,6 +957,17 @@ impl Gathered<'_> {
         heard: &Heard,
         reliability: &HashMap<String, i64>,
     ) -> Result<(Reduction, Vec<FileConflict>), RepoError> {
+        let (reduction, conflicts, _) = self.reduce_losing(heard, reliability, None)?;
+        Ok((reduction, conflicts))
+    }
+
+    /// [`reduce_with`](Self::reduce_with), which also tells what is lost of the operations `of`.
+    fn reduce_losing(
+        &self,
+        heard: &Heard,
+        reliability: &HashMap<String, i64>,
+        of: Option<&HashSet<String>>,
+    ) -> Result<(Reduction, Vec<FileConflict>, Vec<Loss>), RepoError> {
         let input = ReduceInput {
             ops: &self.ops,
             evidence: &heard.evidence,
@@ -949,15 +982,22 @@ impl Gathered<'_> {
         };
         let stop = self.records.store.stop();
         let reduced = match &self.filter {
-            None => materialize_within(input, &max_of, stop),
+            None => materialize_losing(input, &max_of, stop, of),
             Some(known) => {
                 let filter = Filter {
                     settled: &known.settled,
                     people: &known.people,
                     held: &known.held,
                 };
+                // It does not tell what is lost, so that is unknown of all of them.
+                let unknown = of.into_iter().flatten().map(|op| Loss {
+                    op: op.clone(),
+                    place: None,
+                    path: "".into(),
+                    certain: false,
+                });
                 materialize_filtered(input, filter, &max_of, stop)
-                    .map(|f| (f.reduction, f.file_conflicts))
+                    .map(|f| (f.reduction, f.file_conflicts, unknown.collect()))
             }
         };
         reduced.map_err(|e| match e {
@@ -1229,9 +1269,11 @@ mod tests {
     /// Those of `ops` that wait for a decision when edits are set aside.
     fn aside(r: &Repo, ops: &[String]) -> Vec<usize> {
         let trust = Trust::load(&r.store).unwrap();
+        let all: HashSet<String> = ops.iter().cloned().collect();
         let folded = |filter| {
             let scope = Scope {
                 filter,
+                losses: Some(&all),
                 ..Scope::default()
             };
             let options = FoldOptions::default();
@@ -1241,6 +1283,9 @@ mod tests {
             |f: &Fold, i: &usize| f.reduction.statuses[&ops[*i]] == OperationStatus::NeedsDecision;
         let (without, with) = (folded(false), folded(true));
         assert!(!(0..ops.len()).any(|i| waits(&without, &i)));
+        // Whether they lose anything is not found out then.
+        assert!(with.losses.iter().all(|l| l.place.is_none()));
+        assert_eq!(with.losses.len(), ops.len());
         (0..ops.len()).filter(|i| waits(&with, i)).collect()
     }
 

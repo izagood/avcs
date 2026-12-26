@@ -14,6 +14,7 @@ use crate::aliases::Aliases;
 use crate::cmp_utf16;
 use crate::graph::oid;
 use crate::limits::{Limit, Meter, TextShape};
+use crate::losses::{Contest, Loss, Losses, Merging};
 use crate::merge3::{
     ConflictRegion, MAX_LINES, OnConflict, RegionOption, dedup_in_order, diff_bytes, diff_hunks,
     merge3_metered, whole_file_region,
@@ -301,21 +302,24 @@ pub(crate) fn synth_oid(content: &[u8]) -> String {
     format!("blob_{}", &hash[..32])
 }
 
-/// Replay `projected` (ascending indices) into a tree.
+/// Replay `projected` (ascending indices) into a tree. Also tells what is lost of the operations
+/// `of`.
 pub(crate) fn project<'a>(
     run: &Run<'a>,
     projected: &[usize],
-) -> Result<Projection<'a>, ReduceError> {
+    of: Option<&'a HashSet<String>>,
+) -> Result<(Projection<'a>, Vec<Loss>), ReduceError> {
     let aliases = Aliases::new(&run.g, projected);
-    replay(run, &run.g.topological(projected), &aliases)
+    replay(run, &run.g.topological(projected), &aliases, of)
 }
 
-/// Replay `projected`, in this order, into a tree.
+/// [`project`] where `projected` are in the order in which they are replayed.
 pub(crate) fn replay<'a>(
     run: &Run<'a>,
     projected: &[usize],
     aliases: &Aliases<'a>,
-) -> Result<Projection<'a>, ReduceError> {
+    of: Option<&'a HashSet<String>>,
+) -> Result<(Projection<'a>, Vec<Loss>), ReduceError> {
     let g = &run.g;
     let names = |i: &usize| {
         let body = &g.ops[*i].body;
@@ -333,6 +337,8 @@ pub(crate) fn replay<'a>(
             .collect(),
     };
     let mut memo = SpanMemo::default();
+    let resolve = |path: &str, i| aliases.resolve(g, path, i).to_owned();
+    let mut losses = of.map(|of| Losses::new(run, projected, of, resolve));
     // Which operations the current content of each path is made of.
     let mut trails: HashMap<String, Trail> = HashMap::new();
     let filled = |s: &Option<String>| s.clone().filter(|s| !s.is_empty());
@@ -347,14 +353,25 @@ pub(crate) fn replay<'a>(
                 if let (Some(path), Some(blob)) = (path, blob) {
                     let path = at(&path);
                     p.put(path.clone(), blob);
-                    trails.insert(path, Trail::of(i));
+                    let with = trails.insert(path.clone(), Trail::of(i));
+                    if let (Some(losses), Some(with)) = (&mut losses, with) {
+                        losses.replaced(run, i, &path, &with.ops);
+                    }
                 }
             }
             OperationKind::EditFile => {
                 let blob = body.blob_oid.as_deref().filter(|b| !b.is_empty());
                 if let (Some(path), Some(blob)) = (path, blob) {
                     let path = at(&path);
-                    edit(run, &mut p, &mut trails, &mut memo, i, path, blob)?;
+                    edit(
+                        run,
+                        &mut p,
+                        &mut trails,
+                        (&mut memo, &mut losses),
+                        i,
+                        path,
+                        blob,
+                    )?;
                 }
             }
             OperationKind::DeleteFile => {
@@ -383,7 +400,7 @@ pub(crate) fn replay<'a>(
             OperationKind::Note | OperationKind::Other(_) => {}
         }
     }
-    Ok(p)
+    Ok((p, losses.map_or_else(Vec::new, |l| l.into_found(run))))
 }
 
 /// Apply the change of operation `i` on top of what `path` already holds.
@@ -391,7 +408,7 @@ fn edit<'a>(
     run: &Run<'a>,
     p: &mut Projection<'a>,
     trails: &mut HashMap<String, Trail<'a>>,
-    memo: &mut SpanMemo<'a>,
+    (memo, losses): (&mut SpanMemo<'a>, &mut Option<Losses<'a>>),
     i: usize,
     path: String,
     blob: &'a str,
@@ -439,9 +456,20 @@ fn edit<'a>(
         return Ok(());
     }
 
+    let merging = |with| Merging {
+        op: i,
+        path: &path,
+        base: base_oid,
+        held: current,
+        with,
+    };
     let (merged, merged_shape) = if binary {
         // Bytes cannot be merged by line. What is there stays.
         if held.is_some() {
+            if let Some(losses) = losses {
+                let with = trails.get(&path).map_or(&[][..], |t| &t.ops);
+                losses.merged(run, merging(with), None, &content)?;
+            }
             return Ok(());
         }
         // Counted before it is copied. What it takes the place of may go, so by itself.
@@ -492,9 +520,10 @@ fn edit<'a>(
         let mut incumbents = seen.map_or_else(Vec::new, |s| s.1);
         // A content that is missing can still turn up, as the result of a merge.
         let mut keep = true;
-        let arbitrate = |region: &ConflictRegion| {
+        let mut contests = Vec::new();
+        let mut arbitrate = |region: &ConflictRegion| {
             if applied.is_empty() {
-                return Ok(None);
+                return Ok::<_, ReduceError>(None);
             }
             run.meter.settle(applied.len())?;
             let missing = &applied[incumbents.len()..];
@@ -525,7 +554,19 @@ fn edit<'a>(
         let sides = [text_of(current, current_shape), text_of(new, new_shape)];
         let sides = [sides[0].as_ref(), sides[1].as_ref()];
         let compare = |a, b| run.meter.compare(a, b);
+        let arbitrate = |region: &ConflictRegion| {
+            let chosen = arbitrate(region)?;
+            contests.push(Contest {
+                lines: region.base_start..region.base_end,
+                taken: chosen.is_some_and(|option| region.options[option].sides[0] > 0),
+            });
+            Ok(chosen)
+        };
         let m = merge3_metered(&base, &sides, OnConflict::First, arbitrate, compare)?;
+        if let Some(losses) = losses {
+            let contests = (!m.atomic || m.conflicts.is_empty()).then_some(&contests[..]);
+            losses.merged(run, merging(applied), contests, &content)?;
+        }
         if keep {
             trail.seen = Some((base_oid, incumbents));
         }
@@ -778,12 +819,24 @@ pub fn materialize_within(
     max: &dyn Fn(Limit) -> u64,
     stop: &dyn Fn() -> bool,
 ) -> Result<(Reduction, Vec<FileConflict>), ReduceError> {
-    let meter = Meter::new(max, stop);
-    let mut run = Run::new(input, meter, true)?;
+    let (reduction, conflicts, _) = materialize_losing(input, max, stop, None)?;
+    Ok((reduction, conflicts))
+}
+
+/// [`materialize_within`], which also tells what is lost of the operations `of`.
+#[doc(hidden)]
+pub fn materialize_losing<'a>(
+    input: ReduceInput<'a>,
+    max: &'a dyn Fn(Limit) -> u64,
+    stop: &'a dyn Fn() -> bool,
+    of: Option<&'a HashSet<String>>,
+) -> Result<(Reduction, Vec<FileConflict>, Vec<Loss>), ReduceError> {
+    let mut run = Run::new(input, Meter::new(max, stop), true)?;
     let mut found = Vec::new();
     file_conflicts(&run, |fc, ops| found.push((fc, ops)))?;
     let open = settle(&mut run, found)?;
-    Ok((run.finish()?, open))
+    let (reduction, losses) = run.finish_losing(of)?;
+    Ok((reduction, open, losses))
 }
 
 /// Record what policy decides about the overlaps in `found`, and what it leaves to a person, which

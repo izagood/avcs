@@ -10,7 +10,7 @@ use avcs_objects::{
     Actor, ActorKind, Approval, Checkpoint, Decision, Evidence, EvidenceKind, EvidenceResult,
     Operation, OperationKind, OperationStatus, Override, Protection, RoleName,
 };
-use avcs_reducer::{ReduceError, cmp_utf16, keys_of};
+use avcs_reducer::{Loss, ReduceError, cmp_utf16, keys_of};
 use avcs_store::lock::{LockGuard, LockOptions};
 use avcs_store::membership::role_weight;
 use avcs_store::{ObjectStore, StoreError};
@@ -536,21 +536,37 @@ fn judge(store: Source, request: &Finalize, basis: &Basis) -> Result<Option<Refu
             .is_some_and(|p| !p.required_checks.is_empty());
         let mut work = head::Work::new();
         if leaves {
-            let asked = head::Asked {
-                first: &approvers,
-                others,
-                known: &authors,
-            };
             let left = head::Left {
                 ops: &gone.all,
                 files: &files,
             };
-            let scope = folds.scope(!change.by_view(), None);
             let view = request.view;
-            let found = head::leaving_by(store, trust, view, scope, &left, asked, &mut work)?;
-            authors.extend(found.decided);
-            passers = found.passed;
-            unclear = found.unknown;
+            let mut part = work.half();
+            // What is not in the history can have made the difference as well.
+            let scopes: &[bool] = match change.by_view() {
+                true => &[false],
+                false if folds.is_all()? => &[true],
+                false => &[true, false],
+            };
+            for (n, own) in scopes.iter().enumerate() {
+                // As well: who said a lot that matters for one of them leaves something for the other.
+                let last = n + 1 == scopes.len();
+                let mut share = if last { part.all() } else { part.half() };
+                let asked = head::Asked {
+                    first: &approvers,
+                    others,
+                    known: &authors,
+                };
+                let scope = folds.scope(*own, None);
+                let found = head::leaving_by(store, trust, view, scope, &left, asked, &mut share)?;
+                part.give_back(share);
+                authors.extend(found.decided);
+                passers.extend(found.passed);
+                for (who, decides) in found.unknown {
+                    *unclear.entry(who).or_default() |= decides;
+                }
+            }
+            work.give_back(part);
         }
         let asked = head::Asked {
             first: &approvers,
@@ -638,6 +654,7 @@ impl Change {
             trust,
             view,
             within: &self.within,
+            replaced: &self.replaced,
         }
     }
 
@@ -718,6 +735,7 @@ fn compare(
         trust,
         view,
         within: &within,
+        replaced: &replaced,
     };
     let (fold, whole) = match folds.matching(&proposed)? {
         Ok(found) => found,
@@ -904,6 +922,8 @@ struct Folds<'a> {
     view: &'a str,
     /// The operations in the history of the checkpoint.
     within: &'a HashSet<String>,
+    /// The operations in the history of the head.
+    replaced: &'a HashSet<String>,
 }
 
 impl Folds<'_> {
@@ -923,8 +943,15 @@ impl Folds<'_> {
             // See `history` and `lost`.
             gaps: true,
             lenient: false,
+            losses: Some(self.replaced).filter(|ops| !ops.is_empty()),
             filter: FILTER,
         }
+    }
+
+    /// Whether all operations there are, are in the history.
+    fn is_all(&self) -> Result<bool, RepoError> {
+        let ops = self.store.oids("operation")?;
+        Ok(ops.iter().all(|oid| self.within.contains(oid)))
     }
 
     /// The state that `proposed` stands for, if the operations in its history give its tree, and
@@ -967,8 +994,8 @@ impl Folds<'_> {
         Ok(lost.into_iter().collect())
     }
 
-    /// The operations among `replaced`, those of `head`, that `now`, the whole view, does without. Not
-    /// those that the files of the head were already without.
+    /// The operations among `replaced`, those of `head`, that `now`, the whole view, does without, or
+    /// without lines that they wrote. Not those that the files of the head were already without.
     fn left_out(
         &self,
         replaced: &HashSet<String>,
@@ -979,13 +1006,30 @@ impl Folds<'_> {
         let out = replaced.iter().filter(|oid| without(now, oid));
         let mut all: HashSet<String> = out.cloned().collect();
         let mut by_head = HashSet::new();
-        if let Some(head) = head.filter(|_| !all.is_empty()) {
+        if let Some(head) = head.filter(|_| !now.losses.is_empty() || !all.is_empty()) {
             let before = self.itself(replaced)?;
             if before.reduction.tree_hash == head.tree_hash {
                 all.retain(|oid| !without(&before, oid));
             } else {
                 let by_itself = all.iter().filter(|oid| without(&before, oid));
                 by_head = by_itself.cloned().collect();
+            }
+            // The status of an edit is about all of it, and not about each line.
+            if before.reduction.tree != now.reduction.tree {
+                let trees = [&before, now].map(|fold| &fold.reduction.tree);
+                // If it is not certain that the head was without it, the file must be the same.
+                let was = |loss: &Loss, certain| {
+                    let loss = Loss {
+                        certain,
+                        ..loss.clone()
+                    };
+                    before.losses.contains(&loss)
+                };
+                let same = |path: &str| trees[0].get(path) == trees[1].get(path);
+                let old = |l: &Loss| was(l, true) || (same(&l.path) && was(l, false));
+                let new = now.losses.iter();
+                let new = new.filter(|l| l.place.is_none() || !old(l));
+                all.extend(new.map(|l| l.op.clone()));
             }
         }
         Ok(Gone { all, by_head })

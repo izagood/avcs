@@ -13,6 +13,7 @@ use serde::Serialize;
 use crate::cmp_utf16;
 use crate::graph::{Graph, has, oid};
 use crate::limits::{Limit, Meter, Shapes};
+use crate::losses::Loss;
 use crate::policy::{Evaluation, evaluate, owners_for};
 use crate::regions::{Projection, SynthContent, file_conflicts, project};
 
@@ -256,6 +257,21 @@ fn intent_satisfied(op: &Operation, intents: &HashMap<String, Intent>) -> bool {
     let text = intent.constraints.join(" ").to_lowercase();
     let forbids = ["금지", "유지", "no break", "unchanged"];
     !(text.contains("api") && forbids.iter().any(|w| text.contains(w)))
+}
+
+/// What policy says about `op`, given the evidence that counts for everything and what only satisfies
+/// a rule, see [`ReduceInput::lifting`]; for whoever has to know what a reduction would make of it.
+#[doc(hidden)]
+pub fn weigh(
+    policy: &Policy,
+    intents: &HashMap<String, Intent>,
+    op: &Operation,
+    evidence: [&[&Evidence]; 2],
+    in_conflict: bool,
+    reliability: i64,
+) -> Evaluation {
+    let satisfied = intent_satisfied(op, intents);
+    evaluate(policy, op, evidence, in_conflict, satisfied, reliability)
 }
 
 /// Memoized policy evaluation of the operations of one reduction.
@@ -702,15 +718,24 @@ impl<'a> Run<'a> {
     }
 
     pub fn finish(self) -> Result<Reduction, ReduceError> {
+        Ok(self.finish_losing(None)?.0)
+    }
+
+    /// Also tells what is lost of the operations `of`.
+    pub fn finish_losing(
+        self,
+        of: Option<&'a HashSet<String>>,
+    ) -> Result<(Reduction, Vec<Loss>), ReduceError> {
+        let (projection, losses) = project(&self, &self.with_status(self.input.project), of)?;
         let Projection {
             tree, mut synth, ..
-        } = project(&self, &self.with_status(self.input.project))?;
+        } = projection;
         let synth_blobs = tree
             .values()
             .filter_map(|o| synth.remove_entry(o))
             .map(|(oid, synth)| (oid, synth.content.into()))
             .collect();
-        self.finish_with(tree, synth_blobs)
+        Ok((self.finish_with(tree, synth_blobs)?, losses))
     }
 
     /// The result, with the tree `tree`.
