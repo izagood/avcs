@@ -343,6 +343,20 @@ mod tests {
     }
 
     #[test]
+    fn a_list_in_an_unknown_field_has_no_room_to_spare() {
+        let list = vec!["x"; 1025];
+        let json =
+            serde_json::json!({ "type": "blob", "data": "", "encoding": "base64", "more": list });
+        let AnyObject::Blob(blob) = AnyObject::from_value(&json.into()).unwrap() else {
+            panic!()
+        };
+        let Some(Value::Arr(list)) = blob.extra.get("more") else {
+            panic!()
+        };
+        assert_eq!((list.len(), list.capacity()), (1025, 1025));
+    }
+
+    #[test]
     fn unknown_fields_and_names_survive_a_round_trip() {
         let o = round_trip(
             r#"{"type":"evidence","forOps":[],"kind":"custom:deploy","result":"pass",

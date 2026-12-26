@@ -164,6 +164,8 @@ struct Signed {
     deps: u64,
     /// The lists of [`Records::lists`] that are in `bytes`.
     lists: HashSet<usize>,
+    /// The contents that are in `bytes`, by their number in [`Records::contents`].
+    contents: HashSet<usize>,
 }
 
 /// Reads what a store has to say about the operations of a view.
@@ -178,6 +180,8 @@ pub(crate) struct Records<'a> {
     pub held: Meter,
     /// What the operations that count were built on: each list once, with its number.
     lists: HashMap<Oids, usize>,
+    /// The contents that they name, each with its number.
+    contents: HashMap<String, usize>,
     /// How much of what is counted here each member signed with each key.
     signed: HashMap<(&'a str, &'a PublicKey), Signed>,
     /// The members who signed something with a key that was revoked, with that key.
@@ -221,6 +225,7 @@ impl<'a> Records<'a> {
             head: None,
             held: Meter::new(Limit::ObjectBytes),
             lists: HashMap::new(),
+            contents: HashMap::new(),
             signed: HashMap::new(),
             revoked: HashSet::new(),
             intents: HashMap::new(),
@@ -277,6 +282,28 @@ impl<'a> Records<'a> {
         }
         self.hold(if number == next { size } else { 0 }, None)?;
         Ok(list)
+    }
+
+    /// Count the content `oid` of `bytes`, which an operation of `by` names. It counts once for
+    /// everybody together, when it is `new`, and once for each key.
+    pub fn hold_content(
+        &mut self,
+        oid: &str,
+        bytes: u64,
+        new: bool,
+        by: Option<Voucher<'a>>,
+    ) -> Result<(), RepoError> {
+        let next = self.contents.len();
+        let number = match self.contents.get(oid) {
+            Some(&number) => number,
+            None => *self.contents.entry(oid.to_owned()).or_insert(next),
+        };
+        if let Some(signed) = self.signed_by(by)
+            && signed.contents.insert(number)
+        {
+            signed.bytes += bytes;
+        }
+        self.hold(if new { bytes } else { 0 }, None)
     }
 
     /// `e`, with who signed most of what there is too much of.

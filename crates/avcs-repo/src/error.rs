@@ -22,8 +22,8 @@ pub struct Share {
     /// what it passed of a protected head.
     pub revoked: bool,
     /// About how many bytes of memory it takes up. What operations were built on counts once for
-    /// each key, however many of its operations name the same. Others may share it, so that all
-    /// shares together can be more than there is.
+    /// each key, however many of its operations name the same, and so does a content. Others may
+    /// share them, so that all shares together can be more than there is.
     pub bytes: u64,
     /// How many operations it is.
     pub operations: u64,
@@ -108,7 +108,7 @@ pub enum RepoError {
     #[error("lost the lock {0}")]
     LockLost(String),
     /// There are too many records of a view: [`Limit::Operations`], [`Limit::CausalDeps`], or
-    /// [`Limit::ObjectBytes`] if they take up too much memory, without contents. Or it is too much
+    /// [`Limit::ObjectBytes`] if they and the contents take up too much memory. Or it is too much
     /// work to follow what they were built on: [`Limit::MergedAncestorBytes`].
     #[error("{source}{}", most(source, shares))]
     TooMuch {
