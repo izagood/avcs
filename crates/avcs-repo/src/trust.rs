@@ -1,5 +1,6 @@
 //! Whose word counts.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -12,7 +13,8 @@ use avcs_store::membership::{Admins, Governance, Voucher, role_weight};
 use serde::de::DeserializeOwned;
 
 use crate::read::{
-    Meter, Source, check_oid, deps, footprint, if_present, protected, read, size_of_names, typed,
+    Meter, Source, check_oid, checkpoint, closure, deps, footprint, if_present, protected, read,
+    size_of_names, typed,
 };
 use crate::{Absent, Listed, RepoError, Share};
 
@@ -542,6 +544,20 @@ impl<'a> Records<'a> {
         let accepted = self.accepted.as_ref();
         let promoters = accepted.and_then(|a| a.promoters.get(oid));
         Some(promoters.map_or(&[], Vec::as_slice))
+    }
+
+    /// The operations that are part of the protected head of the view. Does not look at those of
+    /// other views.
+    pub fn own_head(&self) -> Result<Cow<'_, HashSet<String>>, RepoError> {
+        if let Some(head) = self.accepted.as_ref().map(|a| &a.head).or(self.head) {
+            return Ok(Cow::Borrowed(head));
+        }
+        let head = self.store.get_ref(&format!("head:{}", self.view))?;
+        let ops = match head {
+            Some(oid) => checkpoint(self.store, &oid)?.head_ops,
+            None => Vec::new(),
+        };
+        closure(self.store, ops, true, &HashSet::new()).map(Cow::Owned)
     }
 
     /// Whether the operation `oid`, for which no member vouches, is part of the protected head of

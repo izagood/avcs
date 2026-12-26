@@ -17,11 +17,13 @@ mod trust;
 mod view;
 
 pub use avcs_store::Listed;
-pub use error::{Absent, RepoError, Share};
+pub use error::{Absent, RepoError, SettledShare, Share};
 pub use finalize::{
     Finalize, Leaving, Named, Refusal, Verdict, finalize, finalize_message, finalize_until,
     leaving, leaving_until,
 };
 pub use read::{active_policy, get_view, landed_workspaces};
 pub use trust::Trust;
-pub use view::{Fold, FoldOptions, Missing, Unknown, fold_view, fold_view_until};
+pub use view::{
+    Fold, FoldOptions, Missing, SetAside, Unknown, Unmerged, fold_view, fold_view_until,
+};
