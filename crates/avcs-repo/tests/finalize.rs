@@ -4046,3 +4046,141 @@ fn whoever_makes_lines_win_answers_for_it_however_the_others_were_written() {
         answered_for(&t, &second, [&old, &new], &format!("{n} {order}"));
     }
 }
+
+/// Who wrote an operation, its kind, its path, its other path or the lines it puts there, whether
+/// that takes a passing test, and on which of the operations before it is built.
+type Written<'a> = (&'a str, &'a str, &'a str, &'a str, bool, &'a [usize]);
+
+/// `human:r` says the last of what is `said` about the operations that are `written`, which makes
+/// their files others, and only somebody else can approve that. Which lines count also depends on the
+/// order of the operations, and so on what `n` is.
+fn last_word(written: &[Written], said: &[(&str, &str, &[usize])], n: usize) {
+    let t = Team::new(json!({ "requiredApprovals": 1 }));
+    let [second, third] = ["human:w", "human:v"].map(|by| t.r.member(by, "reviewer"));
+    let more = ["ai:b", "ai:c", "ai:d"].map(|by| (by, t.r.member(by, "proposer")));
+    let base = t.r.blob("1\n2\n");
+    let mut ops: Vec<String> = Vec::new();
+    for (by, kind, path, what, risky, deps) in written {
+        let other = more.iter().find(|(name, _)| name == by);
+        let key = other.map_or(&t.ai, |(_, key)| key);
+        let mut body = json!({ "kind": kind, "path": path });
+        match *kind {
+            "rename_file" => {
+                body["fromPath"] = json!(path);
+                body["path"] = json!(what);
+            }
+            _ => body["blobOid"] = json!(t.r.blob(what)),
+        }
+        if *kind == "edit_file" {
+            body["baseBlobOid"] = json!(base);
+        }
+        let deps: Vec<&String> = deps.iter().map(|i| &ops[*i]).collect();
+        let op = json!({ "type": "operation", "sessionOid": "s", "intentOid": t.r.intent(),
+            "actor": { "kind": "ai_agent", "id": by },
+            "target": { "entityKind": "file", "entityId": path }, "body": body,
+            "effects": { "changesBehavior": risky }, "causalDeps": deps,
+            "declaredPurpose": n.to_string(), "lamport": 1 + deps.len(), "createdAt": "t" });
+        ops.push(t.r.put(op, Some(key)));
+    }
+    let all: Vec<&str> = ops.iter().map(String::as_str).collect();
+    t.after("z", &all, Some(&t.ai));
+    let mut before = String::new();
+    for (at, (by, what, about)) in said.iter().enumerate() {
+        if at + 1 == said.len() {
+            before = t.r.tree_hash();
+            advance(&t);
+        }
+        let key = if *by == "human:r" {
+            &t.reviewer
+        } else {
+            &second
+        };
+        let about: Vec<&String> = about.iter().map(|i| &ops[*i]).collect();
+        let mut said = match *what {
+            "reject" => decision(by, &[], &about),
+            kind => json!({ "type": "evidence", "forOps": about, "kind": kind, "result": "pass",
+                "producedBy": { "kind": "human", "id": by } }),
+        };
+        said["createdAt"] = json!(at.to_string());
+        t.r.put(said, Some(key));
+    }
+    assert_ne!(t.r.tree_hash(), before, "{n} {said:?}");
+    let by = |by, key| approved_by(&t, by, key);
+    assert_eq!(by("human:r", &t.reviewer), "approvals", "{n} {said:?}");
+    assert_eq!(by("human:v", &third), "finalized", "{n} {said:?}");
+}
+
+#[test]
+fn whoever_has_the_last_word_about_several_files_answers_for_all_of_them() {
+    let edit = |by, path, what, risky| (by, "edit_file", path, what, risky, &[][..]);
+    let other = |by, path| (by, "put_file", path, "1\n2\n", true, &[][..]);
+    let written = [
+        edit("ai:b", "a", "1\nx\n", false),
+        edit("ai:a", "a", "y\nx\n", false),
+        edit("ai:a", "a", "1\nx\n", true),
+        edit("ai:a", "b", "y\nx\n", false),
+        edit("ai:b", "b", "1\nx\n", false),
+        edit("ai:b", "b", "y\n2\n", false),
+        edit("ai:b", "b", "x\n2\n", true),
+        other("ai:b", "c"),
+    ];
+    let said: [(&str, &str, &[usize]); 5] = [
+        ("human:r", "lint", &[3]),
+        ("human:r", "e2e_test", &[7]),
+        ("human:w", "unit_test", &[2]),
+        ("human:r", "e2e_test", &[4]),
+        ("human:r", "lint", &[7]),
+    ];
+    for n in [1, 6] {
+        last_word(&written, &said, n);
+    }
+    let written = [
+        edit("ai:c", "a", "1\ny\n", false),
+        edit("ai:b", "a", "x\n2\n", false),
+        edit("ai:b", "b", "x\n2\n", false),
+        edit("ai:b", "b", "y\n2\n", false),
+        edit("ai:b", "b", "1\nx\n", false),
+        edit("ai:c", "b", "y\nx\n", false),
+        edit("ai:d", "c", "x\n2\n", false),
+        edit("ai:c", "c", "x\n2\n", false),
+        other("ai:d", "d"),
+    ];
+    let said: [(&str, &str, &[usize]); 4] = [
+        ("human:r", "e2e_test", &[4]),
+        ("human:w", "lint", &[8]),
+        ("human:r", "lint", &[5]),
+        ("human:r", "lint", &[4]),
+    ];
+    for n in [88, 125] {
+        last_word(&written, &said, n);
+    }
+}
+
+#[test]
+fn whoever_has_the_last_word_about_a_file_answers_for_it_wherever_it_was() {
+    let said: [(&str, &str, &[usize]); 5] = [
+        ("human:r", "unit_test", &[1]),
+        ("human:r", "unit_test", &[2, 1]),
+        ("human:w", "lint", &[2]),
+        ("human:r", "lint", &[1]),
+        ("human:r", "unit_test", &[0]),
+    ];
+    let one = [
+        ("ai:a", "put_file", "a", "y\nx\n", false, &[][..]),
+        ("ai:a", "rename_file", "a", "b", false, &[0]),
+        ("ai:a", "edit_file", "b", "y\n2\n", false, &[1]),
+    ];
+    last_word(&one, &said, 0);
+    let said: [(&str, &str, &[usize]); 4] = [
+        ("human:r", "unit_test", &[1]),
+        ("human:r", "e2e_test", &[2]),
+        ("human:r", "lint", &[2]),
+        ("human:r", "e2e_test", &[0]),
+    ];
+    let several = [
+        ("ai:c", "put_file", "a", "y\n2\n", false, &[][..]),
+        ("ai:b", "rename_file", "a", "b", false, &[0]),
+        ("ai:c", "edit_file", "b", "x\nx\n", false, &[1]),
+    ];
+    last_word(&several, &said, 0);
+}

@@ -33,7 +33,7 @@ impl Edited {
         for (op, oid) in index.oids.iter().enumerate() {
             // What others were built on counts only as long as it is part of the file by itself.
             let stays = || now.statuses.get(*oid) == Some(&OperationStatus::Accepted);
-            if !index.of[op].is_empty() || (index.edits[op] && stays()) {
+            if !index.of[op].is_empty() || stays() {
                 files.entry(index.files[op]).or_default().push(op);
             }
         }
@@ -145,7 +145,7 @@ pub(super) fn orders_matter(
         let now: Vec<&State> = states.iter().map(|all| &all[0]).collect();
         let standing = |op: usize| said.now(index.authors[op]);
         let mut seen = HashSet::from([places(&now, ops, standing)]);
-        for look in &looks {
+        for look in &mut looks {
             // Where they stand is settled for all of them, so this file is looked at as well.
             let settled = |op: &usize| look.standing.contains_key(&index.authors[*op]);
             if !trials.spend(ops.len() as u64) {
@@ -153,7 +153,10 @@ pub(super) fn orders_matter(
             }
             if ops.iter().all(settled) {
                 let at = |op: usize| look.standing[&index.authors[op]];
-                seen.insert(places(&now, ops, at));
+                if seen.insert(places(&now, ops, at)) {
+                    // Only as long as nothing else is left out about it there.
+                    look.files.insert(file);
+                }
             }
         }
 
