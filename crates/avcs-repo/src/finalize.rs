@@ -196,6 +196,22 @@ pub enum Refusal {
     /// No maintainer is among those who approved the checkpoint.
     #[error("needs the approval of a maintainer")]
     OwnerApproval,
+    /// The operations of the head give other files than when it was finalized, and it takes too much
+    /// to find out whether those who gave `others` brought that about. So these do not count, and
+    /// without them there are too few approvals, or none of a maintainer. Somebody who said less
+    /// about these operations, or nothing, has to approve the checkpoint.
+    #[error(
+        "{} approval(s) do not count because it takes too much to find out whether they are of somebody who changed the head; somebody who said less about its operations has to approve",
+        others.count
+    )]
+    Unclear {
+        /// How many approvals it takes.
+        needs: i64,
+        /// Those that count.
+        approvals: Listed<String>,
+        /// Those that may not count.
+        others: Listed<String>,
+    },
 }
 
 impl Refusal {
@@ -222,6 +238,7 @@ impl Refusal {
             Refusal::ChangesRequested(_) => "changes_requested",
             Refusal::Approvals { .. } => "approvals",
             Refusal::Replaces { .. } => "replaces",
+            Refusal::Unclear { .. } => "unclear",
             Refusal::OwnerApproval => "owner_approval",
         }
     }
@@ -456,6 +473,7 @@ fn judge(store: Source, request: &Finalize, basis: &Basis) -> Result<Option<Refu
     };
     let folds = change.folds(store, trust, request.view);
     let (mut authors, mut passers) = (BTreeSet::<String>::new(), BTreeSet::new());
+    let mut unclear = BTreeMap::new();
     let mut leaves = false;
     if protection.is_some() {
         let gone = change.gone(&folds)?;
@@ -472,16 +490,40 @@ fn judge(store: Source, request: &Finalize, basis: &Basis) -> Result<Option<Refu
         whole,
         ..
     } = &change;
+    let mut case = protection.as_ref().map(|protection| Case {
+        store,
+        trust,
+        view: request.view,
+        checkpoint: request.checkpoint,
+        protection,
+        authors: BTreeSet::new(),
+        passers: BTreeSet::new(),
+        unclear: BTreeMap::new(),
+        replaces: basis.head.as_deref().filter(|_| leaves && !force),
+    });
+    let said = match case.as_ref().map(|case| case.said()) {
+        Some(Err(e)) if e.is_stopped() => return Err(e),
+        said => said,
+    };
     if let Some(head) = head {
-        let tree = protection.is_some().then_some(head.tree_hash.as_str());
+        // If that failed, it is told where they are counted.
+        let approvers = said.iter().flatten().flatten().map(|a| a.what.by.clone());
+        let approvers = approvers.collect();
+        let asked = |p: &Protection| head::Asked {
+            first: &approvers,
+            others: !p.required_checks.is_empty(),
+        };
+        let tree = protection.as_ref();
+        let tree = tree.map(|p| (head.tree_hash.as_str(), asked(p)));
         let review = head::review(store, trust, request.view, replaced, tree, false)?;
         if !review.weakened.is_empty() {
             return Ok(Some(Refusal::Weakened(review.weakened)));
         }
         authors.extend(review.changed_by);
         passers = review.passed_by;
+        unclear = review.unknown;
     }
-    let Some(protection) = protection else {
+    let (Some(protection), Some(case), Some(said)) = (&protection, &mut case, said) else {
         return folds.as_head(fold, *whole);
     };
 
@@ -518,20 +560,11 @@ fn judge(store: Source, request: &Finalize, basis: &Basis) -> Result<Option<Refu
     if let Some(refusal) = folds.as_head(fold, *whole)? {
         return Ok(Some(refusal));
     }
-    let case = Case {
-        store,
-        trust,
-        view: request.view,
-        checkpoint: request.checkpoint,
-        protection: &protection,
-        authors,
-        passers,
-        replaces: basis.head.as_deref().filter(|_| leaves && !force),
-    };
+    (case.authors, case.passers, case.unclear) = (authors, passers, unclear);
     if let Some(refusal) = case.checks(history, fold)? {
         return Ok(Some(refusal));
     }
-    case.approvals()
+    case.approvals(&said?)
 }
 
 /// What a checkpoint would make of the head.
@@ -973,6 +1006,9 @@ struct Case<'a> {
     /// approve that, but their checks count: what checks a view is often one member, who passes
     /// everything.
     passers: BTreeSet<String>,
+    /// Who may be among `authors`, or `passers` if they decided nothing, which it says as well. That
+    /// is too much to find out, so they are taken for it.
+    unclear: BTreeMap<String, bool>,
     /// The head, if operations of it leave: then an approval has to name it.
     replaces: Option<&'a str>,
 }
@@ -980,9 +1016,12 @@ struct Case<'a> {
 impl Case<'_> {
     /// Whether `actor` is among the authors of what is new.
     fn is_author(&self, actor: &str) -> bool {
-        self.authors
-            .iter()
-            .any(|a| self.trust.same_person(a, actor))
+        self.is_one_of(&self.authors, actor)
+    }
+
+    fn is_one_of<'a>(&self, people: impl IntoIterator<Item = &'a String>, actor: &str) -> bool {
+        let mut people = people.into_iter();
+        people.any(|a| self.trust.same_person(a, actor))
     }
 
     /// Whether the required checks passed. Of several results of one kind the last one counts,
@@ -1014,6 +1053,7 @@ impl Case<'_> {
         let oids: HashSet<String> = history.keys().filter(|op| accepted(op)).cloned().collect();
         evidence.extend(self.failures_in(&records.unread, &oids, tree)?);
         evidence.sort_by(|a, b| in_order(a, b, |e| &e.created_at));
+        let deciders = || self.unclear.iter().filter(|(_, d)| **d).map(|(who, _)| who);
         let mut results: HashMap<&EvidenceKind, (bool, &Said<Evidence>)> = HashMap::new();
         for said in &evidence {
             let e = &said.what;
@@ -1022,8 +1062,9 @@ impl Case<'_> {
                 continue;
             }
             // A failure counts whoever reports it.
-            let partial =
-                e.from_untrusted_runner == Some(true) || self.is_author(&e.produced_by.id);
+            let partial = e.from_untrusted_runner == Some(true)
+                || self.is_author(&e.produced_by.id)
+                || self.is_one_of(deciders(), &e.produced_by.id);
             if e.result == EvidenceResult::Pass && partial {
                 continue;
             }
@@ -1116,13 +1157,10 @@ impl Case<'_> {
         Ok(Some(Said { oid, what, weight }))
     }
 
-    /// Whether enough people approved the checkpoint and nobody asks for changes. The last word of
-    /// each reviewer counts.
-    fn approvals(&self) -> Result<Option<Refusal>, RepoError> {
-        let needs = self.protection.required_approvals;
-        let by_owner = self.protection.require_owner_approval;
-        if needs <= 0 && !by_owner {
-            return Ok(None);
+    /// What reviewers said about the checkpoint, in order, if it takes approvals.
+    fn said(&self) -> Result<Vec<Said<Approval>>, RepoError> {
+        if self.protection.required_approvals <= 0 && !self.protection.require_owner_approval {
+            return Ok(Vec::new());
         }
         let mut said: Vec<Said<Approval>> = Vec::new();
         for oid in self.store.list_oids(Some("approval"))? {
@@ -1155,10 +1193,21 @@ impl Case<'_> {
             }
         }
         said.sort_by(|a, b| in_order(a, b, |a| &a.created_at));
+        Ok(said)
+    }
+
+    /// Whether enough people approved the checkpoint and nobody asks for changes, by what was
+    /// `said`. The last word of each reviewer counts.
+    fn approvals(&self, said: &[Said<Approval>]) -> Result<Option<Refusal>, RepoError> {
+        let needs = self.protection.required_approvals;
+        let by_owner = self.protection.require_owner_approval;
+        if needs <= 0 && !by_owner {
+            return Ok(None);
+        }
         let mut last: BTreeMap<&str, &Said<Approval>> = BTreeMap::new();
         // Those that were given without a look at what leaves the head now.
         let mut others: BTreeMap<&str, &Said<Approval>> = BTreeMap::new();
-        for approval in &said {
+        for approval in said {
             let what = &approval.what;
             let named = self.replaces.is_none() || what.replaces.as_deref() == self.replaces;
             let counts = what.verdict != "approve" || named;
@@ -1173,10 +1222,9 @@ impl Case<'_> {
         if !requests.is_empty() {
             return Ok(Some(Refusal::ChangesRequested(requests)));
         }
-        let may = |by: &String| {
-            let mut passers = self.passers.iter();
-            !self.is_author(by) && !passers.any(|p| self.trust.same_person(p, by))
-        };
+        let unclear = |by: &String| self.is_one_of(self.unclear.keys(), by);
+        let is_other = |by: &String| !self.is_author(by) && !self.is_one_of(&self.passers, by);
+        let may = |by: &String| is_other(by) && !unclear(by);
         let is_owner = |a: &Said<Approval>| a.weight >= role_weight(&RoleName::Maintainer) as i64;
         let mut people: Vec<&Said<Approval>> = Vec::new();
         let mut owner = false;
@@ -1202,10 +1250,13 @@ impl Case<'_> {
             let mut people = people.iter();
             people.any(|p| self.trust.same_person(&p.what.by, by))
         };
-        let others = others.values().filter(|a| {
-            may(&a.what.by) && (short && !known(&a.what.by) || no_owner && is_owner(a))
-        });
+        let helps = |a: &Said<Approval>| short && !known(&a.what.by) || no_owner && is_owner(a);
+        let others = others.values().filter(|a| may(&a.what.by) && helps(a));
         let others: Listed<String> = others.map(|a| a.oid.clone()).collect();
+        let given = last.values().filter(|a| a.what.verdict == "approve");
+        let doubtful = |a: &&&Said<Approval>| unclear(&a.what.by) && is_other(&a.what.by);
+        let doubtful = given.filter(doubtful).filter(|a| helps(a));
+        let doubtful: Listed<String> = doubtful.map(|a| a.oid.clone()).collect();
         let approvals = people.iter().map(|a| a.oid.clone()).collect();
         Ok(Some(match self.replaces {
             Some(head) if !others.is_empty() => Refusal::Replaces {
@@ -1213,6 +1264,11 @@ impl Case<'_> {
                 needs,
                 approvals,
                 others,
+            },
+            _ if !doubtful.is_empty() => Refusal::Unclear {
+                needs,
+                approvals,
+                others: doubtful,
             },
             _ if short => Refusal::Approvals { needs, approvals },
             _ => Refusal::OwnerApproval,
