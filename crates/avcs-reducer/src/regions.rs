@@ -286,8 +286,19 @@ impl<'a> SpanMemo<'a> {
     }
 }
 
+/// How the text begins that the oid of a stored blob is the hash of.
+const STORED_BLOB: &str = "blob {";
+
+/// The oid of content that an edit or a merge left in the tree. It is made from the content alone
+/// and is never the oid of a stored blob, so the two are kept apart wherever only an oid is
+/// written down. Must match `synthOidOf` of the TypeScript implementation.
 fn synth_oid(content: &[u8]) -> String {
-    format!("blob_{}", &sha256_hex(content)[..32])
+    let mut hash = sha256_hex(content);
+    if content.starts_with(STORED_BLOB.as_bytes()) {
+        // JSON never goes on with a hex digit there.
+        hash = sha256_hex(format!("{STORED_BLOB}{hash}"));
+    }
+    format!("blob_{}", &hash[..32])
 }
 
 /// Replay `projected` (ascending indices) into a tree.

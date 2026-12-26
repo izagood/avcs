@@ -483,6 +483,22 @@ function resolvedPath(op: Operation, declared: string, alias: AliasCtx | undefin
 }
 
 
+/** How the text begins that a stored blob's oid is the hash of (`computeOid`). */
+const STORED_BLOB = Buffer.from("blob {");
+
+/**
+ * The oid of content that an edit or a merge left in the tree. It is made from the content
+ * alone and is never the oid of a stored blob, so the two are kept apart wherever only an oid
+ * is written down: in the tree, in `synthBlobs`, in an op. Must match `synth_oid` in
+ * `crates/avcs-reducer`.
+ */
+export function synthOidOf(content: Buffer): string {
+  const hash = sha256hex(content);
+  // JSON never goes on with a hex digit there.
+  const own = content.subarray(0, STORED_BLOB.length).equals(STORED_BLOB) ? sha256hex(`${STORED_BLOB}${hash}`) : hash;
+  return `blob_${own.slice(0, 32)}`;
+}
+
 /** Keep only the synth-blob entries the final tree actually references (drops the
  *  intermediate splices that get overwritten). Makes synthBlobs a pure function of the
  *  final tree — which is what lets the incremental path reuse base entries exactly. */
@@ -1438,7 +1454,7 @@ function applyOp(
       // one is present; otherwise register opNew as a new blob so the file still lands.
       if (isBinary(opNew) || isBinary(opBase) || isBinary(current)) {
         if (currentOid !== undefined) break; // incumbent stays; tree unchanged
-        const synthOid = `blob_${sha256hex(opNew).slice(0, 32)}`;
+        const synthOid = synthOidOf(opNew);
         synthBlobs.set(synthOid, opNew);
         tree.set(path, synthOid);
         arb?.prov.set(path, [op]);
@@ -1464,7 +1480,7 @@ function applyOp(
           : undefined;
       const m = merge3(opBase.toString("utf8"), [current.toString("utf8"), opNew.toString("utf8")], { onConflict: "first", arbitrate });
       const mergedBuf = Buffer.from(m.merged, "utf8");
-      const synthOid = `blob_${sha256hex(mergedBuf).slice(0, 32)}`;
+      const synthOid = synthOidOf(mergedBuf);
       synthBlobs.set(synthOid, mergedBuf);
       tree.set(path, synthOid);
       if (arb) arb.prov.set(path, [...incumbents, op]);
