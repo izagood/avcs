@@ -2477,7 +2477,8 @@ mod tests {
             let (now, open) = found.reduce(&heard).unwrap();
             let index = Index::new(&found, &heard, &overlapping(&now, &open)).unwrap();
             let limits = (KNOWN_BYTES, WORK);
-            let mut trials = Trials::new(&found, &heard, &index, &now.tree_hash, limits);
+            let seen = Seen::tree(&now);
+            let mut trials = Trials::new(&found, &heard, &index, &seen, limits);
             let mut people = index.people.iter();
             let who = people.position(|names| names.iter().any(|name| name == "human:p"));
             let who = who.unwrap();
@@ -2528,15 +2529,15 @@ mod tests {
             let told = answerable_within(
                 &found,
                 &mut heard,
-                &now,
-                &open,
+                (&now, &open),
+                Seen::tree(&now),
                 asked(&people),
                 (KNOWN_BYTES, work),
             );
             (told, PUT_TOGETHER.get())
         };
         let (told, count) = within(0, usize::MAX);
-        assert!(told.unwrap().unknown.contains_key("human:p"));
+        assert!(told.unwrap().0.unknown.contains_key("human:p"));
         assert_eq!(count, 0);
         let (told, count) = within(WORK, usize::MAX);
         assert!(told.is_ok() && count > 60, "{count}");
