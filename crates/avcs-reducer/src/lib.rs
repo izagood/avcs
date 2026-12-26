@@ -16,7 +16,9 @@ mod reducer;
 mod regions;
 
 #[doc(hidden)]
-pub use filter::{EDITS_EACH, Filter, Filtered, SetAside, materialize_filtered, settled_cost};
+pub use filter::{
+    EDITS_EACH, Failed, Filter, Filtered, SetAside, materialize_filtered, settled_cost,
+};
 #[doc(hidden)]
 pub use limits::Cost;
 pub use limits::Limit;

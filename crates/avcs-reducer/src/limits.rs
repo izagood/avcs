@@ -382,11 +382,11 @@ impl<'a> Meter<'a> {
 
     /// [`check`](Self::check) for what adds up over the parts.
     fn check_share(&self, limit: Limit, actual: u64) -> Result<(), ReduceError> {
-        let max = match self.share.get() {
-            Some(share) => share.get(limit),
-            None => self.most(limit),
-        };
-        if actual > max {
+        let max = self.most(limit);
+        let share = self.share.get().map_or(max, |s| s.get(limit).min(max));
+        if actual > share {
+            // What the other parts take counts too.
+            let actual = actual.saturating_add(max - share);
             return Err(ReduceError::LimitExceeded { limit, max, actual });
         }
         Ok(())

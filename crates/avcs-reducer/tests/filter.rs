@@ -1,4 +1,4 @@
-//! Setting concurrent edits aside, file by file. Nothing uses it yet.
+//! Setting concurrent edits aside, file by file.
 
 use std::collections::{HashMap, HashSet};
 
@@ -6,7 +6,7 @@ use avcs_core::Value;
 use avcs_objects::{Decision, Oids, Operation, OperationStatus};
 use avcs_reducer::policy::default_policy;
 use avcs_reducer::{
-    Cost, FileConflict, Filter, Filtered, Limit, ReduceError, ReduceInput, Reduction,
+    Cost, Failed, FileConflict, Filter, Filtered, Limit, ReduceError, ReduceInput, Reduction,
     materialize_filtered, materialize_within, settled_cost,
 };
 use serde_json::json;
@@ -101,8 +101,17 @@ impl Case {
         self.input(|i, _| materialize_within(i, max, &|| false))
     }
 
-    fn cost(&self, max: Max) -> Result<Cost, ReduceError> {
+    fn cost(&self, max: Max) -> Result<Cost, Failed> {
         self.input(|i, f| settled_cost(i, f, max, &|| false))
+    }
+
+    fn decide(&mut self, chosen: &[&str], rejected: &[&str]) {
+        let n = self.decisions.len();
+        let decision = json!({ "oid": format!("d{n}"), "conflictId": "c", "chosenOps": chosen,
+            "rejectedOps": rejected, "reason": "r", "policyVersion": "t",
+            "createdAt": format!("t{n}"), "decidedBy": { "kind": "human", "id": "h" } });
+        let decision = Value::from_json(&decision.to_string()).unwrap();
+        self.decisions.push(decision.to_typed().unwrap());
     }
 
     /// Only what is settled.
@@ -283,6 +292,25 @@ fn small_files_are_merged_whatever_is_in_them() {
     for at in 0..n.pow(4) {
         let [base, a, b, c] = [1, n, n * n, n * n * n].map(|d| format!("t{}", at / d % n));
         for (by, blob) in [("a", a), ("b", b), ("c", c)] {
+            let body = json!({ "kind": "edit_file", "path": format!("f{at}"), "blobOid": blob,
+                "baseBlobOid": base });
+            case.op(by, &[], body);
+        }
+    }
+    assert_same(&case, USUAL);
+}
+
+#[test]
+fn small_files_are_merged_whatever_they_were_edited_from() {
+    let texts = ["", "1", "2", "1\n2", "\0\n1\n2", "0\n1\n2", "2\n1\n0\n1"];
+    let mut case = Case::default();
+    for (n, text) in texts.iter().enumerate() {
+        case.blob(&format!("t{n}"), text);
+    }
+    let n = texts.len();
+    for at in 0..n.pow(4) {
+        let [from, a, other, b] = [1, n, n * n, n * n * n].map(|d| format!("t{}", at / d % n));
+        for (by, base, blob) in [("a", from, a), ("b", other, b)] {
             let body = json!({ "kind": "edit_file", "path": format!("f{at}"), "blobOid": blob,
                 "baseBlobOid": base });
             case.op(by, &[], body);
@@ -509,7 +537,24 @@ fn what_was_settled_is_shown_where_there_is_no_room() {
         // What is settled is never left out.
         let max = |l: Limit| if l == limit { low - 1 } else { l.max() };
         let refused = case.input(|i, f| materialize_filtered(i, f, &max, &|| false));
-        assert!(matches!(refused, Err(ReduceError::LimitExceeded { limit: l, .. }) if l == limit));
+        let Err(Failed { source, shares }) = refused else {
+            panic!("{limit:?}");
+        };
+        // By the limit there is, and not by what other files left of it.
+        let ReduceError::LimitExceeded {
+            limit: l,
+            max: most,
+            actual,
+        } = source
+        else {
+            panic!("{source}");
+        };
+        assert_eq!((l, most), (limit, low - 1));
+        assert!(actual > most);
+        // Only whoever has something settled there.
+        let mut whose: Vec<&str> = shares.iter().map(|s| s.0.as_str()).collect();
+        whose.sort_unstable();
+        assert_eq!(whose, ["a", "b"], "{limit:?}");
         assert!(case.cost(&max).is_err());
     }
     assert!(
@@ -688,4 +733,249 @@ fn what_follows_by_way_of_what_is_held_back_counts_once() {
     assert_same(&case, USUAL);
     case.held.clear();
     assert_eq!(aside(&case.filtered(USUAL)).len(), 4);
+}
+
+#[test]
+fn rounds_are_counted_for_each_person() {
+    // One goes on from what others wrote, link by link, and each link is held by somebody else.
+    let mut case = Case::default();
+    case.blob("base", &lines(60, &[]));
+    let others: Vec<String> = (0..9)
+        .map(|i| case.edit("b", "f", "base", &lines(60, &[(i, "b")]), &[]))
+        .collect();
+    for i in 0..8 {
+        let op = case.edit("a", "f", "base", &lines(60, &[(45 + i, "a")]), &[]);
+        case.edit("c", &format!("h{i}"), "base", "c", &[&op]);
+    }
+    let mut last: Vec<String> = others.clone();
+    for i in 0..20 {
+        let deps: Vec<&str> = last.iter().map(String::as_str).collect();
+        let op = case.edit("a", "f", "base", &lines(60, &[(20 + i, "a")]), &deps);
+        case.edit("c", &format!("g{i}"), "base", "c", &[&op]);
+        last = vec![op];
+    }
+    let r = case.filtered(USUAL);
+    assert_eq!(r.unmerged, []);
+    // Of the others only what is too much of theirs.
+    let gone = aside(&r);
+    let theirs: Vec<&String> = others
+        .iter()
+        .filter(|o| gone.contains(&o.as_str()))
+        .collect();
+    assert_eq!(theirs, [&others[8]]);
+    let text = case.text(&r.reduction, "f");
+    assert_eq!(text.lines().filter(|l| *l == "b").count(), 8);
+}
+
+#[test]
+fn what_a_person_chose_stays_before_the_rest() {
+    let mut case = Case::default();
+    case.blob("base", &lines(30, &[]));
+    let first = case.op(
+        "z",
+        &[],
+        json!({ "kind": "put_file", "path": "f", "blobOid": "base" }),
+    );
+    let moved = case.rename("z", "f", "g", &[&first]);
+    // The other name comes first, and others use what is there.
+    let mut rest = Vec::new();
+    for i in 0..8 {
+        let op = case.edit("a", "f", "base", &lines(30, &[(i, "a")]), &[&first]);
+        case.edit("c", &format!("h{i}"), "base", "c", &[&op]);
+        rest.push(op);
+    }
+    let chosen = case.edit("a", "g", "base", &lines(30, &[(20, "chosen")]), &[&moved]);
+    case.decide(&[&chosen], &[]);
+    let r = case.filtered(USUAL);
+    assert_eq!(r.unmerged, []);
+    assert_eq!(aside(&r), [&rest[7]]);
+    assert!(case.text(&r.reduction, "g").contains("chosen"));
+}
+
+/// Settled edits `a` and `b` of a file, and one of `c` that is not. No room for more than what is
+/// settled.
+fn decided(decide: impl Fn(&mut Case, [&str; 3])) -> (Case, Filtered, [String; 3]) {
+    let mut case = Case::default();
+    case.blob("base", &lines(20, &[]));
+    let ops = [("a", 1), ("b", 5), ("c", 9)]
+        .map(|(by, at)| case.edit(by, "f", "base", &lines(20, &[(at, by)]), &[]));
+    case.settle(&ops[0]);
+    case.settle(&ops[1]);
+    decide(&mut case, [&ops[0], &ops[1], &ops[2]]);
+    let most = case.cost(USUAL).unwrap().compared_lines;
+    let max = |l| match l {
+        Limit::ComparedLines => most,
+        l => l.max(),
+    };
+    let r = case.filtered(&max);
+    (case, r, ops)
+}
+
+#[test]
+fn a_file_is_shown_as_it_was_decided_without_what_was_chosen_since() {
+    let shows = |case: &Case, r: &Filtered| {
+        assert_eq!(r.unmerged, [("f".to_owned(), Limit::ComparedLines)]);
+        let text = case.text(&r.reduction, "f");
+        ["a", "b", "c"].map(|by| text.lines().any(|l| l == by))
+    };
+    // What one decision turned down stays so, whatever another one chose. The third edit makes sure
+    // that there is something to merge.
+    let more = |case: &mut Case| {
+        let ops = [("x", 12), ("y", 15)]
+            .map(|(by, at)| case.edit(by, "f", "base", &lines(20, &[(at, by)]), &[]));
+        ops.iter().for_each(|op| case.decide(&[op], &[]));
+    };
+    let (case, r, ops) = decided(|case, [_, b, c]| {
+        case.decide(&[], &[b]);
+        case.decide(&[c], &[]);
+        more(case);
+    });
+    assert_eq!(shows(&case, &r), [true, false, false]);
+    assert_eq!(r.reduction.statuses[&ops[1]], OperationStatus::Rejected);
+    // One that chose both counts for neither.
+    let (case, r, ops) = decided(|case, [a, b, c]| {
+        case.decide(&[a, c], &[b]);
+        more(case);
+    });
+    assert_eq!(shows(&case, &r), [true, true, false]);
+    assert_eq!(r.reduction.statuses[&ops[1]], OperationStatus::Accepted);
+    assert!(aside(&r).contains(&ops[2].as_str()));
+}
+
+#[test]
+fn a_file_that_takes_more_than_expected_is_shown_as_it_was_settled() {
+    let mut case = Case::default();
+    let text = |at: &[(usize, &str)]| {
+        let mut all: Vec<(usize, &str)> = (0..6_000).step_by(2).map(|i| (i, "")).collect();
+        all.extend(at);
+        lines(6_000, &all)
+    };
+    for n in 0..8 {
+        case.blob(&format!("base{n}"), &lines(6_000, &[(n, "base")]));
+    }
+    case.blob("base", &lines(20, &[]));
+    let old = case.edit("a", "f", "base0", &lines(6_000, &[(9, "old")]), &[]);
+    case.settle(&old);
+    let mut open = Vec::new();
+    for i in 0..80 {
+        let by = format!("p{}", i % 10);
+        let new = text(&[(101 + 2 * i, &by)]);
+        open.push(case.edit(&by, "f", &format!("base{}", i % 8), &new, &[]));
+    }
+    for (by, at) in [("a", 3), ("b", 9)] {
+        case.edit(by, "g", "base", &lines(20, &[(at, by)]), &[]);
+    }
+    let r = case.filtered(&|l| match l {
+        Limit::ComparedLines | Limit::SettledEdits => u64::MAX,
+        l => l.max(),
+    });
+    let [(path, limit)] = &r.unmerged[..] else {
+        panic!("{:?}", r.unmerged);
+    };
+    assert_eq!((path.as_str(), *limit), ("f", Limit::ComparedLines));
+    // It was begun.
+    assert!(r.used.compared_lines > 1_000_000);
+    assert_eq!(aside(&r), open);
+    assert_eq!(case.text(&r.reduction, "f"), lines(6_000, &[(9, "old")]));
+    assert_eq!(
+        case.text(&r.reduction, "g"),
+        lines(20, &[(3, "a"), (9, "b")])
+    );
+}
+
+#[test]
+fn what_was_not_merged_in_the_end_counts_for_whoever_it_was_for() {
+    let mut case = Case::default();
+    for n in 0..8 {
+        case.blob(&format!("base{n}"), &lines(6_000, &[(n, "base")]));
+    }
+    for n in 0..4 {
+        case.blob(&format!("long{n}"), &lines(150_000, &[(n, "base")]));
+    }
+    for i in 0..80 {
+        let by = format!("p{}", i % 10);
+        let mut new: Vec<(usize, &str)> = (0..6_000).step_by(2).map(|i| (i, "")).collect();
+        new.push((101 + 2 * i, &by));
+        let new = lines(6_000, &new);
+        let op = case.edit(&by, "f", &format!("base{}", i % 8), &new, &[]);
+        case.people.insert(op, vec![by, "a".into()]);
+    }
+    for n in 0..4 {
+        let base = format!("long{n}");
+        for (by, path) in [("a", "g"), ("b", "h")] {
+            let new = lines(150_000, &[(90 + 9 * n, by)]);
+            case.edit(by, path, &base, &new, &[]);
+        }
+    }
+    let r = case.filtered(&|l| match l {
+        Limit::TotalLines => 8 * 1_400_000,
+        Limit::MergedBytes => l.max(),
+        _ => u64::MAX,
+    });
+    assert_eq!(r.unmerged, [("f".into(), Limit::ComparedLines)]);
+    // What is somebody else's comes first after that.
+    let merged: Vec<&str> = r.merged.iter().map(|m| m.0.as_str()).collect();
+    assert_eq!(merged, ["h", "g"]);
+}
+
+#[test]
+fn what_is_settled_is_merged_once() {
+    let mut case = Case::default();
+    case.blob("base", &lines(50, &[]));
+    for i in 0..60 {
+        let by = format!("p{i}");
+        let op = case.edit(&by, "f", "base", &lines(50, &[(i % 50, &by)]), &[]);
+        case.settle(&op);
+    }
+    let steps = |case: &Case, max: Max| {
+        let n = std::cell::Cell::new(0);
+        let stop = || {
+            n.set(n.get() + 1);
+            false
+        };
+        let r = case.input(|i, f| materialize_filtered(i, f, max, &stop));
+        (r.unwrap(), n.get())
+    };
+    let (alone, once) = steps(&case, USUAL);
+    let open = case.edit("x", "f", "base", &lines(50, &[(7, "x")]), &[]);
+    let max = |l| match l {
+        Limit::ComparedLines => alone.used.compared_lines,
+        l => l.max(),
+    };
+    let (r, steps) = steps(&case, &max);
+    assert_eq!(aside(&r), [&open]);
+    assert_eq!(r.reduction.tree, alone.reduction.tree);
+    assert_eq!(r.used, alone.used);
+    assert!(steps < once + once / 4, "{steps} {once}");
+}
+
+#[test]
+fn an_estimate_counts_each_comparison_once() {
+    // Two bases in turn. What was compared with one of them before is not compared again.
+    let mut case = Case::default();
+    for n in 0..2 {
+        case.blob(&format!("base{n}"), &lines(100, &[(n, "base")]));
+    }
+    for i in 0..60 {
+        let by = format!("p{i}");
+        let new = lines(100, &[(50, &by)]);
+        case.edit(&by, "f", &format!("base{}", i % 2), &new, &[]);
+    }
+    let r = assert_same(&case, USUAL);
+    let (_, expected, used) = &r.merged[0];
+    for limit in [
+        |c: &Cost| c.compared_lines,
+        |c: &Cost| c.read_bytes,
+        |c: &Cost| c.settled_edits,
+    ] {
+        assert!(limit(expected) >= limit(used));
+    }
+    assert!(
+        expected.compared_lines < 3 * used.compared_lines,
+        "{expected:?} {used:?}"
+    );
+    assert!(
+        expected.read_bytes < 6 * used.read_bytes,
+        "{expected:?} {used:?}"
+    );
 }

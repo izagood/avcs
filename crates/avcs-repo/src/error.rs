@@ -43,6 +43,16 @@ impl Share {
     }
 }
 
+/// How much of what is part of a protected head is in files where somebody has edits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettledShare {
+    /// The member. Of several names of one person only one.
+    pub actor: String,
+    /// About how much it is of what there is too much of. A file counts for everybody who has edits
+    /// there, so that all shares together can be more than there is.
+    pub amount: u64,
+}
+
 /// Whose the largest of `shares` is, to go with `source`.
 fn most(source: &ReduceError, shares: &[Share]) -> String {
     match (source, shares.first()) {
@@ -120,6 +130,17 @@ pub enum RepoError {
         /// intent belongs to whoever signed the first operation that names it.
         shares: Vec<Share>,
     },
+    /// Merging what is part of a protected head takes too much by itself. Whatever else there is
+    /// does not matter for that: see [`Fold::set_aside`](crate::Fold::set_aside).
+    #[error("{source}{}", shares.first().map_or(String::new(), |s| format!(
+        ", about {} of them in settled files that {} edited", s.amount, s.actor)))]
+    TooMuchSettled {
+        /// The limit.
+        source: ReduceError,
+        /// Who has edits in the files that take the most, the largest share first, at most
+        /// [`MAX_SHARES`](Self::MAX_SHARES).
+        shares: Vec<SettledShare>,
+    },
     /// The operations could not be reduced, or whoever asked for it did not want to wait any
     /// longer: [`ReduceError::Stopped`].
     #[error(transparent)]
@@ -130,13 +151,16 @@ pub enum RepoError {
 }
 
 impl RepoError {
-    /// How many keys [`TooMuch`](Self::TooMuch) names.
+    /// How many keys [`TooMuch`](Self::TooMuch) names, and how many members
+    /// [`TooMuchSettled`](Self::TooMuchSettled) does.
     pub const MAX_SHARES: usize = 10;
 
     /// The limit that was exceeded, if that is why.
     pub fn limit(&self) -> Option<Limit> {
         match self {
-            RepoError::Reduce(source) | RepoError::TooMuch { source, .. } => match source {
+            RepoError::Reduce(source)
+            | RepoError::TooMuch { source, .. }
+            | RepoError::TooMuchSettled { source, .. } => match source {
                 ReduceError::LimitExceeded { limit, .. } => Some(*limit),
                 _ => None,
             },
