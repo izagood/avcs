@@ -15,6 +15,7 @@ mod integrate;
 mod lease;
 mod line;
 mod lines;
+mod memo;
 mod read;
 mod trust;
 mod view;

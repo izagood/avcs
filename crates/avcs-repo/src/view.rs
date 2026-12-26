@@ -21,7 +21,7 @@ use crate::head;
 use crate::lines::Edits;
 use crate::read::{
     Contents, Reading, Source, active_policy, checkpoint, closure, deps, get_view, if_present,
-    is_oid_of, is_unusable, landed, max_of, read, read_typed, size_of_names,
+    is_oid_of, is_unusable, landed, max_of, read, read_operation, read_typed, size_of_names,
 };
 use crate::trust::{Records, Said};
 use crate::{Absent, Listed, RepoError, SettledShare, Share, Trust};
@@ -539,7 +539,7 @@ fn select<'a>(
         if skip || outside || excluded.contains(&oid) {
             continue;
         }
-        let op = match if_present(read(store, &oid)) {
+        let op = match if_present(read_operation(store, &oid)) {
             // Left out like any other malformed one, unless it counts: then the tree would not be
             // the right one without it.
             Err(e @ RepoError::Malformed { .. }) => {
@@ -758,7 +758,7 @@ fn absent_below(
             Some(f) if lists.insert(place_of(&f.deps)) => look(&oid, &f.deps, &mut todo)?,
             Some(_) => {}
             None => {
-                let op = match read(store, &oid) {
+                let op = match read_operation(store, &oid) {
                     Err(e) if lenient && is_unusable(&e) => {
                         let named_by = by.to_string();
                         unread.push(Absent { named_by, oid });
@@ -1248,7 +1248,7 @@ mod tests {
         let read = |max| {
             let trust = Trust::load(&r.store).unwrap();
             let mut records = Records::new(Source::new(&r.store), &trust, "main");
-            let ops = [r.store.get(&op).unwrap()];
+            let ops = [read_operation(records.store, &op).unwrap()];
             let ops = ops.map(|o| records.operation(&op, &o).unwrap().unwrap());
             records.held.max = max;
             evidence_for(&mut records, &ops, false)

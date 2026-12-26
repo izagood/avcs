@@ -16,9 +16,10 @@ use avcs_store::membership::role_weight;
 use avcs_store::{ObjectStore, StoreError};
 
 use crate::head::{self, named_in};
+use crate::memo::Memo;
 use crate::read::{
     Condition, Inspection, Source, active_policy, as_typed, check_oid, checkpoint, closure, deps,
-    get_view, if_present, read, read_typed,
+    get_view, if_present, read, read_operation, read_typed,
 };
 use crate::trust::{Records, Said};
 use crate::view::{FILTER, Scope, cut, fold, intents, is_unclear};
@@ -385,7 +386,8 @@ fn finalize_with(
     for _ in 0..ATTEMPTS {
         store.go_on()?;
         let basis = Basis::read(&store, request.view)?;
-        if let Some(refusal) = judge(store, request, &basis)? {
+        let memo = Memo::default();
+        if let Some(refusal) = judge(store.with(&memo), request, &basis)? {
             return Ok(Verdict::Refused(refusal));
         }
         judged();
@@ -907,7 +909,7 @@ pub(crate) fn history(
     let mut todo: Vec<String> = seen.iter().cloned().collect();
     todo.sort();
     while let Some(oid) = todo.pop() {
-        let Some(obj) = if_present(read(store, &oid))? else {
+        let Some(obj) = if_present(read_operation(store, &oid))? else {
             missing.push(oid);
             continue;
         };
@@ -1125,7 +1127,7 @@ impl Folds<'_> {
         let Gone { all, by_head } = gone;
         let mut gone = all.clone();
         let mut records = Records::new(self.store, self.trust, self.view);
-        let mut read_op = |oid: &String| match if_present(read(self.store, oid))? {
+        let mut read_op = |oid: &String| match if_present(read_operation(self.store, oid))? {
             Some(obj) => {
                 let op = records.operation(oid, &obj)?;
                 let promoters = records.promoters(oid).unwrap_or_default().to_vec();
@@ -1702,6 +1704,17 @@ mod tests {
             approvals: Listed::default(),
         });
         assert_eq!((verdict.unwrap(), head), (refused, None));
+
+        // Then the operations are read again.
+        let (verdict, times, head) = while_judging(|r, op, _| {
+            r.alter(op, "declaredPurpose", json!("another"));
+            r.member("ai:b", "proposer");
+        });
+        assert!(matches!(
+            verdict,
+            Ok(Verdict::Refused(Refusal::Quarantined(_)))
+        ));
+        assert_eq!((times, head), (1, None));
 
         // So does another head.
         let (verdict, _, head) = while_judging(|r, op, _| _ = r.protect(&[op]));

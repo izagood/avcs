@@ -12,9 +12,10 @@ use avcs_store::membership::{Admins, Governance, Voucher, role_weight};
 use avcs_store::{ObjectStore, StoreError};
 use serde::de::DeserializeOwned;
 
+use crate::memo;
 use crate::read::{
-    Meter, Source, active_policy, check_oid, checkpoint, closure, deps, footprint, if_present,
-    protected, read, size_of_names, typed,
+    Meter, Source, active_policy, checkpoint, closure, deps, footprint, if_present, protected,
+    read, size_of_names, typed,
 };
 use crate::{Absent, Listed, RepoError, Share};
 
@@ -485,7 +486,11 @@ impl<'a> Records<'a> {
 
     /// `obj`, the operation stored as `oid`, unless it is to be held back: somebody has to vouch
     /// for it, and it has to have the form of one.
-    pub fn operation(&mut self, oid: &str, obj: &Value) -> Result<Option<Operation>, RepoError> {
+    pub fn operation(
+        &mut self,
+        oid: &str,
+        obj: &memo::Operation,
+    ) -> Result<Option<Operation>, RepoError> {
         Ok(self.operation_by(oid, obj)?.0)
     }
 
@@ -493,7 +498,7 @@ impl<'a> Records<'a> {
     pub fn operation_by(
         &mut self,
         oid: &str,
-        obj: &Value,
+        obj: &memo::Operation,
     ) -> Result<(Option<Operation>, Option<Voucher<'a>>), RepoError> {
         let by = self.trust.voucher(oid, obj);
         if !self.trust.suffices(by, &RoleName::Proposer) {
@@ -505,7 +510,7 @@ impl<'a> Records<'a> {
                 });
                 return Ok((None, by));
             }
-            check_oid(oid, obj)?;
+            obj.check(oid)?;
             self.unsigned.insert(oid.to_owned());
         }
         self.count(deps(obj).count() as u64, by)?;
