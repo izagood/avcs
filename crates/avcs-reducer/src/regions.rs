@@ -400,7 +400,7 @@ pub(crate) fn replay<'a>(
             OperationKind::Note | OperationKind::Other(_) => {}
         }
     }
-    Ok((p, losses.map_or_else(Vec::new, Losses::into_found)))
+    Ok((p, losses.map_or_else(Vec::new, |l| l.into_found(run))))
 }
 
 /// Apply the change of operation `i` on top of what `path` already holds.

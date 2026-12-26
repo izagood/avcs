@@ -6,6 +6,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use avcs_core::bytes::is_binary;
 use avcs_objects::{Operation, OperationKind, OperationStatus};
@@ -23,6 +24,10 @@ pub struct Loss {
     /// The lines that it changed, and the blob whose lines these are: all of them if it is not
     /// compared by line. `None` if it is too much work to find out whether it lost any.
     pub place: Option<(String, Range<usize>)>,
+    /// The file.
+    pub path: Arc<str>,
+    /// Whether what it wrote there is certainly not in the file. Else it can be there after all.
+    pub certain: bool,
 }
 
 /// How much work it is at most to find out: about so many steps.
@@ -30,6 +35,9 @@ const WORK: u64 = 2_000_000_000;
 /// Changes that are kept before starting over, about 32 MB.
 const KEPT: usize = 1 << 20;
 const ALL: Range<usize> = 0..usize::MAX;
+
+/// An operation, and the blob and the lines of it as in [`Loss::place`].
+type Found<'a> = (usize, Option<(&'a str, usize, usize)>);
 
 /// Lines that were replaced, and where what is there instead is in the other content.
 #[derive(Clone)]
@@ -72,7 +80,8 @@ pub(crate) struct Losses<'a> {
     /// Those of them that are not merged themselves, as others that were built on them say all that
     /// they do, by path.
     carried: HashMap<String, Vec<usize>>,
-    found: HashSet<Loss>,
+    /// By file, and there by operation and place: whether that is certain.
+    found: HashMap<Arc<str>, HashMap<Found<'a>, bool>>,
     changes: HashMap<[&'a str; 2], Rc<[Change]>>,
     kept: usize,
     left: Cell<u64>,
@@ -99,7 +108,7 @@ impl<'a> Losses<'a> {
         let mut losses = Self {
             of,
             carried: HashMap::new(),
-            found: HashSet::new(),
+            found: HashMap::new(),
             changes: HashMap::new(),
             kept: 0,
             left: Cell::new(WORK),
@@ -119,15 +128,23 @@ impl<'a> Losses<'a> {
             let carriers = by_path.get(path).map_or(&[][..], |ops| ops);
             let covered = run.g.covered(carriers.iter().copied());
             for &op in ops.iter().filter(|op| !has(&covered, **op)) {
-                losses.lose(run, op, Some((None, ALL)));
+                losses.lose(path, op, Some((None, ALL)), true);
             }
         }
         losses.carried = carried;
         losses
     }
 
-    pub fn into_found(self) -> Vec<Loss> {
-        self.found.into_iter().collect()
+    pub fn into_found(self, run: &Run) -> Vec<Loss> {
+        let found = self.found.into_iter().flat_map(|(path, found)| {
+            found.into_iter().map(move |((op, place), certain)| Loss {
+                op: run.oid(op),
+                place: place.map(|(base, start, end)| (base.to_owned(), start..end)),
+                path: path.clone(),
+                certain,
+            })
+        });
+        found.collect()
     }
 
     /// Whether there is that much work left, which is done then.
@@ -141,13 +158,21 @@ impl<'a> Losses<'a> {
         self.of.contains(oid(run.g.ops[op]))
     }
 
-    fn lose(&mut self, run: &Run, op: usize, place: Option<(Option<&str>, Range<usize>)>) {
+    fn lose(
+        &mut self,
+        path: &str,
+        op: usize,
+        place: Option<(Option<&'a str>, Range<usize>)>,
+        certain: bool,
+    ) {
         let place = place.filter(|_| self.spend(256));
-        let place = place.map(|(base, lines)| (base.unwrap_or_default().to_owned(), lines));
-        self.found.insert(Loss {
-            op: run.oid(op),
-            place,
-        });
+        let certain = certain && place.is_some();
+        let place = place.map(|(base, lines)| (base.unwrap_or_default(), lines.start, lines.end));
+        if !self.found.contains_key(path) {
+            self.found.insert(path.into(), HashMap::new());
+        }
+        let found = self.found.get_mut(path).expect("it was put there");
+        *found.entry((op, place)).or_default() |= certain;
     }
 
     /// The operations of interest that are only in `path` as `op` was built on them, but not those
@@ -169,19 +194,25 @@ impl<'a> Losses<'a> {
         let carried = self.carried.get(path).cloned().unwrap_or_default();
         for op in with.iter().chain([&op]).copied().chain(carried) {
             if self.is_of(run, op) {
-                self.lose(run, op, None);
+                self.lose(path, op, None, false);
             }
         }
     }
 
     /// The whole file `path` is what `op` says, whatever `with` had made of it.
     pub fn replaced(&mut self, run: &Run, op: usize, path: &str, with: &[usize]) {
+        // What it was built on can be there again.
+        let before = self.found.get(path).map_or(0, HashMap::len);
+        let looked = self.spend(before as u64);
+        for ((lost, _), certain) in self.found.get_mut(path).into_iter().flatten() {
+            *certain &= looked && !run.g.descends(op, *lost);
+        }
         for &loser in with.iter().filter(|i| !run.g.descends(op, **i)) {
             if self.is_of(run, loser) {
-                self.lose(run, loser, Some((None, ALL)));
+                self.lose(path, loser, Some((None, ALL)), true);
             }
             for below in self.carried_by(run, path, loser, op) {
-                self.lose(run, below, Some((None, ALL)));
+                self.lose(path, below, Some((None, ALL)), true);
             }
         }
     }
@@ -244,19 +275,19 @@ impl<'a> Losses<'a> {
     fn lose_at<'c>(
         &mut self,
         run: &Run<'a>,
-        op: usize,
+        (path, op, certain): (&str, usize, bool),
         (base, at): (Option<&'a str>, &[Range<usize>]),
         content: &dyn Fn(&str) -> &'c [u8],
     ) -> Result<bool, ReduceError> {
         let Some(own) = self.changes(run, [base, blob_of(run, op)], content)? else {
-            self.lose(run, op, None);
+            self.lose(path, op, None, false);
             return Ok(true);
         };
         let mut any = false;
         for change in own.iter() {
             if at.iter().any(|at| touch(at, &change.old)) {
                 any = true;
-                self.lose(run, op, Some((base, change.old.clone())));
+                self.lose(path, op, Some((base, change.old.clone())), certain);
             }
         }
         Ok(any)
@@ -276,11 +307,11 @@ impl<'a> Losses<'a> {
         let others: Vec<usize> = others.filter(|i| !run.g.descends(op, *i)).collect();
         let Some(contests) = contests else {
             if self.is_of(run, op) {
-                self.lose(run, op, Some((base, ALL)));
+                self.lose(path, op, Some((base, ALL)), true);
             }
             for other in others {
                 for below in self.carried_by(run, path, op, other) {
-                    self.lose(run, below, Some((base, ALL)));
+                    self.lose(path, below, Some((base, ALL)), false);
                 }
             }
             return Ok(());
@@ -291,7 +322,7 @@ impl<'a> Losses<'a> {
         };
         let (taken, refused) = (of(true), of(false));
         if !refused.is_empty() && self.is_of(run, op) {
-            self.lose_at(run, op, (base, &refused), content)?;
+            self.lose_at(run, (path, op, true), (base, &refused), content)?;
         }
         if !taken.is_empty() {
             for &other in &others {
@@ -300,10 +331,11 @@ impl<'a> Losses<'a> {
                     return Ok(());
                 }
                 if self.is_of(run, other) {
-                    self.lose_at(run, other, (base, &taken), content)?;
+                    let same = base_of(run, other) == base;
+                    self.lose_at(run, (path, other, same), (base, &taken), content)?;
                 }
                 for below in self.carried_by(run, path, other, op) {
-                    self.lose_at(run, below, (base, &taken), content)?;
+                    self.lose_at(run, (path, below, false), (base, &taken), content)?;
                 }
             }
         }
@@ -320,11 +352,7 @@ impl<'a> Losses<'a> {
         others: &[usize],
         content: &dyn Fn(&str) -> &'c [u8],
     ) -> Result<(), ReduceError> {
-        let base_of = |op: usize| {
-            let op: &'a Operation = run.g.ops[op];
-            let base = op.body.base_blob_oid.as_deref();
-            base.filter(|base| !base.is_empty())
-        };
+        let base_of = |op: usize| base_of(run, op);
         let mut away: Option<HashSet<String>> = None;
         for &other in others.iter().filter(|i| base_of(**i) != edit.base) {
             if self.left.get() == 0 {
@@ -353,18 +381,18 @@ impl<'a> Losses<'a> {
             for op in of {
                 let (base, blob) = (base_of(op), blob_of(run, op));
                 let Some(own) = self.changes(run, [base, blob], content)? else {
-                    self.lose(run, op, None);
+                    self.lose(edit.path, op, None, false);
                     continue;
                 };
                 let text = blob.map_or(&[][..], content);
                 if !self.spend(text.len() as u64) {
-                    self.lose(run, op, None);
+                    self.lose(edit.path, op, None, false);
                     continue;
                 }
                 let lines = lines_of(text);
                 for change in own.iter() {
                     if lines[change.new.clone()].iter().any(|l| away.contains(l)) {
-                        self.lose(run, op, Some((base, change.old.clone())));
+                        self.lose(edit.path, op, Some((base, change.old.clone())), false);
                     }
                 }
             }
@@ -406,7 +434,7 @@ impl<'a> Losses<'a> {
                 let was = base.map_or(&[][..], content);
                 let Some(changes) = self.compare(run, [was, edit.held])? else {
                     for below in carried {
-                        self.lose(run, below, None);
+                        self.lose(edit.path, below, None, false);
                     }
                     continue;
                 };
@@ -422,7 +450,7 @@ impl<'a> Losses<'a> {
             let new = self.changes(run, [from, base], content)?;
             let (Some(theirs), Some(new)) = (theirs, new) else {
                 for below in carried {
-                    self.lose(run, below, None);
+                    self.lose(edit.path, below, None, false);
                 }
                 continue;
             };
@@ -436,11 +464,17 @@ impl<'a> Losses<'a> {
                 continue;
             }
             for below in carried {
-                self.lose_at(run, below, (from, &new), content)?;
+                self.lose_at(run, (edit.path, below, false), (from, &new), content)?;
             }
         }
         Ok(())
     }
+}
+
+fn base_of<'a>(run: &Run<'a>, op: usize) -> Option<&'a str> {
+    let op: &'a Operation = run.g.ops[op];
+    let base = op.body.base_blob_oid.as_deref();
+    base.filter(|base| !base.is_empty())
 }
 
 fn blob_of<'a>(run: &Run<'a>, op: usize) -> Option<&'a str> {
@@ -473,16 +507,20 @@ mod tests {
     }
 
     fn written(oid: &str, deps: &[&str], lamport: i64, body: &str) -> Operation {
+        at("f", oid, deps, lamport, body)
+    }
+
+    fn at(path: &str, oid: &str, deps: &[&str], lamport: i64, body: &str) -> Operation {
         typed(&format!(
             r#"{{"oid":"{oid}","sessionOid":"s","intentOid":"i","declaredPurpose":"p",
             "actor":{{"kind":"ai_agent","id":"ai:a"}},"causalDeps":{deps:?},
-            "target":{{"entityKind":"file","entityId":"f"}},"body":{{{body},"path":"f"}},
+            "target":{{"entityKind":"file","entityId":"f"}},"body":{{{body},"path":"{path}"}},
             "lamport":{lamport},"createdAt":"t"}}"#
         ))
     }
 
     /// What the file holds after `first` wrote it and `edits` of it, but not those that are
-    /// `rejected`, and which of the edits but the last lose lines.
+    /// `rejected`, and which of the edits but the last lose lines, with `?` if that is not certain.
     fn lost(
         first: &str,
         edits: Vec<Operation>,
@@ -491,6 +529,10 @@ mod tests {
         let body = format!(r#""kind":"put_file","blobOid":"{first}""#);
         let mut ops = vec![written("first", &[], 1, &body)];
         ops.extend(edits);
+        lost_of(ops, rejected)
+    }
+
+    fn lost_of(ops: Vec<Operation>, rejected: &[&str]) -> (Option<String>, Vec<String>) {
         let blobs = ops.iter().flat_map(|op| {
             let body = &op.body;
             [&body.blob_oid, &body.base_blob_oid].into_iter().flatten()
@@ -523,7 +565,10 @@ mod tests {
             None => blobs[oid].clone(),
         });
         let held = held.map(|text| String::from_utf8(text).unwrap().replace('\n', " "));
-        let mut found: Vec<String> = found.into_iter().map(|loss| loss.op).collect();
+        let mut found: Vec<String> = found
+            .into_iter()
+            .map(|loss| loss.op + if loss.certain { "" } else { "?" })
+            .collect();
         found.sort();
         found.dedup();
         (held, found)
@@ -564,7 +609,7 @@ mod tests {
         ];
         let (held, found) = lost("1 2 3 4 5", edits, &[]);
         assert_eq!(held.as_deref(), Some("b 2 3 4 c"));
-        assert_eq!(found, ["a"]);
+        assert_eq!(found, ["a?"]);
     }
 
     #[test]
@@ -576,6 +621,51 @@ mod tests {
         ];
         let (held, found) = lost("1 2 3 4 5", edits, &[]);
         assert_eq!(held.as_deref(), Some("1 2 3 4 b"));
-        assert_eq!(found, ["a"]);
+        assert_eq!(found, ["a?"]);
+    }
+
+    #[test]
+    fn what_can_still_be_there_is_not_certainly_lost() {
+        // What was written before a file was moved is part of it by itself.
+        let moved = |deps: &[&str], more: Vec<Operation>| {
+            let first = r#""kind":"put_file","blobOid":"1 2 3 4 5""#;
+            let rename = r#""kind":"rename_file","fromPath":"e""#;
+            let edit = |oid, lamport, to| {
+                let body = r#""kind":"edit_file","baseBlobOid":"1 2 3 4 5","blobOid":"#;
+                at("e", oid, &["first"], lamport, &format!(r#"{body}"{to}""#))
+            };
+            let mut ops = vec![at("e", "first", &[], 1, first)];
+            if deps.len() > 1 {
+                ops.extend([edit("a", 2, "1 a 3 4 5"), edit("b", 3, "1 b 3 4 5")]);
+            }
+            ops.push(written("rename", deps, 4, rename));
+            ops.extend(more);
+            lost_of(ops, &[])
+        };
+        let edits = vec![
+            edit("a", &["rename"], 5, ["1 2 3 4 5", "1 2 3 4 a 5"]),
+            edit("b", &["a"], 7, ["1 2 3 4 a 5", "1 2 b b a 5"]),
+            edit("c", &["a"], 6, ["1 2 3 4 a 5", "1 2 c 3 4 a 5"]),
+            edit("d", &["a"], 8, ["1 2 3 4 a 5", "d 2 3 4 a 5"]),
+        ];
+        let (held, found) = moved(&["first"], edits);
+        assert_eq!(held.as_deref(), Some("d 2 c 3 4 5"));
+        assert_eq!(found, ["a?", "b"]);
+
+        // Whoever writes the whole file can bring back what it was built on.
+        let whole = |to: &str| format!(r#""kind":"put_file","blobOid":"{to}""#);
+        let both = &["first", "a", "b"];
+        let last = || at("z", "d", &["rename"], 6, &whole("1"));
+        let (held, found) = moved(both, vec![last()]);
+        assert_eq!(
+            (held.as_deref(), &found[..]),
+            (Some("1 a 3 4 5"), &["b".to_owned()][..])
+        );
+        let puts = vec![written("c", &["rename"], 5, &whole("1 b 3 4 5")), last()];
+        let (held, found) = moved(both, puts);
+        assert_eq!(
+            (held.as_deref(), &found[..]),
+            (Some("1 b 3 4 5"), &["b?".to_owned()][..])
+        );
     }
 }

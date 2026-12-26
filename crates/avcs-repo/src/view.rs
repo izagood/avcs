@@ -993,6 +993,8 @@ impl Gathered<'_> {
                 let unknown = of.into_iter().flatten().map(|op| Loss {
                     op: op.clone(),
                     place: None,
+                    path: "".into(),
+                    certain: false,
                 });
                 materialize_filtered(input, filter, &max_of, stop)
                     .map(|f| (f.reduction, f.file_conflicts, unknown.collect()))

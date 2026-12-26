@@ -4047,6 +4047,40 @@ fn whoever_makes_lines_win_answers_for_it_however_the_others_were_written() {
     }
 }
 
+#[test]
+fn whoever_makes_lines_win_answers_for_it_whatever_the_head_had_lost() {
+    for order in [2, 5] {
+        let t = Team::new(json!({ "requiredApprovals": 1 }));
+        let second = t.r.member("human:w", "reviewer");
+        let ai = t.r.member("ai:b", "proposer");
+        let [base, ours] = ["1\n2\n3\n4\n5", "1\n2\n3\n4\nours\n5"];
+        let first = t.r.write_blob("q", &t.r.blob(base), &[], &t.ai);
+        let first = t.r.put(
+            json!({ "type": "operation", "sessionOid": "s", "intentOid": t.r.intent(),
+                "actor": { "kind": "ai_agent", "id": "ai:a" },
+                "target": { "entityKind": "file", "entityId": "q" },
+                "body": { "kind": "rename_file", "fromPath": "q", "path": "a" },
+                "causalDeps": [first], "declaredPurpose": "p", "lamport": 2, "createdAt": "t" }),
+            Some(&t.ai),
+        );
+        let by = |lamport| (("ai:a", &t.ai), lamport, false);
+        let old = edit_of(&t, "a", [base, ours], &[&first], by(2));
+        // Of these two one loses its lines, but not those of what both were built on.
+        let one = "1\n2\none\none\nours\n5";
+        let one = edit_of(&t, "a", [ours, one], &[&old], by(3));
+        let two = "1\n2\ntwo\n3\n4\nours\n5";
+        let two = edit_of(&t, "a", [ours, two], &[&old], by(4));
+        t.r.passes(&two, "ci:x", Some(&t.ci));
+        advance(&t);
+        assert_eq!(content(&t, "a"), "1\n2\ntwo\n3\n4\nours\n5");
+        let by = (("ai:b", &ai), order, true);
+        let new = edit_of(&t, "a", [base, "1\n2\n4"], &[&first], by);
+        assert!(content(&t, "a").contains("ours"));
+        answered_for(&t, &second, [&old, &new], &format!("{one} {order}"));
+        assert!(!content(&t, "a").contains("ours"));
+    }
+}
+
 /// Who wrote an operation, its kind, its path, its other path or the lines it puts there, whether
 /// that takes a passing test, and on which of the operations before it is built.
 type Written<'a> = (&'a str, &'a str, &'a str, &'a str, bool, &'a [usize]);

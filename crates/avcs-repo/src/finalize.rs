@@ -10,7 +10,7 @@ use avcs_objects::{
     Actor, ActorKind, Approval, Checkpoint, Decision, Evidence, EvidenceKind, EvidenceResult,
     Operation, OperationKind, OperationStatus, Override, Protection, RoleName,
 };
-use avcs_reducer::{ReduceError, cmp_utf16, keys_of};
+use avcs_reducer::{Loss, ReduceError, cmp_utf16, keys_of};
 use avcs_store::lock::{LockGuard, LockOptions};
 use avcs_store::membership::role_weight;
 use avcs_store::{ObjectStore, StoreError};
@@ -1016,8 +1016,19 @@ impl Folds<'_> {
             }
             // The status of an edit is about all of it, and not about each line.
             if before.reduction.tree != now.reduction.tree {
+                let trees = [&before, now].map(|fold| &fold.reduction.tree);
+                // If it is not certain that the head was without it, the file must be the same.
+                let was = |loss: &Loss, certain| {
+                    let loss = Loss {
+                        certain,
+                        ..loss.clone()
+                    };
+                    before.losses.contains(&loss)
+                };
+                let same = |path: &str| trees[0].get(path) == trees[1].get(path);
+                let old = |l: &Loss| was(l, true) || (same(&l.path) && was(l, false));
                 let new = now.losses.iter();
-                let new = new.filter(|l| l.place.is_none() || !before.losses.contains(l));
+                let new = new.filter(|l| l.place.is_none() || !old(l));
                 all.extend(new.map(|l| l.op.clone()));
             }
         }
