@@ -238,6 +238,57 @@ pub(crate) fn is_revocation(m: &Value) -> bool {
     m.get("revokedAt").is_some_and(|t| *t != Value::Null)
 }
 
+/// A membership of a store and what it does, for a person to look at.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Membership {
+    /// Its oid.
+    pub oid: String,
+    /// Who it says it is about. Empty if it does not say.
+    pub actor: String,
+    /// The key it names, unless that cannot be used.
+    pub key: Option<PublicKey>,
+    /// The role it says. Empty if it does not say.
+    pub role: String,
+    /// Whether it revokes the key.
+    pub revokes: bool,
+    /// The trusted root key that signed it, or `None`, and then it has no effect.
+    pub root: Option<PublicKey>,
+}
+
+/// Every membership of `store`, by oid. Those that have no effect are among them, and what they say
+/// may be made up. Errors are those of [`Admins::load`].
+pub fn memberships(store: &ObjectStore) -> Result<Vec<Membership>, StoreError> {
+    let mut all = Vec::new();
+    for oid in store.list_oids(Some("membership"))? {
+        let (m, root) = match store.endorsed_copy(&oid)? {
+            Some(m) => {
+                let root = endorsement(&store.roots, &oid, &m).map(|i| store.roots[i]);
+                (m, root)
+            }
+            // What is no object to this implementation says nothing.
+            None => match store.get(&oid) {
+                Err(StoreError::Corrupt { .. }) => (Value::Null, None),
+                m => (m?, None),
+            },
+        };
+        let text = |field| m.str_field(field).unwrap_or_default().to_owned();
+        let pem = text("publicKey");
+        all.push(Membership {
+            actor: text("actorId"),
+            role: text("role"),
+            revokes: is_revocation(&m),
+            key: match is_revocation(&m) {
+                true => PublicKey::from_peer_pem(&pem),
+                false => PublicKey::from_pem(&pem).ok(),
+            },
+            root,
+            oid,
+        });
+    }
+    all.sort_by(|a, b| a.oid.cmp(&b.oid));
+    Ok(all)
+}
+
 /// The memberships that have an effect.
 #[derive(Debug, Clone, Default)]
 struct Effective {

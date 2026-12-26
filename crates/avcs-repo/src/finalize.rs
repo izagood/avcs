@@ -444,11 +444,52 @@ pub fn leaving_until(
     checkpoint: &str,
     stop: &dyn Fn() -> bool,
 ) -> Result<Result<Leaving, Refusal>, RepoError> {
-    let store = Source::until(store, stop);
+    let found = look(Source::until(store, stop), view, checkpoint, false)?;
+    Ok(found.map(|(leaving, _)| leaving))
+}
+
+/// How a checkpoint would change the files of the protected head of a view.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Files {
+    /// The files that differ, by path.
+    pub changed: BTreeMap<String, FileChange>,
+    /// Whether the tree of the head could be told, from its operations and what had been said about
+    /// them by then. If not, `changed` is the difference from what they give now, and the files of
+    /// the head were others. Tell whoever looks.
+    pub head_is_as_it_was: bool,
+}
+
+/// The contents of a file before and after, by the oids of their blobs. One that was merged may
+/// not be stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileChange {
+    /// In the head. `None` if the file is new.
+    pub before: Option<String>,
+    /// In the checkpoint. `None` if the file is gone.
+    pub after: Option<String>,
+}
+
+/// [`leaving`], and how the files change, for a person to look at before they approve. Both go by
+/// the same head. The files are `None` in a repository without members, where nobody approves.
+pub fn proposal(
+    store: &ObjectStore,
+    view: &str,
+    checkpoint: &str,
+) -> Result<Result<(Leaving, Option<Files>), Refusal>, RepoError> {
+    look(Source::new(store), view, checkpoint, true)
+}
+
+fn look(
+    store: Source,
+    view: &str,
+    checkpoint: &str,
+    with_files: bool,
+) -> Result<Result<(Leaving, Option<Files>), Refusal>, RepoError> {
     let basis = Basis::read(&store, view)?;
     let force = basis.rules(store)?.is_some_and(|p| p.allow_force_push);
     let checkpoint = crate::read::checkpoint(store, checkpoint)?;
     let (mut operations, mut needs_replaces) = (Listed::default(), false);
+    let mut files = None;
     match compare(store, view, &checkpoint, &basis, force)? {
         Ok(Some(change)) => {
             let folds = change.folds(store, &basis.trust, view);
@@ -458,15 +499,19 @@ pub fn leaving_until(
                 needs_replaces = !gone.is_empty() || change.head_differs(&folds)?;
             }
             operations = gone.into_iter().collect();
+            if with_files {
+                files = Some(change.files(&folds)?);
+            }
         }
         Ok(None) => (),
         Err(refusal) => return Ok(Err(refusal)),
     }
-    Ok(Ok(Leaving {
+    let leaving = Leaving {
         head: basis.head,
         operations,
         needs_replaces,
-    }))
+    };
+    Ok(Ok((leaving, files)))
 }
 
 /// Take the lock `name`, as long as `store` goes on.
@@ -753,6 +798,32 @@ impl Change {
         Ok(gone)
     }
 
+    /// How the files of the head change.
+    fn files(&self, folds: &Folds) -> Result<Files, RepoError> {
+        let (mut before, mut head_is_as_it_was) = (BTreeMap::new(), true);
+        if let Some(head) = &self.head {
+            let itself = folds.as_it_was(&self.replaced, head)?.reduction;
+            head_is_as_it_was = itself.tree_hash == head.tree_hash;
+            before = itself.tree.into_iter().collect();
+        }
+        let after = &self.fold.reduction.tree;
+        let mut changed = BTreeMap::new();
+        for path in before.keys().chain(after.keys()) {
+            let (before, after) = (before.get(path), after.get(path));
+            if before != after {
+                let change = FileChange {
+                    before: before.cloned(),
+                    after: after.cloned(),
+                };
+                changed.insert(path.clone(), change);
+            }
+        }
+        Ok(Files {
+            changed,
+            head_is_as_it_was,
+        })
+    }
+
     /// Whether the operations of the head do not give its tree any more.
     fn head_differs(&self, folds: &Folds) -> Result<bool, RepoError> {
         let Some(head) = &self.head else {
@@ -1019,6 +1090,7 @@ impl Folds<'_> {
             gaps: true,
             lenient: false,
             filter: FILTER,
+            until: None,
         }
     }
 
@@ -1108,6 +1180,31 @@ impl Folds<'_> {
             ..*self
         };
         itself.fold(false, Some(replaced))
+    }
+
+    /// `head`, which was built on `replaced`, with the tree it had, whatever was said since. If that
+    /// cannot be found, [`itself`](Self::itself): compare the hash of the tree.
+    fn as_it_was(&self, replaced: &HashSet<String>, head: &Checkpoint) -> Result<Fold, RepoError> {
+        let itself = self.itself(replaced)?;
+        if itself.reduction.tree_hash == head.tree_hash {
+            return Ok(itself);
+        }
+        let folds = Folds {
+            within: replaced,
+            ..*self
+        };
+        for before in [Some(replaced), None] {
+            let scope = Scope {
+                until: Some(&head.created_at),
+                ..folds.scope(true, before)
+            };
+            let options = FoldOptions::default();
+            let then = fold(self.store, self.trust, self.view, &options, scope)?;
+            if then.reduction.tree_hash == head.tree_hash {
+                return Ok(then);
+            }
+        }
+        Ok(itself)
     }
 
     /// Who may have brought about that `gone`, operations among `replaced`, those of the head,

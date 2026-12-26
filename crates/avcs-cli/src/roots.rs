@@ -101,6 +101,12 @@ impl Roots {
     }
 }
 
+/// Whether `path` is `dir` or something in it, wherever links lead. Both must exist.
+pub fn is_inside(path: &Path, dir: &Path) -> Result<bool, CliError> {
+    let full = |p: &Path| fs::canonicalize(p).map_err(CliError::at(p));
+    Ok(full(path)?.starts_with(full(dir)?))
+}
+
 /// The public key in the file at `path`.
 pub fn read_key(path: &Path) -> Result<Root, CliError> {
     let pem = fs::read_to_string(path).map_err(CliError::at(path))?;
