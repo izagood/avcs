@@ -11,7 +11,7 @@ use serde::Serialize;
 
 /// Identity of the merge algorithm. Replicas only agree on a tree if they share it, so it
 /// changes together with `MERGE3_VERSION` in the TypeScript implementation.
-pub const MERGE3_VERSION: &str = "text3/0.4.0";
+pub const MERGE3_VERSION: &str = "text3/0.4.1";
 
 /// Files with more lines than this are compared whole instead of merged.
 pub(crate) const MAX_LINES: usize = 50_000;
