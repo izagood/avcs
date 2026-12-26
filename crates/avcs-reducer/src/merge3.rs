@@ -356,6 +356,13 @@ impl LcsTable {
     }
 }
 
+/// About how many bytes [`diff_hunks`] takes for files of `a` and `b` lines, where `b` is the longer
+/// one: what it notes of each line, and a bit for each pair.
+pub(crate) fn diff_bytes(a: usize, b: usize) -> u64 {
+    let (a, b) = (a as u64, b as u64);
+    (b.saturating_mul(128)).saturating_add(a.saturating_mul(b) / 8)
+}
+
 /// The changed segments that turn `a` into `b`, by longest common subsequence.
 ///
 /// Which of several equally long subsequences is chosen decides the hunks and so the merged

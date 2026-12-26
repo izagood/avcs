@@ -15,8 +15,8 @@ use crate::cmp_utf16;
 use crate::graph::oid;
 use crate::limits::{Limit, Meter, TextShape};
 use crate::merge3::{
-    ConflictRegion, OnConflict, RegionOption, dedup_in_order, diff_hunks, merge3_metered,
-    whole_file_region,
+    ConflictRegion, MAX_LINES, OnConflict, RegionOption, dedup_in_order, diff_bytes, diff_hunks,
+    merge3_metered, whole_file_region,
 };
 use crate::reducer::{
     AutoDecision, Conflict, ConflictKind, ConflictOption, OptionScore, ReduceError, ReduceInput,
@@ -449,9 +449,15 @@ fn edit<'a>(
                 run.meter.read(base_shape.bytes + blob_shape.bytes)?;
                 let text = text_of(blob.map_or(&[][..], content), blob_shape);
                 let base_lines: &Vec<&str> = base_lines.get_or_init(|| base.split('\n').collect());
-                run.meter
-                    .compare(base_lines.len(), text.split('\n').count())?;
-                let lines: Vec<&str> = text.split('\n').collect();
+                let count = text.split('\n').count();
+                run.meter.compare(base_lines.len(), count)?;
+                // The size is checked before comparing.
+                if count > MAX_LINES {
+                    let held = texts + blob_shape.bytes + diff_bytes(base_lines.len(), count);
+                    run.meter.check(Limit::MergedBytes, held)?;
+                }
+                let mut lines: Vec<&str> = Vec::with_capacity(count);
+                lines.extend(text.split('\n'));
                 let hunks = diff_hunks(base_lines, &lines);
                 Ok(hunks.iter().map(|h| (h.start, h.end)).collect())
             })?;
