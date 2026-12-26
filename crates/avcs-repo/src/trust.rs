@@ -243,6 +243,9 @@ pub(crate) struct Records<'a> {
     /// `unusable`. Then nobody can tell what that was built on.
     pub lenient: bool,
     pub unusable: Vec<Absent>,
+    /// Leave out the evidence and the decisions that say they are newer than this. Whoever wrote
+    /// them can say what they like, so nothing may rest on it that is not checked otherwise.
+    pub until: Option<&'a str>,
     /// See [`accepted_by_others`](Self::accepted_by_others).
     accepted: Option<Accepted>,
     /// The operations among those read so far that count although no member vouches for them.
@@ -277,6 +280,7 @@ impl<'a> Records<'a> {
             malformed: Listed::default(),
             unread: Vec::new(),
             lenient: false,
+            until: None,
             unusable: Vec::new(),
             accepted: None,
             unsigned: HashSet::new(),

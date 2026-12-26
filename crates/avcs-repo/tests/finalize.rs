@@ -10,7 +10,7 @@ use avcs_objects::OperationStatus::{Accepted, NeedsDecision, Quarantined, Reject
 use avcs_reducer::{ReduceError, SynthBlob};
 use avcs_repo::{
     Finalize, FoldOptions, Leaving, Listed, Named, Refusal, RepoError, Verdict, finalize,
-    finalize_message, finalize_until, fold_view, leaving,
+    finalize_message, finalize_until, fold_view, leaving, proposal,
 };
 use avcs_store::ObjectStore;
 use avcs_store::lock::LockOptions;
@@ -4053,4 +4053,35 @@ fn what_is_left_out_beside_the_history_holds_nobody_up() {
     };
     assert_eq!(t.refusal(&cp), Some(expected));
     assert_eq!(t.code(&t.now()), "finalized");
+}
+
+#[test]
+fn a_proposal_shows_the_files_that_the_head_had() {
+    let (t, risky, second) = without_a();
+    let say = |by: &str, key: &Keypair, chosen: &[&String], rejected: &[&String], at: &str| {
+        let mut said = decision(by, chosen, rejected);
+        said["createdAt"] = json!(at);
+        t.r.put(said, Some(key));
+    };
+    let changes = |cp: &str| {
+        let (told, files) = proposal(&t.r.store, "main", cp).unwrap().unwrap();
+        assert_eq!(told, leaving(&t.r.store, "main", cp).unwrap().unwrap());
+        let files = files.unwrap();
+        let changed = files.changed.into_iter();
+        let changed = changed.map(|(path, c)| (path, c.before.is_some(), c.after.is_some()));
+        (changed.collect::<Vec<_>>(), files.head_is_as_it_was)
+    };
+    say("human:w", &second, &[&risky], &[], "1");
+    assert_eq!(paths(&t), ["a", "b"]);
+    advance(&t);
+    assert_eq!(changes(&t.now()), (vec![], true));
+    // Said after the head was made, it takes a file away.
+    say("human:r", &t.reviewer, &[], &[&risky], "z");
+    assert_eq!(paths(&t), ["b"]);
+    assert_eq!(changes(&t.now()), (vec![("a".into(), true, false)], true));
+    // One that claims to be older cannot hide that the files were others.
+    say("human:m", &t.maintainer, &[], &[&risky], "0");
+    assert_eq!(paths(&t), ["b"]);
+    let (_, known) = changes(&t.now());
+    assert!(!known);
 }

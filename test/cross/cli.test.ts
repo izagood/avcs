@@ -582,3 +582,296 @@ test("효력이 없을 결정은 쓰지 않는다", async () => {
   assert.equal(made.code, 0, made.err);
   assert.match(rust(["conflicts"], s.dir, home).out, /no open conflicts/);
 });
+
+test("root 키로 멤버를 임명하고 폐기한다", async () => {
+  const dir = (await sample()).dir;
+  const [home, away] = [{ AVCS_CONFIG_HOME: fresh() }, { AVCS_CONFIG_HOME: fresh() }];
+  const keys = fresh();
+  await mkdir(keys);
+  const root = join(keys, "root.pem");
+  const go = (args: string[], who = home): Ran => rust(args, dir, who);
+  const ok = (args: string[], who = home): Ran => {
+    const ran = go(args, who);
+    assert.deepEqual([ran.code, args.join(" ")], [0, args.join(" ")], ran.err);
+    return ran;
+  };
+
+  // root 키는 저장소 밖에만 만들고, 있는 파일을 덮지 않는다.
+  for (const inside of ["root.pem", ".avcs/root.pem", "src/../root.pem"]) assert.equal(go(["root", "new", inside]).code, 1, inside);
+  ok(["root", "new", root]);
+  if (process.platform !== "win32") assert.equal((await stat(root)).mode & 0o777, 0o600);
+  const made = await readFile(root, "utf8");
+  assert.equal(go(["root", "new", root]).code, 1);
+  assert.equal(await readFile(root, "utf8"), made);
+  assert.ok(!ok(["root", "ls"]).out.includes(made.split("\n")[1]!));
+
+  // 등록하지 않은 root 로는 임명하지 못한다.
+  ok(["key", "provision", "human:h"]);
+  const appoint = ["member", "add", "human:h", "--role", "maintainer", "--root-key", root];
+  assert.match(go(appoint).err, /does not trust the root key/);
+  ok(["root", "add", `${root}.pub`]);
+  assert.match(ok(appoint).out, /human:h is a maintainer here/);
+
+  // 다른 기기의 사람은 공개키를 보낸다. 저장소에 적힌 키는 쓰지 않는다.
+  ok(["key", "provision", "human:k"], away);
+  assert.match(go(["member", "add", "human:k", "--role", "reviewer", "--root-key", root]).err, /no key of human:k/);
+  const sent = join(keys, "k.pub");
+  const shown = ok(["key", "show", "human:k"], away).out;
+  assert.match(shown, /^-----BEGIN PUBLIC KEY-----\n[^\n]+\n-----END PUBLIC KEY-----\n$/);
+  await writeFile(sent, shown);
+  ok(["member", "add", "human:k", "--role", "reviewer", "--root-key", root, "--public-key", sent]);
+  assert.match(ok(["member", "ls"]).out, /members \(2\):\n {2}human:h {2}maintainer {2}key [0-9a-f]{64}\n {2}human:k {2}reviewer /);
+  // TS 도 그 멤버를 안다.
+  const reopened = await Repo.open(dir);
+  assert.deepEqual([await reopened.roleOf("human:h"), await reopened.roleOf("human:k")], ["maintainer", "reviewer"]);
+
+  for (const bad of [["--role", "king"], ["--role"], []]) assert.equal(go(["member", "add", "x", ...bad, "--root-key", root]).code, 1);
+  assert.equal(go(["member", "add", "human:h", "--role", "admin"]).code, 1);
+  assert.equal(go(["member", "add", "human:h", "--role", "admin", "--root-key", sent]).code, 1);
+
+  assert.match(go(["member", "revoke", "nobody", "--root-key", root]).err, /nothing was revoked/);
+  assert.match(ok(["member", "revoke", "human:k", "--root-key", root]).out, /counts no more/);
+  const left = ok(["member", "ls"]).out;
+  assert.match(left, /members \(1\):[^]*revoked keys \(1\):\n {2}human:k/);
+  assert.match(go(["member", "add", "human:k", "--role", "reader", "--root-key", root, "--public-key", sent]).err, /was revoked/);
+  assert.equal(await (await Repo.open(dir)).roleOf("human:k"), "reader");
+});
+
+test("root 키를 바꿀 때 폐기를 새 키로 다시 서명한다", async () => {
+  const dir = (await sample()).dir;
+  const home = { AVCS_CONFIG_HOME: fresh() };
+  const keys = fresh();
+  await mkdir(keys);
+  const [old, next] = [join(keys, "old.pem"), join(keys, "next.pem")];
+  const go = (...args: string[]): Ran => rust(args, dir, home);
+  const ok = (...args: string[]): Ran => {
+    const ran = go(...args);
+    assert.equal(ran.code, 0, `${args.join(" ")}: ${ran.err}`);
+    return ran;
+  };
+  for (const file of [old, next]) ok("root", "new", file);
+  const print = async (file: string): Promise<string> => {
+    const { createHash, createPublicKey } = await import("node:crypto");
+    return createHash("sha256").update(createPublicKey(await readFile(file, "utf8")).export({ type: "spki", format: "der" })).digest("hex");
+  };
+  ok("root", "add", `${old}.pub`);
+  for (const id of ["human:a", "human:b"]) {
+    ok("key", "provision", id);
+    ok("member", "add", id, "--role", "admin", "--root-key", old);
+  }
+  ok("member", "revoke", "human:a", "--root-key", old);
+  await new Promise((r) => setTimeout(r, 20));
+  ok("root", "add", `${next}.pub`);
+
+  const oldPrint = (await print(old)).slice(0, 16);
+  assert.match(go("root", "rm", oldPrint).err, /avcs member resign/);
+  const signed = ok("member", "resign", "--root-key", next).out;
+  // 임명은 저절로 넘어가지 않는다.
+  assert.match(signed, /signed membership_\w+ {2}revokes "human:a" \(admin\) {2}key /);
+  assert.match(signed, /check each of them[^]*appoints "human:b" \(admin\) {2}key /);
+  assert.match(ok("member", "resign", "--root-key", next).out, /nothing to sign again/);
+  // 덜 앞서는 키로는 바뀌지 않는다.
+  const revocation = /signed (membership_\w+)/.exec(signed)![1]!;
+  assert.match(go("member", "resign", revocation, "--root-key", old).err, /preferred/);
+  assert.equal(go("member", "resign", "membership_00", "--root-key", next).code, 1);
+
+  ok("root", "rm", oldPrint);
+  const after = go("member", "ls").out;
+  assert.match(after, /members \(0\):[^]*revoked keys \(1\):\n {2}human:a/);
+  ok("member", "add", "human:b", "--role", "admin", "--root-key", next);
+  assert.match(go("member", "ls").out, /members \(1\):\n {2}human:b/);
+});
+
+test("admin 이 서명하지 않은 redaction 이 있으면 멤버를 정할 때 알린다", async () => {
+  const s = await sample();
+  const home = { AVCS_CONFIG_HOME: fresh() };
+  const root = fresh();
+  await s.repo.store.put({ type: "redaction", blobOid: await s.repo.putBlob("x"), sha256: "0", length: 1, reason: "r", by: "human:h", createdAt: "2026-01-01T00:00:00.000Z" } as unknown as AnyObject);
+  assert.equal(rust(["root", "new", root], s.dir, home).code, 0);
+  assert.match(rust(["root", "add", `${root}.pub`], s.dir, home).err, /1 redaction\(s\) here are not signed by an admin/);
+  assert.equal(rust(["key", "provision", "human:h"], s.dir, home).code, 0);
+  const made = rust(["member", "add", "human:h", "--role", "admin", "--root-key", root], s.dir, home);
+  assert.equal(made.code, 0);
+  assert.match(made.err, /has to redact the same content again/);
+
+  // admin 이 서명한 것은 세지 않는다.
+  const admin = (await json(home.AVCS_CONFIG_HOME, "private", "human:h.json")).privateKey as string;
+  const redaction = { type: "redaction", blobOid: await s.repo.putBlob("y"), sha256: "0", length: 1, reason: "r", by: "human:h", createdAt: "2026-01-01T00:00:00.000Z" };
+  await s.repo.store.put({ ...redaction, sig: { keyId: "human:h", alg: "ed25519", sig: signMessage(admin, computeOid("redaction", redaction)) } } as unknown as AnyObject);
+  assert.equal(rust(["key", "provision", "human:i"], s.dir, home).code, 0);
+  const more = rust(["member", "add", "human:i", "--role", "reader", "--root-key", root], s.dir, home);
+  assert.equal(more.code, 0);
+  assert.match(more.err, /(^|\D)1 redaction\(s\) here are not signed by an admin/);
+});
+
+test("저장소의 private/ 에 그 이름의 키가 있으면 key show 와 member add 는 멈춘다", async () => {
+  const [mine, other] = [generateKeypair(), generateKeypair()];
+  const id = "human:h";
+  const text = (key: { privateKey: string }): string => JSON.stringify({ actorId: id, privateKey: key.privateKey });
+  // [이 기기의 키, 저장소의 파일, 안내, 저장소의 키가 자기 것인지]
+  const cases: [typeof mine | null, string, RegExp, boolean][] = [
+    [mine, text(other), /holds another one/, false],
+    [other, text(mine), /holds another one/, true],
+    [mine, text(mine), /holds the same key/, false],
+    [null, text(mine), /if you made this key/, true],
+    [mine, "x", /cannot be read as a key/, false],
+  ];
+  for (const [device, inStore, told, isMine] of cases) {
+    const dir = (await sample()).dir;
+    const home = { AVCS_CONFIG_HOME: fresh() };
+    const go = (...args: string[]): Ran => rust(args, dir, home);
+    const ok = (...args: string[]): Ran => {
+      const ran = go(...args);
+      assert.equal(ran.code, 0, `${args.join(" ")}: ${ran.err}`);
+      return ran;
+    };
+    const [root, sent] = [fresh(), fresh()];
+    ok("root", "new", root);
+    ok("root", "add", `${root}.pub`);
+    if (device) {
+      await writeFile(sent, text(device));
+      ok("key", "import", sent);
+    }
+    const held = join(dir, ".avcs", "private", `${id}.json`);
+    await mkdir(join(dir, ".avcs", "private"), { recursive: true });
+    await writeFile(held, inStore);
+    const add = ["member", "add", id, "--role", "admin", "--root-key", root];
+    for (const args of [["key", "show", id], add]) {
+      const refused = go(...args);
+      assert.deepEqual([refused.code, refused.out], [1, ""], args.join(" "));
+      assert.match(refused.err, told);
+      assert.ok(refused.err.includes(held));
+    }
+    assert.match(ok("member", "ls").out, /members \(0\)/);
+
+    // 안내대로 하면 자기 키로 된다.
+    if (isMine) ok("key", "import", held);
+    await rm(held);
+    assert.equal(ok("key", "show", id).out.trim(), mine.publicKey.trim());
+    ok(...add);
+    const [made] = (await Promise.all((await (await Repo.open(dir)).store.listOids("membership")).map(async (oid) => (await Repo.open(dir)).store.get(oid)))) as unknown as Record<string, unknown>[];
+    assert.equal((made!.publicKey as string).trim(), mine.publicKey.trim());
+
+    // 받은 공개키로 임명하는 것은 그 파일과 상관없다.
+    await writeFile(held, text(other));
+    await writeFile(sent, mine.publicKey);
+    ok(...add, "--public-key", sent);
+  }
+});
+
+test("이 기기의 키 저장소가 저장소의 private/ 와 같은 폴더이면 그 키를 쓴다", async () => {
+  const dir = (await sample()).dir;
+  const home = { AVCS_CONFIG_HOME: join(dir, ".avcs") };
+  assert.equal(rust(["key", "provision", "human:h"], dir, home).code, 0);
+  const shown = rust(["key", "show", "human:h"], dir, home);
+  assert.equal(shown.code, 0, shown.err);
+});
+
+test("다시 임명하면 그 키에 남는 역할을 보여 준다", async () => {
+  const dir = (await sample()).dir;
+  const home = { AVCS_CONFIG_HOME: fresh() };
+  const root = fresh();
+  const go = (...args: string[]): Ran => {
+    const ran = rust(args, dir, home);
+    assert.equal(ran.code, 0, ran.err);
+    return ran;
+  };
+  go("root", "new", root);
+  go("root", "add", `${root}.pub`);
+  go("key", "provision", "human:h");
+  const add = (role: string): Ran => go("member", "add", "human:h", "--role", role, "--root-key", root);
+  assert.equal(add("reviewer").err, "");
+  const higher = add("admin");
+  assert.deepEqual([/is a (\w+) here/.exec(higher.out)![1], higher.err], ["admin", ""]);
+  const lower = add("reader");
+  assert.match(lower.out, /human:h is a admin here/);
+  assert.match(lower.err, /did not become a reader[^]*avcs member revoke [0-9a-f]{16}/);
+  assert.match(go("member", "ls").out, /members \(1\):\n {2}human:h {2}admin /);
+});
+
+test("member resign 은 이름과 모르는 역할을 따옴표 안에 보여 준다", async () => {
+  const s = await sample();
+  const home = { AVCS_CONFIG_HOME: fresh() };
+  const root = fresh();
+  const names = ['human:r (reader)  key 11', 'a" (reader)  key 22', 'b\\" (reader)  key 33'];
+  const { publicKey } = generateKeypair();
+  const record = { type: "membership", publicKey, issuedBy: "x", createdAt: "2026-01-01T00:00:00.000Z" };
+  for (const actorId of names) await s.repo.store.put({ ...record, actorId, role: "admin" } as unknown as AnyObject);
+  const role = "reader)  key 44";
+  await s.repo.store.put({ ...record, actorId: "c", role } as unknown as AnyObject);
+  assert.equal(rust(["root", "new", root], s.dir, home).code, 0);
+  rust(["root", "add", `${root}.pub`], s.dir, home);
+  const { out, err } = rust(["member", "resign", "--root-key", root], s.dir, home);
+  const lines = out.split("\n").filter((l) => l.includes("  appoints "));
+  assert.equal(lines.length, names.length + 1, err);
+  for (const name of names) assert.ok(lines.some((l) => l.includes(`  appoints ${JSON.stringify(name)} (admin)  key `)), name);
+  assert.ok(lines.some((l) => l.includes(`  appoints "c" (${JSON.stringify(role)})  key `)));
+});
+
+test("approve 는 바뀌는 것을 보여 주고, 본 head 에만 서명한다", async () => {
+  const s = await sample();
+  const home = { AVCS_CONFIG_HOME: fresh() };
+  const root = fresh();
+  const go = (...args: string[]): Ran => rust(args, s.dir, home);
+  const ok = (...args: string[]): Ran => {
+    const ran = go(...args);
+    assert.equal(ran.code, 0, `${args.join(" ")}: ${ran.err}`);
+    return ran;
+  };
+  assert.match(go("approve", ok("checkpoint").out.trim()).err, /has no members/);
+  ok("root", "new", root);
+  ok("root", "add", `${root}.pub`);
+  const keys: Record<string, { keyId: string; privateKey: string }> = {};
+  for (const [id, role] of [["ai:a", "proposer"], ["human:r", "reviewer"]] as const) {
+    ok("key", "provision", id);
+    ok("member", "add", id, "--role", role, "--root-key", root);
+    keys[id] = { keyId: id, privateKey: (await json(home.AVCS_CONFIG_HOME, "private", `${id}.json`)).privateKey as string };
+  }
+  const repo = await Repo.open(s.dir);
+  const intentOid = await repo.createIntent({ title: "t", owner: "human:h" });
+  const sessionOid = await repo.startSession({ intentOid, actor });
+  const put = async (path: string, causalDeps: string[]): Promise<string> => repo.proposeOperation({
+    sessionOid, intentOid, actor: { kind: "ai_agent", id: "ai:a" }, target: { entityKind: "file", entityId: path },
+    body: { kind: "put_file", path, blobOid: await repo.putBlob(path) }, declaredPurpose: `write\n${path}`, causalDeps, signWith: keys["ai:a"]!,
+  });
+  const one = await put("one.txt", []);
+  const first = ok("checkpoint").out.trim();
+  const approvals = async (): Promise<string[]> => (await repo.store.listOids("approval")).sort();
+
+  // 보기만 하면 아무것도 쓰지 않는다.
+  const shown = ok("approve", first).out;
+  assert.match(shown, /head of main now: none[^]*files that change \(1\):\n {2}\+ one\.txt[^]*--replaces none/);
+  assert.deepEqual(await approvals(), []);
+  assert.match(go("approve", first, "--replaces", "none", "--as", "ai:a").err, /reviewer/);
+  assert.deepEqual(await approvals(), []);
+  ok("approve", first, "--replaces", "none", "--as", "human:r");
+  assert.equal((await approvals()).length, 1);
+
+  // 본 뒤에 head 가 바뀌면 서명하지 않는다.
+  await repo.store.setRef("head:main", first);
+  assert.match(go("approve", first, "--replaces", "none", "--as", "human:r").err, new RegExp(`is ${first} now`));
+  await put("two.txt", [one]);
+  const second = ok("checkpoint").out.trim();
+  assert.match(ok("approve", second).out, new RegExp(`files that change \\(1\\):\\n {2}\\+ two\\.txt[^]*--replaces ${first}`));
+  ok("approve", second, "--replaces", first, "--as", "human:r", "--reason", "good");
+  const [made] = (await Promise.all((await approvals()).map((oid) => repo.store.get(oid)))).filter((a) => (a as unknown as Record<string, unknown>).checkpointOid === second) as unknown as Record<string, unknown>[];
+  assert.deepEqual([made!.verdict, made!.replaces, made!.reason], ["approve", first, "good"]);
+
+  await repo.store.setRef("head:main", second);
+  // head 의 것을 잃는 체크포인트에는 서명하지 않는다.
+  const back = go("approve", first, "--replaces", second, "--as", "human:r");
+  assert.equal(back.code, 1);
+  assert.match(back.err, /cannot become the head of main\n[^\n]*would be lost/);
+  assert.equal((await approvals()).length, 2);
+
+  // 빠지는 작업을 보여 준다.
+  const two = (await repo.store.listOids("operation")).find((oid) => oid !== one && !s.ops.includes(oid))!;
+  const decision = { type: "decision", conflictId: "c", chosenOps: [], rejectedOps: [two], reason: "r", decidedBy: { kind: "human", id: "human:r" }, createdAt: new Date().toISOString() };
+  await repo.store.put({ ...decision, sig: { keyId: "human:r", alg: "ed25519", sig: signMessage(keys["human:r"]!.privateKey, computeOid("decision", decision)) } } as unknown as AnyObject);
+  const third = ok("checkpoint").out.trim();
+  const less = ok("approve", third).out;
+  assert.match(less, new RegExp(`files that change \\(1\\):\n {2}- two\\.txt[^]*that leave \\(1\\):\n {2}${two} {2}two\\.txt {2}ai:a :: write\\\\ntwo\\.txt\n`));
+  ok("approve", first, "--request-changes", "--as", "human:r");
+  assert.equal((await approvals()).length, 3);
+  assert.match(go("approve", one).err, /is not a checkpoint/);
+});
