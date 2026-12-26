@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use avcs_repo::{RepoError, WriteError};
+use avcs_repo::{CheckoutError, RepoError, WriteError};
 use avcs_store::StoreError;
 
 /// Why a command did not do what it was asked to.
@@ -26,6 +26,9 @@ pub enum CliError {
     /// Something could not be written.
     #[error(transparent)]
     Write(#[from] WriteError),
+    /// The files of a view could not be written.
+    #[error(transparent)]
+    Checkout(#[from] CheckoutError),
     /// Several lines for the person, none of which is empty.
     #[error("{}", .0.join("\n"))]
     Lines(Vec<String>),

@@ -292,7 +292,7 @@ const STORED_BLOB: &str = "blob {";
 /// The oid of content that an edit or a merge left in the tree. It is made from the content alone
 /// and is never the oid of a stored blob, so the two are kept apart wherever only an oid is
 /// written down.
-pub(crate) fn synth_oid(content: &[u8]) -> String {
+pub fn synth_oid(content: &[u8]) -> String {
     let mut hash = sha256_hex(content);
     if content.starts_with(STORED_BLOB.as_bytes()) {
         // JSON never goes on with a hex digit there.

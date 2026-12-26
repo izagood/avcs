@@ -762,3 +762,55 @@ test("approve 는 바뀌는 것을 보여 주고, 본 head 에만 서명한다",
   assert.equal((await approvals()).length, 3);
   assert.match(go("approve", one).err, /is not a checkpoint/);
 });
+
+test("checkout 과 materialize --out 은 두 구현이 같은 파일을 쓴다", async () => {
+  const { dir, repo } = await sample();
+  const files = async (at: string): Promise<Record<string, string>> => {
+    const all: Record<string, string> = {};
+    for (const e of await readdir(at, { recursive: true, withFileTypes: true })) {
+      const path = join(e.parentPath, e.name);
+      if (e.isFile() && !path.includes("/.avcs/")) all[path.slice(at.length)] = await readFile(path, "utf8");
+    }
+    return all;
+  };
+  const record = async (at: string): Promise<unknown> => JSON.parse(await readFile(join(at, ".avcs/projection.json"), "utf8"));
+  const first = await sameOnCopies(["checkout"], dir);
+  assert.match(first.answer.out, /checked out 3 file/);
+  assert.deepEqual(await files(first.rust), await files(first.ts));
+  assert.deepEqual(await record(first.rust), await record(first.ts));
+  await sameOnCopies(["checkout", "rel/1"], dir);
+
+  const out = await sameOnCopies(["materialize", "--out", "out"], dir);
+  assert.equal(Object.keys(await files(join(out.rust, "out"))).length, 4); // 파일 셋과 표지
+  assert.deepEqual(await files(join(out.rust, "out")), await files(join(out.ts, "out")));
+  assert.equal(rust(["materialize", "--out", "."], dir).code, 1);
+
+  // 한 도구가 푼 것을 다른 도구가 이어서 바꾼다.
+  await cp(join(first.ts, ".avcs/projection.json"), join(dir, ".avcs/projection.json"));
+  for (const [path, text] of Object.entries(await files(first.ts))) {
+    await mkdir(join(dir, path, ".."), { recursive: true });
+    await writeFile(join(dir, path), text);
+  }
+  const intentOid = await repo.createIntent({ title: "two", owner: "human:h" });
+  const sessionOid = await repo.startSession({ intentOid, actor });
+  const blobOid = await repo.putBlob("new\n");
+  await repo.proposeOperation({
+    sessionOid, intentOid, actor, target: { entityKind: "file", entityId: "a.txt" },
+    body: { kind: "put_file", path: "a.txt", blobOid }, declaredPurpose: "p",
+    causalDeps: (await repo.materialize()).headOps,
+  });
+  const next = await sameOnCopies(["checkout"], dir);
+  assert.equal(await readFile(join(next.rust, "a.txt"), "utf8"), "new\n");
+  assert.deepEqual(await record(next.rust), await record(next.ts));
+});
+
+test("checkout 은 커밋하지 않은 변경을 덮지 않는다", async () => {
+  const { dir } = await sample();
+  await writeFile(join(dir, "a.txt"), "mine");
+  const refused = rust(["checkout"], dir);
+  assert.equal(refused.code, 1);
+  assert.match(refused.err, /not committed\n {2}a\.txt\n.*--force/);
+  assert.equal(await readFile(join(dir, "a.txt"), "utf8"), "mine");
+  assert.equal(rust(["checkout", "--force"], dir).code, 0);
+  assert.equal(await readFile(join(dir, "a.txt"), "utf8"), "a.txt\n");
+});
