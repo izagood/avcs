@@ -1,6 +1,7 @@
 //! What has changed about a protected head since it was finalized.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
 use avcs_objects::{
     ActorKind, Decision, Evidence, EvidenceResult, Operation, OperationStatus, Policy,
@@ -369,6 +370,7 @@ struct Verdict {
 /// Operations by their place in [`Gathered::ops`], and who says what about them.
 struct Index<'a> {
     ops: HashMap<&'a str, usize>,
+    oids: Vec<&'a str>,
     /// What was decided about each operation that contends with others or could, and so has one of
     /// `groups`. About the others it makes no difference: what others were built on is history.
     verdicts: HashMap<usize, Vec<Verdict>>,
@@ -401,6 +403,7 @@ struct Index<'a> {
     now: HashMap<usize, bool>,
     /// By operation, who wrote it, and by author, their standing before it is capped.
     authors: Vec<usize>,
+    names: Vec<&'a str>,
     standing: Vec<i64>,
     /// The same number for all authors who share files, or do so by way of others, and nothing for
     /// those who share none.
@@ -524,6 +527,8 @@ impl<'a> Index<'a> {
         let places = found.ops.iter().enumerate();
         let places = places.filter_map(|(i, op)| Some((op.oid.as_deref()?, i)));
         let ops: HashMap<&str, usize> = places.collect();
+        let oids = found.ops.iter();
+        let oids = oids.map(|op| op.oid.as_deref().unwrap_or_default());
         let mut of = vec![Vec::new(); found.ops.len()];
         let mut groups = Vec::new();
         for group in contenders(&found.ops, found.records.store.stop())? {
@@ -606,6 +611,7 @@ impl<'a> Index<'a> {
         let mut index = Self {
             demanded: demanded.collect(),
             ops,
+            oids: oids.collect(),
             verdicts: HashMap::new(),
             groups,
             of,
@@ -621,6 +627,7 @@ impl<'a> Index<'a> {
             reports: HashMap::new(),
             now: HashMap::new(),
             authors: Vec::new(),
+            names: Vec::new(),
             standing: Vec::new(),
             sharing: Vec::new(),
             contending: HashMap::new(),
@@ -650,6 +657,9 @@ impl<'a> Index<'a> {
             let next = known.len();
             let author = *known.entry(&op.actor.id).or_insert(next);
             index.authors.push(author);
+            if author == next {
+                index.names.push(&op.actor.id);
+            }
         }
         index.standing = vec![0; known.len()];
         for (op, n) in &index.votes.passed_any {
@@ -993,7 +1003,9 @@ struct Trials<'a> {
     index: &'a Index<'a>,
     seen: &'a Seen<'a>,
     whole: Effect,
-    standing: HashMap<String, i64>,
+    standing: Rc<HashMap<String, i64>>,
+    /// Those that came first where the tree is what it is, see [`Trial::won`].
+    won: Vec<(usize, usize)>,
     /// The answers so far, by what was different, as long as there is `room` for them.
     known: HashMap<Effect, bool>,
     room: usize,
@@ -1031,7 +1043,8 @@ impl<'a> Trials<'a> {
             index,
             seen,
             whole: Effect::of(found, heard, index),
-            standing: heard.standing(&found.ops),
+            standing: Rc::new(heard.standing(&found.ops)),
+            won: Vec::new(),
             known: HashMap::new(),
             room,
             left: work,
@@ -1050,19 +1063,21 @@ impl<'a> Trials<'a> {
         words: &Words,
         stands: bool,
     ) -> Result<Option<bool>, RepoError> {
-        let trial = self.trial(heard, who, own, words, stands, &HashSet::new())?;
+        let standing = stands.then(|| self.standing.clone());
+        let trial = self.trial(heard, who, own, words, standing.as_deref(), None)?;
         Ok(trial.map(|trial| trial.differs))
     }
 
-    /// The same, and if it is not another one, also which of `those` operations are in it.
+    /// The same where the authors stand as `standing` says, if it says so. If the tree is not another
+    /// one, and there are `those`, also which operations came first, and which of `those` are in it.
     fn trial(
         &mut self,
         heard: &mut Heard,
         who: usize,
         own: Option<&Words>,
         words: &Words,
-        stands: bool,
-        those: &HashSet<usize>,
+        standing: Option<&HashMap<String, i64>>,
+        those: Option<&HashSet<usize>>,
     ) -> Result<Option<Trial>, RepoError> {
         self.found.records.store.go_on()?;
         if !self.spend(self.looking) {
@@ -1070,24 +1085,30 @@ impl<'a> Trials<'a> {
         }
         let taken = Taken::take(heard, self.index, who, own, words);
         let mut effect = Effect::of(self.found, heard, self.index);
-        if stands {
-            effect.standing.clone_from(&self.whole.standing);
+        if let Some(standing) = standing {
+            let some = standing.iter().filter(|(_, n)| **n != 0);
+            effect.standing = some.map(|(name, n)| (name.clone(), *n)).collect();
         }
         let effect = effect.difference(&self.whole);
-        let known = match effect == Effect::default() {
+        let same = effect == Effect::default();
+        let known = match same {
             true => Some(false),
             false => self.known.get(&effect).copied(),
         };
         let trial = match known {
-            Some(differs) if differs || those.is_empty() => Ok(Some(Trial {
+            Some(differs) if differs || those.is_none() => Ok(Some(Trial {
                 differs,
+                ..Trial::default()
+            })),
+            _ if same && those.is_some_and(HashSet::is_empty) => Ok(Some(Trial {
+                won: self.won.clone(),
                 ..Trial::default()
             })),
             _ if !self.spend(self.reducing) => Ok(None),
             _ => {
-                let now = match stands {
-                    true => self.found.reduce_with(heard, &self.standing),
-                    false => self.found.reduce(heard),
+                let now = match standing {
+                    Some(standing) => self.found.reduce_with(heard, standing),
+                    None => self.found.reduce(heard),
                 };
                 now.map(|(now, open)| Some(Trial::of(&now, &open, self.seen, self.index, those)))
             }
@@ -1121,6 +1142,8 @@ struct Trial {
     accepted: Vec<usize>,
     /// Those among which a person has to choose.
     open: Vec<usize>,
+    /// By the place in [`Index::groups`], the only one that was accepted of those that contend.
+    won: Vec<(usize, usize)>,
 }
 
 impl Trial {
@@ -1129,13 +1152,17 @@ impl Trial {
         open: &[FileConflict],
         seen: &Seen,
         index: &Index,
-        those: &HashSet<usize>,
+        those: Option<&HashSet<usize>>,
     ) -> Self {
         let mut trial = Self {
             differs: seen.of(now) != *seen,
             ..Self::default()
         };
-        if trial.differs || those.is_empty() {
+        let Some(those) = those.filter(|_| !trial.differs) else {
+            return trial;
+        };
+        trial.won = Self::won(now, index);
+        if those.is_empty() {
             return trial;
         }
         let place = |op: &String| index.ops.get(op.as_str()).filter(|op| those.contains(op));
@@ -1154,6 +1181,22 @@ impl Trial {
         trial.accepted = accepted.into_iter().copied().collect();
         trial.open = undecided.into_iter().copied().collect();
         trial
+    }
+
+    /// See [`Trial::won`].
+    fn won(now: &Reduction, index: &Index) -> Vec<(usize, usize)> {
+        let accepted = |op: &&usize| {
+            let oid = index.oids[**op];
+            now.statuses.get(oid) == Some(&OperationStatus::Accepted)
+        };
+        let groups = index.groups.iter().enumerate();
+        let groups = groups.filter(|(_, group)| group.len() > 1);
+        let won = groups.filter_map(|(n, group)| {
+            let mut accepted = group.iter().filter(accepted);
+            let first = accepted.next()?;
+            accepted.next().is_none().then_some((n, *first))
+        });
+        won.collect()
     }
 }
 
@@ -1284,7 +1327,7 @@ impl Selections {
 
 #[cfg(test)]
 thread_local! {
-    /// How many [`Selections`] were put together.
+    /// How many [`Selections`], and of [`Next`], were put together.
     static PUT_TOGETHER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -1501,7 +1544,6 @@ impl Favouring {
             (Against::Unchosen, said(&self.chosen)),
             (Against::Rejected, said(&self.rejected)),
             (Against::Unasked, demanded.contains_key(&op)),
-            (Against::Alone, said(&self.chosen) || said(&self.passed)),
         ];
         let mut all = all
             .into_iter()
@@ -1531,20 +1573,18 @@ impl Favouring {
                     let kinds = demanded.get(op).into_iter().flatten();
                     words.reported.extend(kinds.map(|kind| (*op, *kind)));
                 }
-                Against::Alone => {
-                    words.reported_any.insert(*op);
-                }
             }
         }
         words
     }
 }
 
-/// What somebody reported about operations that matters for a status, by [`Index::kinds`].
+/// What nobody but somebody reported about operations and that matters for a status, by
+/// [`Index::kinds`].
 type Demanded = HashMap<usize, BTreeSet<usize>>;
 
 /// How to leave out what is said about an operation so that it does not come before another one of
-/// the same author, whose standing is to suffer little by that.
+/// the same author. What else is said about it only matters for their standing, see [`Rivals`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Against {
     /// Nobody chose it.
@@ -1553,8 +1593,47 @@ enum Against {
     Rejected,
     /// Without the results that a rule demands.
     Unasked,
-    /// Without all that speaks for it.
-    Alone,
+}
+
+/// Selections that are left to look at of what is said about operations of one author that contend,
+/// each put together only when it is looked at.
+struct Next {
+    before: Rc<BTreeMap<usize, Against>>,
+    /// What speaks more against those that came first than before.
+    more: Vec<(usize, Against)>,
+    /// Those of them that can come first without the others, which are looked at from the last to the
+    /// first, and `None` for all together.
+    but: Vec<Option<usize>>,
+}
+
+impl Next {
+    /// After those `before`, with which these operations were accepted and left open.
+    fn of(
+        [accepted, open]: &[Vec<usize>; 2],
+        before: Rc<BTreeMap<usize, Against>>,
+        next: impl Fn(usize, Option<Against>) -> Option<Against>,
+    ) -> Self {
+        let none = accepted.is_empty();
+        let first = if none { open } else { accepted };
+        let more = first
+            .iter()
+            .filter_map(|op| Some((*op, next(*op, before.get(op).copied())?)));
+        let more: Vec<(usize, Against)> = more.collect();
+        // One of those that are left open can come first without the others.
+        let but = more.iter().filter(|_| none && more.len() > 1);
+        let mut but: Vec<Option<usize>> = but.map(|(op, _)| Some(*op)).collect();
+        but.extend((!more.is_empty()).then_some(None));
+        Self { before, more, but }
+    }
+
+    fn take(&mut self) -> Option<BTreeMap<usize, Against>> {
+        let but = self.but.pop()?;
+        #[cfg(test)]
+        PUT_TOGETHER.set(PUT_TOGETHER.get() + 1);
+        let mut rivals = BTreeMap::clone(&self.before);
+        rivals.extend(self.more.iter().copied().filter(|(op, _)| Some(*op) != but));
+        Some(rivals)
+    }
 }
 
 /// Whose word matters for a tree.
@@ -1614,6 +1693,7 @@ fn answerable_within(
 ) -> Result<(Answerable, u64), RepoError> {
     let index = Index::new(found, heard, &overlapping(now, open))?;
     let mut trials = Trials::new(found, heard, &index, &seen, (room, work));
+    trials.won = Trial::won(now, &index);
     let mut answerable = Answerable::default();
     let trust = found.records.trust;
     let mut people = Vec::new();
@@ -1762,7 +1842,8 @@ fn selected_matters(
 ///
 /// If it is the same because another operation of the same author comes first, it is also looked at
 /// with that one among the others, where they contend: in all other files the author still gains.
-/// Nothing if that takes `more` trials.
+/// If it is the same although others come first than before, it is also looked at what is between, see
+/// [`Rivals`]. Nothing if that takes `more` trials.
 fn favouring_matters(
     trials: &mut Trials,
     heard: &mut Heard,
@@ -1776,59 +1857,274 @@ fn favouring_matters(
     for (i, e) in index.said_by(who, heard).1 {
         if let Some(kind) = index.kinds[i].filter(|kind| index.demanded.contains(kind)) {
             for op in index.places(&e.for_ops) {
-                demanded.entry(op).or_default().insert(kind);
+                if index.contends(op) && index.reports[&(op, kind)].iter().all(|by| *by == who) {
+                    demanded.entry(op).or_default().insert(kind);
+                }
             }
         }
+    }
+    let mut won: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    let mut add = |all: &[(usize, usize)]| {
+        for (group, op) in all {
+            won.entry(*group).or_default().insert(*op);
+        }
+    };
+    if favouring.count() > 0 {
+        add(&trials.won);
     }
     for place in 0..favouring.count() {
         let rivals = favouring.own_rivals(place, index);
         let words = favouring.at(place, index);
-        let trial = trials.trial(heard, who, Some(&words), &nothing, false, &rivals)?;
+        let trial = trials.trial(heard, who, Some(&words), &nothing, None, Some(&rivals))?;
         let trial = match trial {
             Some(trial) if !trial.differs => trial,
             found => return Ok(found.map(|_| true)),
         };
-        let first = trial.accepted.iter().chain(&trial.open);
-        let parts: BTreeSet<usize> = first.map(|op| index.parts[*op]).collect();
-        for part in parts {
-            let mut next = Vec::new();
+        add(&trial.won);
+        let mut parts: BTreeMap<usize, [Vec<usize>; 2]> = BTreeMap::new();
+        for (n, ops) in [&trial.accepted, &trial.open].into_iter().enumerate() {
+            for op in ops {
+                parts.entry(index.parts[*op]).or_default()[n].push(*op);
+            }
+        }
+        let next = |first: &[Vec<usize>; 2], before| {
+            Next::of(first, before, |op, how| favouring.next(op, how, &demanded))
+        };
+        for (part, first) in parts {
             let mut seen = HashSet::new();
-            let mut add = |next: &mut Vec<_>, trial: &Trial, before: &BTreeMap<usize, Against>| {
-                let here = |ops: &[usize]| -> Vec<usize> {
-                    let ops = ops.iter().copied();
-                    ops.filter(|op| index.parts[*op] == part).collect()
-                };
-                let (accepted, open) = (here(&trial.accepted), here(&trial.open));
-                // One of those that are left open can come first without the others.
-                let but = open.clone();
-                let among = if accepted.is_empty() { open } else { accepted };
-                for but in std::iter::once(None).chain(but.into_iter().map(Some)) {
-                    let mut rivals = before.clone();
-                    for op in among.iter().filter(|op| Some(**op) != but) {
-                        if let Some(how) = favouring.next(*op, before.get(op).copied(), &demanded) {
-                            rivals.insert(*op, how);
-                        }
-                    }
-                    if rivals != *before && seen.insert(rivals.clone()) {
-                        next.push(rivals);
-                    }
+            let mut left = vec![next(&first, Rc::default())];
+            while let Some(last) = left.last_mut() {
+                // To put it together is work as well, also if it was looked at before.
+                trials.found.records.store.go_on()?;
+                let size = last.before.len() + last.more.len();
+                if last.but.is_empty() {
+                    left.pop();
+                    continue;
                 }
-            };
-            add(&mut next, &trial, &BTreeMap::new());
-            while let Some(others) = next.pop() {
-                let Some(left) = more.checked_sub(1) else {
+                if more == 0 || !trials.spend(size as u64) {
                     return Ok(None);
+                }
+                more -= 1;
+                let Some(others) = last.take().map(Rc::new) else {
+                    continue;
                 };
-                more = left;
+                if !seen.insert(others.clone()) {
+                    continue;
+                }
                 let words = favouring.but(place, &others, &demanded, index);
-                match trials.trial(heard, who, Some(&words), &nothing, false, &rivals)? {
-                    Some(trial) if !trial.differs => add(&mut next, &trial, &others),
+                match trials.trial(heard, who, Some(&words), &nothing, None, Some(&rivals))? {
+                    Some(trial) if !trial.differs => {
+                        add(&trial.won);
+                        let here = [&trial.accepted, &trial.open].map(|ops| {
+                            let ops = ops.iter().copied();
+                            ops.filter(|op| index.parts[*op] == part).collect()
+                        });
+                        left.push(next(&here, others));
+                    }
                     found => return Ok(found.map(|_| true)),
                 }
             }
         }
     }
+    won.retain(|_, ops| ops.len() > 1);
+    if won.is_empty() {
+        return Ok(Some(false));
+    }
+    let rivals = Rivals::of(who, heard, index, &demanded);
+    for (group, ops) in won {
+        for (n, one) in ops.iter().enumerate() {
+            for other in ops.iter().skip(n + 1) {
+                match rivals.matter(trials, heard, group, [*one, *other], &mut more)? {
+                    Some(false) => {}
+                    found => return Ok(found),
+                }
+            }
+        }
+    }
     Ok(Some(false))
+}
+
+/// What somebody says, for two operations that contend and each come first without some of it, while
+/// the tree is the same.
+///
+/// Between the two there can be a standing of their authors where neither comes first. It is enough
+/// to look at each difference between the two standings once, as high as they can be, where all others
+/// who contend stand as low as they can: whoever is in front of both there always is.
+struct Rivals<'a> {
+    who: usize,
+    index: &'a Index<'a>,
+    demanded: &'a Demanded,
+    chosen: HashSet<usize>,
+    votes: Votes,
+    /// By author, how often that rejects something of theirs, and says that it passed.
+    counts: HashMap<usize, [i64; 2]>,
+}
+
+impl<'a> Rivals<'a> {
+    fn of(who: usize, heard: &Heard, index: &'a Index, demanded: &'a Demanded) -> Self {
+        let [decisions, evidence] = &index.said[who];
+        let chosen = index.said_by(who, heard).0;
+        let chosen = chosen.flat_map(|d| index.places(&d.chosen_ops)).collect();
+        let (decisions, evidence) = (decisions.iter().copied(), evidence.iter().copied());
+        let votes = Votes::of(heard, index, decisions, evidence);
+        let mut counts: HashMap<usize, [i64; 2]> = HashMap::new();
+        for (n, said) in [&votes.rejected, &votes.passed_any].into_iter().enumerate() {
+            for (op, times) in said {
+                counts.entry(index.authors[*op]).or_default()[n] += times;
+            }
+        }
+        Self {
+            who,
+            index,
+            demanded,
+            chosen,
+            votes,
+            counts,
+        }
+    }
+
+    /// Whether the tree is another one somewhere between `two` of the `group`. Nothing if that takes
+    /// `more` trials.
+    fn matter(
+        &self,
+        trials: &mut Trials,
+        heard: &mut Heard,
+        group: usize,
+        two: [usize; 2],
+        more: &mut usize,
+    ) -> Result<Option<bool>, RepoError> {
+        let ways = two.map(|op| {
+            let kinds = self.demanded.get(&op);
+            let mut ways = vec![BTreeSet::new()];
+            ways.extend(kinds.into_iter().flatten().map(|kind| [*kind].into()));
+            ways.extend(kinds.filter(|kinds| kinds.len() > 1).cloned());
+            ways
+        });
+        for one in &ways[0] {
+            for other in &ways[1] {
+                match self.between(trials, heard, group, two, [one, other], more)? {
+                    Some(false) => {}
+                    found => return Ok(found),
+                }
+            }
+        }
+        Ok(Some(false))
+    }
+
+    /// The same, without the reports of these kinds about each of the two.
+    fn between(
+        &self,
+        trials: &mut Trials,
+        heard: &mut Heard,
+        group: usize,
+        two: [usize; 2],
+        without: [&BTreeSet<usize>; 2],
+        more: &mut usize,
+    ) -> Result<Option<bool>, RepoError> {
+        let index = self.index;
+        let ops = &index.groups[group];
+        let mut words = Words {
+            chosen: ops
+                .iter()
+                .copied()
+                .filter(|op| self.chosen.contains(op))
+                .collect(),
+            rejected: two.into(),
+            ..Words::default()
+        };
+        for op in ops {
+            let kinds = match two.iter().position(|one| one == op) {
+                Some(n) => Some(without[n]),
+                None => self.demanded.get(op),
+            };
+            let kinds = kinds.into_iter().flatten();
+            words.reported.extend(kinds.map(|kind| (*op, *kind)));
+        }
+
+        // How low and how high each author who contends can stand.
+        let mut bounds: BTreeMap<usize, [i64; 2]> = BTreeMap::new();
+        for op in ops {
+            let author = index.authors[*op];
+            let [rejected, passed] = self.counts.get(&author).copied().unwrap_or_default();
+            let now = index.standing[author];
+            bounds.insert(author, [now - passed, now + rejected]);
+        }
+        for (op, without) in two.into_iter().zip(without) {
+            let [low, high] = bounds.entry(index.authors[op]).or_default();
+            *low += self.votes.rejected.get(&op).copied().unwrap_or(0);
+            for kind in self.demanded.get(&op).into_iter().flatten() {
+                let times = self.votes.passed.get(&(op, *kind)).copied().unwrap_or(0);
+                match without.contains(kind) {
+                    true => *high -= times,
+                    // Once is enough.
+                    false => *low += times.min(1),
+                }
+            }
+        }
+        let capped = |n: i64| n.clamp(-RELIABILITY_CAP, RELIABILITY_CAP);
+        let authors = two.map(|op| index.authors[op]);
+        let [[low, high], [other_low, other_high]] = authors.map(|a| bounds[&a].map(capped));
+        let mut steps: Vec<[i64; 2]> = (low..=high).map(|n| [n, other_high]).collect();
+        if authors[0] == authors[1] {
+            steps = vec![[high, high]];
+        } else {
+            steps.extend((other_low..other_high).rev().map(|n| [high, n]));
+        }
+        let mut standing = HashMap::clone(&trials.standing);
+        let mut stand = |author: usize, n: i64| {
+            standing.insert(index.names[author].to_owned(), n);
+        };
+        for (author, [low, _]) in &bounds {
+            stand(*author, capped(*low));
+        }
+
+        // The first comes in front more and more, so where it does so is found by halves.
+        let nothing = Words::default();
+        let (mut first, mut last) = (0, steps.len().saturating_sub(1));
+        let mut ends = 0;
+        while first <= last && ends < 2 || last - first > 1 {
+            let at = match ends {
+                0 => first,
+                1 => last,
+                _ => first + (last - first) / 2,
+            };
+            let Some(step) = steps.get(at) else {
+                break;
+            };
+            for (author, n) in authors.into_iter().zip(step) {
+                standing.insert(index.names[author].to_owned(), *n);
+            }
+            let Some(left) = more.checked_sub(1) else {
+                return Ok(None);
+            };
+            *more = left;
+            let (own, those) = (Some(&words), HashSet::new());
+            let trial = trials.trial(
+                heard,
+                self.who,
+                own,
+                &nothing,
+                Some(&standing),
+                Some(&those),
+            )?;
+            let trial = match trial {
+                Some(trial) if !trial.differs => trial,
+                found => return Ok(found.map(|_| true)),
+            };
+            let front = trial.won.iter().find(|(n, _)| *n == group).map(|won| won.1);
+            // Whoever is in front of both always is.
+            let Some(front) = two.iter().position(|op| Some(*op) == front) else {
+                break;
+            };
+            match (ends, front) {
+                (0, 1) | (1, 0) => ends += 1,
+                (0 | 1, _) => break,
+                (_, 0) => last = at,
+                _ => first = at,
+            }
+        }
+        Ok(Some(false))
+    }
 }
 
 /// What `results` and `lifting`, as [`by_others`] returns them, still say about `ops`: about those
@@ -2486,6 +2782,7 @@ mod tests {
             let mut people = index.people.iter();
             let who = people.position(|names| names.iter().any(|name| name == "human:p"));
             let who = who.unwrap();
+            trials.won = Trial::won(&now, &index);
             let favouring = Favouring::of(who, &heard, &index);
             let alone = favouring_matters(&mut trials, &mut heard, who, &favouring, TRIALS);
             assert_eq!(alone.unwrap(), Some(true), "{n}");

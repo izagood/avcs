@@ -2823,6 +2823,59 @@ fn whoever_moves_the_standing_of_authors_answers_for_what_comes_of_it() {
 }
 
 #[test]
+fn whoever_moves_the_standing_of_authors_answers_for_what_is_between() {
+    for (n, edits) in [(1, false), (2, false), (1, true), (2, true)] {
+        let t = Team::new(json!({ "requiredApprovals": 1 }));
+        let second = t.r.member("human:w", "reviewer");
+        let [b, c] = ["ai:b", "ai:c"].map(|by| t.r.member(by, "proposer"));
+        let base = t.r.blob("one\ntwo\n");
+        let write = |content: &str, by: &str, key: &Keypair, lines: bool| {
+            let body = match lines {
+                true => json!({ "kind": "edit_file", "path": "a", "blobOid": t.r.blob(content),
+                    "baseBlobOid": base }),
+                false => json!({ "kind": "put_file", "path": "a", "blobOid": t.r.blob(content) }),
+            };
+            let op = json!({ "type": "operation", "sessionOid": "s", "intentOid": t.r.intent(),
+                "actor": { "kind": "ai_agent", "id": by },
+                "target": { "entityKind": "file", "entityId": "a" }, "body": body,
+                "causalDeps": [], "declaredPurpose": "p", "lamport": 2, "createdAt": "t" });
+            t.r.put(op, Some(key))
+        };
+        let one = write("same\ntwo\n", "ai:a", &t.ai, edits);
+        let other = write("same\ntwo\n", "ai:b", &b, false);
+        let third = write("third\ntwo\n", "ai:c", &c, edits);
+        let elsewhere = |by: &str, key, n: usize| -> Vec<String> {
+            let path = |i| format!("{by}{i}");
+            (0..n).map(|i| t.r.risky(&path(i), by, Some(key))).collect()
+        };
+        let (firsts, theirs) = (elsewhere("ai:a", &t.ai, 3), elsewhere("ai:b", &b, 1 + n));
+        let mut all = vec![&one, &other, &third];
+        all.extend(firsts.iter().chain(&theirs));
+        let all: Vec<&str> = all.into_iter().map(String::as_str).collect();
+        t.after("b", &all, Some(&t.ai));
+        for op in [&one, &other] {
+            t.result(op, "ci:x", Some(&t.ci), json!({}));
+        }
+        let member = t.r.member("ci:y", "proposer");
+        t.result(&firsts[2], "ci:y", Some(&member), json!({ "kind": "lint" }));
+        let reject = |ops: &[String]| {
+            for op in ops {
+                t.r.put(decision("human:r", &[], &[op]), Some(&t.reviewer));
+            }
+        };
+        reject(&firsts[..2]);
+        reject(&theirs[..1]);
+        assert!(!paths(&t).contains(&"a".to_owned()), "{n} {edits}");
+        advance(&t);
+        reject(&theirs[1..]);
+        assert_eq!(content(&t, "a"), "same\ntwo\n", "{n} {edits}");
+        let by = |by, key| approved_by(&t, by, key);
+        assert_eq!(by("human:r", &t.reviewer), "approvals", "{n} {edits}");
+        assert_eq!(by("human:w", &second), "finalized", "{n} {edits}");
+    }
+}
+
+#[test]
 fn results_that_a_rule_demands_are_answered_for_whatever_they_are() {
     for demanded in ["fail", "pass"] {
         let (t, risky, second) = without_a();
