@@ -35,16 +35,21 @@ impl Default for FileLimits {
 /// The content of the file `path` in the tree that `checkpoint`, one of `view`, stands for, or
 /// `None` if the tree has no such file. Nothing is written.
 ///
-/// It is refused if the history of the checkpoint is not in order, or if its operations do not give
-/// its tree, in the same way as by [`finalize`](crate::finalize). So nobody gets a file of another
-/// state than the checkpoint says. That it is not refused does not mean that the checkpoint can
-/// become the head: that also depends on who asks, the checks, the approvals and the head there is.
+/// It is refused if the history of the checkpoint is not in order, if its operations do not give its
+/// tree, if the view shows others than the accepted ones, or if the state is not
+/// [complete](Refusal::Unmerged), in the same way as by [`finalize`](crate::finalize). As there, it is
+/// an error if a reviewer decided about an operation of the history or of the head in a form that is
+/// not read here. So nobody gets a file of another state than the checkpoint says. That it is not
+/// refused does not mean that the checkpoint can become the head: that also depends on who asks, the
+/// checks, the approvals and what becomes of the head there is.
 ///
+/// - Without members the history and the tree are looked at, and nothing else.
 /// - What came after the checkpoint is not in the file. But a decision or evidence that came later
 ///   can change what its operations give, and then it is refused.
 /// - If the file was redacted it is [`RepoError::Redacted`]. If this copy of it is damaged it is
-///   [`Refusal::DamagedContents`], or [`RepoError::Mismatch`] if that happened just now. Other files
-///   may be redacted.
+///   [`Refusal::DamagedContents`], or [`RepoError::Mismatch`] if that happened just now. Another file
+///   may be redacted, but not what a file is merged from: then the operations do not give the tree
+///   any more, and every file is refused.
 /// - A checkpoint of a workspace is refused, as by [`finalize`](crate::finalize).
 pub fn checkpoint_file(
     store: &ObjectStore,
@@ -83,8 +88,15 @@ pub fn checkpoint_file_until(
         view,
         within: &within,
     };
-    let mut found = match folds.matching(&proposed)? {
-        Ok((fold, _)) => fold.reduction,
+    let fold = if trust.is_governed() {
+        let head = store.get_ref(&format!("head:{view}"))?;
+        let state = folds.state(&proposed, head.as_deref())?;
+        state.map(|state| state.fold)
+    } else {
+        folds.matching(&proposed)?.map(|(fold, _)| fold)
+    };
+    let mut found = match fold {
+        Ok(fold) => fold.reduction,
         Err(refusal) => return Ok(Err(refusal)),
     };
     let Some(blob) = found.tree.remove(path) else {
