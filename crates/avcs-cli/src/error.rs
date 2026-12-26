@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use avcs_repo::RepoError;
 use avcs_store::StoreError;
 
 /// Why a command did not do what it was asked to.
@@ -11,6 +12,9 @@ pub enum CliError {
     /// The store failed.
     #[error(transparent)]
     Store(#[from] StoreError),
+    /// The view could not be folded.
+    #[error(transparent)]
+    Repo(#[from] RepoError),
     /// Reading or writing something outside of the store failed.
     #[error("{}: {source}", .path.display())]
     Io {

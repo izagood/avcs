@@ -8,6 +8,7 @@ mod commands;
 mod error;
 mod open;
 mod roots;
+mod views;
 
 use std::io::{self, Write};
 use std::process::ExitCode;

@@ -83,6 +83,64 @@ async function sameOnCopies(args: string[], dir: string): Promise<{ answer: Ran;
   return { answer, rust: a, ts: b };
 }
 
+test("뷰를 접는 명령은 두 구현의 답이 같다", async () => {
+  const { dir, repo, ops } = await sample();
+  const intentOid = await repo.createIntent({ title: "two", owner: "human:h" });
+  const sessionOid = await repo.startSession({ intentOid, actor });
+  const write = async (path: string, text: string, by: string, workspace?: string): Promise<string> => {
+    const blobOid = await repo.putBlob(text);
+    return repo.proposeOperation({
+      sessionOid, intentOid, actor: { kind: "ai_agent", id: by }, target: { entityKind: "file", entityId: path },
+      body: { kind: "edit_file", path, blobOid, baseBlobOid: await repo.putBlob("a.txt\n") }, declaredPurpose: `${by} 의 ${path}`,
+      causalDeps: [ops[1]!], ...(workspace ? { workspace } : {}),
+    });
+  };
+  await write("a.txt", "one\n", "ai:a");
+  await write("a.txt", "two\n", "ai:b");
+  await write("\u{1F600}.txt", "x\n", "ai:a", "topic");
+  await write("\uFF21.txt", "x\n", "ai:a", "topic");
+
+  assert.match(same(["conflicts"], dir).out, /ai:b/);
+  same(["conflicts", "rel/1"], dir);
+  same(["conflicts", "--workspace", "topic"], dir);
+  same(["materialize"], dir);
+  same(["materialize", "rel/1"], dir);
+  same(["diff"], dir);
+  same(["diff", "main", "rel/1"], dir);
+  same(["diff", "rel/1", "main"], dir);
+  same(["materialize", "none"], dir);
+  assert.equal(rust(["metrics"], dir).code, 0);
+  const status = (args: string[]): void => {
+    const [r, t] = [rust(args, dir), ts(args, dir)];
+    // 상태의 순서만 다를 수 있고, TS 는 아래에 겹침 경고를 붙인다.
+    const parts = (x: Ran): unknown[] => {
+      const lines = x.out.split("\ncontention (")[0]!.trimEnd().split("\n");
+      return lines.map((l) => (l.startsWith("operations: ") ? JSON.parse(l.slice("operations: ".length)) : l));
+    };
+    assert.deepEqual([parts(r), r.err, r.code], [parts(t), t.err, t.code], args.join(" "));
+  };
+  for (const args of [[], ["main"], ["rel/1"], ["--workspace", "topic"]]) status(["status", ...args]);
+
+  // git 브랜치가 범위를 정한다.
+  const git = (...args: string[]): void => assert.equal(run("git", args, dir).code, 0, args.join(" "));
+  git("init", "-q", "-b", "main");
+  git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "x");
+  for (const branch of ["topic", "rel/1", "master"]) {
+    git("checkout", "-q", "-b", branch);
+    status(["status"]);
+    same(["conflicts"], dir);
+  }
+  await repo.setTrunk("topic");
+  status(["status"]);
+
+  const indexed = await sameOnCopies(["reindex"], dir);
+  for (const at of [indexed.rust, indexed.ts]) assert.match(same(["fsck"], at).out, /healthy/);
+  const [a, b] = await Promise.all([indexed.rust, indexed.ts].map((d) => Repo.open(d)));
+  const sorted = async (r: Repo): Promise<string[]> => (await r.store.readEntityIndex("file:a.txt")).sort();
+  assert.deepEqual(await sorted(a!), await sorted(b!));
+  assert.equal((await sorted(a!)).length, 3);
+});
+
 test("pack 과 trunk 는 저장소를 똑같이 바꾼다", async () => {
   const { dir } = await sample();
   const packed = await sameOnCopies(["pack"], dir);
@@ -116,11 +174,11 @@ test("fsck 는 손상과 빠진 로그를 똑같이 알린다", async () => {
 test("저장소가 없거나 잘못 부르면 똑같이 거절한다", async () => {
   const dir = fresh();
   await mkdir(dir);
-  for (const args of [["head"], ["lines"], ["trunk"], ["pack"], ["fsck"], ["show"], ["log"]]) same(args, dir);
+  for (const args of [["head"], ["status"], ["conflicts"], ["materialize"], ["diff"], ["reindex"], ["lines"], ["trunk"], ["pack"], ["fsck"], ["show"], ["log"]]) same(args, dir);
   assert.equal(rust(["nonsense"], dir).code, ts(["nonsense"], dir).code);
   assert.equal(rust(["pack", "--help"], dir).code, 0);
   assert.equal(rust([], dir).code, ts([], dir).code);
-  const later = rust(["status"], dir);
+  const later = rust(["blame", "a.txt"], dir);
   assert.equal(later.code, 1);
   assert.match(later.err, /not in the Rust version yet/);
 });
@@ -138,12 +196,18 @@ test("root 키는 이 기기의 이 저장소에만 등록된다", async () => {
   assert.match(rust(["fsck"], dir).err, /trusts no root key/);
   assert.match(rust(["root", "ls"], dir).out, /\(0\)/);
 
+  const unknown = rust(["status"], dir);
+  assert.equal(unknown.code, 1);
+  assert.match(unknown.err, /trusts no root key/);
+
   const added = rust(["root", "add", first], dir);
   assert.equal(added.code, 0, added.err);
   const [print] = /[0-9a-f]{64}/.exec(added.out)!;
   assert.match(rust(["root", "add", first], dir).out, /already trusting/);
   assert.ok(rust(["root", "ls"], dir).out.includes(print));
   assert.equal(rust(["fsck"], dir).err, "");
+  // 멤버가 서명하지 않은 작업은 격리된다.
+  assert.match(rust(["status"], dir).out, /"quarantined":3/);
   assert.match(rust(["root", "ls"], await copyOf(dir)).out, /\(0\)/, "다른 저장소에는 등록되지 않는다");
 
   // 저장소 안의 파일과 개인키는 받지 않는다.

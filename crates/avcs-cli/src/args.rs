@@ -76,6 +76,12 @@ impl Args {
             .filter(|w| !w.is_empty() && !w.starts_with("--"))
     }
 
+    /// The word after `option`.
+    pub fn value(&self, option: &str) -> Option<&str> {
+        let at = self.0.iter().position(|w| w == option)?;
+        self.word(at + 1).filter(|w| !w.is_empty())
+    }
+
     /// Whether `option` was given.
     pub fn has(&self, option: &str) -> bool {
         self.0.iter().any(|w| w == option)

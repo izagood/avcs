@@ -13,26 +13,33 @@ use crate::args::Args;
 use crate::error::CliError;
 use crate::open::{open, settle, tell_no_root, tell_unverified};
 use crate::roots::{Root, Roots, read_key};
+use crate::views;
 
 const HELP: &str = "\
 avcs <command>
 
+  status [view]               operation/conflict summary
+  conflicts [view] [--workspace w]  list decisions a human owes (defaults to this branch's scope)
   root add <key-file> | root ls | root rm <fingerprint> [--force]
                               root keys this device trusts for this repo (they decide who is an admin)
   pack                        fold loose objects into a packfile (blobs stay loose)
   compact [view]              nothing to do in this version (history is always folded whole)
+  reindex                     rebuild the entity index (after a git pull of .avcs objects)
   fsck [--rebuild]            verify object integrity + op-log; --rebuild repairs the log
   head [view]                 show the protected head
   lines                       list lineage lines (Phase 8)
   trunk [<branch>]            show/set the branch that carries the base view (docs/20)
+  diff <viewA> <viewB>        added/removed/modified paths
   log                         operation history
+  materialize [view]          list the files of a view
+  metrics [view]              fold a view and print how long it took
   show <oid>                  dump an object
   version | --version | -v    print the avcs version
   help | --help | -h          show this help
 ";
 
 /// Commands of the reference that this version does not have yet.
-const MISSING: [&str; 34] = [
+const MISSING: [&str; 31] = [
     "blame",
     "bundle",
     "checkout",
@@ -40,9 +47,7 @@ const MISSING: [&str; 34] = [
     "clone",
     "commit",
     "config",
-    "conflicts",
     "decide",
-    "diff",
     "gc",
     "git-hook",
     "git-mode",
@@ -52,23 +57,21 @@ const MISSING: [&str; 34] = [
     "install-hooks",
     "key",
     "land",
-    "materialize",
     "mcp",
-    "metrics",
     "pull",
     "push",
-    "reindex",
     "release",
     "remote",
     "serve",
     "shared",
-    "status",
     "submit",
     "sync",
     "unbundle",
     "undo",
+    "verify-git",
+    "workspace",
+    "worktree",
 ];
-const ALSO_MISSING: [&str; 3] = ["verify-git", "workspace", "worktree"];
 
 /// Run the command that `args` name.
 pub fn run(args: &Args, output: &mut Output) -> Result<(), CliError> {
@@ -83,7 +86,13 @@ pub fn run(args: &Args, output: &mut Output) -> Result<(), CliError> {
         Some("trunk") => trunk(args, output)?,
         Some("log") => log(output)?,
         Some("show") => show(args, output)?,
-        Some(c) if MISSING.contains(&c) || ALSO_MISSING.contains(&c) => {
+        Some("status") => views::status(args, output)?,
+        Some("conflicts") => views::conflicts(args, output)?,
+        Some("materialize") => views::materialize(args, output)?,
+        Some("diff") => views::diff(args, output)?,
+        Some("metrics") => views::metrics(args, output)?,
+        Some("reindex") => views::reindex(output)?,
+        Some(c) if MISSING.contains(&c) => {
             return Err(CliError::told(format!(
                 "`avcs {c}` is not in the Rust version yet"
             )));
@@ -96,7 +105,8 @@ pub fn run(args: &Args, output: &mut Output) -> Result<(), CliError> {
     Ok(())
 }
 
-fn here() -> Result<PathBuf, CliError> {
+/// The directory the command runs in.
+pub fn here() -> Result<PathBuf, CliError> {
     current_dir().map_err(CliError::at("."))
 }
 
@@ -360,6 +370,21 @@ fn lines(output: &mut Output) -> Result<(), CliError> {
     Ok(())
 }
 
+type Config = Result<Map<String, Json>, serde_json::Error>;
+
+/// The settings of the repo, if there are any.
+fn config_of(store: &ObjectStore) -> Result<Option<Config>, CliError> {
+    let raw = store.read_aux("config.json")?;
+    Ok(raw.as_deref().map(serde_json::from_slice))
+}
+
+/// The branch that is set as the trunk. Settings that cannot be read count as none.
+pub fn trunk_of(store: &ObjectStore) -> Result<Option<String>, CliError> {
+    let config = config_of(store)?.and_then(Result::ok).unwrap_or_default();
+    let set = config.get("trunk").and_then(Json::as_str);
+    Ok(set.filter(|t| !t.is_empty()).map(str::to_owned))
+}
+
 fn trunk(args: &Args, output: &mut Output) -> Result<(), CliError> {
     let store = open(&here()?)?;
     let raw = store.read_aux("config.json")?;
@@ -380,10 +405,8 @@ fn trunk(args: &Args, output: &mut Output) -> Result<(), CliError> {
         output.say(format!("trunk set to: {branch}"));
         return Ok(());
     }
-    let config = config.and_then(Result::ok).unwrap_or_default();
-    let set = config.get("trunk").and_then(Json::as_str);
-    let set = set.filter(|t| !t.is_empty());
-    output.say(format!("trunk: {}", set.unwrap_or("main")));
+    let set = trunk_of(&store)?;
+    output.say(format!("trunk: {}", set.as_deref().unwrap_or("main")));
     if set.is_none() {
         output.say("  (not configured — main and master both count as trunk, as before `avcs trunk` existed)");
     }
@@ -446,7 +469,8 @@ fn show(args: &Args, output: &mut Output) -> Result<(), CliError> {
     Ok(())
 }
 
-fn text<'v>(object: &'v Value, field: &str) -> &'v str {
+/// The text in `field`, or nothing.
+pub fn text<'v>(object: &'v Value, field: &str) -> &'v str {
     object.str_field(field).unwrap_or_default()
 }
 
