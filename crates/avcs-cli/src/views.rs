@@ -17,6 +17,7 @@ use crate::commands::{here, text, trunk_of};
 use crate::error::CliError;
 use crate::git::branch;
 use crate::open::{open, settle_and_tell, tell_no_root};
+use crate::plain;
 use crate::worktree;
 
 /// What a working tree writes into: the base view, a line or a workspace over the base view.
@@ -171,9 +172,9 @@ pub fn status(args: &Args, output: &mut Output) -> Result<(), CliError> {
     }
     if !r.conflicts.is_empty() {
         let of = match (&scope.workspace, view) {
-            (Some(w), _) => format!(" --workspace {w}"),
+            (Some(w), _) => format!(" --workspace {}", plain::word(w)),
             (None, "main") => String::new(),
-            (None, view) => format!(" {view}"),
+            (None, view) => format!(" {}", plain::word(view)),
         };
         output.part(format!("run `avcs conflicts{of}` to review"));
     }

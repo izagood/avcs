@@ -17,6 +17,7 @@ use crate::commands::here;
 use crate::error::CliError;
 use crate::keys::Keys;
 use crate::open::{open, open_to_write, tell_no_root, tell_redactions};
+use crate::plain::word;
 use crate::roots::{Root, is_inside, read_key};
 
 /// `avcs member`
@@ -79,8 +80,9 @@ fn add(args: &Args, output: &mut Output) -> Result<(), CliError> {
         // Not the one that the store lists: that may be from a peer.
         None => keys.public(id)?.ok_or_else(|| {
             CliError::told(format!(
-                "this device has no key of {id} — have them send what `avcs key show {id}` says, \
-                 and give that file with --public-key"
+                "this device has no key of {id} — have them send what `avcs key show {}` says, \
+                 and give that file with --public-key",
+                word(id)
             ))
         })?,
     };
@@ -338,7 +340,10 @@ pub fn new_root(store: &ObjectStore, file: &Path, output: &mut Output) -> Result
     output.say(format!("  private  {}", file.display()));
     output.say(format!("  public   {}", public_file.display()));
     output.say("  keep the private one safe and have a copy: without it nobody can be appointed or revoked");
-    output.say(format!("  next: avcs root add {}", public_file.display()));
+    output.say(format!(
+        "  next: avcs root add {}",
+        word(&public_file.display().to_string())
+    ));
     Ok(())
 }
 

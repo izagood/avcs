@@ -10,6 +10,7 @@ use crate::commands::{here, text};
 use crate::error::CliError;
 use crate::keys::Keys;
 use crate::open::{open_to_write, tell_no_root};
+use crate::plain::word;
 
 /// What `--replaces` says if there was no head.
 const NONE: &str = "none";
@@ -60,14 +61,16 @@ pub fn approve(args: &Args, output: &mut Output) -> Result<(), CliError> {
         ),
         Some(_) => Err(CliError::told(format!(
             "nothing was approved: the head of {view} is {head} now — look at the checkpoint again \
-             with `avcs approve {checkpoint} --view {view}`"
+             with `avcs approve {checkpoint} --view {}`",
+            word(view)
         ))),
         None => {
             output.say(format!("{checkpoint}  {}", text(&summary, "summary")));
             output.say(format!("  head of {view} now: {head}"));
             show(&store, &leaving, &files, output);
             output.part(format!(
-                "nothing is approved yet. To approve: avcs approve {checkpoint} --view {view} --replaces {head}"
+                "nothing is approved yet. To approve: avcs approve {checkpoint} --view {} --replaces {head}",
+                word(view)
             ));
             Ok(())
         }
@@ -127,7 +130,8 @@ fn sign(
     })?;
     let signer = keys.signer(&who)?.ok_or_else(|| {
         CliError::told(format!(
-            "no local signing key for {who} — run `avcs key provision {who}`"
+            "no local signing key for {who} — run `avcs key provision {}`",
+            word(&who)
         ))
     })?;
     let mut approval = Approval::new(checkpoint, &who, verdict);
