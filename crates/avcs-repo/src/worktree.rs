@@ -26,6 +26,8 @@ use crate::write::{is_path, oid_of_content};
 const RECORD: &str = "projection.json";
 /// In a directory that only holds exported files.
 const MARKER: &str = ".avcs-workspace";
+/// How the name of a file begins that is being written. None of them is ever committed.
+pub(crate) const UNFINISHED: &str = ".avcs-tmp-";
 
 /// Why files were not written.
 #[derive(Debug, thiserror::Error)]
@@ -108,6 +110,7 @@ pub fn check_out(
         version: 1,
         files: reduction.tree.clone(),
         before: record.files,
+        absent: Vec::new(),
     };
     next.before.extend(record.before);
     next.write(store)?;
@@ -119,6 +122,7 @@ pub fn check_out(
     let there: HashSet<&String> = written.files.iter().collect();
     next.files.retain(|path, _| there.contains(path));
     next.before.clear();
+    next.absent = [&written.unsafe_paths[..], &written.same_place].concat();
     next.write(store)?;
     Ok(written)
 }
@@ -165,7 +169,7 @@ pub fn export(
 
 /// See [`RECORD`].
 #[derive(Debug, Default, Serialize, Deserialize)]
-struct Record {
+pub(crate) struct Record {
     #[serde(default)]
     version: u32,
     /// Path to blob oid.
@@ -173,12 +177,15 @@ struct Record {
     files: BTreeMap<String, String>,
     /// What the files held before a checkout that did not come to its end.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    before: BTreeMap<String, String>,
+    pub before: BTreeMap<String, String>,
+    /// The files of the view that could not be there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub absent: Vec<String>,
 }
 
 impl Record {
     /// One that cannot be read is as good as none: every file is taken for the user's.
-    fn read(store: &ObjectStore) -> Result<Self, CheckoutError> {
+    pub fn read(store: &ObjectStore) -> Result<Self, CheckoutError> {
         let raw = store.read_aux(RECORD)?;
         Ok(raw
             .and_then(|raw| serde_json::from_slice(&raw).ok())
@@ -201,18 +208,18 @@ impl Record {
 
 /// Which file it is, however it is called.
 #[cfg(unix)]
-type Id = (u64, u64);
+pub(crate) type Id = (u64, u64);
 #[cfg(not(unix))]
-type Id = String;
+pub(crate) type Id = String;
 
 #[cfg(unix)]
-fn id(_: &Path, found: &Metadata) -> Id {
+pub(crate) fn id(_: &Path, found: &Metadata) -> Id {
     use std::os::unix::fs::MetadataExt;
     (found.dev(), found.ino())
 }
 
 #[cfg(not(unix))]
-fn id(path: &Path, _: &Metadata) -> Id {
+pub(crate) fn id(path: &Path, _: &Metadata) -> Id {
     path.to_string_lossy().to_lowercase()
 }
 
@@ -229,10 +236,83 @@ enum Place {
     Impossible,
 }
 
+/// The files of a view.
+#[derive(Clone, Copy)]
+pub(crate) struct Tree<'a> {
+    pub store: &'a ObjectStore,
+    pub reduction: &'a Reduction,
+}
+
+impl<'a> Tree<'a> {
+    /// Whether `content` is what the view has at `path`.
+    pub fn is_wanted(&self, path: &str, content: &[u8]) -> Result<bool, CheckoutError> {
+        let oid = match self.merged(path) {
+            Some(SynthBlob::Merged(merged)) => return Ok(merged == content),
+            Some(SynthBlob::Same(oid)) => oid,
+            None => self.oid(path),
+        };
+        if oid_of_content(content)? == oid {
+            return Ok(true);
+        }
+        match self.stored(path, oid) {
+            Err(CheckoutError::Purged { .. }) => Ok(false),
+            stored => Ok(stored? == content),
+        }
+    }
+
+    /// Whether `content` is what `oid` stands for, or was put in place of it, at `path`.
+    pub fn is_content(&self, path: &str, oid: &str, content: &[u8]) -> bool {
+        // What is not the content of its oid was put in place of it, or cannot be told.
+        oid_of_content(content).is_ok_and(|stored| stored == oid)
+            || synth_oid(content) == oid
+            || self.stored(path, oid).is_ok_and(|was| was == content)
+    }
+
+    pub fn oid(&self, path: &str) -> &'a str {
+        &self.reduction.tree[path]
+    }
+
+    /// The content that a merge left at `path`.
+    pub fn merged(&self, path: &str) -> Option<&'a SynthBlob> {
+        self.reduction.synth_blobs.get(self.oid(path))
+    }
+
+    /// The content of the view at `path`.
+    pub fn content(&self, path: &str) -> Result<Vec<u8>, CheckoutError> {
+        match self.merged(path) {
+            Some(SynthBlob::Merged(content)) => Ok(content.clone()),
+            Some(SynthBlob::Same(oid)) => self.stored(path, oid),
+            None => self.stored(path, self.oid(path)),
+        }
+    }
+
+    /// The content `oid`, which belongs at `path`.
+    pub fn stored(&self, path: &str, oid: &str) -> Result<Vec<u8>, CheckoutError> {
+        let source = Source::new(self.store);
+        // Reading it does not tell whether it is the right one.
+        if Inspection::default().content(source, oid)? == Condition::Damaged {
+            // An undo puts something else in its place, which must not get into a file.
+            let blob: Blob = read_typed(source, oid, "blob")?;
+            let mut all = vec![blob];
+            for part in all[0].chunks.clone().unwrap_or_default() {
+                all.push(read_typed(source, &part, "blob")?);
+            }
+            return Err(match all.iter().find_map(purge_tombstone_of) {
+                Some(undo) => CheckoutError::Purged {
+                    path: path.to_owned(),
+                    oid: oid.to_owned(),
+                    undo: undo.to_owned(),
+                },
+                None => RepoError::Mismatch(oid.to_owned()).into(),
+            });
+        }
+        Ok(Contents::default().content(source, oid)?)
+    }
+}
+
 struct Target<'a> {
-    store: &'a ObjectStore,
     dir: &'a Path,
-    reduction: &'a Reduction,
+    tree: Tree<'a>,
     /// The files that go away.
     leaving: HashSet<Id>,
     /// The files that stay or were written, by what they are.
@@ -245,9 +325,8 @@ struct Target<'a> {
 impl<'a> Target<'a> {
     fn new(store: &'a ObjectStore, dir: &'a Path, reduction: &'a Reduction) -> Self {
         Self {
-            store,
             dir,
-            reduction,
+            tree: Tree { store, reduction },
             leaving: HashSet::new(),
             taken: HashMap::new(),
             todo: Vec::new(),
@@ -257,7 +336,7 @@ impl<'a> Target<'a> {
 
     /// Look at every file and change none. Returns those to remove.
     fn plan(&mut self, record: &Record, force: bool) -> Result<Vec<String>, CheckoutError> {
-        let tree = &self.reduction.tree;
+        let tree = &self.tree.reduction.tree;
         let known: Vec<&String> = record.files.keys().chain(record.before.keys()).collect();
         let mut removed = Vec::new();
         for path in known.iter().filter(|p| !tree.contains_key(**p)) {
@@ -268,9 +347,7 @@ impl<'a> Target<'a> {
             let Place::File(found) = self.look(path)? else {
                 continue;
             };
-            if found.is_file()
-                && self.is_left(record, path, &fs::read(&full).map_err(at(&full))?)?
-            {
+            if found.is_file() && self.is_left(record, path, &fs::read(&full).map_err(at(&full))?) {
                 self.leaving.insert(id(&full, &found));
                 removed.push((*path).clone());
             } else {
@@ -314,12 +391,12 @@ impl<'a> Target<'a> {
             self.taken.insert(id, path.clone());
             if found.is_file() {
                 let content = fs::read(&full).map_err(at(&full))?;
-                if self.is_wanted(path, &content)? {
+                if self.tree.is_wanted(path, &content)? {
                     self.written.files.push(path.clone());
                     continue;
                 }
                 if !force
-                    && !self.is_left(record, path, &content)?
+                    && !self.is_left(record, path, &content)
                     && !self.is_stored(path, &content)?
                 {
                     changed.push(path.clone());
@@ -400,42 +477,29 @@ impl<'a> Target<'a> {
         Ok(!is_listed)
     }
 
-    /// Whether `content` is what the view has at `path`.
-    fn is_wanted(&self, path: &str, content: &[u8]) -> Result<bool, CheckoutError> {
-        if let Some(SynthBlob::Merged(merged)) = self.merged(path) {
-            return Ok(merged == content);
-        }
-        let oid = self.oid(path);
-        Ok(oid_of_content(content)? == oid || self.stored(path, oid)? == content)
-    }
-
     /// Whether the last checkout left `content` at `path`.
-    fn is_left(&self, record: &Record, path: &str, content: &[u8]) -> Result<bool, CheckoutError> {
-        let (stored, merged) = (oid_of_content(content)?, synth_oid(content));
-        for oid in record.of(path) {
-            // What is not the content of its oid was put in place of it, or cannot be told.
-            if *oid == stored
-                || *oid == merged
-                || self.stored(path, oid).is_ok_and(|was| was == content)
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+    fn is_left(&self, record: &Record, path: &str, content: &[u8]) -> bool {
+        record
+            .of(path)
+            .any(|oid| self.tree.is_content(path, oid, content))
     }
 
     /// Whether some operation has put `content` at `path`, so that it can be found again.
     fn is_stored(&self, path: &str, content: &[u8]) -> Result<bool, CheckoutError> {
-        let source = Source::new(self.store);
+        let source = Source::new(self.tree.store);
         let blob = oid_of_content(content)?;
         if !source.has(&blob)? {
             return Ok(false);
         }
         // An undo may have evicted it, and then the file is the last copy.
-        if !self.stored(path, &blob).is_ok_and(|there| there == content) {
+        if !self
+            .tree
+            .stored(path, &blob)
+            .is_ok_and(|there| there == content)
+        {
             return Ok(false);
         }
-        for oid in self.store.read_entity_index(&format!("file:{path}"))? {
+        for oid in self.tree.store.read_entity_index(&format!("file:{path}"))? {
             let Ok(Some(op)) = if_present(read(source, &oid)) else {
                 continue;
             };
@@ -447,55 +511,14 @@ impl<'a> Target<'a> {
         Ok(false)
     }
 
-    fn oid(&self, path: &str) -> &'a str {
-        &self.reduction.tree[path]
-    }
-
-    /// The content that a merge left at `path`.
-    fn merged(&self, path: &str) -> Option<&'a SynthBlob> {
-        self.reduction.synth_blobs.get(self.oid(path))
-    }
-
-    /// The content of the view at `path`.
-    fn content(&self, path: &str) -> Result<Vec<u8>, CheckoutError> {
-        match self.merged(path) {
-            Some(SynthBlob::Merged(content)) => Ok(content.clone()),
-            Some(SynthBlob::Same(oid)) => self.stored(path, oid),
-            None => self.stored(path, self.oid(path)),
-        }
-    }
-
-    /// The content `oid`, which belongs at `path`.
-    fn stored(&self, path: &str, oid: &str) -> Result<Vec<u8>, CheckoutError> {
-        let source = Source::new(self.store);
-        // Reading it does not tell whether it is the right one.
-        if Inspection::default().content(source, oid)? == Condition::Damaged {
-            // An undo puts something else in its place, which must not get into a file.
-            let blob: Blob = read_typed(source, oid, "blob")?;
-            let mut all = vec![blob];
-            for part in all[0].chunks.clone().unwrap_or_default() {
-                all.push(read_typed(source, &part, "blob")?);
-            }
-            return Err(match all.iter().find_map(purge_tombstone_of) {
-                Some(undo) => CheckoutError::Purged {
-                    path: path.to_owned(),
-                    oid: oid.to_owned(),
-                    undo: undo.to_owned(),
-                },
-                None => RepoError::Mismatch(oid.to_owned()).into(),
-            });
-        }
-        Ok(Contents::default().content(source, oid)?)
-    }
-
     /// Fail before anything is changed if one of `paths` has no content that can be written.
     fn check_contents(
         &self,
         paths: impl Iterator<Item = impl AsRef<str>>,
     ) -> Result<(), CheckoutError> {
         for path in paths.filter(|p| is_safe(p.as_ref())) {
-            if !matches!(self.merged(path.as_ref()), Some(SynthBlob::Merged(_))) {
-                self.content(path.as_ref())?;
+            if !matches!(self.tree.merged(path.as_ref()), Some(SynthBlob::Merged(_))) {
+                self.tree.content(path.as_ref())?;
             }
         }
         Ok(())
@@ -546,7 +569,7 @@ impl<'a> Target<'a> {
                 }
                 Place::Blocked(_) => return Err(CheckoutError::Blocked(vec![path.to_owned()])),
             };
-            let content = self.content(path)?;
+            let content = self.tree.content(path)?;
             match put(self.dir, path, &content, old.as_ref().map(|o| &o.1)) {
                 Ok(()) => (),
                 Err(e) if is_impossible(&e.1) => {
@@ -600,8 +623,7 @@ fn put(
         }
     }
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    // Nothing that begins like this is ever committed.
-    let new = parent.join(format!(".avcs-tmp-{}-{n}", std::process::id()));
+    let new = parent.join(format!("{UNFINISHED}{}-{n}", std::process::id()));
     let write = || {
         let mut file: File = OpenOptions::new().write(true).create_new(true).open(&new)?;
         file.write_all(content)?;
@@ -620,7 +642,7 @@ fn put(
 /// Whether a file of a view may be written to `path`: as when an operation is written, and in a way
 /// that means the same on every system. `\` separates names on some, `C:` leads elsewhere, and
 /// some leave out characters or endings, so that another name is `.git`.
-fn is_safe(path: &str) -> bool {
+pub(crate) fn is_safe(path: &str) -> bool {
     let is_ignored = |c: &char| matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}');
     let is_own = |name: &str| {
         let name: String = name.chars().filter(|c| !is_ignored(c)).collect();
@@ -645,14 +667,14 @@ fn is_impossible(e: &io::Error) -> bool {
         || (cfg!(target_os = "macos") && e.raw_os_error() == Some(92))
 }
 
-fn names(dir: &Path) -> Result<Vec<std::ffi::OsString>, CheckoutError> {
+pub(crate) fn names(dir: &Path) -> Result<Vec<std::ffi::OsString>, CheckoutError> {
     let entries = fs::read_dir(dir).map_err(at(dir))?;
     entries
         .map(|e| e.map(|e| e.file_name()).map_err(at(dir)))
         .collect()
 }
 
-fn at(path: &Path) -> impl Fn(io::Error) -> CheckoutError {
+pub(crate) fn at(path: &Path) -> impl Fn(io::Error) -> CheckoutError {
     move |source| CheckoutError::Io {
         path: path.to_path_buf(),
         source,

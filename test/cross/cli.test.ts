@@ -634,3 +634,107 @@ test("checkout 은 커밋하지 않은 변경을 덮지 않는다", async () => 
   assert.equal(rust(["checkout", "--force"], dir).code, 0);
   assert.equal(await readFile(join(dir, "a.txt"), "utf8"), "a.txt\n");
 });
+
+test("commit 과 import 는 두 구현이 같은 작업을 쓴다", async () => {
+  const { dir } = await sample();
+  assert.equal(rust(["checkout"], dir).code, 0);
+  const long = Array.from({ length: 20 }, (_, n) => `line ${n}\n`).join("");
+  await writeFile(join(dir, "long.txt"), long);
+  await writeFile(join(dir, ".avcsignore"), "node_modules/\n*.log\n");
+  await mkdir(join(dir, "node_modules"));
+  await writeFile(join(dir, "node_modules/x"), "x");
+  await writeFile(join(dir, "y.log"), "x");
+
+  /** 작업이 말하는 것. 시각과 그것에 딸린 oid 는 빼고 견준다. */
+  const said = async (at: string): Promise<unknown> => {
+    const repo = await Repo.open(at);
+    const ops = await repo.store.collect<Record<string, unknown>>("operation" as never);
+    const parts = ops.map((o) => {
+      const { oid: _o, sig: _s, createdAt: _c, sessionOid: _e, intentOid: _i, causalDeps, ...rest } = o as Record<string, unknown> & { causalDeps: string[] };
+      return { ...rest, deps: causalDeps.length };
+    });
+    const intents = (await repo.store.collect<{ title: string; owner: string }>("intent" as never)).map((i) => [i.title, i.owner]).sort();
+    return { ops: parts.sort((a, b) => (JSON.stringify(a) < JSON.stringify(b) ? -1 : 1)), intents, tree: (await repo.materialize()).treeHash };
+  };
+  const both = async (args: string[], from: string): Promise<{ answer: Ran; rust: string }> => {
+    const ran = await sameOnCopies(args, from);
+    assert.deepEqual(await said(ran.rust), await said(ran.ts), args.join(" "));
+    return ran;
+  };
+  const first = await both(["commit", "-m", "하나"], dir);
+  assert.match(first.answer.out, /A long\.txt\ncommitted 1 change/);
+  assert.match((await both(["commit", "-m", "없음"], first.rust)).answer.out, /nothing to commit/);
+
+  const at = first.rust;
+  await writeFile(join(at, "a.txt"), "edited\n");
+  await writeFile(join(at, "moved.txt"), `${long}more\n`);
+  await rm(join(at, "long.txt"));
+  await rm(join(at, "c.txt"));
+  await writeFile(join(at, "bin"), Buffer.from([0, 1, 255]));
+  const second = await both(["commit", "-m", "둘", "--author", "human:h"], at);
+  assert.match(second.answer.out, /A bin\n {2}M a\.txt\n {2}D c\.txt\n {2}R long\.txt -> moved\.txt\ncommitted 5 change/);
+
+  // 라인을 함께 만든다. 다른 뷰의 이름은 쓰지 않는다.
+  await writeFile(join(second.rust, "a.txt"), "on a line\n");
+  for (const args of [["commit"], ["commit", "-m", "x", "--intent", "intent_1"]]) assert.equal(rust(args, second.rust).code, 1);
+  const line = await both(["commit", "-m", "셋", "--line", "rel/2"], second.rust);
+  assert.match(line.answer.out, /into line rel\/2/);
+  await (await Repo.open(second.rust)).createView("mine", { includeStatuses: ["accepted"] });
+  assert.match(rust(["commit", "-m", "x", "--line", "mine"], second.rust).err, /name already: mine/);
+
+  const source = fresh();
+  await mkdir(join(source, "src"), { recursive: true });
+  for (const path of ["a.txt", "src/n.txt"]) await writeFile(join(source, path), "imported\n");
+  const [r, t] = [await copyOf(dir), await copyOf(dir)];
+  const [ofRust, ofTs] = [rust(["import", source], r), ts(["import", source], t)];
+  assert.deepEqual([ofRust.out, ofRust.code], [ofTs.out, ofTs.code]);
+  assert.match(ofRust.err, /deleted from the base view/);
+  assert.deepEqual(await said(r), await said(t));
+});
+
+test("checkout --at 은 체크포인트의 파일을 쓴다", async () => {
+  const { dir } = await sample();
+  const at = rust(["checkpoint", "main", "-m", "cp"], dir).out.trim();
+  assert.equal(rust(["checkout"], dir).code, 0);
+  await writeFile(join(dir, "a.txt"), "later\n");
+  assert.equal(rust(["commit", "-m", "later"], dir).code, 0);
+  const { answer, rust: r, ts: t } = await sameOnCopies(["checkout", "--at", at], dir);
+  assert.match(answer.out, /from main at checkpoint_/);
+  for (const copy of [r, t]) assert.equal(await readFile(join(copy, "a.txt"), "utf8"), "a.txt\n");
+  assert.equal(rust(["checkout", "--at"], dir).code, 1);
+  assert.equal(rust(["checkout", "--at", "checkpoint_0"], dir).code, 1);
+  assert.equal(rust(["checkout", "rel/1", "--at", at], dir).code, 1);
+  assert.equal(await readFile(join(dir, "a.txt"), "utf8"), "later\n");
+});
+
+test("commit 은 git 의 브랜치와 무시 규칙을 따른다", async () => {
+  const dir = (await sample()).dir;
+  const git = (...args: string[]): string => {
+    const ran = run("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], dir);
+    assert.equal(ran.code, 0, `${args.join(" ")}: ${ran.err}`);
+    return ran.out.trim();
+  };
+  git("init", "-q", "-b", "main");
+  assert.equal(rust(["checkout"], dir).code, 0);
+  await writeFile(join(dir, ".gitignore"), ".avcs/\nout/\n*.tmp\n");
+  await writeFile(join(dir, "trunk.txt"), "trunk\n");
+  git("add", "-A");
+  git("commit", "-q", "-m", "trunk");
+  git("checkout", "-q", "-b", "topic");
+  await mkdir(join(dir, "out"));
+  for (const path of ["out/x", "x.tmp", "topic.txt"]) await writeFile(join(dir, path), "topic\n");
+
+  const [r, t] = [await copyOf(dir), await copyOf(dir)];
+  const [ofRust, ofTs] = [rust(["commit", "-m", "topic"], r), ts(["commit", "-m", "topic"], t)];
+  assert.deepEqual([ofRust.out, ofRust.code], [ofTs.out, ofTs.code], ofRust.err);
+  assert.match(ofRust.out, /^ {2}A topic\.txt\ncommitted 1 change\(s\) into workspace topic/);
+  assert.match(ofRust.err, /base caught up to trunk/);
+  for (const copy of [r, t]) {
+    const repo = await Repo.open(copy);
+    assert.deepEqual([...(await repo.materialize()).tree.keys()].sort(), [".gitignore", "a.txt", "b/한글.txt", "c.txt", "trunk.txt"]);
+    assert.ok(await repo.gitCheckpoint(git("rev-parse", "main")));
+  }
+  await writeFile(join(r, "topic.txt"), "again\n");
+  const again = rust(["commit", "-m", "again"], r);
+  assert.deepEqual([again.code, /caught up/.test(again.err)], [0, false]);
+});

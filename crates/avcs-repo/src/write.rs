@@ -35,6 +35,9 @@ pub enum WriteError {
     /// There is a line of this name.
     #[error("line already exists: {0}")]
     LineExists(String),
+    /// There is a view of this name that does not show a line, so the line could not be seen.
+    #[error("a view that is not of a line has this name already: {0}")]
+    ViewExists(String),
     /// The repository could not be read, or not be written.
     #[error(transparent)]
     Repo(#[from] RepoError),
@@ -347,17 +350,25 @@ fn blob(data: String, chunks: Option<Vec<String>>) -> Blob {
 
 /// The oid of the blob that [`Writer::blob`] writes for `content`.
 pub(crate) fn oid_of_content(content: &[u8]) -> Result<String, StoreError> {
+    Ok(oids_of_content(content)?.swap_remove(0))
+}
+
+/// The oid of the blob that [`Writer::blob`] writes for `content`, and those of its parts.
+pub(crate) fn oids_of_content(content: &[u8]) -> Result<Vec<String>, StoreError> {
     let oid = |blob: Blob| -> Result<String, StoreError> {
         let value = AnyObject::from(blob).to_value()?;
         let fields = value.as_obj().expect("an object has fields");
         Ok(compute_oid("blob", fields)?)
     };
     if content.len() <= Writer::CHUNK_THRESHOLD {
-        return oid(blob(base64::encode(content), None));
+        return Ok(vec![oid(blob(base64::encode(content), None))?]);
     }
     let parts = content.chunks(Writer::CHUNK_SIZE);
     let parts = parts.map(|part| oid(blob(base64::encode(part), None)));
-    oid(blob(String::new(), Some(parts.collect::<Result<_, _>>()?)))
+    let parts: Vec<String> = parts.collect::<Result<_, _>>()?;
+    let mut all = vec![oid(blob(String::new(), Some(parts.clone())))?];
+    all.extend(parts);
+    Ok(all)
 }
 
 /// Fail unless a file can be at `path`. `\` is looked at as well, since it separates the parts of a

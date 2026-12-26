@@ -38,7 +38,12 @@ avcs <command>
   diff <viewA> <viewB>        added/removed/modified paths
   log                         operation history
   materialize [view] [--out d]  list the files of a view, or write them into a directory of their own
-  checkout [view] [--force]   write a view's files here (--force also over uncommitted changes)
+  checkout [view] [--at <checkpoint>] [--force]
+                              write a view's files here (--force also over uncommitted changes)
+  commit -m <msg> [--author <id>] [--line <l>] [--intent <oid>] [--allow-mass-delete]
+                              record what was changed here as operations
+  import <dir> [-m msg] [--author id]
+                              record the files of another directory in the base view
   checkpoint <view> [-m msg]  freeze a verified state
   metrics [view]              fold a view and print how long it took
   show <oid>                  dump an object
@@ -47,16 +52,14 @@ avcs <command>
 ";
 
 /// Commands of the reference that this version does not have yet.
-const MISSING: [&str; 25] = [
+const MISSING: [&str; 23] = [
     "blame",
     "bundle",
     "clone",
-    "commit",
     "gc",
     "git-hook",
     "git-mode",
     "git-sync",
-    "import",
     "install-hooks",
     "land",
     "mcp",
@@ -97,6 +100,8 @@ pub fn run(args: &Args, output: &mut Output) -> Result<(), CliError> {
         Some("conflicts") => views::conflicts(args, output)?,
         Some("materialize") => views::materialize(args, output)?,
         Some("checkout") => worktree::checkout(args, output)?,
+        Some("commit") => worktree::commit(args, output)?,
+        Some("import") => worktree::import(args, output)?,
         Some("diff") => views::diff(args, output)?,
         Some("metrics") => views::metrics(args, output)?,
         Some("reindex") => views::reindex(output)?,

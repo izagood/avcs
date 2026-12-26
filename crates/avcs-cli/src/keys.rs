@@ -20,7 +20,7 @@ use crate::args::Args;
 use crate::commands::here;
 use crate::error::CliError;
 use crate::open::open;
-use crate::setup::configured_actor;
+use crate::setup::{config_of, configured_actor};
 
 /// The keys that can be used in one store. One that is kept in the store itself comes first.
 pub struct Keys<'s> {
@@ -81,6 +81,25 @@ impl<'s> Keys<'s> {
         }
         let mut all = self.all()?.into_keys();
         Ok(all.next().filter(|_| all.next().is_none()))
+    }
+
+    /// Who wrote what is committed: like [`who`](Self::who), with the name and the address that are
+    /// set for them.
+    pub fn author(&self, named: Option<&str>) -> Result<Actor, CliError> {
+        let Some(id) = self.who(named)? else {
+            return Ok(actor("human:cli"));
+        };
+        let config = config_of(self.store)?;
+        let set = |variable: &str, key: &str| {
+            let known = std::env::var(variable).ok();
+            let known = known.or_else(|| config.get(key)?.as_str().map(str::to_owned));
+            known.filter(|value| !value.is_empty())
+        };
+        Ok(Actor {
+            name: set("AVCS_AUTHOR_NAME", "authorName"),
+            email: set("AVCS_AUTHOR_EMAIL", "authorEmail"),
+            ..actor(&id)
+        })
     }
 
     /// What to sign as `id` with. A key that only the store has is copied to this device's, so that

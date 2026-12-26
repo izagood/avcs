@@ -109,6 +109,25 @@ fn the_directory_follows_the_view() {
 }
 
 #[test]
+fn an_edited_file_is_known_again() {
+    let work = Work::new();
+    work.put("a", "1");
+    work.check_out();
+    let mut to = Writer::new(&work.store);
+    let actor = Actor::new(ActorKind::Human, "a");
+    let mut op = Operation::on_file("s", "i", actor, OperationKind::EditFile, "a");
+    op.body.base_blob_oid = Some(to.blob(b"1").unwrap());
+    op.body.blob_oid = Some(to.blob(b"2").unwrap());
+    op.causal_deps = work.store.list_oids(Some("operation")).unwrap().into();
+    to.operation(op).unwrap();
+    to.flush().unwrap();
+    for _ in 0..2 {
+        assert_eq!(work.check_out().files, ["a"]);
+        assert_eq!(work.read("a"), "2");
+    }
+}
+
+#[test]
 fn a_file_that_is_not_stored_is_not_overwritten() {
     let work = Work::new();
     work.put("a", "1");
