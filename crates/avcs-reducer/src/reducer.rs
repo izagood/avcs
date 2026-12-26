@@ -210,7 +210,8 @@ pub struct Reduction {
     pub head_ops: Vec<String>,
     /// Why each blocked operation was rejected.
     pub blocked_reasons: BTreeMap<String, String>,
-    /// The blobs in the tree that edits left there. Their oids are made from the content alone.
+    /// The blobs in the tree that edits left there. Their oids are made from the content alone, and
+    /// are never those of stored blobs.
     pub synth_blobs: BTreeMap<String, SynthBlob>,
 }
 
@@ -363,7 +364,7 @@ pub fn verdicts<'a>(decisions: &'a [Decision], authority: &[i64]) -> HashMap<&'a
 
 /// The operations by what they contend for, see [`keys_of`], in order of the first of each group:
 /// that is the order conflicts come out in.
-fn groups(g: &Graph) -> Result<Vec<(String, Vec<usize>)>, ReduceError> {
+pub(crate) fn groups(g: &Graph) -> Result<Vec<(String, Vec<usize>)>, ReduceError> {
     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
     for (i, op) in g.ops.iter().enumerate() {
@@ -420,17 +421,20 @@ pub(crate) struct Run<'a> {
     pub status: Vec<OperationStatus>,
     pub conflicts: Vec<Conflict>,
     pub auto_decisions: Vec<AutoDecision>,
-    blocked: BTreeMap<String, String>,
+    pub blocked: BTreeMap<String, String>,
 }
 
 impl<'a> Run<'a> {
-    pub fn new(input: ReduceInput<'a>, meter: Meter<'a>) -> Result<Self, ReduceError> {
+    /// `whole`: too many concurrent edits of one file are an error.
+    pub fn new(input: ReduceInput<'a>, meter: Meter<'a>, whole: bool) -> Result<Self, ReduceError> {
         meter.check(Limit::Operations, input.ops.len() as u64)?;
         let named = input.ops.iter().map(|op| op.causal_deps.len() as u64);
         meter.check(Limit::CausalDeps, named.sum())?;
         let shapes = Shapes::new(&input, &meter)?;
         let g = Graph::new(input.ops, &meter)?;
-        meter.check_edits(&shapes, &g)?;
+        if whole {
+            meter.check_edits(&shapes, &g)?;
+        }
         let mut run = Run {
             input,
             evaluator: Evaluator::new(input),
@@ -448,10 +452,16 @@ impl<'a> Run<'a> {
             run.meter.go_on()?;
             run.decide(key, group, &verdicts)?;
         }
-        for c in &mut run.conflicts {
-            c.required_owners = owners_for(&c.key, input.policy.owners.as_deref().unwrap_or(&[]));
-        }
+        run.name_owners();
         Ok(run)
+    }
+
+    /// Fill in who owns what is contended.
+    pub fn name_owners(&mut self) {
+        let owners = self.input.policy.owners.as_deref().unwrap_or(&[]);
+        for c in &mut self.conflicts {
+            c.required_owners = owners_for(&c.key, owners);
+        }
     }
 
     pub fn oid(&self, i: usize) -> String {
@@ -482,7 +492,8 @@ impl<'a> Run<'a> {
             .collect()
     }
 
-    fn decide(
+    /// Settle who of `group` gets `key`.
+    pub fn decide(
         &mut self,
         key: &str,
         group: &[usize],
@@ -719,24 +730,33 @@ impl<'a> Run<'a> {
         let Projection {
             tree, mut synth, ..
         } = projection;
+        let synth_blobs = tree
+            .values()
+            .filter_map(|o| synth.remove_entry(o))
+            .map(|(oid, synth)| (oid, synth.content.into()))
+            .collect();
+        Ok((self.finish_with(tree, synth_blobs)?, losses))
+    }
+
+    /// The result, with the tree `tree`.
+    pub fn finish_with(
+        self,
+        tree: BTreeMap<String, String>,
+        synth_blobs: BTreeMap<String, SynthBlob>,
+    ) -> Result<Reduction, ReduceError> {
         let accepted = self.with_status(&[OperationStatus::Accepted]);
         let head_ops = self.oids(&self.g.heads(&accepted));
         let oids = (0..self.status.len()).map(|i| self.oid(i));
-        let reduction = Reduction {
+        Ok(Reduction {
             tree_hash: tree_hash(&tree)?,
-            synth_blobs: tree
-                .values()
-                .filter_map(|o| synth.remove_entry(o))
-                .map(|(oid, synth)| (oid, synth.content.into()))
-                .collect(),
+            synth_blobs,
             tree,
             head_ops,
             statuses: oids.zip(self.status.iter().cloned()).collect(),
             conflicts: self.conflicts,
             auto_decisions: self.auto_decisions,
             blocked_reasons: self.blocked,
-        };
-        Ok((reduction, losses))
+        })
     }
 }
 
@@ -775,7 +795,7 @@ pub(crate) fn reduce_within(
     max: &dyn Fn(Limit) -> u64,
     stop: &dyn Fn() -> bool,
 ) -> Result<Reduction, ReduceError> {
-    let run = Run::new(input, Meter::new(max, stop))?;
+    let run = Run::new(input, Meter::new(max, stop), true)?;
     // Not needed here, but whether a set of operations is too large must not depend on which
     // function is asked.
     file_conflicts(&run, |_, _| ())?;

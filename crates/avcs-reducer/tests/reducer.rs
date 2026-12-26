@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use avcs_core::{Value, sha256_hex};
+use avcs_core::{Value, compute_oid, sha256_hex};
 use avcs_objects::{Operation, OperationStatus};
 use avcs_reducer::merge3::{OnConflict, lcs_line_length, merge3};
 use avcs_reducer::policy::default_policy;
@@ -273,6 +273,89 @@ fn a_merge_result_that_two_files_share_outlives_one_of_them() {
     assert_eq!(content(&r, "b", &blobs), b"X\n2\nY");
 }
 
+/// "X\n2\n3" and "1\n2\nY" as they are stored: the oid, and the text it is the hash of.
+fn stored_lines() -> [(String, String); 2] {
+    ["WAoyCjM=", "MQoyClk="].map(|data| {
+        let object = format!(r#"{{"data":"{data}","encoding":"base64","type":"blob"}}"#);
+        let value = Value::from_json(&object).unwrap();
+        let oid = compute_oid("blob", value.as_obj().unwrap()).unwrap();
+        (oid, format!("blob {object}"))
+    })
+}
+
+#[test]
+fn merged_content_is_kept_apart_from_stored_blobs() {
+    let [(top, top_text), (end, end_text)] = stored_lines();
+    let mut blobs = three_lines();
+    for (oid, content) in [
+        (&top[..], "X\n2\n3"),
+        (&end, "1\n2\nY"),
+        ("t", &top_text),
+        ("e", &end_text),
+        ("later", "X\n2\n3\nend"),
+    ] {
+        blobs.insert(oid.to_owned(), content.into());
+    }
+    let two = [
+        edit_of("o1", 10, "a", &top, "base"),
+        edit_of("o2", 20, "a", &end, "base"),
+    ];
+    let put = format!(r#"{{"kind":"put_file","path":"p","blobOid":"{top}"}}"#);
+    let put = op("p1", 11, &[], &put);
+    let later = op(
+        "p2",
+        21,
+        &["p1".into()],
+        &format!(r#"{{"kind":"edit_file","path":"p","blobOid":"later","baseBlobOid":"{top}"}}"#),
+    );
+    let alone = run(&two, &blobs);
+    for at in [0, 15, 30] {
+        let others = [
+            edit_of("z1", at, "z1", "t", ""),
+            edit_of("z2", at + 1, "z2", "e", ""),
+        ];
+        let mut ops = [&two[..], &others, std::slice::from_ref(&put)].concat();
+        for _ in 0..ops.len() {
+            ops.rotate_left(1);
+            let r = run(&ops, &blobs);
+            assert_eq!(content(&r, "a", &blobs), b"X\n2\nY");
+            assert_eq!(r.tree["a"], alone.tree["a"]);
+            assert_eq!(content(&r, "z1", &blobs), top_text.as_bytes());
+            assert_eq!(content(&r, "z2", &blobs), end_text.as_bytes());
+            assert_eq!(r.tree["p"], top);
+            assert!(!r.synth_blobs.contains_key(&top));
+        }
+        ops.push(later.clone());
+        let r = run(&ops, &blobs);
+        assert_eq!(content(&r, "p", &blobs), b"X\n2\n3\nend");
+    }
+}
+
+#[test]
+fn an_edit_based_on_a_stored_blob_does_not_take_a_merged_file_for_it() {
+    let [(top, top_text), _] = stored_lines();
+    let blobs: HashMap<String, Vec<u8>> = [
+        ("base", "q\nr".to_owned()),
+        ("first", format!("{top_text}\nr")),
+        ("second", "q".into()),
+        (&top, "X\n2\n3".into()),
+        ("third", "X\n2\n3\nn".into()),
+    ]
+    .map(|(oid, content)| (oid.to_owned(), content.into_bytes()))
+    .into();
+    // Together the first two leave `top_text`, which is not what the third is based on: they
+    // overlap.
+    let ops = [
+        edit_of("o1", 1, "a", "first", "base"),
+        edit_of("o2", 2, "a", "second", "base"),
+        edit_of("o3", 3, "a", "third", &top),
+    ];
+    for n in [2, 3] {
+        let r = run(&ops[..n], &blobs);
+        assert_eq!(content(&r, "a", &blobs), top_text.as_bytes());
+    }
+}
+
 #[test]
 fn large_files_merge_within_bounded_memory() {
     // A table of lengths for these would take 400 MB; one bit per cell takes 12.5 MB.
@@ -289,4 +372,59 @@ fn large_files_merge_within_bounded_memory() {
     assert!(m.merged.starts_with("changed\n1\n") && m.merged.ends_with("\n9998\nchanged"));
     let split = |s: &'static str| s.split(' ').collect::<Vec<_>>();
     assert_eq!(lcs_line_length(&split("a b c d"), &split("b x d")), 2);
+}
+
+#[test]
+fn content_is_told_apart_from_its_own_kind_too() {
+    // Each is the text that an oid of the one before could be made from.
+    let [(_, first), _] = stored_lines();
+    let second = format!("blob {{{}", sha256_hex(&first));
+    let third = format!("blob {{{}", sha256_hex(&second));
+    let texts = [first, second, third];
+    let named = |i: usize| format!("t{i}");
+    let blobs = texts.iter().enumerate();
+    let blobs: HashMap<String, Vec<u8>> = blobs
+        .map(|(i, text)| (named(i), text.clone().into_bytes()))
+        .collect();
+    let ops: Vec<Operation> = (0..texts.len())
+        .map(|i| edit_of(&format!("o{i}"), i, &format!("f{i}"), &named(i), ""))
+        .collect();
+    let r = run(&ops, &blobs);
+    assert_eq!(r.synth_blobs.len(), texts.len());
+    for (i, text) in texts.iter().enumerate() {
+        assert_eq!(content(&r, &format!("f{i}"), &blobs), text.as_bytes());
+    }
+}
+
+#[test]
+fn an_edit_based_on_what_a_merge_left_still_merges_next_to_other_files() {
+    let [(top, top_text), (end, end_text)] = stored_lines();
+    // The merge leaves a text that has an oid of its own.
+    let base = "q\nr";
+    let blobs: HashMap<String, Vec<u8>> = [
+        ("base", base.to_owned()),
+        ("first", format!("{top_text}\nr")),
+        ("second", "q".into()),
+        ("third", format!("{top_text}\nend")),
+        ("other", end_text),
+        (&top, "X\n2\n3".into()),
+        (&end, "1\n2\nY".into()),
+    ]
+    .map(|(oid, content)| (oid.to_owned(), content.into_bytes()))
+    .into();
+    let two = [
+        edit_of("o1", 1, "a", "first", "base"),
+        edit_of("o2", 2, "a", "second", "base"),
+    ];
+    let merged = run(&two, &blobs).tree["a"].clone();
+    assert_ne!(merged, top);
+    let mut ops = two.to_vec();
+    ops.push(edit_of("o3", 3, "a", "third", &merged));
+    ops.push(edit_of("o4", 4, "z", "other", ""));
+    for _ in 0..ops.len() {
+        ops.rotate_left(1);
+        let r = run(&ops, &blobs);
+        let expected = format!("{top_text}\nend");
+        assert_eq!(content(&r, "a", &blobs), expected.as_bytes());
+    }
 }

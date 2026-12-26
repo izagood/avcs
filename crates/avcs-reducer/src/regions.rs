@@ -111,7 +111,7 @@ impl Trail<'_> {
 }
 
 /// Looking up what an edit changed counts as looking at this many.
-const LOOKUP: usize = 8;
+pub(crate) const LOOKUP: usize = 8;
 
 /// An edit that is part of what a path holds, as seen from a later one.
 struct Incumbent {
@@ -287,8 +287,19 @@ impl<'a> SpanMemo<'a> {
     }
 }
 
-fn synth_oid(content: &[u8]) -> String {
-    format!("blob_{}", &sha256_hex(content)[..32])
+/// How the text begins that the oid of a stored blob is the hash of.
+const STORED_BLOB: &str = "blob {";
+
+/// The oid of content that an edit or a merge left in the tree. It is made from the content alone
+/// and is never the oid of a stored blob, so the two are kept apart wherever only an oid is
+/// written down.
+pub(crate) fn synth_oid(content: &[u8]) -> String {
+    let mut hash = sha256_hex(content);
+    if content.starts_with(STORED_BLOB.as_bytes()) {
+        // JSON never goes on with a hex digit there.
+        hash = sha256_hex(format!("{STORED_BLOB}{hash}"));
+    }
+    format!("blob_{}", &hash[..32])
 }
 
 /// Replay `projected` (ascending indices) into a tree. Also tells what is lost of the operations
@@ -298,8 +309,18 @@ pub(crate) fn project<'a>(
     projected: &[usize],
     of: Option<&'a HashSet<String>>,
 ) -> Result<(Projection<'a>, Vec<Loss>), ReduceError> {
+    let aliases = Aliases::new(&run.g, projected);
+    replay(run, &run.g.topological(projected), &aliases, of)
+}
+
+/// [`project`] where `projected` are in the order in which they are replayed.
+pub(crate) fn replay<'a>(
+    run: &Run<'a>,
+    projected: &[usize],
+    aliases: &Aliases<'a>,
+    of: Option<&'a HashSet<String>>,
+) -> Result<(Projection<'a>, Vec<Loss>), ReduceError> {
     let g = &run.g;
-    let aliases = Aliases::new(g, projected);
     let names = |i: &usize| {
         let body = &g.ops[*i].body;
         [&body.blob_oid, &body.base_blob_oid]
@@ -322,7 +343,7 @@ pub(crate) fn project<'a>(
     let mut trails: HashMap<String, Trail> = HashMap::new();
     let filled = |s: &Option<String>| s.clone().filter(|s| !s.is_empty());
 
-    for i in g.topological(projected) {
+    for &i in projected {
         run.meter.go_on()?;
         let (op, body) = (g.ops[i], &g.ops[i].body);
         let at = |path: &str| aliases.resolve(g, path, i).to_owned();
@@ -452,7 +473,7 @@ fn edit<'a>(
             return Ok(());
         }
         // Counted before it is copied. What it takes the place of may go, so by itself.
-        run.meter.check(Limit::MergedBytes, new.len() as u64)?;
+        run.meter.merge(new.len() as u64)?;
         trails.insert(path.clone(), Trail::default());
         (new.to_vec(), new_shape)
     } else {
@@ -462,7 +483,7 @@ fn edit<'a>(
         }
         // Merging holds each of them as text, and the result next to them.
         let texts = base_shape.bytes + new_shape.bytes + current_shape.bytes;
-        run.meter.check(Limit::MergedBytes, texts)?;
+        run.meter.merge(texts)?;
         let base = text_of(base, base_shape);
         let trail = trails.entry(path.clone()).or_default();
         let applied = &trail.ops[..];
@@ -481,7 +502,7 @@ fn edit<'a>(
                 // The size is checked before comparing.
                 if count > MAX_LINES {
                     let held = texts + blob_shape.bytes + diff_bytes(base_lines.len(), count);
-                    run.meter.check(Limit::MergedBytes, held)?;
+                    run.meter.merge(held)?;
                 }
                 let mut lines: Vec<&str> = Vec::with_capacity(count);
                 lines.extend(text.split('\n'));
@@ -554,7 +575,7 @@ fn edit<'a>(
     };
     p.put_merged(path.clone(), merged, merged_shape);
     trails.entry(path).or_default().ops.push(i);
-    run.meter.check(Limit::MergedBytes, p.synth_bytes)
+    run.meter.hold(p.synth_bytes)
 }
 
 /// A file with concurrent edits that were all accepted.
@@ -575,13 +596,16 @@ struct Variant<'a> {
     sides: Vec<usize>,
 }
 
-fn contended_files<'a>(run: &Run<'a>) -> Result<Vec<Contended<'a>>, ReduceError> {
-    let accepted = run.with_status(&[OperationStatus::Accepted]);
-    let aliases = Aliases::new(&run.g, &accepted);
+/// The files that some of `accepted` (ascending) edit concurrently.
+fn contended_files<'a>(
+    run: &Run<'a>,
+    accepted: &[usize],
+    aliases: &Aliases<'a>,
+) -> Result<Vec<Contended<'a>>, ReduceError> {
     // By resolved path: two edits can reach one file under its old and its new name.
     let mut files: Vec<(&str, Vec<usize>)> = Vec::new();
     let mut index: HashMap<&str, usize> = HashMap::new();
-    for i in accepted {
+    for &i in accepted {
         let op = run.g.ops[i];
         if op.body.kind != OperationKind::EditFile {
             continue;
@@ -745,9 +769,21 @@ fn file_conflict(
 /// Find the files whose accepted concurrent edits overlap, and hand each to `found`.
 pub(crate) fn file_conflicts(
     run: &Run,
+    found: impl FnMut(FileConflict, Vec<usize>),
+) -> Result<(), ReduceError> {
+    let accepted = run.with_status(&[OperationStatus::Accepted]);
+    let aliases = Aliases::new(&run.g, &accepted);
+    file_conflicts_of(run, &accepted, &aliases, found)
+}
+
+/// [`file_conflicts`] among `accepted` (ascending).
+pub(crate) fn file_conflicts_of<'a>(
+    run: &Run<'a>,
+    accepted: &[usize],
+    aliases: &Aliases<'a>,
     mut found: impl FnMut(FileConflict, Vec<usize>),
 ) -> Result<(), ReduceError> {
-    let files = contended_files(run)?;
+    let files = contended_files(run, accepted, aliases)?;
     check_contended(run, &files)?;
     for f in files {
         if let Some((conflict, ops)) = file_conflict(run, f)? {
@@ -795,10 +831,21 @@ pub fn materialize_losing<'a>(
     stop: &'a dyn Fn() -> bool,
     of: Option<&'a HashSet<String>>,
 ) -> Result<(Reduction, Vec<FileConflict>, Vec<Loss>), ReduceError> {
-    let mut run = Run::new(input, Meter::new(max, stop))?;
-    let mut open = Vec::new();
+    let mut run = Run::new(input, Meter::new(max, stop), true)?;
     let mut found = Vec::new();
     file_conflicts(&run, |fc, ops| found.push((fc, ops)))?;
+    let open = settle(&mut run, found)?;
+    let (reduction, losses) = run.finish_losing(of)?;
+    Ok((reduction, open, losses))
+}
+
+/// Record what policy decides about the overlaps in `found`, and what it leaves to a person, which
+/// is returned.
+pub(crate) fn settle(
+    run: &mut Run,
+    found: Vec<(FileConflict, Vec<usize>)>,
+) -> Result<Vec<FileConflict>, ReduceError> {
+    let mut open = Vec::new();
     for (mut fc, ops) in found {
         let key = format!("file:{}", fc.file);
         let mut seen = HashSet::new();
@@ -808,7 +855,7 @@ pub fn materialize_losing<'a>(
             let verdict = if fc.atomic {
                 None
             } else {
-                judge(&run, &region, &ops)
+                judge(run, &region, &ops)
             };
             let Some(v) = verdict else {
                 undecided.push(region);
@@ -825,7 +872,7 @@ pub fn materialize_losing<'a>(
                     chosen_op: run.oid(v.chosen),
                     rejected_ops: v.rejected.iter().map(|&i| run.oid(i)).collect(),
                     reason: "region-arbitration".into(),
-                    policy_version: input.policy.version.clone(),
+                    policy_version: run.input.policy.version.clone(),
                     region: Some(span),
                     option_scores: Some(v.scores),
                 });
@@ -859,8 +906,7 @@ pub fn materialize_losing<'a>(
         });
         open.push(fc);
     }
-    let (reduction, losses) = run.finish_losing(of)?;
-    Ok((reduction, open, losses))
+    Ok(open)
 }
 
 #[cfg(test)]

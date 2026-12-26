@@ -12,7 +12,9 @@ use avcs_reducer::{FileConflict, Reduction, cmp_utf16, contenders, keys_of};
 
 use crate::read::{Source, active_policy, if_present, read, typed};
 use crate::trust::Records;
-use crate::view::{FoldOptions, Gathered, Heard, Lifting, Scope, by_others, cut, gather, hear};
+use crate::view::{
+    FILTER, FoldOptions, Gathered, Heard, Lifting, Scope, by_others, cut, gather, hear,
+};
 use crate::{Listed, RepoError, Trust};
 
 mod orders;
@@ -243,6 +245,7 @@ pub(crate) fn review(
         gaps: true,
         lenient,
         losses: None,
+        filter: FILTER,
     };
     let mut found = gather(store, trust, view, &FoldOptions::default(), scope)?;
     found.records.hold_with(held)?;

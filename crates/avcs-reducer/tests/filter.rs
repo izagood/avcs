@@ -1,0 +1,691 @@
+//! Setting concurrent edits aside, file by file. Nothing uses it yet.
+
+use std::collections::{HashMap, HashSet};
+
+use avcs_core::Value;
+use avcs_objects::{Decision, Oids, Operation, OperationStatus};
+use avcs_reducer::policy::default_policy;
+use avcs_reducer::{
+    Cost, FileConflict, Filter, Filtered, Limit, ReduceError, ReduceInput, Reduction,
+    materialize_filtered, materialize_within, settled_cost,
+};
+use serde_json::json;
+
+#[derive(Clone, Default)]
+struct Case {
+    ops: Vec<Operation>,
+    blobs: HashMap<String, Vec<u8>>,
+    settled: HashSet<String>,
+    people: HashMap<String, Vec<String>>,
+    held: HashMap<String, Oids>,
+    decisions: Vec<Decision>,
+}
+
+type Max<'a> = &'a dyn Fn(Limit) -> u64;
+const USUAL: Max = &Limit::max;
+
+impl Case {
+    fn blob(&mut self, name: &str, content: &str) {
+        self.blobs.insert(name.into(), content.into());
+    }
+
+    fn op(&mut self, by: &str, deps: &[&str], body: serde_json::Value) -> String {
+        let n = self.ops.len();
+        let oid = format!("o{n:05}");
+        let op = json!({ "oid": oid, "sessionOid": "s", "intentOid": "i",
+            "actor": { "kind": "ai_agent", "id": by },
+            "target": { "entityKind": "file", "entityId": "f" }, "body": body,
+            "causalDeps": deps, "declaredPurpose": "p", "lamport": n, "createdAt": "t" });
+        self.ops.push(
+            Value::from_json(&op.to_string())
+                .unwrap()
+                .to_typed()
+                .unwrap(),
+        );
+        oid
+    }
+
+    /// `by` changes `path` from the content `base` to one of their own.
+    fn edit(&mut self, by: &str, path: &str, base: &str, new: &str, deps: &[&str]) -> String {
+        let blob = format!("{new:.40}/{}", self.ops.len());
+        self.blob(&blob, new);
+        let body = json!({ "kind": "edit_file", "path": path, "blobOid": blob,
+            "baseBlobOid": base });
+        self.op(by, deps, body)
+    }
+
+    fn rename(&mut self, by: &str, from: &str, to: &str, deps: &[&str]) -> String {
+        let body = json!({ "kind": "rename_file", "fromPath": from, "path": to });
+        self.op(by, deps, body)
+    }
+
+    fn settle(&mut self, op: &str) {
+        self.settled.insert(op.into());
+    }
+
+    fn input<T>(&self, run: impl FnOnce(ReduceInput, Filter) -> T) -> T {
+        let input = ReduceInput {
+            ops: &self.ops,
+            evidence: &[],
+            decisions: &self.decisions,
+            intents: &HashMap::new(),
+            policy: &default_policy("t"),
+            project: &[OperationStatus::Accepted],
+            blobs: &self.blobs,
+            reliability: &HashMap::new(),
+            authority: &[],
+            lifting: &[],
+        };
+        let filter = Filter {
+            settled: &self.settled,
+            people: &self.people,
+            held: &self.held,
+        };
+        run(input, filter)
+    }
+
+    /// The result, which has to be the same in whatever order the operations come.
+    fn filtered(&self, max: Max) -> Filtered {
+        let run = |case: &Self| case.input(|i, f| materialize_filtered(i, f, max, &|| false));
+        let r = run(self).unwrap();
+        let mut other = self.clone();
+        other.ops.reverse();
+        assert_eq!(run(&other).unwrap(), r);
+        let half = other.ops.len() / 2;
+        other.ops.rotate_left(half);
+        assert_eq!(run(&other).unwrap(), r);
+        r
+    }
+
+    fn whole(&self, max: Max) -> Result<(Reduction, Vec<FileConflict>), ReduceError> {
+        self.input(|i, _| materialize_within(i, max, &|| false))
+    }
+
+    fn cost(&self, max: Max) -> Result<Cost, ReduceError> {
+        self.input(|i, f| settled_cost(i, f, max, &|| false))
+    }
+
+    /// Only what is settled.
+    fn alone(&self) -> Self {
+        let mut alone = self.clone();
+        let settled = |op: &Operation| self.settled.contains(op.oid.as_ref().unwrap());
+        alone.ops.retain(settled);
+        alone
+    }
+
+    fn text(&self, r: &Reduction, path: &str) -> String {
+        let content = r.synth_blobs[&r.tree[path]].content(&self.blobs);
+        String::from_utf8(content.to_vec()).unwrap()
+    }
+}
+
+fn aside(r: &Filtered) -> Vec<&str> {
+    for a in &r.set_aside {
+        assert_eq!(r.reduction.statuses[&a.op], OperationStatus::NeedsDecision);
+        assert!(!r.reduction.head_ops.contains(&a.op));
+    }
+    r.set_aside.iter().map(|a| a.op.as_str()).collect()
+}
+
+/// `n` lines, some of them changed.
+fn lines(n: usize, changed: &[(usize, &str)]) -> String {
+    let mut lines: Vec<String> = (0..n).map(|i| format!("line {i}")).collect();
+    for (at, text) in changed {
+        lines[*at] = (*text).to_owned();
+    }
+    lines.join("\n")
+}
+
+/// Everything is as without the filter.
+fn assert_same(case: &Case, max: Max) -> Filtered {
+    let (reduction, conflicts) = case.whole(USUAL).unwrap();
+    let r = case.filtered(max);
+    assert_eq!((aside(&r).len(), r.unmerged.len()), (0, 0));
+    assert_eq!(r.reduction, reduction);
+    assert_eq!(r.file_conflicts, conflicts);
+    r
+}
+
+#[test]
+fn nobody_loses_a_few_edits_whatever_others_do() {
+    let mut case = Case::default();
+    case.blob("base", &lines(40, &[]));
+    let of = |case: &mut Case, by: &str, n: usize| -> Vec<String> {
+        let one = |i: usize| {
+            let text = format!("{by} {i}");
+            case.edit(by, "f", "base", &lines(40, &[(i, &text)]), &[])
+        };
+        (0..n).map(one).collect()
+    };
+    let mine = of(&mut case, "a", 8);
+    assert_same(&case, USUAL);
+    let theirs = of(&mut case, "b", 12);
+    let r = case.filtered(USUAL);
+    assert_eq!(aside(&r), theirs[8..]);
+    for op in &mine {
+        assert_eq!(r.reduction.statuses[op], OperationStatus::Accepted);
+    }
+    assert_eq!(r.set_aside[0].limit, Limit::ConcurrentEdits);
+    // More that somebody answers for together with another is not too much for both.
+    case.people
+        .insert(theirs[8].clone(), vec!["b".into(), "c".into()]);
+    assert_eq!(aside(&case.filtered(USUAL)), theirs[9..]);
+}
+
+#[test]
+fn what_is_settled_or_was_built_on_stays_before_what_came_first() {
+    let mut case = Case::default();
+    case.blob("base", "1\n2");
+    let mut ops: Vec<String> = (0..12)
+        .map(|i| case.edit("a", "f", "base", &format!("{i}\n2"), &[]))
+        .collect();
+    // Another builds on one, somewhere else. That the author does so too says nothing.
+    case.edit("b", "g", "base", "b\n2", &[&ops[10]]);
+    case.edit("a", "h", "base", "a\n2", &[&ops[9]]);
+    case.settle(&ops[11].clone());
+    let r = case.filtered(USUAL);
+    let gone = ops.drain(6..10).collect::<Vec<_>>();
+    assert_eq!(aside(&r), gone);
+    // More that is settled counts, and nothing of it goes.
+    for op in &ops {
+        case.settle(&op.clone());
+    }
+    let r = case.filtered(USUAL);
+    assert_eq!(aside(&r), gone);
+    for op in &gone[..3] {
+        case.settle(&op.clone());
+    }
+    let r = case.filtered(USUAL);
+    assert_eq!(aside(&r), gone[3..]);
+}
+
+#[test]
+fn what_an_edit_was_built_on_is_there_without_it() {
+    let mut case = Case::default();
+    case.blob("base", &lines(30, &[]));
+    let under = case.edit("b", "f", "base", &lines(30, &[(20, "of b")]), &[]);
+    let name = |case: &Case| case.ops.last().unwrap().body.blob_oid.clone().unwrap();
+    let blob = name(&case);
+    for i in 0..8 {
+        let text = format!("a {i}");
+        case.edit("a", "f", "base", &lines(30, &[(i, &text)]), &[]);
+    }
+    let over = lines(30, &[(20, "of b"), (25, "a on top")]);
+    let last = case.edit("a", "f", &blob, &over, &[&under]);
+    let r = case.filtered(USUAL);
+    assert_eq!(aside(&r), [&last]);
+    assert_eq!(r.reduction.statuses[&under], OperationStatus::Accepted);
+    let text = case.text(&r.reduction, "f");
+    assert!(text.contains("of b") && text.contains("a 7") && !text.contains("on top"));
+}
+
+#[test]
+fn edits_that_one_wrote_on_top_of_each_other_go_together() {
+    let mut case = Case::default();
+    case.blob("base", &lines(30, &[]));
+    let other = case.edit("b", "f", "base", &lines(30, &[(20, "of b")]), &[]);
+    for i in 0..8 {
+        let text = format!("a {i}");
+        case.edit("a", "f", "base", &lines(30, &[(i, &text)]), &[]);
+    }
+    let mut chain: Vec<String> = Vec::new();
+    let mut base = "base".to_owned();
+    for i in 0..9 {
+        let deps: Vec<&str> = chain.last().map(String::as_str).into_iter().collect();
+        let text = format!("chain {i}");
+        let op = case.edit("a", "f", &base, &lines(30, &[(25, &text)]), &deps);
+        base = case.ops.last().unwrap().body.blob_oid.clone().unwrap();
+        chain.push(op);
+    }
+    let r = case.filtered(USUAL);
+    assert_eq!(aside(&r), chain);
+    assert_eq!(r.unmerged, []);
+    assert_eq!(r.reduction.statuses[&other], OperationStatus::Accepted);
+    assert!(case.text(&r.reduction, "f").contains("of b"));
+
+    // Each link is held by somebody else, so that they go one by one: all of the author's, at last.
+    let mut case = Case::default();
+    case.blob("base", &lines(30, &[]));
+    let other = case.edit("b", "f", "base", &lines(30, &[(20, "of b")]), &[]);
+    let mut last: Option<String> = None;
+    for i in 0..20 {
+        let on_top = last.as_deref().filter(|_| i > 8);
+        let deps: Vec<&str> = on_top.into_iter().collect();
+        let op = case.edit("a", "f", "base", &lines(30, &[(i, "a")]), &deps);
+        case.edit("c", &format!("g{i}"), "base", "c", &[&op]);
+        last = Some(op);
+    }
+    let r = case.filtered(USUAL);
+    assert_eq!(r.unmerged, []);
+    assert_eq!(r.reduction.statuses[&other], OperationStatus::Accepted);
+    assert_eq!(aside(&r).len(), 20);
+    assert_eq!(case.text(&r.reduction, "f"), lines(30, &[(20, "of b")]));
+}
+
+#[test]
+fn small_files_are_merged_whatever_is_in_them() {
+    let texts = [
+        "",
+        "1",
+        "2",
+        "1\n2",
+        "2\n1",
+        "0\n1\n2",
+        "1\n0\n2",
+        "longer\n2",
+        "1\nlonger\n\n",
+    ];
+    let mut case = Case::default();
+    for (n, text) in texts.iter().enumerate() {
+        case.blob(&format!("t{n}"), text);
+    }
+    let n = texts.len();
+    for at in 0..n.pow(4) {
+        let [base, a, b, c] = [1, n, n * n, n * n * n].map(|d| format!("t{}", at / d % n));
+        for (by, blob) in [("a", a), ("b", b), ("c", c)] {
+            let body = json!({ "kind": "edit_file", "path": format!("f{at}"), "blobOid": blob,
+                "baseBlobOid": base });
+            case.op(by, &[], body);
+        }
+    }
+    assert_same(&case, USUAL);
+}
+
+#[test]
+fn an_edit_that_was_set_aside_is_not_written_over_unseen() {
+    let mut case = Case::default();
+    case.blob("base", "1\n2");
+    let ops: Vec<String> = (0..9)
+        .map(|i| case.edit("a", "f", "base", &format!("{i}\n2"), &[]))
+        .collect();
+    let r = case.filtered(USUAL);
+    assert_eq!(aside(&r), [&ops[8]]);
+    // Somebody goes on from what they see.
+    let heads: Vec<&str> = r.reduction.head_ops.iter().map(String::as_str).collect();
+    case.edit("b", "f", "base", "1\nnew", &heads);
+    let r = case.filtered(USUAL);
+    // Now there is room for it.
+    assert_eq!(aside(&r), [""; 0]);
+    assert_eq!(case.text(&r.reduction, "f"), "8\nnew");
+}
+
+#[test]
+fn edits_of_one_file_are_counted_together_whatever_they_call_it() {
+    let mut case = Case::default();
+    case.blob("base", "1\n2");
+    let mut ops = Vec::new();
+    for i in 0..40 {
+        ops.push(case.edit("a", &format!("f{i}"), "base", &format!("{i}\n2"), &[]));
+    }
+    // Somebody else moves them all to one place, one after the other.
+    let mut last: Option<String> = None;
+    for i in 0..40 {
+        let deps: Vec<&str> = last.as_deref().into_iter().collect();
+        last = Some(case.rename("b", &format!("f{i}"), "f", &deps));
+    }
+    let r = case.filtered(USUAL);
+    assert_eq!(aside(&r), ops[8..]);
+    assert_eq!(
+        r.reduction.statuses[&last.unwrap()],
+        OperationStatus::Accepted
+    );
+    assert_eq!(r.reduction.tree.keys().collect::<Vec<_>>(), ["f"]);
+}
+
+#[test]
+fn an_edit_before_a_rename_counts_for_its_author() {
+    let mut case = Case::default();
+    case.blob("base", &lines(30, &[]));
+    let before: Vec<String> = (0..8)
+        .map(|i| case.edit("a", "f", "base", &lines(30, &[(i, "a")]), &[]))
+        .collect();
+    let deps: Vec<&str> = before.iter().map(String::as_str).collect();
+    let moved = case.rename("b", "f", "g", &deps);
+    let blob = case.ops[0].body.blob_oid.clone().unwrap();
+    for i in 0..8 {
+        case.edit("b", "g", &blob, &lines(30, &[(20 + i, "b")]), &[&moved]);
+    }
+    assert_eq!(aside(&case.filtered(USUAL)), [""; 0]);
+}
+
+#[test]
+fn whoever_has_the_most_edits_of_a_file_loses_some_first() {
+    let mut case = Case::default();
+    case.blob("base", &lines(20, &[]));
+    let single = case.edit("z", "f", "base", &lines(25, &[(20, "long")]), &[]);
+    for by in ["a", "b", "c"] {
+        for i in 0..8 {
+            case.edit(by, "f", "base", &lines(20, &[(i, by)]), &[]);
+        }
+    }
+    let max = |most: u64| {
+        move |l| match l {
+            Limit::ConcurrentEdits => most,
+            l => l.max(),
+        }
+    };
+    let count = |r: &Filtered, by: &str| {
+        let gone = aside(r);
+        let left =
+            |op: &&Operation| op.actor.id == by && !gone.contains(&op.oid.as_deref().unwrap());
+        case.ops.iter().filter(left).count()
+    };
+    for (most, each) in [(25, 8), (24, 7), (10, 3), (4, 1)] {
+        let r = case.filtered(&max(most));
+        assert_eq!(["a", "b", "c"].map(|by| count(&r, by)), [each; 3]);
+        assert_eq!(r.reduction.statuses[&single], OperationStatus::Accepted);
+        assert_eq!(r.unmerged, []);
+    }
+    // Not even one each: the file is not merged. Nothing of it is settled, so the first is shown.
+    let r = case.filtered(&max(3));
+    assert_eq!(r.unmerged, [("f".to_owned(), Limit::ConcurrentEdits)]);
+    assert_eq!(aside(&r).len(), case.ops.len() - 1);
+    assert!(case.text(&r.reduction, "f").contains("long"));
+    // By lines too.
+    let by_lines = |l| match l {
+        Limit::LinesTimesEdits => 25 * 7,
+        l => l.max(),
+    };
+    let r = case.filtered(&by_lines);
+    assert_eq!(count(&r, "a"), 2);
+    assert_eq!(r.reduction.statuses[&single], OperationStatus::Accepted);
+}
+
+#[test]
+fn what_a_person_chose_is_not_taken_back_edit_by_edit() {
+    let mut case = Case::default();
+    case.blob("base", "1\n2");
+    let first = case.edit("b", "f", "base", "settled\n2", &[]);
+    case.settle(&first);
+    let ops: Vec<String> = (0..9)
+        .map(|i| case.edit("a", "f", "base", &format!("{i}\n2"), &[]))
+        .collect();
+    let decision = json!({ "oid": "d", "conflictId": "c", "chosenOps": ops,
+        "rejectedOps": [first], "reason": "r", "policyVersion": "t", "createdAt": "t",
+        "decidedBy": { "kind": "human", "id": "h" } });
+    let decision = Value::from_json(&decision.to_string()).unwrap();
+    case.decisions = vec![decision.to_typed().unwrap()];
+    let r = case.filtered(USUAL);
+    assert_eq!(r.unmerged, [("f".to_owned(), Limit::ConcurrentEdits)]);
+    assert_eq!(aside(&r), ops);
+    assert_eq!(case.text(&r.reduction, "f"), "settled\n2");
+}
+
+#[test]
+fn a_file_takes_the_same_and_gives_the_same_next_to_any_other() {
+    let mut case = Case::default();
+    case.blob("base", &lines(40, &[]));
+    let texts = [lines(40, &[(3, "x")]), lines(40, &[(3, "y"), (9, "z")])];
+    let bodies = |path: &str| {
+        [0, 1].map(|n| {
+            json!({ "kind": "edit_file", "path": path, "blobOid": format!("t{n}"),
+                "baseBlobOid": "base" })
+        })
+    };
+    for (n, text) in texts.iter().enumerate() {
+        case.blob(&format!("t{n}"), text);
+    }
+    for (by, body) in ["a", "b"].iter().zip(bodies("f")) {
+        case.op(by, &[], body);
+    }
+    let one = case.filtered(USUAL);
+    // Another file with the very same contents.
+    for (by, body) in ["a", "b"].iter().zip(bodies("g")) {
+        case.op(by, &[], body);
+    }
+    let two = case.filtered(USUAL);
+    assert_eq!(two.merged[0], one.merged[0]);
+    assert_eq!(two.merged[1].2, one.merged[0].2);
+    assert_eq!(two.reduction.tree["f"], one.reduction.tree["f"]);
+    let twice = 2 * one.used.compared_lines;
+    assert_eq!(two.used.compared_lines, twice);
+    // With room for one, the first is merged. The other is not half merged.
+    let max = |l| match l {
+        Limit::ComparedLines => twice - 1,
+        l => l.max(),
+    };
+    let r = case.filtered(&max);
+    assert_eq!(r.unmerged, [("g".to_owned(), Limit::ComparedLines)]);
+    assert_eq!(r.reduction.tree["f"], one.reduction.tree["f"]);
+    assert_eq!(case.text(&r.reduction, "g"), texts[0]);
+}
+
+#[test]
+fn what_was_settled_is_shown_where_there_is_no_room() {
+    let mut case = Case::default();
+    case.blob("base", &lines(20, &[]));
+    for n in 0..6 {
+        let path = format!("f{n}");
+        let old = case.edit("a", &path, "base", &lines(20, &[(1, "old")]), &[]);
+        let too = case.edit("b", &path, "base", &lines(20, &[(1, "too"), (5, "b")]), &[]);
+        case.settle(&old);
+        case.settle(&too);
+        for (by, at) in [("a", 8), ("b", 9), ("c", 1)] {
+            let long = lines(20 + n, &[(at, "new")]);
+            case.edit(by, &path, "base", &long, &[]);
+        }
+    }
+    let full = case.filtered(USUAL);
+    assert_eq!(full.unmerged, []);
+    let head = case.alone().filtered(USUAL);
+    let floor = case.cost(USUAL).unwrap();
+    let mut seen = HashSet::new();
+    for limit in [
+        Limit::ComparedLines,
+        Limit::ReadBytes,
+        Limit::ConflictBytes,
+        Limit::SettledEdits,
+        Limit::TotalLines,
+        Limit::MergedBytes,
+    ] {
+        let of = |c: Cost| match limit {
+            Limit::ComparedLines => c.compared_lines,
+            Limit::ReadBytes => c.read_bytes,
+            Limit::ConflictBytes => c.conflict_bytes,
+            Limit::SettledEdits => c.settled_edits,
+            Limit::TotalLines => c.total_lines,
+            _ => c.held_bytes.max(c.merging_bytes),
+        };
+        // From just enough for what is settled to more than enough for all.
+        let (low, high) = (of(floor), 40 * of(full.used));
+        for step in 0..=20 {
+            let most = low + (high - low) * step * step / 400;
+            let max = |l: Limit| if l == limit { most } else { l.max() };
+            let r = case.filtered(&max);
+            assert!(of(r.used) <= most, "{limit:?}");
+            seen.insert(r.unmerged.len());
+            let out: Vec<&str> = r.unmerged.iter().map(|u| u.0.as_str()).collect();
+            for n in 0..6 {
+                let path = format!("f{n}");
+                let same_as = if out.contains(&path.as_str()) {
+                    &head
+                } else {
+                    &full
+                };
+                assert_eq!(r.reduction.tree[&path], same_as.reduction.tree[&path]);
+            }
+            assert!(aside(&r).iter().all(|op| !case.settled.contains(*op)));
+        }
+        // What is settled is never left out.
+        let max = |l: Limit| if l == limit { low - 1 } else { l.max() };
+        let refused = case.input(|i, f| materialize_filtered(i, f, &max, &|| false));
+        assert!(matches!(refused, Err(ReduceError::LimitExceeded { limit: l, .. }) if l == limit));
+        assert!(case.cost(&max).is_err());
+    }
+    assert!(
+        seen.contains(&0) && seen.contains(&6) && seen.len() > 3,
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn what_settled_operations_take_is_measured() {
+    let mut case = Case::default();
+    for n in 0..8 {
+        case.blob(&format!("base{n}"), &lines(200, &[(n, "base")]));
+    }
+    for i in 0..40 {
+        let by = format!("p{}", i % 10);
+        let text = lines(200, &[(100 + i % 7, &by), (150, &i.to_string())]);
+        let op = case.edit(&by, "f", &format!("base{}", i % 8), &text, &[]);
+        case.settle(&op);
+    }
+    case.edit("x", "f", "base0", &lines(200, &[(3, "open")]), &[]);
+    let cost = case.cost(USUAL).unwrap();
+    let alone = case.alone();
+    let used = alone.filtered(USUAL).used;
+    assert_eq!(
+        Cost {
+            held_bytes: used.held_bytes,
+            ..cost
+        },
+        used
+    );
+    assert_eq!(cost.concurrent_edits, 40);
+    // Exactly as much is needed without the filter.
+    let limits: [(Limit, u64); 5] = [
+        (Limit::ComparedLines, cost.compared_lines),
+        (Limit::ReadBytes, cost.read_bytes),
+        (Limit::TotalLines, cost.total_lines),
+        (Limit::SettledEdits, cost.settled_edits),
+        (Limit::ConflictBytes, cost.conflict_bytes),
+    ];
+    for (limit, most) in limits {
+        let max = |l, most| if l == limit { most } else { u64::MAX };
+        assert!(alone.whole(&|l| max(l, most)).is_ok(), "{limit:?}");
+        assert!(alone.whole(&|l| max(l, most - 1)).is_err(), "{limit:?}");
+    }
+}
+
+#[test]
+fn many_files_edited_from_an_old_base_are_all_merged() {
+    let mut case = Case::default();
+    case.blob("base", &lines(300, &[]));
+    for n in 0..1_000 {
+        let path = format!("f{n}");
+        let old = case.edit("a", &path, "base", &lines(300, &[(9, "old")]), &[]);
+        case.settle(&old);
+        case.edit(
+            "b",
+            &path,
+            "base",
+            &lines(300, &[(9, "new"), (99, "b")]),
+            &[],
+        );
+    }
+    let r = assert_same(&case, USUAL);
+    // What was used counts, not what was expected. In a smaller space that decides.
+    let expected: u64 = r.merged.iter().map(|m| m.1.conflict_bytes).sum();
+    let max = |l| match l {
+        Limit::ConflictBytes => expected / 3,
+        l => l.max(),
+    };
+    assert!(r.used.conflict_bytes < expected / 4);
+    assert_eq!(case.filtered(&max).unmerged, []);
+}
+
+#[test]
+fn long_files_are_merged_by_line() {
+    // Two edits of a file, and one person's own edits of a very long one.
+    let mut case = Case::default();
+    for (path, n) in [("f", 5_000), ("g", 20_000)] {
+        case.blob(path, &lines(n, &[]));
+        case.edit("a", path, path, &lines(n, &[(9, "a")]), &[]);
+        case.edit("b", path, path, &lines(n, &[(n - 9, "b")]), &[]);
+    }
+    case.blob("h", &lines(30_000, &[]));
+    for i in 0..2 {
+        let text = i.to_string();
+        case.edit("a", "h", "h", &lines(30_000, &[(9 + i, &text)]), &[]);
+    }
+    let r = assert_same(&case, USUAL);
+    // It is more than one alone may take before others, but there was room.
+    let (path, expected, _) = r.merged.last().unwrap();
+    assert_eq!(path, "h");
+    assert!(expected.compared_lines > Limit::ComparedLines.max() / 8);
+}
+
+#[test]
+fn the_many_files_of_one_do_not_keep_out_those_of_others() {
+    let mut case = Case::default();
+    case.blob("base", &lines(20, &[]));
+    case.blob("long", &lines(60, &[]));
+    for n in 0..1_900 {
+        let path = format!("f{n:04}");
+        // Next to what is settled, or among themselves.
+        let old = case.edit("c", &path, "base", &lines(20, &[(1, "old")]), &[]);
+        case.settle(&old);
+        case.edit("a", &path, "base", &lines(20, &[(1, "new")]), &[]);
+    }
+    let ours = [("b", 5), ("c", 50)];
+    let ours = ours.map(|(by, at)| case.edit(by, "z", "long", &lines(60, &[(at, by)]), &[]));
+    let all = case.filtered(USUAL);
+    assert_eq!(all.unmerged, []);
+    let max = |l| match l {
+        Limit::ComparedLines => all.used.compared_lines / 2,
+        l => l.max(),
+    };
+    let r = case.filtered(&max);
+    assert!(r.unmerged.len() > 100);
+    assert!(r.unmerged.iter().all(|u| u.0 != "z"));
+    for op in &ours {
+        assert_eq!(r.reduction.statuses[op], OperationStatus::Accepted);
+    }
+    // They had what was left all the same, and not only their share.
+    let theirs = r.merged.iter().filter(|m| m.0 != "z");
+    let theirs: u64 = theirs.map(|m| m.2.compared_lines).sum();
+    assert!(theirs > max(Limit::ComparedLines) / 8);
+}
+
+#[test]
+fn files_that_a_chosen_rename_connects_are_merged_together() {
+    let mut case = Case::default();
+    case.blob("base", &lines(20, &[]));
+    let first = case.op(
+        "a",
+        &[],
+        json!({ "kind": "put_file", "path": "f", "blobOid": "base" }),
+    );
+    let one = case.rename("a", "f", "g", &[&first]);
+    let two = case.rename("b", "f", "h", &[&first]);
+    case.edit("c", "f", "base", &lines(20, &[(3, "c")]), &[&first]);
+    case.edit("d", "g", "base", &lines(20, &[(3, "d"), (9, "d")]), &[&one]);
+    case.edit("e", "g", "base", &lines(20, &[(3, "e")]), &[&one]);
+    let decision = json!({ "oid": "d", "conflictId": "c", "chosenOps": [one, two],
+        "rejectedOps": [], "reason": "r", "policyVersion": "t", "createdAt": "t",
+        "decidedBy": { "kind": "human", "id": "h" } });
+    let decision = Value::from_json(&decision.to_string()).unwrap();
+    case.decisions = vec![decision.to_typed().unwrap()];
+    assert_same(&case, USUAL);
+    // If there is no room they are all shown as they were settled, the renames too.
+    case.settle(&first);
+    let none = |l: Limit| if l == Limit::ReadBytes { 0 } else { l.max() };
+    let r = case.filtered(&none);
+    let paths: Vec<&String> = r.reduction.tree.keys().collect();
+    assert_eq!(r.unmerged.len(), 1);
+    assert_eq!(paths, ["f"]);
+    assert!(
+        [&one, &two]
+            .iter()
+            .all(|op| aside(&r).contains(&op.as_str()))
+    );
+}
+
+#[test]
+fn what_follows_by_way_of_what_is_held_back_counts_once() {
+    let mut case = Case::default();
+    case.blob("base", "1\n2");
+    let mut last: Vec<String> = Vec::new();
+    for i in 0..12 {
+        let deps: Vec<&str> = last.iter().map(String::as_str).collect();
+        let op = case.edit("a", "f", "base", &format!("{i}\n2"), &deps);
+        // Two in a row are held back.
+        case.held.insert(format!("h{i}"), vec![op].into());
+        let next = vec![format!("h{i}")];
+        case.held.insert(format!("k{i}"), next.into());
+        last = vec![format!("k{i}")];
+    }
+    assert_same(&case, USUAL);
+    case.held.clear();
+    assert_eq!(aside(&case.filtered(USUAL)).len(), 4);
+}
