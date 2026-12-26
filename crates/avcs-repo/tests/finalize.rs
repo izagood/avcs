@@ -3554,12 +3554,14 @@ fn whoever_brings_it_about_does_not_approve_that_however_the_head_was_made() {
 /// An edit of the file "a", built on `deps`, that makes `[from, to]` of its contents.
 fn edit(t: &Team, [from, to]: [&str; 2], deps: &[&str], (by, key): (&str, &Keypair)) -> String {
     let [base, blob] = [from, to].map(|content| t.r.blob(content));
+    // What knows of more comes later.
+    let lamport = 2 + i64::from(from != LINES);
     t.r.put(
         json!({ "type": "operation", "sessionOid": "s", "intentOid": t.r.intent(),
             "actor": { "kind": "ai_agent", "id": by },
             "target": { "entityKind": "file", "entityId": "a" },
             "body": { "kind": "edit_file", "path": "a", "blobOid": blob, "baseBlobOid": base },
-            "causalDeps": deps, "declaredPurpose": "p", "lamport": 2, "createdAt": "t" }),
+            "causalDeps": deps, "declaredPurpose": "p", "lamport": lamport, "createdAt": "t" }),
         Some(key),
     )
 }
@@ -3590,21 +3592,15 @@ fn leaves(t: &Team) -> (Vec<String>, bool) {
 
 #[test]
 fn whoever_makes_others_lines_win_does_not_approve_that() {
-    for (rejects, both, later) in (0..8).map(|n| (n & 1 > 0, n & 2 > 0, n & 4 > 0)) {
-        let case = format!("{rejects} {both} {later}");
+    for (rejects, both) in (0..4).map(|n| (n & 1 > 0, n & 2 > 0)) {
+        let case = format!("{rejects} {both}");
         let (t, second, ai, [first, old]) = edited();
         let other = t.write("b");
         for op in [&old, &other] {
             t.r.passes(op, "ci:x", Some(&t.ci));
         }
         advance(&t);
-        let [base, ours] = [LINES.to_owned(), with("2", "ours")];
-        let new = edit(&t, [&base, &with("2", "new")], &[&first], ("ai:b", &ai));
-        if later {
-            // What is built on the head keeps its line.
-            let to = ours.replace('5', "more");
-            edit(&t, [&ours, &to], &[&old], ("ai:b", &ai));
-        }
+        let new = edit(&t, [LINES, &with("2", "new")], &[&first], ("ai:b", &ai));
         t.r.passes(&new, "ci:x", Some(&t.ci));
         assert!(
             content(&t, "a").contains("ours"),
@@ -3674,7 +3670,7 @@ fn whoever_changes_no_lines_of_the_head_may_approve() {
             3 => edit(LINES, &with("2", "next"), &on_first),
             // Whoever knew of it changes it, and somebody else something else.
             _ => {
-                edit(LINES, &with("5", "far"), &on_first);
+                edit(&ours, &ours.replace('5', "far"), &[&old]);
                 edit(&ours, &ours.replace("ours", "next"), &[&old])
             }
         };
@@ -3695,5 +3691,29 @@ fn whoever_changes_no_lines_of_the_head_may_approve() {
         }
         assert_eq!(leaves(&t), (vec![], false), "{n}");
         assert_eq!(approved_by(&t, "human:r", &t.reviewer), "finalized", "{n}");
+    }
+}
+
+#[test]
+fn lines_of_the_head_are_looked_at_whatever_is_built_on_them() {
+    for (n, line) in ["2", "4"].into_iter().enumerate() {
+        let (t, _, ai, [first, old]) = edited();
+        advance(&t);
+        let ours = with("2", "ours");
+        let to = if n == 0 { "5" } else { "ours" };
+        let next = edit(
+            &t,
+            [&ours, &ours.replace(to, "next")],
+            &[&old],
+            ("ai:a", &t.ai),
+        );
+        assert_eq!(leaves(&t), (vec![], false), "{n}");
+        // Its author knew nothing of the head.
+        edit(&t, [LINES, &with(line, "new")], &[&first], ("ai:b", &ai));
+        t.r.passes(&next, "ci:x", Some(&t.ci));
+        let now = content(&t, "a");
+        let stays = now.contains("ours") || now.contains("next") && n == 1;
+        assert!(!stays, "{n}: {now}");
+        assert_eq!(leaves(&t), (vec![old], true), "{n}: {now}");
     }
 }

@@ -11,7 +11,8 @@ use avcs_reducer::merge3::diff_hunks;
 use crate::RepoError;
 use crate::read::{Contents, Source};
 
-/// The edits that were accepted of files where not all of them were built on each other.
+/// The edits of files where not all of them were built on each other, also those that others
+/// replaced since, and what else was put there. None that was rejected.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Edits {
     files: Vec<Edited>,
@@ -31,14 +32,17 @@ struct Edit {
     op: String,
     base: Option<String>,
     blob: Option<String>,
+    /// It put the file there, whatever it held before.
+    whole: bool,
 }
 
 impl Edits {
     pub fn of(ops: &[Operation], now: &Reduction) -> Self {
+        use OperationStatus::{Accepted, Superseded};
         let oid = |op: &Operation| op.oid.clone().unwrap_or_default();
         let there = |op: &&Operation| {
             let status = now.statuses.get(op.oid.as_deref().unwrap_or_default());
-            status == Some(&OperationStatus::Accepted)
+            matches!(status, Some(Accepted | Superseded))
         };
         let path = |op: &Operation, path: &Option<String>| {
             path.clone()
@@ -48,7 +52,7 @@ impl Edits {
         let mut names: Vec<[String; 2]> = Vec::new();
         for op in ops.iter().filter(there) {
             match op.body.kind {
-                OperationKind::EditFile => {
+                OperationKind::EditFile | OperationKind::PutFile => {
                     edits.entry(path(op, &op.body.path)).or_default().push(op);
                 }
                 OperationKind::RenameFile => {
@@ -57,7 +61,8 @@ impl Edits {
                 _ => {}
             }
         }
-        if edits.is_empty() {
+        let is_edit = |op: &&Operation| op.body.kind == OperationKind::EditFile;
+        if !edits.values().flatten().any(is_edit) {
             return Self::default();
         }
         let mut files: Vec<Edited> = Vec::new();
@@ -66,13 +71,14 @@ impl Edits {
             let of: Vec<&Operation> = of.copied().collect();
             let below: HashSet<&String> = of.iter().flat_map(|op| op.causal_deps.iter()).collect();
             let last = of.iter().filter(|op| !below.contains(&oid(op)));
-            if last.take(2).count() < 2 {
+            if last.take(2).count() < 2 || !of.iter().any(is_edit) {
                 continue;
             }
             let edits = of.into_iter().map(|op| Edit {
                 op: oid(op),
                 base: op.body.base_blob_oid.clone(),
                 blob: op.body.blob_oid.clone(),
+                whole: !is_edit(&op),
             });
             files.push(Edited {
                 paths,
@@ -126,7 +132,10 @@ impl Edits {
                 changes: HashMap::new(),
                 left: &mut left,
             };
-            let own = file.edits.iter().filter(|e| head.contains(&e.op));
+            let own = file
+                .edits
+                .iter()
+                .filter(|e| !e.whole && head.contains(&e.op));
             for edit in own {
                 let above = above.get_or_insert_with(|| self.above());
                 if look.is_outdone(edit, file, above, [&was, &is])? != Some(false) {
@@ -153,7 +162,7 @@ impl Edited {
     /// Whether some of the edits are among `head` and others are not.
     fn is_mixed(&self, head: &HashSet<String>) -> bool {
         let own = |e: &Edit| head.contains(&e.op);
-        self.edits.iter().any(own) && !self.edits.iter().all(own)
+        self.edits.iter().any(|e| own(e) && !e.whole) && !self.edits.iter().all(own)
     }
 }
 
@@ -262,6 +271,8 @@ impl Look<'_> {
             };
             // What others wrote there, and what is written there by whoever knew of the edit.
             let (mut others, mut later) = (HashSet::new(), HashSet::new());
+            // Whether the latter took it back.
+            let mut back = false;
             let mut seen = HashSet::new();
             for other in file.edits.iter().filter(|e| e.op != edit.op) {
                 let is_later = after.contains(other.op.as_str());
@@ -275,12 +286,13 @@ impl Look<'_> {
                         let of = if is_later { &mut later } else { &mut others };
                         of.insert(lines);
                     }
+                    Some(None) => back |= is_later,
                     Some(_) => {}
                 }
             }
             let is_lost = |lines: &Option<Vec<String>>| {
                 let Some(lines) = lines else {
-                    return !others.is_empty();
+                    return !back;
                 };
                 let theirs = |other: &&Vec<String>| {
                     !other.is_empty() && contains(lines, other) && !contains(&wrote, other)
