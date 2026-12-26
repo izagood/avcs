@@ -1,7 +1,7 @@
 # Rust 구현
 
 AVCS의 Rust 구현이다. TypeScript 구현(`src/`)과 **형식으로만** 맞물린다 — 같은 `.avcs` 디렉터리를
-서로 읽고 쓰고, 같은 이력을 같은 트리로 접는다. `Repo` 계층은 뷰를 골라 접는 것과 finalize 판정까지 있다. integrate 와
+서로 읽고 쓰고, 같은 이력을 같은 트리로 접는다. `Repo` 계층은 뷰를 골라 접는 것과 finalize·integrate 판정까지 있다.
 허브, CLI, MCP 는 아직 TypeScript 에만 있고, npm 패키지에도 Rust 코드는 들어가지 않는다.
 
 | crate | 맡은 것 | 대응하는 TS |
@@ -10,7 +10,7 @@ AVCS의 Rust 구현이다. TypeScript 구현(`src/`)과 **형식으로만** 맞�
 | `avcs-objects` | 오브젝트 타입 | `src/objects` |
 | `avcs-reducer` | 상태 접기·줄 단위 3-way 머지·정책 | `src/reducer`, `src/merge`, `src/policy` |
 | `avcs-store` | 디스크 저장소·로그·팩·ref·잠금·redaction·키 파일 | `src/store`, `src/api/keystore.ts` |
-| `avcs-repo` | 뷰의 작업 고르기·서명 관문·격리·finalize 판정 | `src/api/repo.ts` 의 일부 |
+| `avcs-repo` | 뷰의 작업 고르기·서명 관문·격리·finalize·integrate 판정 | `src/api/repo.ts` 의 일부 |
 
 ```sh
 cargo test --workspace   # 단위 시험 + spec/canonical-vectors.json
@@ -237,6 +237,23 @@ AVCS_CROSS_SEED=<seed> npm run cross   # 차분 시험이 어긋났을 때 그 s
 - `finalize_until` 은 `fold_view_until` 처럼 부르는 쪽이 준 함수가 참을 돌려주면 멈춘다(`RepoError::is_stopped`). 다른 프로세스의
   잠금을 기다리는 동안과 head 를 쓰기 직전에도 묻는다. 멈추면 head 와 저장된 기록은 그대로이고 잠금은 바로 풀린다.
 - 거절한 까닭과 관련된 oid 는 `Refusal` 에, 넘은 상한은 `RepoError::limit` 에 실린다.
+
+체크포인트를 지금 head 와 합칠 때(`avcs-repo` 의 `integrate`):
+
+- 흐름은 TS 의 `submitIntegration` 과 같다. 체크포인트가 head 를 담고 있으면 그대로 head 가 되고, 아니면 둘의 작업만 합친 새
+  체크포인트를 만든다. 충돌이면 다시 고를 것을, 합친 트리의 증거가 필요하면 그 트리를 알린다. 기다리는 증거는 한 번에 하나이고,
+  `.avcs/queue/<뷰>.json` 과 `integration` 기록의 형식도 TS 와 같다. `test/cross/integrate.test.ts` 가 답과 기록을 견준다.
+- head 가 될 것은 finalize 와 같은 함수로 본다. 그래서 위의 finalize 규칙이 그대로 붙는다(역할, 이력, 트리, 쓴 사람, 검사, 승인의
+  `replaces`). 승인은 요청한 체크포인트의 것을 센다. 승인을 요구하는 뷰에서는 그 체크포인트의 작업이 그 `treeHash` 를 내야 한다.
+- 요청한 사람은 `integrate_message` 에 서명해야 한다. TS 는 허브가 서명을 보고, `submitIntegration` 은 보지 않는다. 멤버가 서명하지
+  않은 요청은 기록하지 않고, 기다리는 줄도 바꾸지 않는다.
+- 물려받을 검사(`carried`)도 저장된 증거에서 다시 구한다. 새 체크포인트의 `evidence` 에는 그렇게 구한 것을 적는다.
+- 합친 트리의 증거는 그 이력에서 `accepted` 인 작업에 대한 것만 센다. TS 는 트리만 본다.
+- 작업 공간(`workspace`)의 체크포인트는 finalize 처럼 거절한다. TS 는 finalize 만 거절한다.
+- 접을 때 뺀 편집이나 합치지 않은 파일이 있으면 `Refusal::Unmerged` 로 거절한다. head 위에 다시 만들면 된다.
+- 충돌과 함께 알리는 앞선 결정은 인정되는 것만이다.
+- 요청 이름(`ticket`)은 영문자·숫자·`.`·`_`·`-` 로 된 1~128 자다.
+- 미리 보기(`dry_run`)는 head, 줄, 기록을 바꾸지 않는다. TS 처럼 체크포인트는 저장한다.
 
 일부러 TS 와 다르게 한 것:
 
