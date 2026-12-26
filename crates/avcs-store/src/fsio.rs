@@ -43,7 +43,25 @@ impl Durability {
 
     /// Everything [`replace`](Self::replace) does except the last step, putting it in place.
     pub(crate) fn stage(self, path: &Path, data: &[u8]) -> Result<Staged, StoreError> {
-        let (tmp, mut f) = create_beside(path, || TMP.fetch_add(1, Ordering::Relaxed))?;
+        self.stage_with(path, data, OpenOptions::new().write(true))
+    }
+
+    /// [`stage`](Self::stage) a file that nobody but its owner can read at any time.
+    pub(crate) fn stage_private(self, path: &Path, data: &[u8]) -> Result<Staged, StoreError> {
+        let mut open = OpenOptions::new();
+        open.write(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+        self.stage_with(path, data, &mut open)
+    }
+
+    fn stage_with(
+        self,
+        path: &Path,
+        data: &[u8],
+        open: &mut OpenOptions,
+    ) -> Result<Staged, StoreError> {
+        let (tmp, mut f) = create_beside(path, open, || TMP.fetch_add(1, Ordering::Relaxed))?;
         let staged = Staged {
             tmp,
             path: path.to_owned(),
@@ -82,7 +100,7 @@ impl Durability {
         }
     }
 
-    fn sync_parent(self, path: &Path) -> Result<(), StoreError> {
+    pub(crate) fn sync_parent(self, path: &Path) -> Result<(), StoreError> {
         path.parent().map_or(Ok(()), |dir| self.sync_dir(dir))
     }
 
@@ -133,15 +151,16 @@ pub(crate) fn is_temporary(name: &str) -> bool {
     ends_with(".tmp-", &number) || ends_with(".tmp.new-", &random)
 }
 
-/// Create a file that is to become `path`, under the first free one of the names that `next`
-/// numbers.
+/// Create a file that is to become `path` as `open` says, under the first free one of the names that
+/// `next` numbers.
 fn create_beside(
     path: &Path,
+    open: &mut OpenOptions,
     mut next: impl FnMut() -> u64,
 ) -> Result<(PathBuf, File), StoreError> {
     loop {
         let tmp = tmp_path(path, *PROCESS, next());
-        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+        match open.create_new(true).open(&tmp) {
             Ok(f) => return Ok((tmp, f)),
             // Not made by this process. It may share its content with an object: leave it alone.
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
@@ -377,7 +396,10 @@ mod tests {
             }
         }
         let mut numbers = 0..;
-        let (tmp, mut f) = create_beside(&path, || numbers.next().unwrap()).unwrap();
+        let (tmp, mut f) = create_beside(&path, OpenOptions::new().write(true), || {
+            numbers.next().unwrap()
+        })
+        .unwrap();
         f.write_all(b"other").unwrap();
         assert_eq!(tmp, tmp_path(&path, *PROCESS, 2));
         assert!(!tmp.to_string_lossy().contains(".tmp-"));

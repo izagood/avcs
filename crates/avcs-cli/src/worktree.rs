@@ -79,7 +79,7 @@ pub fn commit(args: &Args, output: &mut Output) -> Result<(), CliError> {
     refuse_shared(&store, "committed")?;
     let keys = Keys::of(&store)?;
     let author = keys.author(args.needed_value("--author")?)?;
-    let signer = keys.signer(&author.id, output)?;
+    let signer = keys.signer(&author.id)?;
     let scope = match args.needed_value("--line")? {
         Some("main") => Scope::default(),
         Some(line) => {
@@ -138,7 +138,7 @@ pub fn import(args: &Args, output: &mut Output) -> Result<(), CliError> {
     let dir = home.join(from);
     let keys = Keys::of(&store)?;
     let author = keys.author(args.needed_value("--author")?)?;
-    let signer = keys.signer(&author.id, output)?;
+    let signer = keys.signer(&author.id)?;
     let message = args.value("-m").or(args.value("--message"));
     let message = message.map_or_else(|| format!("import {from}"), str::to_owned);
     let ignored = Ignored::of(&dir)?;
