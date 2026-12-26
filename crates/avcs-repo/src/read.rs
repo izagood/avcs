@@ -27,6 +27,8 @@ pub(crate) struct Source<'a> {
     store: &'a ObjectStore,
     stop: &'a dyn Fn() -> bool,
     memo: Option<&'a Memo>,
+    /// The most bytes of [`Limit::ObjectBytes`], if that is less than usual.
+    memory: u64,
 }
 
 impl<'a> Source<'a> {
@@ -36,8 +38,12 @@ impl<'a> Source<'a> {
 
     /// Fails with [`ReduceError::Stopped`] once `stop` returns true.
     pub fn until(store: &'a ObjectStore, stop: &'a dyn Fn() -> bool) -> Self {
-        let memo = None;
-        Self { store, stop, memo }
+        Self {
+            store,
+            stop,
+            memo: None,
+            memory: u64::MAX,
+        }
     }
 
     /// The same, where each operation is [read](read_operation) from the store once, as far as
@@ -45,6 +51,18 @@ impl<'a> Source<'a> {
     pub fn with(self, memo: &'a Memo) -> Self {
         let memo = Some(memo);
         Self { memo, ..self }
+    }
+
+    /// The same, but what is held of the objects may take up `memory` bytes at most.
+    pub fn within(self, memory: u64) -> Self {
+        Self { memory, ..self }
+    }
+
+    /// Counts what is held of the objects.
+    pub fn held(self) -> Meter {
+        let mut held = Meter::new(Limit::ObjectBytes);
+        held.max = held.max.min(self.memory);
+        held
     }
 
     pub fn stop(self) -> &'a dyn Fn() -> bool {
@@ -563,6 +581,39 @@ impl Contents {
         Ok(self.read(store, oid, |_| Ok(()))?.0)
     }
 
+    /// Read the content `oid`, of at most `max` bytes, to hand it out. Each blob has to be what its
+    /// oid stands for. Little more than `max` is read to find out that there is more.
+    pub fn exactly(store: Source, oid: &str, max: u64) -> Result<Vec<u8>, RepoError> {
+        let mut reading = Self::default();
+        // The list of the parts counts too, and so does a small part for more than it is.
+        let more = max.saturating_add(max / 256 + 2 * LEAST_PART);
+        reading.read.max = reading.read.max.min(more);
+        let whole = reading.sound(store, oid, false)?;
+        let mut out = Vec::new();
+        match parts(&whole) {
+            None => out = decode_lenient(&whole.data),
+            Some(parts) => {
+                for part in parts {
+                    out.extend(decode_lenient(&reading.sound(store, part, true)?.data));
+                }
+            }
+        }
+        no_longer_than(max, &out)?;
+        Ok(out)
+    }
+
+    /// [`blob`](Self::blob), if this copy is what `oid` stands for.
+    fn sound(&mut self, store: Source, oid: &str, part: bool) -> Result<Blob, RepoError> {
+        let obj = self.object(store, oid, part)?;
+        if check_oid(oid, &obj).is_err() {
+            return Err(match is_redacted(store, oid, &obj)? {
+                true => RepoError::Redacted(oid.to_owned()),
+                false => RepoError::Mismatch(oid.to_owned()),
+            });
+        }
+        as_blob(oid, &obj, part)
+    }
+
     /// Read one content. Also returns about how many bytes it takes up. As soon as more of that is
     /// known, and before the memory is used, `room` is asked whether there is so much.
     fn read(
@@ -602,6 +653,16 @@ impl Contents {
     /// It is malformed only if it was stored like that, which is the same wherever it is read. If
     /// it is not what its oid stands for either, this copy is damaged: [`RepoError::Mismatch`].
     fn blob(&mut self, store: Source, oid: &str, part: bool) -> Result<Blob, RepoError> {
+        let obj = self.object(store, oid, part)?;
+        let blob = as_blob(oid, &obj, part);
+        if blob.is_err() {
+            check_oid(oid, &obj)?;
+        }
+        blob
+    }
+
+    /// Read and count the object `oid`, which should be a blob.
+    fn object(&mut self, store: Source, oid: &str, part: bool) -> Result<Value, RepoError> {
         // Such a blob will never arrive.
         if !is_oid_of("blob", oid) {
             return Err(RepoError::malformed(oid, "not the oid of a blob"));
@@ -612,18 +673,24 @@ impl Contents {
         let bytes = (data / 4 * 3).max(rest.saturating_sub(BLOB_FIELDS));
         self.read
             .add(bytes.max(if part { LEAST_PART } else { 0 }))?;
-        let blob = as_typed(oid, &obj, "blob").and_then(|blob: Blob| {
-            // Nothing writes such a content, and each level would multiply the parts to read.
-            if part && blob.chunked == Some(true) {
-                return Err(RepoError::malformed(oid, "a part that has parts itself"));
-            }
-            Ok(blob)
-        });
-        if blob.is_err() {
-            check_oid(oid, &obj)?;
-        }
-        blob
+        Ok(obj)
     }
+}
+
+fn as_blob(oid: &str, obj: &Value, part: bool) -> Result<Blob, RepoError> {
+    let blob: Blob = as_typed(oid, obj, "blob")?;
+    // Nothing writes such a content, and each level would multiply the parts to read.
+    if part && blob.chunked == Some(true) {
+        return Err(RepoError::malformed(oid, "a part that has parts itself"));
+    }
+    Ok(blob)
+}
+
+/// Fail if `content` has more than `max` bytes.
+pub(crate) fn no_longer_than(max: u64, content: &[u8]) -> Result<(), RepoError> {
+    let mut length = Meter::new(Limit::ReadBytes);
+    length.max = length.max.min(max);
+    length.add(content.len() as u64)
 }
 
 /// What is stored of a content. The greatest of several says how it is with all of them.
