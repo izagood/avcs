@@ -3767,6 +3767,71 @@ fn whoever_moves_the_standing_of_authors_does_not_approve_by_that_alone() {
 }
 
 #[test]
+fn whoever_moves_the_standing_of_authors_answers_for_the_lines_of_all_edits() {
+    // Which lines count also depends on the order of the operations, and so on what `n` is.
+    for (way, n) in [(0, 0), (0, 2), (1, 7), (1, 10)] {
+        let t = Team::new(json!({ "requiredApprovals": 1 }));
+        let [second, third] = ["human:w", "human:v"].map(|by| t.r.member(by, "reviewer"));
+        let [b, c] = ["ai:b", "ai:c"].map(|by| t.r.member(by, "proposer"));
+        let base = t.r.blob("1\n2\n");
+        let edit = |content: &str, by: &str, key: &Keypair, risky: bool| {
+            let op = json!({ "type": "operation", "sessionOid": "s", "intentOid": t.r.intent(),
+                "actor": { "kind": "ai_agent", "id": by },
+                "target": { "entityKind": "file", "entityId": "a" },
+                "body": { "kind": "edit_file", "path": "a", "blobOid": t.r.blob(content),
+                    "baseBlobOid": base },
+                "effects": { "changesBehavior": risky }, "causalDeps": [],
+                "declaredPurpose": n.to_string(), "lamport": 2, "createdAt": "t" });
+            t.r.put(op, Some(key))
+        };
+        let own = match way {
+            0 => ["x\n2\n", "x\nx\n", "1\nx\n"],
+            _ => ["x\nx\n", "x\n2\n", "x\n2\n"],
+        };
+        let edits = [
+            edit(own[0], "ai:a", &t.ai, false),
+            edit(own[1], "ai:c", &c, false),
+            edit(own[2], "ai:c", &c, true),
+            edit("1\nx\n", "ai:b", &b, false),
+        ];
+        let others = [("d", "ai:a", &t.ai), ("e", "ai:c", &c), ("f", "ai:c", &c)];
+        let others = others.map(|(path, by, key)| t.r.risky(path, by, Some(key)));
+        let all: Vec<&str> = edits.iter().chain(&others).map(String::as_str).collect();
+        t.after("b", &all, Some(&t.ai));
+        let r = ("human:r", &t.reviewer);
+        let pass = |op: &str, (by, key): (&str, &Keypair), kind: &str| {
+            t.result(op, by, Some(key), json!({ "kind": kind }));
+        };
+        let reject = |op: &String, (by, key): (&str, &Keypair), at: &str| {
+            let mut said = decision(by, &[], &[op]);
+            said["createdAt"] = json!(at);
+            t.r.put(said, Some(key));
+        };
+        if way == 0 {
+            pass(&edits[3], r, "unit_test");
+            pass(&edits[3], r, "lint");
+            pass(&others[1], r, "lint");
+        } else {
+            let w = ("human:w", &second);
+            reject(&others[1], w, "1");
+            pass(&others[1], w, "lint");
+            reject(&others[0], r, "1");
+            reject(&others[2], r, "1");
+        }
+        let before = content(&t, "a");
+        advance(&t);
+        match way {
+            0 => reject(&others[1], r, "2"),
+            _ => reject(&others[0], r, "2"),
+        }
+        assert_ne!(content(&t, "a"), before, "{way} {n}");
+        let by = |by, key| approved_by(&t, by, key);
+        assert_eq!(by("human:r", &t.reviewer), "approvals", "{way} {n}");
+        assert_eq!(by("human:v", &third), "finalized", "{way} {n}");
+    }
+}
+
+#[test]
 fn whoever_makes_an_operation_leave_does_not_approve_that_whatever_the_files_hold() {
     let t = Team::new(json!({ "requiredApprovals": 1 }));
     let second = t.r.member("human:w", "reviewer");
