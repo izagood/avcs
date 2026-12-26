@@ -6,6 +6,7 @@
 //! `test/cross/reducer.test.ts` compares the two on random histories.
 
 mod aliases;
+mod filter;
 mod graph;
 mod limits;
 pub mod merge3;
@@ -13,6 +14,10 @@ pub mod policy;
 mod reducer;
 mod regions;
 
+#[doc(hidden)]
+pub use filter::{EDITS_EACH, Filter, Filtered, SetAside, materialize_filtered, settled_cost};
+#[doc(hidden)]
+pub use limits::Cost;
 pub use limits::Limit;
 pub use reducer::{
     AutoDecision, Conflict, ConflictKind, ConflictOption, OptionScore, ReduceError, ReduceInput,

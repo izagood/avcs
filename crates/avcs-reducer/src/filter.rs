@@ -1,0 +1,1430 @@
+//! Reducing where too many concurrent edits of a file are set aside, instead of an error.
+//!
+//! Nothing uses this yet. The files are taken in groups that renames connect, each by itself:
+//!
+//! 1. Of the edits of one file that nobody has built on, everybody keeps a few. What is settled,
+//!    that is, part of the protected head, stays in any case.
+//! 2. What merging a group may take is estimated from the sizes of its contents. The small ones
+//!    come first. A group that does not fit is shown as it was settled.
+//!
+//! Everything follows from the operations alone, so replicas that hold the same agree.
+
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::rc::Rc;
+
+use avcs_objects::{Oids, OperationKind, OperationStatus};
+
+use crate::aliases::Aliases;
+use crate::cmp_utf16;
+use crate::graph::{Graph, has, oid};
+use crate::limits::{Cost, Limit, Meter, Shape, comparison, lines_times_edits};
+use crate::merge3::{MAX_LINES, diff_bytes};
+use crate::reducer::{
+    AutoDecision, Conflict, ReduceError, ReduceInput, Reduction, Run, SynthBlob, groups,
+    path_or_target, verdicts,
+};
+use crate::regions::{FileConflict, LOOKUP, file_conflicts_of, replay, settle, synth_oid};
+
+/// How many edits of one file that nobody has built on count of each person.
+pub const EDITS_EACH: usize = 8;
+/// How often what is left of a file is looked at again after some of its edits were set aside.
+const ROUNDS: usize = 8;
+/// What edits of one person alone may take together before those of others: one part in this many.
+const SHARE: u64 = 8;
+/// Contended places in one file that an estimate reckons with.
+const PLACES: u64 = 2_000;
+/// What a group may take beyond its estimate, if it takes anything. In small files little things make
+/// a difference.
+const MARGIN: Cost = Cost {
+    total_lines: 1 << 10,
+    compared_lines: 1 << 14,
+    read_bytes: 1 << 14,
+    settled_edits: 1 << 10,
+    conflict_bytes: 1 << 14,
+    held_bytes: 1 << 14,
+    merging_bytes: 1 << 14,
+    concurrent_edits: 0,
+    lines_times_edits: 0,
+};
+/// Words of ancestors looked at to follow what somebody built on by way of what is held back.
+const FOLLOWED: usize = 1 << 32;
+
+/// What the filter has to know about the operations besides [`ReduceInput`].
+#[derive(Debug, Clone, Copy)]
+pub struct Filter<'a> {
+    /// The operations that are part of the protected head. They have to come with everything they
+    /// were built on.
+    pub settled: &'a HashSet<String>,
+    /// Who answers for each operation, under one name for each person. An operation that is
+    /// missing here is its author's. More than one can answer for one, and it is only set aside
+    /// if it is too much for all of them.
+    pub people: &'a HashMap<String, Vec<String>>,
+    /// Operations that are held back, and what they were built on. An edit that was built on
+    /// another by way of these follows it when edits are counted, but not when they are merged.
+    pub held: &'a HashMap<String, Oids>,
+}
+
+/// An operation that is not in the tree although nothing speaks against it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetAside {
+    /// The operation. Its status is `needs_decision`.
+    pub op: String,
+    /// The path that it names.
+    pub file: String,
+    /// What there would have been too much of.
+    pub limit: Limit,
+}
+
+/// What [`materialize_filtered`] gives.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Filtered {
+    /// The tree, and how it came about.
+    pub reduction: Reduction,
+    /// Files with edits that overlap.
+    pub file_conflicts: Vec<FileConflict>,
+    /// What was set aside, in canonical order.
+    pub set_aside: Vec<SetAside>,
+    /// The groups of files that are shown as they were settled: the first path of each, and what
+    /// there would have been too much of. Nothing in it needs to be in `set_aside`: what waits for
+    /// a choice can change which of the settled operations count.
+    pub unmerged: Vec<(String, Limit)>,
+    /// What it took.
+    pub used: Cost,
+    /// The groups of files that were merged: the first path of each, what was expected and what
+    /// it took.
+    pub merged: Vec<(String, Cost, Cost)>,
+}
+
+/// The names of `people` as numbers, in order and each once.
+type People = Rc<[u32]>;
+
+/// What was decided about the operations. What is contended goes by its key.
+#[derive(Default)]
+struct State {
+    status: Vec<OperationStatus>,
+    conflicts: HashMap<String, Vec<Conflict>>,
+    auto_decisions: HashMap<String, Vec<AutoDecision>>,
+    blocked: BTreeMap<String, String>,
+}
+
+/// One way to see the operations: with all of them, or only those that are settled.
+struct Side<'a> {
+    /// The renames that reach the tree, and those that are accepted.
+    aliases: [Aliases<'a>; 2],
+    /// What reaches the tree, in the order in which it is replayed.
+    projected: Vec<usize>,
+    /// What is accepted, ascending.
+    accepted: Vec<usize>,
+}
+
+/// Files that renames connect.
+#[derive(Default)]
+struct Bundle {
+    /// The first of its paths.
+    path: String,
+    /// The operations about them.
+    ops: Vec<usize>,
+    /// By [`Side`]: what of it reaches the tree, and what is accepted.
+    projected: [Vec<usize>; 2],
+    accepted: [Vec<usize>; 2],
+    /// Its places among the groups of operations.
+    groups: Vec<usize>,
+    /// The bundles there are of it when only what is settled counts.
+    parts: Vec<usize>,
+    /// Not to be merged, for this limit.
+    refused: Option<Limit>,
+}
+
+const ALL: usize = 0;
+const SETTLED: usize = 1;
+
+/// What came out of one bundle.
+#[derive(Default)]
+struct Folded {
+    tree: BTreeMap<String, String>,
+    synth: Vec<(String, SynthBlob)>,
+    /// Each with the first edit of its file.
+    found: Vec<(usize, FileConflict, Vec<usize>)>,
+    used: Cost,
+    /// The bytes of merged files that are kept, and how many more were held on the way.
+    kept: u64,
+    slack: u64,
+}
+
+struct Work<'a> {
+    run: Run<'a>,
+    settled: Vec<bool>,
+    people: Vec<People>,
+    groups: Vec<(String, Vec<usize>)>,
+    /// The group of each operation that is not a rename.
+    group_of: Vec<usize>,
+    verdicts: HashMap<&'a str, bool>,
+    all: State,
+    /// Why each operation is set aside.
+    aside: Vec<Option<Limit>>,
+    /// Whether somebody else built on each operation.
+    leaned_on: Option<Vec<bool>>,
+    links: Links,
+}
+
+/// [`materialize_until`](crate::materialize_until), which sets edits aside instead of failing
+/// because of what merging them takes. With what is settled alone it can still fail.
+#[doc(hidden)]
+pub fn materialize_filtered(
+    input: ReduceInput,
+    filter: Filter,
+    max: &dyn Fn(Limit) -> u64,
+    stop: &dyn Fn() -> bool,
+) -> Result<Filtered, ReduceError> {
+    let mut work = Work::new(input, filter, max, stop)?;
+    let settled = work.only_settled()?;
+    let files = work.files();
+    let mut refused = Vec::new();
+    for (path, writes) in &files {
+        work.run.meter.go_on()?;
+        if let Some(limit) = work.trim(writes)? {
+            refused.push((path.as_str(), limit));
+        }
+    }
+    let sides = work.sides(&settled);
+    let parts = work.bundles(&sides[SETTLED..], &[]);
+    let mut bundles = work.bundles(&sides, &refused);
+    let mut of = vec![0; work.groups.len()];
+    for (n, b) in bundles.iter().enumerate() {
+        b.groups.iter().for_each(|&at| of[at] = n);
+    }
+    for (n, part) in parts.iter().enumerate() {
+        bundles[of[part.groups[0]]].parts.push(n);
+    }
+    drop(files);
+    work.fold_all(settled, sides, bundles, parts)
+}
+
+/// What the settled operations take by themselves, as [`materialize_filtered`] counts it. If this is
+/// within the limits, it does not fail.
+#[doc(hidden)]
+pub fn settled_cost(
+    input: ReduceInput,
+    filter: Filter,
+    max: &dyn Fn(Limit) -> u64,
+    stop: &dyn Fn() -> bool,
+) -> Result<Cost, ReduceError> {
+    let mut work = Work::new(input, filter, max, stop)?;
+    let settled = work.only_settled()?;
+    // As if there were nothing else, which could connect more files.
+    let sides = work.sides(&settled);
+    let bundles = work.bundles(&sides[SETTLED..], &[]);
+    let (mut used, mut slack) = (Cost::default(), 0);
+    for b in &bundles {
+        let folded = work.fold(b, &sides[SETTLED], 0, work.most().less(used))?;
+        slack = slack.max(folded.slack);
+        used = used.and(folded.spent());
+    }
+    // In whatever order they are taken.
+    used.held_bytes += slack;
+    Ok(used)
+}
+
+impl Folded {
+    /// What it took of the whole: of the merged files only what is kept.
+    fn spent(&self) -> Cost {
+        Cost {
+            held_bytes: self.kept,
+            ..self.used
+        }
+    }
+
+    fn add(&mut self, other: Self) {
+        self.used = self.used.and(other.used);
+        self.kept += other.kept;
+        self.slack = self.slack.max(other.slack);
+        self.tree.extend(other.tree);
+        self.synth.extend(other.synth);
+        self.found.extend(other.found);
+    }
+}
+
+impl<'a> Work<'a> {
+    fn new(
+        input: ReduceInput<'a>,
+        filter: Filter<'a>,
+        max: &'a dyn Fn(Limit) -> u64,
+        stop: &'a dyn Fn() -> bool,
+    ) -> Result<Self, ReduceError> {
+        let mut run = Run::new(input, Meter::new(max, stop), false)?;
+        let groups = groups(&run.g)?;
+        let mut group_of = vec![usize::MAX; run.g.ops.len()];
+        for (at, (_, group)) in groups.iter().enumerate() {
+            for &i in group {
+                group_of[i] = at;
+            }
+        }
+        let mut numbers: HashMap<&str, u32> = HashMap::new();
+        let mut number = |name: &'a str| {
+            let next = numbers.len() as u32;
+            *numbers.entry(name).or_insert(next)
+        };
+        let mut people: Vec<People> = Vec::with_capacity(run.g.ops.len());
+        for op in &run.g.ops {
+            let mut who: Vec<u32> = match filter.people.get(oid(op)) {
+                Some(names) if !names.is_empty() => names.iter().map(|n| number(n)).collect(),
+                // Nobody answers for it. All of these are taken for one person.
+                Some(_) => vec![number("")],
+                None => vec![number(&op.actor.id)],
+            };
+            who.sort_unstable();
+            who.dedup();
+            // Neighbours mostly have the same.
+            match people.last() {
+                Some(last) if **last == *who => people.push(last.clone()),
+                _ => people.push(who.into()),
+            }
+        }
+        let ops = run.g.ops.iter();
+        let settled = ops.map(|op| filter.settled.contains(oid(op))).collect();
+        let links = Links::new(&run.g, filter.held);
+        let all = State::take(&mut run);
+        Ok(Self {
+            settled,
+            people,
+            groups,
+            group_of,
+            verdicts: verdicts(input.decisions, input.authority),
+            all,
+            aside: vec![None; run.g.ops.len()],
+            leaned_on: None,
+            links,
+            run,
+        })
+    }
+
+    fn is_rename(&self, i: usize) -> bool {
+        self.run.g.ops[i].body.kind == OperationKind::RenameFile
+    }
+
+    fn is_edit(&self, i: usize) -> bool {
+        self.run.g.ops[i].body.kind == OperationKind::EditFile
+    }
+
+    /// Whether operation `i` counts where edits are counted.
+    fn stands(&self, i: usize) -> bool {
+        use OperationStatus::{Accepted, Superseded};
+        self.aside[i].is_none() && matches!(self.all.status[i], Accepted | Superseded)
+    }
+
+    /// Decide as if there were only what is settled.
+    fn only_settled(&mut self) -> Result<State, ReduceError> {
+        let nothing = HashMap::new();
+        let n = self.run.g.ops.len();
+        self.run.status = vec![OperationStatus::Proposed; n];
+        for (key, group) in &self.groups {
+            let settled = group.iter().copied().filter(|&i| self.settled[i]);
+            let settled: Vec<usize> = settled.collect();
+            if settled.is_empty() {
+                continue;
+            }
+            self.run.meter.go_on()?;
+            // Where a choice fell on something else, that something else was turned down says
+            // nothing about it alone.
+            let chosen = |i: &usize| self.verdicts.get(oid(self.run.g.ops[*i])) == Some(&true);
+            let elsewhere = group.iter().any(chosen) && !settled.iter().any(chosen);
+            let verdicts = if elsewhere { &nothing } else { &self.verdicts };
+            self.run.decide(key, &settled, verdicts)?;
+        }
+        Ok(State::take(&mut self.run))
+    }
+
+    /// Decide again about the groups `again`, without what is set aside. Renames stay as they are.
+    fn decide_again(&mut self, again: &BTreeSet<usize>) -> Result<(), ReduceError> {
+        for &at in again {
+            let (key, group) = &self.groups[at];
+            let before: Vec<(usize, OperationStatus)> = group
+                .iter()
+                .filter(|&&i| self.is_rename(i))
+                .map(|&i| (i, self.all.status[i].clone()))
+                .collect();
+            let left = |i: &usize| self.aside[*i].is_none();
+            let left: Vec<usize> = group.iter().copied().filter(left).collect();
+            for &i in group {
+                self.all.status[i] = match self.aside[i] {
+                    Some(_) => OperationStatus::NeedsDecision,
+                    None => OperationStatus::Proposed,
+                };
+                self.all.blocked.remove(oid(self.run.g.ops[i]));
+            }
+            std::mem::swap(&mut self.run.status, &mut self.all.status);
+            let decided = self.run.decide(key, &left, &self.verdicts);
+            std::mem::swap(&mut self.run.status, &mut self.all.status);
+            decided?;
+            let waits = before
+                .iter()
+                .any(|(_, s)| *s == OperationStatus::NeedsDecision);
+            for (i, status) in before {
+                self.all.status[i] = status;
+            }
+            let conflicts = std::mem::take(&mut self.run.conflicts);
+            // A rename that waited for a choice still does.
+            if !(conflicts.is_empty() && waits) {
+                self.all.conflicts.insert(key.clone(), conflicts);
+            }
+            let decisions = std::mem::take(&mut self.run.auto_decisions);
+            self.all.auto_decisions.insert(key.clone(), decisions);
+            self.all.blocked.append(&mut self.run.blocked);
+        }
+        Ok(())
+    }
+
+    /// The writes to each file that is edited, whatever they call it, ascending.
+    fn files(&self) -> Vec<(String, Vec<usize>)> {
+        let g = &self.run.g;
+        let accepted = self.all.with(&[OperationStatus::Accepted]);
+        let aliases = Aliases::new(g, &accepted);
+        let mut files: Vec<(String, Vec<usize>)> = Vec::new();
+        let mut index: HashMap<&str, usize> = HashMap::new();
+        for (i, op) in g.ops.iter().enumerate() {
+            let writes = self.group_of[i] != usize::MAX
+                && !self.is_rename(i)
+                && op.body.kind != OperationKind::Note;
+            if !writes || !self.stands(i) {
+                continue;
+            }
+            let file = aliases.resolve(g, path_or_target(op, &op.body.path), i);
+            let at = *index.entry(file).or_insert(files.len());
+            if at == files.len() {
+                files.push((file.to_owned(), Vec::new()));
+            }
+            files[at].1.push(i);
+        }
+        files.retain(|(_, writes)| writes.iter().any(|&i| self.is_edit(i)));
+        files
+    }
+
+    /// The edits among `writes` that no other one was built on.
+    fn heads(&self, writes: &[usize]) -> Vec<usize> {
+        let edits = writes.iter().copied();
+        let edits = edits.filter(|&i| self.is_edit(i) && self.aside[i].is_none());
+        let edits = edits.filter(|&i| self.all.status[i] == OperationStatus::Accepted);
+        self.run.g.heads(&edits.collect::<Vec<_>>())
+    }
+
+    /// Set edits of one file aside until everybody has few enough, and the file too. `writes` are
+    /// all writes to it. If that cannot be done, returns the limit.
+    fn trim(&mut self, writes: &[usize]) -> Result<Option<Limit>, ReduceError> {
+        let edits = writes.iter().filter(|&&i| self.is_edit(i)).count();
+        if edits > EDITS_EACH {
+            let limit = Limit::ConcurrentEdits;
+            let mut round = 0;
+            loop {
+                self.run.meter.go_on()?;
+                let heads = self.heads(writes);
+                let counted = self.links.not_followed(&self.run.g, &heads);
+                let over = match self.set_aside(writes, &heads, &counted, EDITS_EACH, limit)? {
+                    Trimmed::Fits => break,
+                    Trimmed::Chosen => return Ok(Some(limit)),
+                    Trimmed::Less(over) => over,
+                };
+                round += 1;
+                if round >= ROUNDS {
+                    self.set_all_aside(writes, over, round >= 2 * ROUNDS, limit)?;
+                }
+            }
+        }
+        let mut each = EDITS_EACH;
+        for _ in 0..EDITS_EACH + ROUNDS {
+            let heads = self.heads(writes);
+            let Some(limit) = self.too_many(&heads) else {
+                return Ok(None);
+            };
+            self.run.meter.go_on()?;
+            match self.set_aside(writes, &heads, &heads, each, limit)? {
+                Trimmed::Chosen => return Ok(Some(limit)),
+                Trimmed::Fits if each == 1 => return Ok(Some(limit)),
+                _ => each = (each - 1).max(1),
+            }
+        }
+        Ok(self.too_many(&self.heads(writes)))
+    }
+
+    /// The limit that the concurrent edits `heads` of one file exceed.
+    fn too_many(&self, heads: &[usize]) -> Option<Limit> {
+        let Run {
+            meter, shapes, g, ..
+        } = &self.run;
+        if heads.len() as u64 > meter.most(Limit::ConcurrentEdits) {
+            return Some(Limit::ConcurrentEdits);
+        }
+        let lines = lines_times_edits(shapes, g, heads);
+        (lines > meter.most(Limit::LinesTimesEdits)).then_some(Limit::LinesTimesEdits)
+    }
+
+    /// Set aside what somebody has among `counted`, some of the `heads` of a file, beyond `each`.
+    fn set_aside(
+        &mut self,
+        writes: &[usize],
+        heads: &[usize],
+        counted: &[usize],
+        each: usize,
+        limit: Limit,
+    ) -> Result<Trimmed, ReduceError> {
+        let mut of: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        for &i in counted {
+            for &who in self.people[i].iter() {
+                of.entry(who).or_default().push(i);
+            }
+        }
+        of.retain(|_, edits| edits.len() > each);
+        if of.is_empty() {
+            return Ok(Trimmed::Fits);
+        }
+        let leaned_on = self.leaned_on();
+        // For how many of those who answer for it each is too much.
+        let mut excess: BTreeMap<usize, usize> = BTreeMap::new();
+        for edits in of.values_mut() {
+            edits.sort_by_key(|&i| (!self.settled[i], !leaned_on[i], i));
+            for &i in edits[each..].iter().filter(|&&i| !self.settled[i]) {
+                *excess.entry(i).or_default() += 1;
+            }
+        }
+        let gone = excess.into_iter();
+        let gone = gone.filter(|&(i, n)| n == self.people[i].len());
+        let gone: Vec<usize> = gone.map(|(i, _)| i).collect();
+        let who = of.into_keys().collect();
+        if gone.is_empty() {
+            self.leaned_on = Some(leaned_on);
+            return Ok(Trimmed::Fits);
+        }
+        let chosen = |i: &usize| self.verdicts.get(oid(self.run.g.ops[*i])) == Some(&true);
+        if gone.iter().any(chosen) {
+            self.leaned_on = Some(leaned_on);
+            return Ok(Trimmed::Chosen);
+        }
+
+        // Whoever wrote these wrote what they were built on for them.
+        let g = &self.run.g;
+        let mut below: HashMap<&People, Vec<usize>> = HashMap::new();
+        for &i in &gone {
+            below.entry(&self.people[i]).or_default().push(i);
+        }
+        let below = below.into_iter();
+        let below: HashMap<&People, Vec<u64>> =
+            below.map(|(who, ops)| (who, g.covered(ops))).collect();
+        let kept: HashSet<usize> = heads.iter().copied().collect();
+        let built_on = |&i: &usize| {
+            let own = below.get(&self.people[i]).is_some_and(|b| has(b, i));
+            own && !self.settled[i] && !leaned_on[i] && !kept.contains(&i)
+        };
+        let gone_now: HashSet<usize> = gone.iter().copied().collect();
+        let left = writes.iter().copied();
+        let left = left.filter(|&i| self.stands(i) && !gone_now.contains(&i));
+        let (before, left): (Vec<usize>, Vec<usize>) = left.partition(built_on);
+        let mut covered = g.covered(left);
+        let mut more = Vec::new();
+        for i in g.by_rank(before).into_iter().rev() {
+            if has(&covered, i) {
+                for (c, a) in covered.iter_mut().zip(g.ancestors(i)) {
+                    *c |= a;
+                }
+            } else {
+                more.push(i);
+            }
+        }
+        self.leaned_on = Some(leaned_on);
+        self.put_aside(gone.into_iter().chain(more), limit)?;
+        Ok(Trimmed::Less(who))
+    }
+
+    /// Set aside all that `people` alone answer for among `writes`; if `everybody`, also what those
+    /// answer for who have more than a few there.
+    fn set_all_aside(
+        &mut self,
+        writes: &[usize],
+        mut people: BTreeSet<u32>,
+        everybody: bool,
+        limit: Limit,
+    ) -> Result<(), ReduceError> {
+        let left: Vec<usize> = writes.iter().copied().filter(|&i| self.stands(i)).collect();
+        if everybody {
+            let mut count: HashMap<u32, usize> = HashMap::new();
+            for &i in &left {
+                for &who in self.people[i].iter() {
+                    *count.entry(who).or_default() += 1;
+                }
+            }
+            let many = count.into_iter().filter(|&(_, n)| n > EDITS_EACH);
+            people.extend(many.map(|(who, _)| who));
+        }
+        let theirs = |i: &usize| self.people[*i].iter().all(|who| people.contains(who));
+        let chosen = |i: &usize| self.verdicts.get(oid(self.run.g.ops[*i])) == Some(&true);
+        let gone = left.into_iter().filter(|&i| !self.settled[i]);
+        let gone: Vec<usize> = gone.filter(|i| theirs(i) && !chosen(i)).collect();
+        self.put_aside(gone, limit)
+    }
+
+    fn put_aside(
+        &mut self,
+        ops: impl IntoIterator<Item = usize>,
+        limit: Limit,
+    ) -> Result<(), ReduceError> {
+        let mut again = BTreeSet::new();
+        for i in ops {
+            self.aside[i] = Some(limit);
+            again.insert(self.group_of[i]);
+        }
+        self.decide_again(&again)
+    }
+
+    fn leaned_on(&mut self) -> Vec<bool> {
+        let known = self.leaned_on.take();
+        known.unwrap_or_else(|| self.run.g.used_by_others(&self.people))
+    }
+
+    fn sides(&self, settled: &State) -> [Side<'a>; 2] {
+        let g = &self.run.g;
+        let accepted = [OperationStatus::Accepted];
+        let left = |i: &usize| self.aside[*i].is_none();
+        // What is set aside keeps its place, so that it does not matter for others that it is.
+        let aside = (0..g.ops.len()).filter(|i| !left(i));
+        let mut order = self.all.with(self.run.input.project);
+        order.extend(aside);
+        order.sort_unstable();
+        order.dedup();
+        let mut projected = g.topological(&order);
+        projected.retain(left);
+        let side = |projected: Vec<usize>, accepted: Vec<usize>| {
+            let mut ascending = projected.clone();
+            ascending.sort_unstable();
+            Side {
+                aliases: [Aliases::new(g, &ascending), Aliases::new(g, &accepted)],
+                projected,
+                accepted,
+            }
+        };
+        let alone = g.topological(&settled.with(self.run.input.project));
+        [
+            side(projected, self.all.with(&accepted)),
+            side(alone, settled.with(&accepted)),
+        ]
+    }
+
+    /// The files by what renames connect them.
+    /// `sides` are told apart by their place.
+    fn bundles(&self, sides: &[Side], refused: &[(&str, Limit)]) -> Vec<Bundle> {
+        let g = &self.run.g;
+        let mut paths: Vec<&str> = Vec::new();
+        let mut index: HashMap<&str, usize> = HashMap::new();
+        for (key, _) in &self.groups {
+            if let Some(path) = key.strip_prefix("file:") {
+                index.insert(path, paths.len());
+                paths.push(path);
+            }
+        }
+        let mut up: Vec<usize> = (0..paths.len()).collect();
+        fn top(up: &mut [usize], mut at: usize) -> usize {
+            while up[at] != at {
+                up[at] = up[up[at]];
+                at = up[at];
+            }
+            at
+        }
+        let mut joins: HashSet<usize> = HashSet::new();
+        for side in sides {
+            for &i in side.projected.iter().chain(&side.accepted) {
+                if !self.is_rename(i) {
+                    continue;
+                }
+                joins.insert(i);
+                let (op, body) = (g.ops[i], &g.ops[i].body);
+                let ends = [&body.from_path, &body.path].map(|p| index[path_or_target(op, p)]);
+                let [a, b] = ends.map(|end| top(&mut up, end));
+                up[a.max(b)] = a.min(b);
+            }
+        }
+        let mut place: HashMap<usize, usize> = HashMap::new();
+        let mut out: Vec<Bundle> = Vec::new();
+        let mut bundle_of = vec![usize::MAX; g.ops.len()];
+        for (at, (key, group)) in self.groups.iter().enumerate() {
+            let Some(path) = key.strip_prefix("file:") else {
+                continue;
+            };
+            let root = top(&mut up, index[path]);
+            let n = *place.entry(root).or_insert(out.len());
+            if n == out.len() {
+                out.push(Bundle {
+                    path: path.to_owned(),
+                    ..Bundle::default()
+                });
+            }
+            let b = &mut out[n];
+            if cmp_utf16(path, &b.path).is_lt() {
+                b.path = path.to_owned();
+            }
+            b.groups.push(at);
+            for &i in group {
+                // A rename that does not count can lie between two. It is of neither.
+                let counts = !self.is_rename(i) || joins.contains(&i) || self.settled[i];
+                if counts && bundle_of[i] == usize::MAX {
+                    bundle_of[i] = n;
+                    b.ops.push(i);
+                }
+            }
+        }
+        for (n, side) in sides.iter().enumerate() {
+            for &i in side
+                .projected
+                .iter()
+                .filter(|&&i| bundle_of[i] != usize::MAX)
+            {
+                out[bundle_of[i]].projected[n].push(i);
+            }
+            for &i in side
+                .accepted
+                .iter()
+                .filter(|&&i| bundle_of[i] != usize::MAX)
+            {
+                out[bundle_of[i]].accepted[n].push(i);
+            }
+        }
+        for (path, limit) in refused {
+            let root = top(&mut up, index[path]);
+            out[place[&root]].refused = Some(*limit);
+        }
+        out
+    }
+
+    /// The most that is allowed in all.
+    fn most(&self) -> Cost {
+        let mut most = Cost::default();
+        for limit in Cost::SUMS {
+            *most.sum(limit) = self.run.meter.most(limit);
+        }
+        most
+    }
+
+    /// Fold what `side` has of `b`, with at most `share`.
+    fn fold(
+        &self,
+        b: &Bundle,
+        side: &Side<'a>,
+        n: usize,
+        share: Cost,
+    ) -> Result<Folded, ReduceError> {
+        let run = &self.run;
+        run.meter.begin(share);
+        let mut found = Vec::new();
+        let [projected, accepted] = &side.aliases;
+        file_conflicts_of(run, &b.accepted[n], accepted, |fc, ops| {
+            found.push((0, fc, ops))
+        })?;
+        if !found.is_empty() {
+            let mut first: HashMap<&str, usize> = HashMap::new();
+            for &i in b.accepted[n].iter().filter(|&&i| self.is_edit(i)) {
+                let op = run.g.ops[i];
+                let path = path_or_target(op, &op.body.path);
+                first.entry(accepted.resolve(&run.g, path, i)).or_insert(i);
+            }
+            for (at, fc, _) in &mut found {
+                *at = first[fc.file.as_str()];
+            }
+        }
+        let mut p = replay(run, &b.projected[n], projected)?;
+        let mut kept = 0;
+        let mut synth = Vec::new();
+        for o in p.tree.values() {
+            if let Some((oid, s)) = p.synth.remove_entry(o) {
+                let blob = s.content.into();
+                if let SynthBlob::Merged(content) = &blob {
+                    kept += content.len() as u64;
+                }
+                synth.push((oid, blob));
+            }
+        }
+        Ok(Folded {
+            tree: p.tree,
+            synth,
+            found,
+            slack: run.meter.used().held_bytes - kept,
+            used: run.meter.used(),
+            kept,
+        })
+    }
+
+    /// Fold what is settled of `b`, as if there were nothing else.
+    fn fold_settled(
+        &self,
+        b: &Bundle,
+        parts: &[Bundle],
+        side: &Side<'a>,
+        share: Cost,
+    ) -> Result<Folded, ReduceError> {
+        let mut all = Folded::default();
+        for &part in &b.parts {
+            let share = share.less(all.spent());
+            all.add(self.fold(&parts[part], side, 0, share)?);
+        }
+        Ok(all)
+    }
+
+    fn fold_all(
+        mut self,
+        settled: State,
+        sides: [Side<'a>; 2],
+        bundles: Vec<Bundle>,
+        parts: Vec<Bundle>,
+    ) -> Result<Filtered, ReduceError> {
+        let most = self.most();
+        let mut used = Cost::default();
+        let mut out = Output::default();
+        // First what is settled: it is never left out, so there has to be room for it.
+        let mut open: Vec<Open> = Vec::new();
+        let mut reserved = Cost::default();
+        let mut slack = 0;
+        for (n, b) in bundles.iter().enumerate() {
+            let as_settled =
+                |&i: &usize| self.settled[i] && self.all.status[i] == settled.status[i];
+            let same = b.refused.is_none()
+                && b.projected[ALL] == b.projected[SETTLED]
+                && b.accepted[ALL] == b.accepted[SETTLED]
+                && b.projected[ALL]
+                    .iter()
+                    .chain(&b.accepted[ALL])
+                    .all(as_settled);
+            let share = most.less(used).less(reserved);
+            let folded = self.fold_settled(b, &parts, &sides[SETTLED], share)?;
+            if same {
+                used = used.and(folded.spent());
+                out.add(folded);
+                continue;
+            }
+            reserved = reserved.and(folded.spent());
+            slack = slack.max(folded.slack);
+            let estimate = self.estimate(b, &sides[ALL]);
+            open.push(Open {
+                bundle: n,
+                reserve: folded.spent(),
+                size: size(estimate, most),
+                estimate,
+                alone: self.alone(b, &sides[ALL]),
+            });
+        }
+        open.sort_by(|a, b| {
+            let paths = [a, b].map(|o| &bundles[o.bundle].path);
+            a.size
+                .cmp(&b.size)
+                .then_with(|| cmp_utf16(paths[0], paths[1]))
+        });
+
+        let mut share = most;
+        for limit in Cost::SUMS {
+            *share.sum(limit) /= SHARE;
+        }
+        let mut each: HashMap<u32, Cost> = HashMap::new();
+        let mut merged = Vec::new();
+        let count = open.len();
+        let mut queue: VecDeque<Open> = open.into();
+        let mut turn = 0;
+        while let Some(o) = queue.pop_front() {
+            turn += 1;
+            let first = turn <= count;
+            let b = &bundles[o.bundle];
+            let taken = |who: &u32| each.get(who).copied().unwrap_or_default();
+            let too_much = |who: &u32| taken(who).and(o.estimate).exceeds(share).is_some();
+            if first && !o.alone.is_empty() && o.alone.iter().all(too_much) {
+                // After all others, in the same order.
+                queue.push_back(o);
+                continue;
+            }
+            let mut left = most.less(used).less(reserved);
+            left.held_bytes = left.held_bytes.saturating_sub(slack);
+            let refused = b.refused.or_else(|| {
+                let merging = o.estimate.merging_bytes > most.held_bytes;
+                let merging = merging.then_some(Limit::MergedBytes);
+                o.estimate.exceeds(left).or(merging)
+            });
+            // Something that takes nothing by its estimate gets nothing.
+            let margin = match o.estimate == Cost::default() {
+                true => Cost::default(),
+                false => MARGIN,
+            };
+            let own = o.estimate.and(margin).at_most(left);
+            let refused = match refused {
+                Some(limit) => limit,
+                None => match self.fold(b, &sides[ALL], ALL, own) {
+                    Ok(folded) => {
+                        let spent = folded.spent();
+                        used = used.and(spent);
+                        for who in &o.alone {
+                            let sum = each.entry(*who).or_default();
+                            *sum = sum.and(spent);
+                        }
+                        reserved = reserved.less(o.reserve);
+                        merged.push((b.path.clone(), o.estimate, folded.used));
+                        out.add(folded);
+                        continue;
+                    }
+                    Err(ReduceError::LimitExceeded { limit, .. }) => {
+                        // What was done was done. The last step was refused, so it was not.
+                        let mut done = self.run.meter.used();
+                        for limit in Cost::SUMS {
+                            let sum = done.sum(limit);
+                            *sum = (*sum).min(own.get(limit));
+                        }
+                        done.held_bytes = 0;
+                        used = used.and(done);
+                        limit
+                    }
+                    Err(e) => return Err(e),
+                },
+            };
+            reserved = reserved.less(o.reserve);
+            let share = most.less(used).less(reserved);
+            let folded = self.fold_settled(b, &parts, &sides[SETTLED], share)?;
+            used = used.and(folded.spent());
+            out.add(folded);
+            out.unmerged.push((b.path.clone(), refused));
+            self.fall_back(b, &settled, &sides[ALL], refused, &mut out);
+        }
+        self.finish(out, used, merged)
+    }
+
+    /// Whoever answers for all that overlaps in `b` and is not settled.
+    fn alone(&self, b: &Bundle, side: &Side) -> Vec<u32> {
+        let open = |i: &usize| !self.settled[*i] && self.is_edit(*i);
+        let mut edits: Vec<usize> = Vec::new();
+        for (_, heads) in self.contended(b, side) {
+            edits.extend(heads.into_iter().filter(open));
+        }
+        if edits.is_empty() {
+            edits.extend(b.projected[ALL].iter().copied().filter(open));
+        }
+        let mut edits = edits.into_iter();
+        let Some(first) = edits.next() else {
+            return Vec::new();
+        };
+        let mut who = self.people[first].to_vec();
+        for i in edits {
+            who.retain(|w| self.people[i].contains(w));
+        }
+        who
+    }
+
+    /// The files of `b` with concurrent edits, and these.
+    fn contended<'s>(&'s self, b: &'s Bundle, side: &'s Side) -> Vec<(&'s str, Vec<usize>)> {
+        let g = &self.run.g;
+        let mut files: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for &i in b.accepted[ALL].iter().filter(|&&i| self.is_edit(i)) {
+            let op = g.ops[i];
+            let file = side.aliases[1].resolve(g, path_or_target(op, &op.body.path), i);
+            files.entry(file).or_default().push(i);
+        }
+        let files = files.into_iter().filter(|(_, edits)| edits.len() > 1);
+        let files = files.map(|(file, edits)| (file, g.heads(&edits)));
+        files.filter(|(_, heads)| heads.len() > 1).collect()
+    }
+
+    /// Show `b` as it was settled, or the first edit of each file if none of it ever was.
+    fn fall_back(
+        &mut self,
+        b: &Bundle,
+        settled: &State,
+        side: &Side,
+        limit: Limit,
+        out: &mut Output,
+    ) {
+        use OperationStatus::{Accepted, NeedsDecision, Superseded};
+        let mut shown: Vec<usize> = Vec::new();
+        let writes = |i: &usize| !self.is_rename(*i);
+        if !b.ops.iter().any(|i| self.settled[*i] && writes(i)) {
+            let g = &self.run.g;
+            let writes: Vec<usize> = b.accepted[ALL].iter().copied().filter(writes).collect();
+            let mut files: HashSet<&str> = HashSet::new();
+            for i in g.heads(&writes) {
+                let (op, body) = (g.ops[i], &g.ops[i].body);
+                let path = path_or_target(op, &body.path);
+                let blob = body.blob_oid.as_deref().filter(|b| !b.is_empty());
+                let file = side.aliases[1].resolve(g, path, i);
+                let Some(blob) = blob.filter(|_| !path.is_empty()) else {
+                    continue;
+                };
+                if out.tree.contains_key(path) || !files.insert(file) {
+                    continue;
+                }
+                shown.push(i);
+                let put = body.kind == OperationKind::PutFile;
+                out.show(path, blob, put, self.run.input.blobs);
+            }
+        }
+        let projected: HashSet<usize> = b.projected[ALL].iter().copied().collect();
+        for &i in &b.ops {
+            if self.settled[i] {
+                self.all.status[i] = settled.status[i].clone();
+                let name = oid(self.run.g.ops[i]);
+                self.all.blocked.remove(name);
+                if let Some(why) = settled.blocked.get(name) {
+                    self.all.blocked.insert(name.to_owned(), why.clone());
+                }
+                continue;
+            }
+            let status = &self.all.status[i];
+            let covered = *status == Superseded && shown.iter().any(|&s| self.run.g.descends(s, i));
+            // What waits for a choice can be in the tree too, if that was asked for.
+            let there = matches!(status, Accepted | Superseded) || projected.contains(&i);
+            if there && !covered && !shown.contains(&i) {
+                self.all.status[i] = NeedsDecision;
+                self.aside[i] = Some(limit);
+            }
+        }
+        for &at in &b.groups {
+            let key = &self.groups[at].0;
+            // Where something waits for a choice, it still does.
+            if self.all.conflicts.get(key).is_none_or(Vec::is_empty)
+                && let Some(conflicts) = settled.conflicts.get(key)
+            {
+                self.all.conflicts.insert(key.clone(), conflicts.clone());
+            }
+            let decisions = settled.auto_decisions.get(key).cloned();
+            self.all
+                .auto_decisions
+                .insert(key.clone(), decisions.unwrap_or_default());
+        }
+    }
+
+    fn finish(
+        mut self,
+        mut out: Output,
+        used: Cost,
+        merged: Vec<(String, Cost, Cost)>,
+    ) -> Result<Filtered, ReduceError> {
+        let mut run = self.run;
+        run.status = self.all.status;
+        run.blocked = self.all.blocked;
+        for (key, _) in &self.groups {
+            let conflicts = self.all.conflicts.remove(key);
+            run.conflicts.extend(conflicts.into_iter().flatten());
+            let decisions = self.all.auto_decisions.remove(key);
+            run.auto_decisions.extend(decisions.into_iter().flatten());
+        }
+        run.name_owners();
+        // As when all files are looked at together.
+        out.found.sort_by_key(|(first, ..)| *first);
+        let found = out.found.into_iter().map(|(_, fc, ops)| (fc, ops));
+        let file_conflicts = settle(&mut run, found.collect())?;
+        let aside = self.aside.iter().enumerate();
+        let set_aside = aside.filter_map(|(i, limit)| {
+            let op = run.g.ops[i];
+            Some(SetAside {
+                op: run.oid(i),
+                file: path_or_target(op, &op.body.path).to_owned(),
+                limit: (*limit)?,
+            })
+        });
+        let set_aside = set_aside.collect();
+        Ok(Filtered {
+            reduction: run.finish_with(out.tree, out.synth)?,
+            file_conflicts,
+            set_aside,
+            unmerged: out.unmerged,
+            used,
+            merged,
+        })
+    }
+}
+
+/// What became of the edits of one file.
+enum Trimmed {
+    /// Nothing more has to go, or can.
+    Fits,
+    /// Something would have to go that a decision chose.
+    Chosen,
+    /// Some were set aside, because these had too many.
+    Less(BTreeSet<u32>),
+}
+
+/// A bundle with something that is not settled.
+struct Open {
+    bundle: usize,
+    /// What it takes to show it as it was settled.
+    reserve: Cost,
+    estimate: Cost,
+    /// The largest part of a limit that the estimate is, in billionths.
+    size: u128,
+    /// Whoever answers for all of it.
+    alone: Vec<u32>,
+}
+
+fn size(estimate: Cost, most: Cost) -> u128 {
+    let part = |l: Limit| {
+        let most = u128::from(most.get(l).max(1));
+        u128::from(estimate.get(l)) * 1_000_000_000 / most
+    };
+    Cost::SUMS.into_iter().map(part).max().unwrap_or(0)
+}
+
+#[derive(Default)]
+struct Output {
+    tree: BTreeMap<String, String>,
+    synth: BTreeMap<String, SynthBlob>,
+    found: Vec<(usize, FileConflict, Vec<usize>)>,
+    unmerged: Vec<(String, Limit)>,
+}
+
+impl Output {
+    fn add(&mut self, folded: Folded) {
+        self.tree.extend(folded.tree);
+        self.found.extend(folded.found);
+        for (oid, blob) in folded.synth {
+            self.add_synth(oid, blob);
+        }
+    }
+
+    fn add_synth(&mut self, oid: String, blob: SynthBlob) {
+        // No copy is needed where a blob has the same content.
+        if matches!(blob, SynthBlob::Same(_)) || !self.synth.contains_key(&oid) {
+            self.synth.insert(oid, blob);
+        }
+    }
+
+    /// Set `path` to the content of `blob`, as `put_file` or as an edit does.
+    fn show(&mut self, path: &str, blob: &str, put: bool, blobs: &HashMap<String, Vec<u8>>) {
+        let mut oid = blob.to_owned();
+        if !put {
+            let content = blobs.get(blob);
+            oid = synth_oid(content.map_or(&[], |c| c));
+            let same = content.map(|_| SynthBlob::Same(blob.to_owned()));
+            self.add_synth(oid.clone(), same.unwrap_or(SynthBlob::Merged(Vec::new())));
+        }
+        self.tree.insert(path.to_owned(), oid);
+    }
+}
+
+impl State {
+    /// What `run` decided. It is left without.
+    fn take(run: &mut Run) -> Self {
+        let mut state = Self {
+            status: std::mem::take(&mut run.status),
+            blocked: std::mem::take(&mut run.blocked),
+            ..Self::default()
+        };
+        for c in run.conflicts.drain(..) {
+            state.conflicts.entry(c.key.clone()).or_default().push(c);
+        }
+        for d in run.auto_decisions.drain(..) {
+            let of = state.auto_decisions.entry(d.key.clone());
+            of.or_default().push(d);
+        }
+        state
+    }
+
+    fn with(&self, statuses: &[OperationStatus]) -> Vec<usize> {
+        let ops = 0..self.status.len();
+        ops.filter(|&i| statuses.contains(&self.status[i]))
+            .collect()
+    }
+}
+
+/// Who was built on whom by way of operations that are held back.
+struct Links {
+    /// The operations that name some that are held back, and these.
+    from: Vec<(usize, Rc<[usize]>)>,
+    /// What each of those names: operations, and others that are held back.
+    held: Vec<[Vec<usize>; 2]>,
+    /// The words of ancestors that may still be looked at.
+    left: Cell<usize>,
+}
+
+impl Links {
+    fn new(g: &Graph, held: &HashMap<String, Oids>) -> Self {
+        let mut links = Self {
+            from: Vec::new(),
+            held: Vec::new(),
+            left: Cell::new(FOLLOWED),
+        };
+        if held.is_empty() {
+            return links;
+        }
+        let mut names: Vec<&String> = held.keys().collect();
+        names.sort_unstable();
+        let numbers = names.iter().enumerate();
+        let numbers: HashMap<&str, usize> = numbers.map(|(n, o)| (o.as_str(), n)).collect();
+        let ops = g.ops.iter().enumerate();
+        let ops: HashMap<&str, usize> = ops.map(|(i, op)| (oid(op), i)).collect();
+        let among = |deps: &Oids, of: &HashMap<&str, usize>| -> Vec<usize> {
+            let known = deps.iter().filter_map(|d| of.get(d.as_str()));
+            known.copied().collect()
+        };
+        for name in names {
+            let deps = &held[name];
+            links.held.push([among(deps, &ops), among(deps, &numbers)]);
+        }
+        // Many share one list.
+        let mut lists: HashMap<(*const String, usize), Rc<[usize]>> = HashMap::new();
+        for (i, op) in g.ops.iter().enumerate() {
+            let deps = &op.causal_deps;
+            let list = lists.entry((deps.as_ptr(), deps.len()));
+            let list = list.or_insert_with(|| among(deps, &numbers).into());
+            if !list.is_empty() {
+                links.from.push((i, list.clone()));
+            }
+        }
+        links
+    }
+
+    /// Those of `heads`, which were not built on each other, that no other was built on by way of
+    /// what is held back either.
+    fn not_followed(&self, g: &Graph, heads: &[usize]) -> Vec<usize> {
+        if self.from.is_empty() || heads.len() <= EDITS_EACH {
+            return heads.to_vec();
+        }
+        let words = g.ops.len().div_ceil(64);
+        let pay = |n: usize| {
+            let left = self.left.get().checked_sub(n);
+            self.left.set(left.unwrap_or(0));
+            left.is_some()
+        };
+        if !pay(words * heads.len() + self.from.len()) {
+            return heads.to_vec();
+        }
+        let mut covered = g.covered(heads.iter().copied());
+        let own = g.bits(heads.iter().copied());
+        let mut waiting: Vec<&(usize, Rc<[usize]>)> = self.from.iter().collect();
+        let mut seen = vec![false; self.held.len()];
+        loop {
+            let reached = |(i, _): &&(usize, Rc<[usize]>)| has(&own, *i) || has(&covered, *i);
+            let (now, rest): (Vec<_>, Vec<_>) = waiting.into_iter().partition(reached);
+            waiting = rest;
+            if now.is_empty() {
+                break;
+            }
+            let mut next: Vec<usize> = now.iter().flat_map(|(_, held)| &**held).copied().collect();
+            while let Some(h) = next.pop() {
+                if std::mem::replace(&mut seen[h], true) {
+                    continue;
+                }
+                let [ops, held] = &self.held[h];
+                next.extend(held);
+                for &d in ops
+                    .iter()
+                    .filter(|d| !has(&covered, **d))
+                    .collect::<Vec<_>>()
+                {
+                    if !pay(words) {
+                        return heads.to_vec();
+                    }
+                    covered[d / 64] |= 1 << (d % 64);
+                    for (c, a) in covered.iter_mut().zip(g.ancestors(d)) {
+                        *c |= a;
+                    }
+                }
+            }
+            if !pay(waiting.len()) {
+                return heads.to_vec();
+            }
+        }
+        let left = heads.iter().copied().filter(|&i| !has(&covered, i));
+        left.collect()
+    }
+}
+
+/// What an estimate takes a path to hold.
+#[derive(Clone, Copy, PartialEq)]
+enum Holds<'a> {
+    Blob(&'a str),
+    /// The result of a merge: its lines and bytes, and whether it is binary.
+    Merged(u64, u64, bool),
+}
+
+/// What an estimate knows about a path.
+#[derive(Default)]
+struct Path<'a> {
+    holds: Option<Holds<'a>>,
+    /// The contents that were written there.
+    applied: Vec<Option<&'a str>>,
+    /// The base of the last edit that was merged, and how many of `applied` it was compared with.
+    seen: (Option<&'a str>, usize),
+    /// The most lines and bytes of a content, and how much edits added.
+    longest: [u64; 2],
+    grown: [u64; 2],
+    /// The most bytes that a merge may have left.
+    merged: u64,
+}
+
+impl<'a> Work<'a> {
+    /// What it takes to merge `b`, about, by the sizes of what it names. It goes the way that
+    /// [`replay`] goes, without the contents.
+    fn estimate(&self, b: &Bundle, side: &Side<'a>) -> Cost {
+        let (g, blobs) = (&self.run.g, self.run.input.blobs);
+        let mut cost = Cost::default();
+        let shape = |oid: Option<&str>| self.run.shapes.get(oid);
+        let sizes = |s: &Shape| [s.lines as u64, s.text.bytes];
+        let named = |o: &'a Option<String>| o.as_deref().filter(|o| !o.is_empty());
+        let mut counted: HashSet<&str> = HashSet::new();
+        let mut split = |cost: &mut Cost, oid: Option<&'a str>| {
+            if let Some(oid) = oid.filter(|o| blobs.contains_key(*o))
+                && counted.insert(oid)
+            {
+                cost.total_lines += shape(Some(oid)).lines as u64;
+            }
+        };
+        let places = |base: u64, new: u64| (base.min(new) + 1).min(PLACES);
+
+        for (_, heads) in self.contended(b, side) {
+            let bodies: Vec<_> = heads.iter().map(|&i| &g.ops[i].body).collect();
+            let text = |o: &'a Option<String>| o.as_deref().unwrap_or_default();
+            let bases = bodies.iter().map(|b| text(&b.base_blob_oid));
+            let base = bases.min_by(|a, b| cmp_utf16(a, b));
+            let base_shape = shape(base);
+            split(&mut cost, base);
+            cost.conflict_bytes += base_shape.text.bytes;
+            let mut variants: HashSet<Option<&str>> = HashSet::new();
+            let mut longest = 0;
+            for body in bodies {
+                let blob = body.blob_oid.as_deref();
+                let new = shape(blob);
+                longest = longest.max(new.lines as u64);
+                if variants.insert(blob) {
+                    split(&mut cost, blob);
+                    cost.conflict_bytes += new.text.bytes;
+                }
+                if blob != base && base_shape.mergeable && new.mergeable {
+                    cost.compared_lines += comparison(base_shape.lines as u64, new.lines as u64);
+                }
+            }
+            let listed = 128 + 264 * heads.len() as u64;
+            cost.conflict_bytes += places(base_shape.lines as u64, longest) * listed;
+        }
+
+        let mut paths: HashMap<&str, Path> = HashMap::new();
+        let mut pairs: HashSet<[Option<&str>; 2]> = HashSet::new();
+        // Results of merges that are named are kept although they left the tree.
+        let missing = b.projected[ALL].iter().flat_map(|&i| {
+            let body = &g.ops[i].body;
+            [named(&body.blob_oid), named(&body.base_blob_oid)]
+        });
+        let missing = missing.flatten().filter(|o| !blobs.contains_key(*o));
+        let missing = missing.collect::<HashSet<&str>>().len() as u64;
+        let most = self.most();
+
+        for &i in &b.projected[ALL] {
+            if cost.exceeds(most).is_some() {
+                return cost;
+            }
+            let (op, body) = (g.ops[i], &g.ops[i].body);
+            let at = |path: &'a str| side.aliases[0].resolve(g, path, i);
+            let path = named(&body.path);
+            match body.kind {
+                OperationKind::PutFile => {
+                    if let (Some(path), Some(blob)) = (path, named(&body.blob_oid)) {
+                        let put = Path {
+                            holds: Some(Holds::Blob(blob)),
+                            applied: vec![Some(blob)],
+                            longest: sizes(&shape(Some(blob))),
+                            ..Path::default()
+                        };
+                        paths.insert(at(path), put);
+                    }
+                }
+                OperationKind::DeleteFile => {
+                    paths.remove(at(path_or_target(op, &body.path)));
+                }
+                OperationKind::RenameFile => {
+                    if let (Some(from), Some(to)) = (named(&body.from_path), path)
+                        && !side.aliases[0].moves(from)
+                        && let Some(moved) = paths.remove(from)
+                    {
+                        paths.insert(to, moved);
+                    }
+                }
+                OperationKind::EditFile => {
+                    let (Some(path), Some(blob)) = (path, named(&body.blob_oid)) else {
+                        continue;
+                    };
+                    let path = paths.entry(at(path)).or_default();
+                    let name = named(&body.base_blob_oid);
+                    let known = name.filter(|o| blobs.contains_key(*o));
+                    let (base, new) = (shape(known), shape(Some(blob)));
+                    let there = blobs.contains_key(blob);
+                    for size in 0..2 {
+                        let of = |s: &Shape| sizes(s)[size];
+                        path.longest[size] = path.longest[size].max(of(&base)).max(of(&new));
+                    }
+                    // A base that is not here can be the result of a merge.
+                    let [b_lines, b_bytes] = match name == known {
+                        true => sizes(&base),
+                        false => path.longest,
+                    };
+                    let [n_lines, n_bytes] = sizes(&new);
+                    let (c_lines, c_bytes, c_binary) = match path.holds {
+                        None => (b_lines, b_bytes, base.binary),
+                        Some(Holds::Blob(o)) => {
+                            let current = shape(Some(o));
+                            let [lines, bytes] = sizes(&current);
+                            (lines, bytes, current.binary)
+                        }
+                        Some(Holds::Merged(lines, bytes, binary)) => (lines, bytes, binary),
+                    };
+                    let same = path.holds.is_none_or(|h| known.map(Holds::Blob) == Some(h));
+                    let binary = base.binary || new.binary || c_binary;
+                    if same && !binary && new.text.utf8 {
+                        path.holds = Some(match there {
+                            true => Holds::Blob(blob),
+                            false => Holds::Merged(1, 0, false),
+                        });
+                        path.applied.push(Some(blob));
+                        continue;
+                    }
+                    cost.read_bytes += b_bytes + n_bytes + c_bytes;
+                    if binary {
+                        if path.holds.is_none() {
+                            cost.merging_bytes = cost.merging_bytes.max(n_bytes);
+                            path.holds = Some(Holds::Merged(n_lines, n_bytes, true));
+                            path.merged = path.merged.max(n_bytes);
+                            path.applied = vec![Some(blob)];
+                        }
+                        continue;
+                    }
+                    split(&mut cost, known);
+                    split(&mut cost, Some(blob));
+                    if let Some(Holds::Blob(o)) = path.holds {
+                        split(&mut cost, Some(o));
+                    }
+                    let texts = b_bytes + n_bytes + c_bytes;
+                    cost.merging_bytes = cost.merging_bytes.max(texts);
+                    let by_line = [b_lines, n_lines, c_lines];
+                    if by_line.iter().all(|&n| n <= MAX_LINES as u64) {
+                        cost.compared_lines += comparison(b_lines, c_lines);
+                        cost.compared_lines += comparison(b_lines, n_lines);
+                        let applied = path.applied.len();
+                        let looked = if path.seen.0 == name { path.seen.1 } else { 0 };
+                        cost.settled_edits += places(b_lines, n_lines) * applied as u64;
+                        cost.settled_edits += (LOOKUP * applied) as u64;
+                        for &other in &path.applied[looked.min(applied)..] {
+                            if !pairs.insert([name, other]) {
+                                continue;
+                            }
+                            let [lines, bytes] = sizes(&shape(other));
+                            cost.read_bytes += b_bytes + bytes;
+                            cost.compared_lines += comparison(b_lines, lines);
+                            if lines > MAX_LINES as u64 {
+                                let diff = diff_bytes(b_lines as usize, lines as usize);
+                                let held = texts + bytes + diff;
+                                cost.merging_bytes = cost.merging_bytes.max(held);
+                            }
+                        }
+                        path.seen = (name, applied);
+                    }
+                    // Where edits contend not all that one leaves out is gone.
+                    path.grown[0] += n_lines.saturating_sub(b_lines) + 16;
+                    path.grown[1] += n_bytes.saturating_sub(b_bytes) + 512;
+                    let result = [0, 1].map(|n| (path.longest[n] + path.grown[n]) * 5 / 4);
+                    path.merged = path.merged.max(result[1]);
+                    path.holds = Some(Holds::Merged(result[0], result[1], false));
+                    path.applied.push(Some(blob));
+                }
+                OperationKind::Note | OperationKind::Other(_) => {}
+            }
+        }
+        let merged: u64 = paths.values().map(|p| p.merged).sum();
+        cost.held_bytes = merged.saturating_mul(1 + missing);
+        cost
+    }
+}

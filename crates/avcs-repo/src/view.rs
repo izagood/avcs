@@ -10,7 +10,10 @@ use avcs_objects::{
     OperationKind, OperationStatus, Policy, RoleName, ViewQuery,
 };
 use avcs_reducer::policy::compute_reliability_with;
-use avcs_reducer::{FileConflict, Limit, ReduceError, ReduceInput, Reduction, materialize_within};
+use avcs_reducer::{
+    FileConflict, Filter, Limit, ReduceError, ReduceInput, Reduction, materialize_filtered,
+    materialize_within,
+};
 use avcs_store::membership::Voucher;
 use avcs_store::{ObjectStore, StoreError};
 
@@ -172,6 +175,7 @@ pub fn fold_view_until(
     let trust = Trust::load(store)?;
     let scope = Scope {
         lenient: true,
+        filter: FILTER,
         ..Scope::default()
     };
     let weakened = || -> Result<_, RepoError> {
@@ -199,6 +203,10 @@ pub fn fold_view_until(
     Ok(fold)
 }
 
+/// Whether edits are set aside where one file has too many, see [`Scope::filter`]. Whatever folds a
+/// view has to do the same.
+pub(crate) const FILTER: bool = false;
+
 /// What to take for given in a [`fold`].
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Scope<'a> {
@@ -211,6 +219,8 @@ pub(crate) struct Scope<'a> {
     pub gaps: bool,
     /// See [`Records::lenient`].
     pub lenient: bool,
+    /// Set concurrent edits of a file aside where there are too many, instead of failing.
+    pub filter: bool,
 }
 
 /// [`fold_view`], by the word of `trust`.
@@ -259,6 +269,62 @@ pub(crate) struct Gathered<'a> {
     unknown: Vec<Unknown>,
     absent_elsewhere: Listed<Absent>,
     overlong: Listed<String>,
+    /// What setting edits aside goes by, if that is done.
+    filter: Option<Known>,
+}
+
+/// See [`Filter`].
+#[derive(Default)]
+struct Known {
+    settled: HashSet<String>,
+    people: HashMap<String, Vec<String>>,
+    held: HashMap<String, Oids>,
+}
+
+impl Known {
+    /// Find out who answers for each of `ops`, and which of them are part of the protected head.
+    fn of(
+        records: &mut Records,
+        ops: &[Operation],
+        held: HashMap<String, Oids>,
+    ) -> Result<Self, RepoError> {
+        let mut known = Self {
+            held,
+            ..Self::default()
+        };
+        let trust = records.trust;
+        // One name for each person, and the one that stands for each name.
+        let mut people: Vec<String> = Vec::new();
+        let mut names: HashMap<String, usize> = HashMap::new();
+        let mut person = |name: &str| {
+            let at = names.get(name).copied().unwrap_or_else(|| {
+                let same = people.iter().position(|p| trust.same_person(p, name));
+                let at = same.unwrap_or(people.len());
+                if at == people.len() {
+                    people.push(name.to_owned());
+                }
+                names.insert(name.to_owned(), at);
+                at
+            });
+            people[at].clone()
+        };
+        for op in ops {
+            records.store.go_on()?;
+            let Some(oid) = op.oid.as_deref() else {
+                continue;
+            };
+            if records.is_settled(oid)? && records.in_head(oid) {
+                known.settled.insert(oid.to_owned());
+            }
+            // Whoever promoted what no member signed answers for it.
+            let who = match records.promoters(oid) {
+                Some(promoters) => promoters.iter().map(|p| person(p)).collect(),
+                None => vec![person(&op.actor.id)],
+            };
+            known.people.insert(oid.to_owned(), who);
+        }
+        Ok(known)
+    }
 }
 
 /// Pick what the view `name` holds.
@@ -293,12 +359,22 @@ pub(crate) fn gather<'a>(
     hold_back(store, &mut found, &waiting, &mut pending)?;
     pending.sort();
     let (mut ops, mut quarantined) = (Vec::new(), Vec::new());
+    let mut held = HashMap::new();
     for found in found {
         match found.op {
             Some(op) => ops.push(op),
-            None => quarantined.push(found.oid),
+            None => {
+                if scope.filter {
+                    held.insert(found.oid.clone(), found.deps);
+                }
+                quarantined.push(found.oid);
+            }
         }
     }
+    let filter = match scope.filter {
+        true => Some(Known::of(&mut records, &ops, held)?),
+        false => None,
+    };
 
     absent_elsewhere.append(&mut records.unusable);
     absent_elsewhere.sort();
@@ -316,6 +392,7 @@ pub(crate) fn gather<'a>(
         unknown,
         absent_elsewhere: absent_elsewhere.into_iter().collect(),
         overlong,
+        filter,
     })
 }
 
@@ -870,7 +947,19 @@ impl Gathered<'_> {
             authority: &heard.authority,
             lifting: &heard.lifting,
         };
-        let reduced = materialize_within(input, &max_of, self.records.store.stop());
+        let stop = self.records.store.stop();
+        let reduced = match &self.filter {
+            None => materialize_within(input, &max_of, stop),
+            Some(known) => {
+                let filter = Filter {
+                    settled: &known.settled,
+                    people: &known.people,
+                    held: &known.held,
+                };
+                materialize_filtered(input, filter, &max_of, stop)
+                    .map(|f| (f.reduction, f.file_conflicts))
+            }
+        };
         reduced.map_err(|e| match e {
             // Of the limits that only the reduction finds out about, the one where what is
             // counted of each key tells whose it is.
@@ -901,6 +990,7 @@ impl<'a> Gathered<'a> {
             unknown: Vec::new(),
             absent_elsewhere: Listed::default(),
             overlong: Listed::default(),
+            filter: None,
         }
     }
 }
@@ -1122,6 +1212,90 @@ mod tests {
 
     fn some_oids(n: usize) -> Vec<String> {
         (0..n).map(|i| format!("operation_{i:032x}")).collect()
+    }
+
+    /// Edit `path` from `base` to a content of its own, built on `deps`.
+    fn edit(r: &Repo, n: usize, base: &str, deps: &[&str], by: (&str, Option<&Keypair>)) -> String {
+        let (actor, key) = by;
+        let blob = r.blob(&format!("{actor} {n}\n2"));
+        let op = json!({ "type": "operation", "sessionOid": "s", "intentOid": r.intent(),
+            "actor": { "kind": "ai_agent", "id": actor },
+            "target": { "entityKind": "file", "entityId": "f" },
+            "body": { "kind": "edit_file", "path": "f", "blobOid": blob, "baseBlobOid": base },
+            "causalDeps": deps, "declaredPurpose": "p", "lamport": n, "createdAt": "t" });
+        r.put(op, key)
+    }
+
+    /// Those of `ops` that wait for a decision when edits are set aside.
+    fn aside(r: &Repo, ops: &[String]) -> Vec<usize> {
+        let trust = Trust::load(&r.store).unwrap();
+        let folded = |filter| {
+            let scope = Scope {
+                filter,
+                ..Scope::default()
+            };
+            let options = FoldOptions::default();
+            fold(Source::new(&r.store), &trust, "main", &options, scope).unwrap()
+        };
+        let waits =
+            |f: &Fold, i: &usize| f.reduction.statuses[&ops[*i]] == OperationStatus::NeedsDecision;
+        let (without, with) = (folded(false), folded(true));
+        assert!(!(0..ops.len()).any(|i| waits(&without, &i)));
+        (0..ops.len()).filter(|i| waits(&with, i)).collect()
+    }
+
+    #[test]
+    fn edits_are_counted_by_who_answers_for_them() {
+        // Two names with one key are one person.
+        let r = Repo::new();
+        let (key, other) = (r.member("ai:a", "proposer"), r.member("ai:c", "proposer"));
+        r.put(r.membership("ai:b", "proposer", &key), Some(&r.root));
+        let base = r.blob("1\n2");
+        let mut ops: Vec<String> = (0..10)
+            .map(|n| edit(&r, n, &base, &[], (["ai:a", "ai:b"][n % 2], Some(&key))))
+            .collect();
+        ops.extend((10..18).map(|n| edit(&r, n, &base, &[], ("ai:c", Some(&other)))));
+        assert_eq!(aside(&r, &ops), [8, 9]);
+        // What is part of the head counts, but stays.
+        r.protect(&[&ops[9]]);
+        assert_eq!(aside(&r, &ops), [7, 8]);
+
+        // Whoever promoted what nobody signed answers for it.
+        let r = Repo::new();
+        let (one, two) = (
+            r.member("human:r", "reviewer"),
+            r.member("human:s", "reviewer"),
+        );
+        let base = r.blob("1\n2");
+        let names = ["ai:x", "ai:y", "ai:z"];
+        let ops: Vec<String> = (0..9)
+            .map(|n| edit(&r, n, &base, &[], (names[n % 3], None)))
+            .collect();
+        ops.iter().for_each(|op| r.promote(op, "human:r", &one));
+        assert_eq!(aside(&r, &ops), [8]);
+        // It stays if it is not too much for all of them.
+        r.promote(&ops[8], "human:s", &two);
+        assert_eq!(aside(&r, &ops), [0; 0]);
+    }
+
+    #[test]
+    fn edits_that_follow_each_other_by_way_of_what_is_held_back_count_once() {
+        let r = Repo::new();
+        let (key, gone) = (r.member("ai:a", "proposer"), r.member("ai:b", "proposer"));
+        let base = r.blob("1\n2");
+        let (mut ops, mut last): (Vec<String>, Vec<String>) = Default::default();
+        for n in 0..10 {
+            let deps: Vec<&str> = last.iter().map(String::as_str).collect();
+            let op = edit(&r, 2 * n, &base, &deps, ("ai:a", Some(&key)));
+            last = vec![edit(&r, 2 * n + 1, &base, &[&op], ("ai:b", Some(&gone)))];
+            ops.push(op);
+        }
+        r.revoke("ai:b", "proposer", &gone);
+        assert_eq!(aside(&r, &ops), [0; 0]);
+        // Without that they are ten.
+        let alone = |n: usize| edit(&r, 100 + n, &base, &[], ("ai:a", Some(&key)));
+        let ops: Vec<String> = (0..8).map(alone).collect();
+        assert_eq!(aside(&r, &ops), [7]);
     }
 
     #[test]

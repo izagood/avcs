@@ -21,7 +21,7 @@ use crate::read::{
     get_view, if_present, read, read_typed,
 };
 use crate::trust::{Records, Said};
-use crate::view::{Scope, cut, fold, intents, is_unclear};
+use crate::view::{FILTER, Scope, cut, fold, intents, is_unclear};
 use crate::{Fold, FoldOptions, Listed, RepoError, Trust};
 
 /// A request to make a checkpoint the protected head of a view.
@@ -923,6 +923,7 @@ impl Folds<'_> {
             // See `history` and `lost`.
             gaps: true,
             lenient: false,
+            filter: FILTER,
         }
     }
 

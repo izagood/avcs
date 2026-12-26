@@ -32,6 +32,7 @@ dependencies = [
  "avcs-core",
  "avcs-objects",
  "serde",
+ "serde_json",
  "thiserror",
 ]
 
