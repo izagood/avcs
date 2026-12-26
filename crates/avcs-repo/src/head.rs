@@ -238,6 +238,7 @@ pub(crate) fn review(
         gaps: true,
         lenient,
         filter: FILTER,
+        until: None,
     };
     let mut found = gather(store, trust, view, &FoldOptions::default(), scope)?;
     found.records.hold_with(held)?;

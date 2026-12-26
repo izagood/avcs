@@ -16,8 +16,8 @@ use avcs_reducer::merge3::{OnConflict, diff_hunks, merge3};
 use avcs_reducer::policy::{MATERIALIZER_VERSION, compute_reliability, default_policy, owners_for};
 use avcs_reducer::{ReduceInput, Reduction, SynthBlob, materialize, reduce};
 use avcs_repo::{
-    Concern, Finalize, FoldOptions, Integrate, Integrated, Signer, Verdict, Writer, contention,
-    finalize, fold_view, integrate,
+    Concern, FileLimits, Finalize, FoldOptions, Integrate, Integrated, Signer, Verdict, Writer,
+    checkpoint_file, contention, finalize, fold_view, integrate,
 };
 use avcs_store::keystore::{KeyFile, Keystore};
 use avcs_store::lock::LockOptions;
@@ -306,6 +306,14 @@ fn run(req: &Json) -> Res<Json> {
                 across_lines: req["acrossLines"] == true,
             },
         )?),
+        "file" => {
+            let (view, checkpoint, path) = (text("view")?, text("checkpoint")?, text("path")?);
+            let limits = FileLimits::default();
+            match checkpoint_file(&rooted(req)?, view, checkpoint, path, &limits)? {
+                Ok(content) => json!({ "hex": content.map(|c| hex(&c)) }),
+                Err(why) => json!({ "refused": why.code() }),
+            }
+        }
         "finalize" => {
             let verdict = finalize(
                 &rooted(req)?,

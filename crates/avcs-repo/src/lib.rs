@@ -10,12 +10,14 @@ extern crate self as avcs_repo;
 
 mod capture;
 mod error;
+mod file;
 mod finalize;
 mod head;
 mod integrate;
 mod lease;
 mod line;
 mod lines;
+mod members;
 mod read;
 mod trust;
 mod view;
@@ -25,9 +27,10 @@ mod write;
 pub use avcs_store::Listed;
 pub use capture::{Capture, CaptureError, Captured, evicted};
 pub use error::{Absent, RepoError, SettledShare, Share};
+pub use file::{FileLimits, checkpoint_file, checkpoint_file_until};
 pub use finalize::{
-    Finalize, Leaving, Named, Refusal, Verdict, finalize, finalize_message, finalize_until,
-    leaving, leaving_until,
+    FileChange, Files, Finalize, Leaving, Named, Refusal, Verdict, finalize, finalize_message,
+    finalize_until, leaving, leaving_until, proposal,
 };
 pub use integrate::{
     Contention, Contestant, Integrate, Integrated, Ruling, integrate, integrate_message,

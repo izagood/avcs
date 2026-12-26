@@ -3,7 +3,8 @@
 use std::path::Path;
 use std::time::Duration;
 
-use avcs_store::{FsckReport, ObjectStore, Unverified, is_repo};
+use avcs_store::membership::Admins;
+use avcs_store::{FsckReport, ObjectStore, StoreError, Unverified, is_repo};
 
 use crate::Output;
 use crate::error::CliError;
@@ -104,6 +105,36 @@ pub fn tell_no_root(store: &ObjectStore, output: &mut Output) -> Result<(), CliE
              can be confirmed — get the key from whoever runs the repo and add it with \
              `avcs root add <key-file>`",
         );
+    }
+    Ok(())
+}
+
+/// Tell about redactions that no admin signed. They are not applied, so what they evicted is taken
+/// again when a peer sends it.
+pub fn tell_redactions(store: &ObjectStore, output: &mut Output) -> Result<(), CliError> {
+    if !store.has_roots() {
+        return Ok(());
+    }
+    let oids = store.list_oids(Some("redaction"))?;
+    if oids.is_empty() {
+        return Ok(());
+    }
+    let admins = Admins::load(store)?;
+    let mut without = 0;
+    for oid in oids {
+        // One that cannot be read counts, too: nobody can tell that an admin signed it.
+        let signed = match store.get(&oid) {
+            Ok(r) => admins.signed(r.str_field("by").unwrap_or_default(), "redaction", &r),
+            Err(StoreError::Corrupt { .. }) => false,
+            Err(e) => return Err(e.into()),
+        };
+        without += usize::from(!signed);
+    }
+    if without > 0 {
+        output.note(format!(
+            "{without} redaction(s) here are not signed by an admin, so they do not count, and what \
+             they removed can come back from a peer — an admin has to redact the same content again"
+        ));
     }
     Ok(())
 }
