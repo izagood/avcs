@@ -203,7 +203,9 @@ pub(crate) fn review(
     if !(tree.is_some() && may_differ) && extra.is_none() {
         return Ok(review);
     }
-    let (now, _) = found.reduce(&heard)?;
+    let (mut now, _) = found.reduce(&heard)?;
+    // Only the oids are compared, and more is reduced below.
+    now.synth_blobs.clear();
     if tree == Some(now.tree_hash.as_str()) {
         review.changed_by.clear();
     } else if tree.is_some() {
