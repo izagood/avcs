@@ -18,6 +18,7 @@ path = "src/main.rs"
 
 [dependencies]
 avcs-core = { workspace = true }
+avcs-objects = { workspace = true }
 avcs-reducer = { workspace = true }
 avcs-repo = { workspace = true }
 avcs-store = { workspace = true }

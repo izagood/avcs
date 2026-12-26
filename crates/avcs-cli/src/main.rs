@@ -5,16 +5,21 @@
 
 mod args;
 mod commands;
+mod decide;
 mod error;
+mod git;
+mod keys;
 mod open;
 mod plain;
 mod roots;
+mod setup;
 mod views;
 
 use std::io::{self, Write};
 use std::process::ExitCode;
 
 use args::Args;
+use error::CliError;
 use plain::plain;
 
 /// What a command prints, and whether it succeeded.
@@ -48,6 +53,16 @@ impl Output {
         self.complain("avcs", line.as_ref());
     }
 
+    /// Say why the command did not do what it was asked to.
+    fn fail(&mut self, e: &CliError) {
+        let CliError::Lines(lines) = e else {
+            return self.complain("error", &e.to_string());
+        };
+        let mut lines = lines.iter();
+        self.complain("error", lines.next().map_or("", String::as_str));
+        lines.for_each(|line| self.err.push_str(&format!("{}\n", plain(line))));
+    }
+
     fn complain(&mut self, who: &str, line: &str) {
         self.err.push_str(&format!("{who}: {}\n", plain(line)));
     }
@@ -57,7 +72,7 @@ fn main() -> ExitCode {
     let args = Args::new(std::env::args_os().skip(1));
     let mut output = Output::default();
     if let Err(e) = commands::run(&args, &mut output) {
-        output.complain("error", &e.to_string());
+        output.fail(&e);
         output.failed = true;
     }
     // Whoever reads the output may stop early, as `head` does. That is no failure.

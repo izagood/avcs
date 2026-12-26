@@ -5,6 +5,7 @@ mod common;
 
 use std::time::{Duration, SystemTime};
 
+use avcs_core::Value;
 use avcs_core::identity::Keypair;
 use avcs_objects::{
     Actor, ActorKind, Approval, Decision, Evidence, EvidenceKind, EvidenceResult, Intent, Lease,
@@ -12,7 +13,7 @@ use avcs_objects::{
 };
 use avcs_repo::{
     Concern, RepoError, Signer, WriteError, Writer, active_leases, contention, fold_view,
-    scopes_overlap,
+    missing_role, scopes_overlap,
 };
 use avcs_store::ObjectStore;
 use common::Repo;
@@ -373,4 +374,119 @@ fn others_are_told_of_until_somebody_answers() {
     assert_eq!(ask()[0].theirs.len(), 1);
     reject(&b, "b");
     assert!(ask()[0].theirs.is_empty());
+}
+
+#[test]
+fn whether_it_would_count_can_be_asked_before_it_is_written() {
+    use RoleName::{Proposer, Reviewer};
+    let repo = Repo::new();
+    let (proposer, reviewer) = (repo.member("a", "proposer"), repo.member("b", "reviewer"));
+    let revoked = repo.member("c", "reviewer");
+    repo.revoke("c", "reviewer", &revoked);
+    let by = |key: &Keypair| Writer::new(&repo.store).signed_by(signer(key));
+    let decision = |by: &str| Decision::new("c", "r", human(by));
+    let evidence = |by: &str| {
+        let (kind, result) = (EvidenceKind::UnitTest, EvidenceResult::Pass);
+        Evidence::new(vec!["o".into()], kind, result, human(by))
+    };
+
+    let before = repo.store.list_oids(None).unwrap();
+    assert_eq!(by(&reviewer).missing_role(decision("b")).unwrap(), None);
+    assert_eq!(by(&proposer).missing_role(evidence("a")).unwrap(), None);
+    for (key, who) in [
+        (&proposer, "a"),
+        (&proposer, "b"),
+        (&reviewer, "a"),
+        (&revoked, "c"),
+        (&common::keypair(), "b"),
+    ] {
+        let missing = by(key).missing_role(decision(who)).unwrap();
+        assert_eq!(missing, Some(Reviewer), "{who}");
+    }
+    let unsigned = Writer::new(&repo.store);
+    assert_eq!(
+        unsigned.missing_role(decision("b")).unwrap(),
+        Some(Reviewer)
+    );
+    assert_eq!(
+        unsigned.missing_role(evidence("a")).unwrap(),
+        Some(Proposer)
+    );
+    assert_eq!(
+        by(&revoked).missing_role(evidence("c")).unwrap(),
+        Some(Proposer)
+    );
+    let approval = |by: &str| Approval::new("c", by, "approve");
+    assert_eq!(by(&reviewer).missing_role(approval("b")).unwrap(), None);
+    assert_eq!(
+        by(&proposer).missing_role(approval("a")).unwrap(),
+        Some(Reviewer)
+    );
+    assert_eq!(repo.store.list_oids(None).unwrap(), before);
+
+    // What was written is asked about in the same way, whatever it says of its own oid.
+    let mut to = by(&proposer);
+    let oid = to.decision(decision("a")).unwrap();
+    to.flush().unwrap();
+    let mut stored = repo.store.get(&oid).unwrap();
+    assert_eq!(missing_role(&repo.store, &stored).unwrap(), Some(Reviewer));
+    let mut to = by(&reviewer);
+    let good = to.decision(decision("b")).unwrap();
+    to.flush().unwrap();
+    let Value::Obj(fields) = &mut stored else {
+        panic!()
+    };
+    let sig = repo.store.get(&good).unwrap().get("sig").unwrap().clone();
+    fields.insert(
+        "decidedBy".into(),
+        Value::from_serialize(&human("b")).unwrap(),
+    );
+    fields.insert("oid".into(), good.as_str().into());
+    fields.insert("sig".into(), sig);
+    fields.insert("reason".into(), "another".into());
+    assert_eq!(missing_role(&repo.store, &stored).unwrap(), Some(Reviewer));
+
+    // Others count by other rules.
+    assert!(by(&reviewer).missing_role(Intent::new("t", "b")).is_err());
+    // Nobody can tell without the root key.
+    let unrooted = repo.unrooted();
+    let asked = Writer::new(&unrooted).missing_role(decision("b"));
+    assert!(matches!(asked, Err(WriteError::Repo(RepoError::NoRoot))));
+}
+
+#[test]
+fn without_members_a_decision_counts_unless_the_policy_wants_signatures() {
+    let (_dir, store) = alone();
+    let mut to = Writer::new(&store);
+    let decision = || Decision::new("c", "r", human("a"));
+    assert_eq!(to.missing_role(decision()).unwrap(), None);
+    assert!(
+        to.missing_role(Approval::new("c", "a", "approve"))
+            .unwrap()
+            .is_some()
+    );
+    to.defaults().unwrap();
+    to.flush().unwrap();
+    let (policy, view) = (
+        store.get_ref("policy").unwrap(),
+        store.get_ref("view:main").unwrap(),
+    );
+    assert!(view.is_some());
+
+    let mut strict = store.get(policy.as_deref().unwrap()).unwrap();
+    let Value::Obj(fields) = &mut strict else {
+        panic!()
+    };
+    fields.insert("requireSignedDecisions".into(), true.into());
+    store
+        .set_ref("policy", &store.put(&strict).unwrap())
+        .unwrap();
+    assert_eq!(
+        to.missing_role(decision()).unwrap(),
+        Some(RoleName::Reviewer)
+    );
+    // What is there stays.
+    to.defaults().unwrap();
+    to.flush().unwrap();
+    assert_ne!(store.get_ref("policy").unwrap(), policy);
 }

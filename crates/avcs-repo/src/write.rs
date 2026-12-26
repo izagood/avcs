@@ -14,7 +14,7 @@ use avcs_reducer::policy::default_policy;
 use avcs_store::{Batch, ObjectStore, StoreError};
 
 use crate::read::{Source, get_view, if_present, read};
-use crate::{RepoError, Trust};
+use crate::{RepoError, Trust, missing_role};
 
 /// Why something was not written.
 #[derive(Debug, thiserror::Error)]
@@ -79,6 +79,7 @@ impl std::fmt::Debug for Signer {
 /// Intents, sessions, views, lines, checkpoints and leases are not signed, as in the reference
 /// implementation. Whether something counts that somebody says is not looked at here, except for
 /// an [approval](Self::approval): it is up to who reads it, and members may come later.
+/// [`missing_role`](Self::missing_role) tells it beforehand, for the person to know.
 #[must_use = "nothing is written until it is flushed"]
 pub struct Writer<'s> {
     pub(crate) store: &'s ObjectStore,
@@ -168,6 +169,13 @@ impl<'s> Writer<'s> {
             fields.insert("sig".into(), Value::from_serialize(&sig)?);
         }
         Ok((oid, value))
+    }
+
+    /// What [`missing_role`](crate::missing_role) says of `obj` if it is written by this writer. For
+    /// a decision that would not count, tell the person and do not write it.
+    pub fn missing_role(&self, obj: impl Into<AnyObject>) -> Result<Option<RoleName>, WriteError> {
+        let (_, value) = self.sign(obj.into())?;
+        Ok(missing_role(self.store, &value)?)
     }
 
     fn put_signed(&mut self, obj: impl Into<AnyObject>) -> Result<String, WriteError> {
@@ -290,6 +298,13 @@ impl<'s> Writer<'s> {
         })?;
         self.set_ref(format!("view:{name}"), &oid);
         Ok(oid)
+    }
+
+    /// Write the policy and the view `main` if they are not there yet, as a new repository has them.
+    pub fn defaults(&mut self) -> Result<(), WriteError> {
+        self.policy_oid()?;
+        self.view_oid("main")?;
+        Ok(())
     }
 
     /// The oid of the view `name`. `main` is written if it is not stored yet.

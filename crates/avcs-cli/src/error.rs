@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use avcs_repo::RepoError;
+use avcs_repo::{RepoError, WriteError};
 use avcs_store::StoreError;
 
 /// Why a command did not do what it was asked to.
@@ -23,6 +23,12 @@ pub enum CliError {
         /// The underlying error.
         source: std::io::Error,
     },
+    /// Something could not be written.
+    #[error(transparent)]
+    Write(#[from] WriteError),
+    /// Several lines for the person, none of which is empty.
+    #[error("{}", .0.join("\n"))]
+    Lines(Vec<String>),
     /// Anything else, in words for the person.
     #[error("{0}")]
     Told(String),

@@ -5,16 +5,16 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use avcs_core::identity::PublicKey;
-use avcs_core::{Outline, Value, Wanted};
+use avcs_core::{Outline, Value, Wanted, compute_oid};
 use avcs_objects::{Oids, Operation, Promotion, RoleName};
 use avcs_reducer::{Limit, ReduceError};
-use avcs_store::ObjectStore;
 use avcs_store::membership::{Admins, Governance, Voucher, role_weight};
+use avcs_store::{ObjectStore, StoreError};
 use serde::de::DeserializeOwned;
 
 use crate::read::{
-    Meter, Source, check_oid, checkpoint, closure, deps, footprint, if_present, protected, read,
-    size_of_names, typed,
+    Meter, Source, active_policy, check_oid, checkpoint, closure, deps, footprint, if_present,
+    protected, read, size_of_names, typed,
 };
 use crate::{Absent, Listed, RepoError, Share};
 
@@ -144,6 +144,46 @@ impl Trust {
     pub(crate) fn same_person(&self, a: &str, b: &str) -> bool {
         a == b || self.members.as_ref().is_some_and(|m| m.same_person(a, b))
     }
+}
+
+/// The least role whose key would have to sign `obj` for it to count in `store`, or `None` if it
+/// counts as it is. It is about who may say something, not about whether that changes anything:
+/// evidence of an agent counts, for example, but does not take the place of a check.
+///
+/// Only operations, evidence, decisions, approvals and promotions can be asked about. Others count
+/// by other rules, or need no signature, so they are an error.
+pub fn missing_role(store: &ObjectStore, obj: &Value) -> Result<Option<RoleName>, RepoError> {
+    let invalid = |why: String| RepoError::from(StoreError::Invalid(why));
+    let fields = obj.as_obj().filter(|_| obj.str_field("type").is_some());
+    let fields = fields.ok_or_else(|| invalid("not an object with a type".into()))?;
+    let kind = obj.str_field("type").unwrap_or_default();
+    let policy = || active_policy(store);
+    // Whether it counts for nobody where there are no members.
+    let (needs, only_signed) = match kind {
+        "operation" => (RoleName::Proposer, false),
+        "evidence" => {
+            let signed = policy()?.require_signed_evidence == Some(true);
+            (RoleName::Proposer, signed)
+        }
+        "decision" => {
+            let signed = policy()?.require_signed_decisions == Some(true);
+            (RoleName::Reviewer, signed)
+        }
+        "approval" => (RoleName::Reviewer, true),
+        "promotion" => (RoleName::Reviewer, false),
+        _ => return Err(invalid(format!("whose {kind:?} counts is not told here"))),
+    };
+    // What it says of its oid is not to be relied on.
+    let mut content = fields.clone();
+    content.remove("oid");
+    content.remove("sig");
+    let oid = compute_oid(kind, &content).map_err(StoreError::from)?;
+    let trust = Trust::load(store)?;
+    let counts = match trust.is_governed() {
+        true => trust.counts(&oid, obj, &needs),
+        false => !only_signed,
+    };
+    Ok((!counts).then_some(needs))
 }
 
 fn weight(voucher: Option<Voucher>) -> i64 {

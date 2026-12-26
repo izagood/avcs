@@ -1,5 +1,7 @@
 use std::ffi::OsString;
 
+use crate::error::CliError;
+
 /// Every option that takes the word after it, in all commands of the reference.
 const VALUED: [&str; 27] = [
     "--as",
@@ -80,6 +82,16 @@ impl Args {
     pub fn value(&self, option: &str) -> Option<&str> {
         let at = self.0.iter().position(|w| w == option)?;
         self.word(at + 1).filter(|w| !w.is_empty())
+    }
+
+    /// The word after `option`. Fails if the option is there without one.
+    pub fn needed_value(&self, option: &str) -> Result<Option<&str>, CliError> {
+        match self.value(option) {
+            None if self.has(option) => Err(CliError::told(format!(
+                "{option} needs a value (e.g. `{option} <checkpoint>`)"
+            ))),
+            value => Ok(value),
+        }
     }
 
     /// Whether `option` was given.

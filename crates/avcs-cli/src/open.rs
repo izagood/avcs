@@ -75,6 +75,17 @@ pub fn settle_and_tell(
     Ok(())
 }
 
+/// The store at `dir`, in the order that writing needs. `outcome` as for [`settle`].
+pub fn open_to_write(
+    dir: &Path,
+    outcome: &str,
+    output: &mut Output,
+) -> Result<ObjectStore, CliError> {
+    let store = open(dir)?;
+    settle_and_tell(&store, outcome, output)?;
+    Ok(store)
+}
+
 /// The revocations that no root key confirms, and what to say after their number if there may be
 /// more than are listed.
 fn revocations(report: &FsckReport) -> (Vec<&Unverified>, &'static str) {
