@@ -139,7 +139,7 @@ pub fn submit(args: &Args, output: &mut Output) -> Result<(), CliError> {
             answer["retryAfterMs"]
         )),
         _ => {
-            output.complain_as_is(&format!("✗ rejected — {}", text(&answer, "reason")));
+            output.warn(format!("✗ rejected — {}", text(&answer, "reason")));
             output.failed = true;
         }
     }
@@ -149,28 +149,28 @@ pub fn submit(args: &Args, output: &mut Output) -> Result<(), CliError> {
 /// Tell what a hub says that has to be decided first.
 fn tell_packet(packet: &Json, output: &mut Output) {
     let conflicts = list(packet, "conflicts");
-    output.complain_as_is(&format!(
+    output.warn(format!(
         "✗ conflict — {} key(s) need a decision (repair packet below):",
         conflicts.len()
     ));
     for c in conflicts {
-        output.complain_as_is(&format!("  ● {} — {}", text(c, "key"), text(c, "reason")));
+        output.warn(format!("  ● {} — {}", text(c, "key"), text(c, "reason")));
         for o in list(c, "options") {
             let (op, actor) = (short(text(o, "op"), 24), text(o, "actor"));
-            output.complain_as_is(&format!("     - {op}… {actor} :: {}", text(o, "purpose")));
+            output.warn(format!("     - {op}… {actor} :: {}", text(o, "purpose")));
         }
         for d in list(c, "priorDecisions") {
             let (by, reason) = (text(d, "decidedBy"), text(d, "reason"));
-            output.complain_as_is(&format!("     ↩ precedent ({by}): {reason}"));
+            output.warn(format!("     ↩ precedent ({by}): {reason}"));
         }
     }
     for c in conflicts {
-        output.complain_as_is(&format!(
+        output.warn(format!(
             "  decide: avcs decide {} --choose <op-oid> --reason \"…\"",
             conflict_id_for(text(c, "key"))
         ));
     }
-    output.complain_as_is("  …then resubmit.");
+    output.warn("  …then resubmit.");
 }
 
 fn list<'a>(from: &'a Json, key: &str) -> &'a [Json] {
@@ -305,18 +305,17 @@ pub fn land(args: &Args, output: &mut Output) -> Result<(), CliError> {
         tell_not_landed(what, attempt, detail, output);
         if let Landing::Conflict(open) = &landing {
             for [_, key, reason] in open {
-                output.complain_as_is(&format!("  ● {key} — {reason}"));
+                output.warn(format!("  ● {key} — {reason}"));
             }
-            output.complain_as_is("  next:");
-            output.complain_as_is(
-                "    - avcs conflicts    (the options on each conflict, and who wrote them)",
-            );
+            output.warn("  next:");
+            output
+                .warn("    - avcs conflicts    (the options on each conflict, and who wrote them)");
             for [id, ..] in open {
-                output.complain_as_is(&format!(
+                output.warn(format!(
                     "    - avcs decide {id} --choose <op-oid> --reason \"…\""
                 ));
             }
-            output.complain_as_is(
+            output.warn(
                 "    - avcs land …       (the same command again, once the decision is recorded)",
             );
         } else {
@@ -340,16 +339,16 @@ fn tell_not_landed(what: &str, attempts: u32, detail: &str, output: &mut Output)
         "" => String::new(),
         some => format!(" — {some}"),
     };
-    output.complain_as_is(&format!(
+    output.warn(format!(
         "✗ not landed ({what}) after {attempts} attempt(s){detail}"
     ));
     output.failed = true;
 }
 
 fn tell_next(next: &[&str], output: &mut Output) {
-    output.complain_as_is("  next:");
+    output.warn("  next:");
     for one in next {
-        output.complain_as_is(&format!("    - {one}"));
+        output.warn(format!("    - {one}"));
     }
 }
 

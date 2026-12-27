@@ -88,7 +88,7 @@ pub fn watch(
     output.say(format!(
         "watching {remote} — live convergence via long-poll (Ctrl-C to stop)"
     ));
-    output.show();
+    output.flush();
     let url = url_of(store, remote)?;
     let (hub, _) = connect(store, &url, named)?;
     let options = LockOptions {
@@ -225,7 +225,7 @@ impl Watcher<'_> {
                 self.emit("head", json!({ "view": view, "checkpoint": oid }));
                 let short = oid.get(..24).unwrap_or(&oid);
                 self.output.say(format!("↑ head:{view} → {short}…"));
-                self.output.show();
+                self.output.flush();
             }
             heads.insert(view.to_owned(), oid);
         }
@@ -302,7 +302,7 @@ impl Watcher<'_> {
                     incoming.get(..16).unwrap_or(incoming),
                     others.join(", ")
                 ));
-                self.output.show();
+                self.output.flush();
             }
         }
         Ok(())
@@ -334,6 +334,6 @@ impl Watcher<'_> {
         entry["level"] = "info".into();
         entry["event"] = event.into();
         self.output.err.push_str(&format!("{entry}\n"));
-        self.output.show();
+        self.output.flush();
     }
 }

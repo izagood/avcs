@@ -1,0 +1,25 @@
+[package]
+name = "avcs-import"
+description = "Replays the history of a git repository as AVCS operations"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[dependencies]
+avcs-objects = { workspace = true }
+avcs-reducer = { workspace = true }
+avcs-repo = { workspace = true }
+avcs-store = { workspace = true }
+getrandom = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

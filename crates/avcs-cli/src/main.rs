@@ -5,11 +5,14 @@
 
 mod approve;
 mod args;
+mod bundle;
 mod commands;
 mod decide;
 mod error;
 mod git;
 mod govern;
+mod history;
+mod hooks;
 mod hub;
 mod keys;
 mod land;
@@ -19,6 +22,7 @@ mod plain;
 mod purge;
 mod roots;
 mod setup;
+mod sync;
 mod views;
 mod watch;
 mod workspace;
@@ -74,6 +78,25 @@ impl Output {
         self.err.push_str(&format!("  {}\n", plain(line.as_ref())));
     }
 
+    /// Tell the person something without saying who does, as the reference does in some places.
+    fn warn(&mut self, line: impl AsRef<str>) {
+        self.err.push_str(&format!("{}\n", plain(line.as_ref())));
+    }
+
+    /// Print all so far, before another program prints something.
+    fn flush(&mut self) {
+        // Whoever reads the output may stop early, as `head` does. That is no failure.
+        let _ = write(&mut io::stdout().lock(), &std::mem::take(&mut self.out));
+        let _ = write(&mut io::stderr().lock(), &std::mem::take(&mut self.err));
+    }
+
+    /// Go on with what another one has.
+    fn append(&mut self, other: Self) {
+        self.out.push_str(&other.out);
+        self.err.push_str(&other.err);
+        self.failed |= other.failed;
+    }
+
     /// Say why the command did not do what it was asked to.
     fn fail(&mut self, e: &CliError) {
         let CliError::Lines(lines) = e else {
@@ -82,18 +105,6 @@ impl Output {
         let mut lines = lines.iter();
         self.complain("error", lines.next().map_or("", String::as_str));
         lines.for_each(|line| self.err.push_str(&format!("{}\n", plain(line))));
-    }
-
-    /// Write out what was printed so far, for a command that goes on for long.
-    fn show(&mut self) {
-        // Whoever reads the output may stop early, as `head` does. That is no failure.
-        let _ = write(&mut io::stdout().lock(), &std::mem::take(&mut self.out));
-        let _ = write(&mut io::stderr().lock(), &std::mem::take(&mut self.err));
-    }
-
-    /// Print a line for the person without saying who speaks, as some answers go there as a whole.
-    fn complain_as_is(&mut self, line: &str) {
-        self.err.push_str(&format!("{}\n", plain(line)));
     }
 
     fn complain(&mut self, who: &str, line: &str) {
@@ -108,7 +119,7 @@ fn main() -> ExitCode {
         output.fail(&e);
         output.failed = true;
     }
-    output.show();
+    output.flush();
     if output.failed {
         ExitCode::FAILURE
     } else {

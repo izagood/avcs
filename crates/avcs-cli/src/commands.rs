@@ -21,7 +21,9 @@ use crate::open::{
     tell_unverified,
 };
 use crate::roots::{Root, Roots, is_inside, read_key};
-use crate::{approve, decide, keys, members, setup, views, workspace, worktree};
+use crate::{
+    approve, bundle, decide, history, hooks, keys, members, setup, sync, views, workspace, worktree,
+};
 
 const HELP: &str = "\
 avcs <command>
@@ -49,6 +51,8 @@ avcs <command>
   head [view]                 show the protected head
   lines                       list lineage lines (Phase 8)
   trunk [<branch>]            show/set the branch that carries the base view (docs/20)
+  blame <path | entityKey> [--line l]  who owns an entity and why
+  bundle <out-file> | unbundle <bundle-file>  back up a repo to a file / take one in
   diff <viewA> <viewB>        added/removed/modified paths
   log                         operation history
   materialize [view] [--out d]  list the files of a view, or write them into a directory of their own
@@ -62,6 +66,11 @@ avcs <command>
                               leave operations out of a view again, before they are pushed
   workspace project <name> [--out <dir>] [--view <v>] [--force] | land <name> | list
                               write a workspace over its base into a directory, or let it join the base for good
+  git-sync -m <msg> [--commit] [--author <id>] [--line <l>] [--intent <oid>] [--no-add]
+                              commit what was changed here, freeze it, and stage it for git
+  verify-git [<sha>]          check a git commit against the checkpoint it was made of
+  git-mode [sidecar|committed]  show/set whether git carries the history
+  install-hooks [--force]     let `git commit` and `git merge` run avcs
   remote add <name> <url> [--auto-sync] [--freshness-ms n] | remote rm <name> | remote ls
                               the hubs that this repo syncs with, by name
   sync [remote] [--as <id>]   pull from a remote (default origin), then push to it
@@ -90,6 +99,7 @@ avcs <command>
                               list the operations that do not count, or let some of them count (reviewer)
   redact <blob-oid | op-oid> [--reason r] [--seen <name>] [--as <id>]
                               show what evicting a content is about; with --seen, evict it for good (admin)
+  release [view] [-m msg]     cut a verified release with a list of its files
   metrics [view]              fold a view and print how long it took
   show <oid>                  dump an object
   version | --version | -v    print the avcs version
@@ -97,19 +107,7 @@ avcs <command>
 ";
 
 /// Commands of the reference that this version does not have yet.
-const MISSING: [&str; 11] = [
-    "blame",
-    "bundle",
-    "git-hook",
-    "git-mode",
-    "git-sync",
-    "install-hooks",
-    "mcp",
-    "release",
-    "serve",
-    "unbundle",
-    "verify-git",
-];
+const MISSING: [&str; 2] = ["mcp", "serve"];
 
 /// Run the command that `args` name.
 pub fn run(args: &Args, output: &mut Output) -> Result<(), CliError> {
@@ -155,6 +153,15 @@ pub fn run(args: &Args, output: &mut Output) -> Result<(), CliError> {
         Some("diff") => views::diff(args, output)?,
         Some("metrics") => views::metrics(args, output)?,
         Some("reindex") => views::reindex(output)?,
+        Some("blame") => history::blame(args, output)?,
+        Some("release") => history::release(args, output)?,
+        Some("bundle") => bundle::bundle(args, output)?,
+        Some("unbundle") => bundle::unbundle(args, output)?,
+        Some("git-mode") => sync::git_mode(args, output)?,
+        Some("git-sync") => sync::git_sync(args, output)?,
+        Some("verify-git") => sync::verify_git(args, output)?,
+        Some("install-hooks") => hooks::install_hooks(args, output)?,
+        Some("git-hook") => hooks::git_hook(args, output)?,
         Some(c) if MISSING.contains(&c) => {
             return Err(CliError::told(format!(
                 "`avcs {c}` is not in the Rust version yet"
