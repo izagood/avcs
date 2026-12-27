@@ -279,7 +279,8 @@ format, lifetime and scope belong to the server — see [docs/26](docs/26-hub-pr
 
 [avcs-server](https://github.com/izagood/avcs-server) hosts many repos, each at `/<org>/<repo>`. Its
 Rust version always needs a **root key**: a repo's members are those the root key signed, and
-only members may write. There is no open mode.
+only members may write. **Reading is open by default**: whoever reaches the server can read every repo on
+it, without a login. For private repos, start it with `AVCS_SERVER_READ=members` (step 3).
 
 **1. Build the server and the Rust CLI.** There are no executables to download yet, so this takes
 Rust 1.89 or newer:
@@ -315,9 +316,16 @@ AVCS_SERVER_ROOT_KEYS=../root.pem.pub AVCS_SERVER_DATA=../avcs-data avcs-server
 # avcs-server listening at http://127.0.0.1:8420  (data: ../avcs-data)
 ```
 
-It listens on this machine only. For others to reach it, put a reverse proxy in front; its
-[README](https://github.com/izagood/avcs-server/blob/main/crates/avcs-server/README.md) has that and
-all other settings.
+Unless you set `HOST`, it listens on this machine only. For others to reach it, put a reverse proxy in
+front. Everybody who reaches it can then read your repos, so if they are private, start the server like
+this **before** you add the proxy:
+
+```bash
+AVCS_SERVER_READ=members AVCS_SERVER_ROOT_KEYS=../root.pem.pub AVCS_SERVER_DATA=../avcs-data avcs-server
+```
+
+Its [README](https://github.com/izagood/avcs-server/blob/main/crates/avcs-server/README.md) has the proxy
+and all other settings.
 
 **4. Send the membership as the root.** The first write to a new repo has to be signed with the root
 key. `avcs key import` reads JSON, so this needs [`jq`](https://jqlang.org). The key goes to a
@@ -329,6 +337,8 @@ AVCS_CONFIG_HOME=../root-home avcs key import ../root-home/key.json --as human:r
 AVCS_CONFIG_HOME=../root-home avcs push http://127.0.0.1:8420/acme/web --as human:root
 rm -r ../root-home
 ```
+
+Delete `../root-home` even if the push fails: the private key is in it. Then do the step again.
 
 **5. Work with it** under your own name:
 
@@ -343,11 +353,26 @@ avcs land -m "first"
 
 ```bash
 avcs member add human:them --role maintainer --root-key ../root.pem --public-key them.pub
-avcs sync
 ```
 
+This prints the fingerprint of the key. Before you send it to the server, compare it with them some other
+way than the one the key came by, such as on the phone: if somebody swapped the key, that person would
+become the maintainer. They see theirs with:
+
+```bash
+avcs key show human:them | openssl pkey -pubin -outform DER | shasum -a 256
+```
+
+If it is the same, run `avcs sync`. If not, run `avcs member revoke human:them --root-key ../root.pem`
+first, and ask for the key again.
+
 They need `root.pem.pub` from you: `clone` writes no files until they have run
-`avcs root add root.pem.pub` and `avcs checkout` in the clone.
+`avcs root add root.pem.pub` and `avcs checkout` in the clone. `root add` prints a fingerprint too, which
+they compare with the one that `avcs root new` showed you (`avcs root ls` shows it again).
+
+With `AVCS_SERVER_READ=members` they cannot clone before they are a member (401). They then make the key
+in a new directory, with `avcs init .` and `avcs key provision human:them`, and clone into another
+directory once you have run `avcs sync`.
 
 ### Connect agents (MCP)
 
