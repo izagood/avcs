@@ -1,6 +1,6 @@
 //! Setting concurrent edits aside, file by file.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use avcs_core::Value;
 use avcs_objects::{Decision, Oids, Operation, OperationStatus};
@@ -872,7 +872,7 @@ fn a_file_that_takes_more_than_expected_is_shown_as_it_was_settled() {
     let [(path, limit)] = &r.unmerged[..] else {
         panic!("{:?}", r.unmerged);
     };
-    assert_eq!((path.as_str(), *limit), ("f", Limit::ReadBytes));
+    assert_eq!((path.as_str(), *limit), ("f", Limit::ComparedLines));
     // It was begun.
     assert!(r.used.compared_lines > 1_000_000);
     assert_eq!(aside(&r), open);
@@ -912,7 +912,7 @@ fn what_was_not_merged_in_the_end_counts_for_whoever_it_was_for() {
         Limit::MergedBytes => l.max(),
         _ => u64::MAX,
     });
-    assert_eq!(r.unmerged, [("f".into(), Limit::ReadBytes)]);
+    assert_eq!(r.unmerged, [("f".into(), Limit::ComparedLines)]);
     // What is somebody else's comes first after that.
     let merged: Vec<&str> = r.merged.iter().map(|m| m.0.as_str()).collect();
     assert_eq!(merged, ["h", "g"]);
@@ -1232,4 +1232,100 @@ fn a_file_that_may_be_too_long_to_merge_by_line_counts_as_if_it_was_not() {
     let r = assert_same(&case, USUAL);
     assert!(r.merged[0].2.compared_lines > 40_000_000, "{:?}", r.merged);
     assert_expected(&r);
+}
+
+#[test]
+fn lines_of_any_length_can_change_places() {
+    // Which of the lines that are found again count as added is not known beforehand.
+    let mut state = 1u64;
+    let mut below = |n: usize| {
+        state = state.wrapping_mul(6_364_136_223_846_793_005) + 1;
+        (state >> 33) as usize % n
+    };
+    let mut larger = 0;
+    for _ in 0..150 {
+        let all: Vec<String> = (0..12)
+            .map(|i| format!("{i}").repeat([1, 1, 3_000][below(3)]))
+            .collect();
+        let mut case = Case::default();
+        case.blob("base", &all.join("\n"));
+        for by in ["a", "b", "c"] {
+            let mut new = all.clone();
+            for _ in 0..1 + below(6) {
+                let line = new.remove(below(new.len()));
+                new.insert(below(new.len() + 1), line);
+            }
+            case.edit(by, "f", "base", &new.join("\n"), &[]);
+        }
+        let r = assert_same(&case, USUAL);
+        assert_expected(&r);
+        larger += usize::from(r.merged[0].2.held_bytes > case.blobs["base"].len() as u64);
+    }
+    // Lines can be there more than once in the end.
+    assert!(larger > 20, "{larger}");
+}
+
+#[test]
+fn what_is_compared_for_estimates_is_limited() {
+    // Everybody leaves out a long line and changes a short one.
+    let short = |changed: &str, n: usize| lines(1_000, &[(n, changed)]);
+    let file = |case: &mut Case, path: &str, long: usize| {
+        let base = format!("base of {path}");
+        case.blob(
+            &base,
+            &format!("{}\n{}", lines(1_000, &[]), "x".repeat(long)),
+        );
+        for (n, by) in ["a", "b"].into_iter().enumerate() {
+            case.edit(by, path, &base, &short(by, 9 * n), &[]);
+        }
+    };
+    let mut case = Case::default();
+    for n in 0..30 {
+        file(&mut case, &format!("f{n:02}"), 6_000_000);
+    }
+    file(&mut case, "z", 5_000_000);
+    let r = case.filtered(&|_| u64::MAX);
+    assert_eq!((r.merged.len(), r.unmerged.len()), (31, 0));
+    assert_expected(&r);
+    let more = |(path, expected, _): &(String, Cost, Cost)| {
+        let base = case.blobs[&format!("base of {path}")].len() as u64;
+        (path.clone(), expected.held_bytes - base)
+    };
+    let more: HashMap<String, u64> = r.merged.iter().map(more).collect();
+    let whole = short("", 0).len() as u64;
+    // Those with less to compare come first, whatever they are called, and then in order.
+    let found = |path: &str| more[path] < whole;
+    assert!(found("z") && found("f00") && found("f20"), "{more:?}");
+    // For the rest all that they wrote counts as added.
+    assert!(more["f21"] >= whole && more["f22"] > 2 * whole && more["f29"] > 2 * whole);
+}
+
+#[test]
+fn lines_count_where_what_is_compared_is_limited() {
+    // Few bytes, but many lines.
+    let new = |changed: usize| {
+        let line = |i| {
+            format!(
+                "{}{i}",
+                if i == changed { "new" } else { "" }.repeat(9) + &"x".repeat(200)
+            )
+        };
+        (0..20).map(line).collect::<Vec<_>>().join("\n")
+    };
+    let mut case = Case::default();
+    let base = format!("{}{}", new(99), "\n".repeat(39_000));
+    case.blob("base", &base);
+    for n in 0..220 {
+        for (at, by) in ["a", "b"].into_iter().enumerate() {
+            case.edit(by, &format!("f{n:03}"), "base", &new(9 * at), &[]);
+        }
+    }
+    let r = case.input(|i, f| materialize_filtered(i, f, &|_| u64::MAX, &|| false));
+    let r = r.unwrap();
+    assert_expected(&r);
+    let more = |m: &(String, Cost, Cost)| m.1.held_bytes - base.len() as u64;
+    let more: BTreeMap<&str, u64> = r.merged.iter().map(|m| (m.0.as_str(), more(m))).collect();
+    let whole = new(0).len() as u64;
+    assert!(more["f000"] < whole && more["f050"] < whole, "{more:?}");
+    assert!(more["f219"] > 2 * whole, "{more:?}");
 }

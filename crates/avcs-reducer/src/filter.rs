@@ -50,6 +50,10 @@ const MARGIN: Cost = Cost {
     concurrent_edits: 0,
     lines_times_edits: 0,
 };
+/// What estimates may compare in one reduction, in bytes; see [`to_compare`]. A file is taken to have
+/// had this much compared before it is known whether it is merged, so it is far less than merging
+/// may take: about 370 edits of 5,000 lines of 40 bytes.
+const COMPARED: u64 = 1 << 28;
 /// Words of ancestors looked at to follow what somebody built on by way of what is held back.
 const FOLLOWED: usize = 1 << 32;
 
@@ -209,6 +213,8 @@ struct Work<'a> {
     links: Links,
     /// What [`Work::added`] found, by base and content.
     added: RefCell<HashMap<[&'a str; 2], [u64; 2]>>,
+    /// What is left of [`COMPARED`].
+    left: Cell<u64>,
 }
 
 /// [`materialize_until`](crate::materialize_until), which sets edits aside instead of failing
@@ -344,6 +350,7 @@ impl<'a> Work<'a> {
             leaned_on: None,
             links,
             added: RefCell::default(),
+            left: Cell::new(COMPARED),
             run,
         })
     }
@@ -846,15 +853,20 @@ impl<'a> Work<'a> {
                 continue;
             }
             reserved = reserved.and(folded.spent());
-            self.run.meter.go_on()?;
-            let estimate = self.estimate(b, &sides[ALL]);
             open.push(Open {
                 bundle: n,
                 settled: folded,
-                size: size(estimate, most),
-                estimate,
+                size: 0,
+                estimate: Cost::default(),
                 alone: self.alone(b, &sides[ALL]),
             });
+        }
+        // What may be compared goes to those with the least to compare first.
+        open.sort_by_cached_key(|o| self.to_compare(&bundles[o.bundle]));
+        for o in &mut open {
+            self.run.meter.go_on()?;
+            o.estimate = self.estimate(&bundles[o.bundle], &sides[ALL]);
+            o.size = size(o.estimate, most);
         }
         open.sort_by(|a, b| {
             let paths = [a, b].map(|o| &bundles[o.bundle].path);
@@ -1352,15 +1364,6 @@ struct Path<'a> {
     merged: u64,
 }
 
-/// The most lines and bytes of a file of up to `whole`, of which `more` were added. Which lines are
-/// added is decided by how many there are, so there can be longer ones than it was reckoned with.
-fn merged_size(whole: [u64; 2], more: [u64; 2]) -> [u64; 2] {
-    match more[1] {
-        0 => whole,
-        _ => [whole[0], whole[1] * 5 / 4],
-    }
-}
-
 /// How many contents, and their lines and bytes.
 #[derive(Default, Clone, Copy)]
 struct Texts {
@@ -1403,8 +1406,14 @@ impl<'a> Path<'a> {
     }
 }
 
+/// What a content counts for when [`added`] goes through it: its bytes, and 32 for each line.
+fn to_compare(shape: &Shape) -> u64 {
+    shape.text.bytes + 32 * shape.lines as u64
+}
+
 /// At most how many lines, and bytes with their ends, of `new` a comparison with `base` finds to be
-/// added. Any lines that both have in the same order will do to tell, so it takes no table.
+/// added. Any lines that both have in the same order will do to tell how many, so it takes no table.
+/// Which ones are found can differ, so the bytes are those of the longest.
 fn added(base: &[u8], new: &[u8]) -> [u64; 2] {
     let split = |text| <[u8]>::split(text, |b| *b == b'\n').collect::<Vec<_>>();
     let (x, y) = (split(base), split(new));
@@ -1439,7 +1448,7 @@ fn added(base: &[u8], new: &[u8]) -> [u64; 2] {
     run.reverse();
     run.push((x.len(), y.len()));
 
-    let mut left = [0, 0];
+    let mut count = 0;
     let (mut i, mut j) = (0, 0);
     for (next_i, next_j) in run {
         let (mut x, mut y) = (&x[i..next_i], &y[j..next_j]);
@@ -1453,20 +1462,35 @@ fn added(base: &[u8], new: &[u8]) -> [u64; 2] {
         {
             (x, y) = (x_rest, y_rest);
         }
-        for (n, line) in y.iter().enumerate() {
-            // Of as many lines, each may have been changed where it is.
-            if x.len() != y.len() || x[n] != *line {
-                left[0] += 1;
-                left[1] += line.len() as u64 + 1;
-            }
-        }
+        count += match x.len() == y.len() {
+            // Each may have been changed where it is.
+            true => x.iter().zip(y).filter(|(a, b)| a != b).count(),
+            false => y.len(),
+        };
         (i, j) = (next_i + 1, next_j + 1);
     }
-    left
+    let mut sizes: Vec<u64> = y.iter().map(|line| line.len() as u64 + 1).collect();
+    if (1..sizes.len()).contains(&count) {
+        sizes.select_nth_unstable_by(count - 1, |a, b| b.cmp(a));
+    }
+    [count as u64, sizes[..count].iter().sum()]
 }
 
 impl<'a> Work<'a> {
-    /// [`added`] between two blobs. For what is not merged by line it is all of `new`.
+    /// About what [`Work::estimate`] compares for `b`.
+    fn to_compare(&self, b: &Bundle) -> u64 {
+        let edits = b.projected[ALL].iter().filter(|&&i| self.is_edit(i));
+        let blobs = edits.flat_map(|&i| {
+            let body = &self.run.g.ops[i].body;
+            [&body.blob_oid, &body.base_blob_oid]
+        });
+        blobs
+            .map(|o| to_compare(&self.run.shapes.get(o.as_deref())))
+            .sum()
+    }
+
+    /// [`added`] between two blobs. It is all of `new` for what is not merged by line, and where
+    /// there is too much to compare.
     fn added(&self, base: Option<&'a str>, new: Option<&'a str>) -> [u64; 2] {
         let Some(new) = new.filter(|_| base != new) else {
             return [0, 0];
@@ -1476,17 +1500,25 @@ impl<'a> Work<'a> {
         let Some(base) = base.filter(|_| shape.mergeable && shape.text.utf8) else {
             return all;
         };
-        if !self.run.shapes.get(Some(base)).mergeable {
+        let base_shape = self.run.shapes.get(Some(base));
+        if !base_shape.mergeable {
             return all;
         }
         let content = |oid: &str| self.run.input.blobs.get(oid).map_or(&[][..], |b| &b[..]);
-        let find = || added(content(base), content(new));
         let mut known = self.added.borrow_mut();
-        *known.entry([base, new]).or_insert_with(find)
+        *known.entry([base, new]).or_insert_with(|| {
+            let work = to_compare(&base_shape) + to_compare(&shape);
+            let Some(left) = self.left.get().checked_sub(work) else {
+                return all;
+            };
+            self.left.set(left);
+            added(content(base), content(new))
+        })
     }
 
     /// What it takes to merge `b`, about, by the sizes of what it names. It goes the way that
-    /// [`replay`] goes. Of the contents it only finds out once what each edit added.
+    /// [`replay`] goes. Of the contents it only finds out once what each edit added,
+    /// as far as [`COMPARED`] allows.
     fn estimate(&self, b: &Bundle, side: &Side<'a>) -> Cost {
         let (g, blobs) = (&self.run.g, self.run.input.blobs);
         let mut cost = Cost::default();
@@ -1593,7 +1625,7 @@ impl<'a> Work<'a> {
                     let c_binary = current.as_ref().is_some_and(|c| c.binary);
                     let whole = current.as_ref().map_or([0, 0], sizes);
                     let whole = [0, 1].map(|n| whole[n] + more[n]);
-                    let [c_lines, c_bytes] = merged_size(whole, more);
+                    let [c_lines, c_bytes] = whole;
                     // A base that is not here can be the result of a merge.
                     let [b_lines, b_bytes] = match name == known {
                         true => sizes(&base),
@@ -1663,8 +1695,7 @@ impl<'a> Work<'a> {
                         (root, [more[0] + n_lines, more[1] + n_bytes + 1])
                     };
                     let whole = root.map_or([0, 0], |o| sizes(&shape(Some(o))));
-                    let whole = [0, 1].map(|n| whole[n] + more[n]);
-                    held += path.grow(merged_size(whole, more)[1]);
+                    held += path.grow(whole[1] + more[1]);
                     most_held = most_held.max(held);
                     path.holds = Some(Holds::Merged(root, more));
                     path.apply(blob, [n_lines, n_bytes]);
