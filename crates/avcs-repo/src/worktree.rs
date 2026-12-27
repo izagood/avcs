@@ -68,6 +68,13 @@ pub enum CheckoutError {
     Repo(#[from] RepoError),
 }
 
+impl CheckoutError {
+    /// Whether [`blame_lines_until`](crate::blame_lines_until) was told to stop.
+    pub fn is_stopped(&self) -> bool {
+        matches!(self, Self::Repo(e) if e.is_stopped())
+    }
+}
+
 impl From<StoreError> for CheckoutError {
     fn from(e: StoreError) -> Self {
         Self::Repo(e.into())

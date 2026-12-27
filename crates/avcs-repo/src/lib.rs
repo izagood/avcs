@@ -34,7 +34,7 @@ mod write;
 
 pub use avcs_store::Listed;
 pub use blame::{Blame, blame, history_of};
-pub use blame_lines::{BlamedLine, blame_lines, entity_history, text_lines};
+pub use blame_lines::{BlamedLine, blame_lines, blame_lines_until, entity_history, text_lines};
 pub use capture::{Capture, CaptureError, Captured, evicted};
 pub use error::{Absent, RepoError, SettledShare, Share};
 pub use file::{FileLimits, checkpoint_file, checkpoint_file_until};

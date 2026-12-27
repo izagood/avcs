@@ -281,7 +281,13 @@ pub fn fold_checkpoint(
 
 /// The state of the view `name` when nothing had been made but `heads` and what they were built on.
 pub fn fold_at(store: &ObjectStore, name: &str, heads: Vec<String>) -> Result<Fold, RepoError> {
-    let (source, trust) = (Source::new(store), Trust::load(store)?);
+    fold_from(Source::new(store), name, heads)
+}
+
+/// [`fold_at`] of what `source` reads.
+pub(crate) fn fold_from(source: Source, name: &str, heads: Vec<String>) -> Result<Fold, RepoError> {
+    source.go_on()?;
+    let trust = Trust::load(&source)?;
     let within = closure(source, heads, false, &HashSet::new())?;
     let scope = Scope {
         within: Some(&within),
