@@ -73,6 +73,28 @@ fn put_is_idempotent_and_ignores_a_forged_oid() {
 }
 
 #[test]
+fn a_store_that_does_not_wait_for_the_disk_stores_the_same() {
+    let written = [false, true].map(|without| {
+        let t = Scratch::new();
+        let s = match without {
+            true => t.store().without_fsync(),
+            false => t.store(),
+        };
+        let many: Vec<Value> = (0..200).map(op).collect();
+        s.put_many(&many).unwrap();
+        let oid = s.put(&op(200)).unwrap();
+        s.set_ref("main", &oid).unwrap();
+        // Read as anybody else would.
+        let s = ObjectStore::new(&t.0);
+        let log = s.read_obj_log().unwrap();
+        let objects: Vec<Value> = log.iter().map(|oid| s.get(oid).unwrap()).collect();
+        assert_eq!(objects.len(), 201);
+        (log, objects, s.get_ref("main").unwrap())
+    });
+    assert_eq!(written[0], written[1]);
+}
+
+#[test]
 fn the_gate_leaves_nothing_behind() {
     let t = Scratch::new();
     let s = t.store();
