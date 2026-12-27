@@ -1,6 +1,7 @@
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
@@ -1075,6 +1076,15 @@ impl ObjectStore {
     /// Read a file written by [`write_aux`](Self::write_aux), or `None`.
     pub fn read_aux(&self, rel: &str) -> Result<Option<Vec<u8>>, StoreError> {
         read_opt(&self.aux_path(rel)?)
+    }
+
+    /// Remove a file written by [`write_aux`](Self::write_aux), if it is there.
+    pub fn remove_aux(&self, rel: &str) -> Result<(), StoreError> {
+        let p = self.aux_path(rel)?;
+        match fs::remove_file(&p) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            done => done.at(&p),
+        }
     }
 
     /// Durably append to a log under the store.

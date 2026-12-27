@@ -3,6 +3,7 @@
 use std::path::Path;
 use std::time::Duration;
 
+use avcs_hub::apply_due;
 use avcs_store::membership::Admins;
 use avcs_store::{FsckReport, ObjectStore, StoreError, Unverified, is_repo};
 
@@ -84,6 +85,7 @@ pub fn open_to_write(
 ) -> Result<ObjectStore, CliError> {
     let store = open(dir)?;
     settle_and_tell(&store, outcome, output)?;
+    apply_due(&store)?;
     Ok(store)
 }
 

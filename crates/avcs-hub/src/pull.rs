@@ -14,12 +14,15 @@ use serde_json::{Value as Json, json};
 
 use crate::client::{Does, LISTS, OBJECTS, Request, SMALL, is_too_much};
 use crate::oids::{Oids, is_oid, type_of};
+use crate::push::{arrange, read, staying};
 use crate::{Hub, HubError};
 
 /// How far each hub was read, by address. The reference implementation uses the same file.
 const CURSORS: &str = "sync-cursors.json";
 /// What each hub named but did not give, by address.
 const PENDING: &str = "hub-pending.json";
+/// Is there while redactions may wait to be applied.
+const DUE: &str = "redactions-due";
 /// If more is missing, the hub is read from the same place again instead.
 const MOST_PENDING: usize = 10_000;
 /// The set of landed workspaces: a blob with their names.
@@ -112,6 +115,8 @@ impl Hub {
                 }
             }
         }
+        // Until the redactions are applied, what they evict may be here.
+        store.write_aux(DUE, b"")?;
         let mut fetch = Fetch::new(self, store, batch, options.at_once);
         // Memberships decide which copy of the rest is the better one.
         wanted.sort_by_key(|oid| match type_of(oid) {
@@ -142,6 +147,7 @@ impl Hub {
             redactions = apply_redactions(store).map_err(HubError::Redactions)?;
             redactions.applied += applied;
         }
+        settled(store, &redactions)?;
         self.adopt_refs(store)?;
         self.adopt_landed(store)?;
         if let Some(cursor) = cursor {
@@ -247,6 +253,86 @@ impl Hub {
         }
         Ok(())
     }
+}
+
+/// Nothing more is due, unless a redaction may still turn out to count once a root key is trusted.
+fn settled(store: &ObjectStore, redactions: &Redactions) -> Result<(), StoreError> {
+    let is_rooted = redactions.admins.governance == Governance::Rooted;
+    if is_rooted || redactions.refused.is_empty() {
+        store.remove_aux(DUE)?;
+    }
+    Ok(())
+}
+
+/// Apply the redactions that a pull has left to apply. Call this before showing or writing out any
+/// content; if it fails, some may be there that is to be evicted.
+pub fn apply_due(store: &ObjectStore) -> Result<(), StoreError> {
+    if store.read_aux(DUE)?.is_some() {
+        settled(store, &apply_redactions(store)?)?;
+    }
+    Ok(())
+}
+
+/// What came of a pull from another store.
+#[derive(Debug, Clone)]
+pub struct Copied {
+    /// How many objects are new here.
+    pub copied: usize,
+    /// How many blobs belong only to private operations there, so they were not taken.
+    pub private: usize,
+    /// How many blobs were not taken because an operation there cannot be read; see
+    /// [`Pushed::unclear`](crate::Pushed::unclear).
+    pub unclear: usize,
+    /// Objects that cannot be read there or are not what their oid stands for.
+    pub damaged: Listed<String>,
+    /// What came of the redactions in the store.
+    pub redactions: Redactions,
+}
+
+/// Get what `store` lacks from the store `other`, then apply the redactions. Private operations stay
+/// there, with the content that nothing else names, and so do refs.
+pub fn pull_from_store(store: &ObjectStore, other: &ObjectStore) -> Result<Copied, HubError> {
+    let mut lacks = Vec::new();
+    for oid in other.list_oids(None)? {
+        if !store.has(&oid)? {
+            lacks.push(oid);
+        }
+    }
+    let staying = staying(other, &lacks)?;
+    lacks.retain(|oid| !staying.has(oid));
+    arrange(other, &mut lacks)?;
+    store.write_aux(DUE, b"")?;
+    let (mut copied, mut damaged) = (0, Listed::default());
+    for part in lacks.chunks(128) {
+        let mut good = Vec::with_capacity(part.len());
+        for oid in part {
+            let object = read(other, oid)?;
+            match object.as_ref().map(identify) {
+                Some(Is::Object(actual)) if actual == *oid => good.extend(object),
+                // Only the mark of its eviction is there.
+                Some(Is::Evicted(_)) => {}
+                _ => damaged.push(oid.clone()),
+            }
+        }
+        let mut index = Vec::new();
+        for (obj, put) in good.iter().zip(store.put_many(&good)?) {
+            copied += usize::from(!put.existed);
+            if !put.existed && type_of(&put.oid) == "operation" {
+                index.extend(keys(obj).into_iter().map(|key| (key, put.oid.clone())));
+            }
+        }
+        store.append_entity_index_many(&index)?;
+    }
+    let redactions = apply_redactions(store).map_err(HubError::Redactions)?;
+    settled(store, &redactions)?;
+    let private = staying.private.iter();
+    Ok(Copied {
+        copied,
+        private: private.filter(|oid| type_of(oid) == "blob").count(),
+        unclear: staying.unclear.len(),
+        damaged,
+        redactions,
+    })
 }
 
 /// The names of the landed workspaces. If they cannot be read that is an error and no empty set,

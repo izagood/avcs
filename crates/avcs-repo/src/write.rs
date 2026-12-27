@@ -464,7 +464,7 @@ fn max_lamport(store: &ObjectStore) -> Result<i64, WriteError> {
 }
 
 /// `time` as objects have it, in UTC with milliseconds.
-pub(crate) fn iso(time: SystemTime) -> String {
+pub fn iso(time: SystemTime) -> String {
     let since = time.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO);
     let (days, secs) = (since.as_secs() / 86_400, since.as_secs() % 86_400);
     // Days are counted from March 1st of the year 0, in cycles of 400 years, so that a leap day is
