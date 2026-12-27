@@ -1368,21 +1368,429 @@ test("undo --purge 는 사이에 다른 커밋이 있으면 git 을 그대로 �
   assert.equal(inGit(empty.dir), true);
 });
 
-test("undo --purge 는 지운 뒤에는 어느 커밋에 있었는지 모르면 묻게 한다", async () => {
+test("undo --purge 는 지운 뒤에 다시 불러도 그 내용이 든 커밋만 지운다", async () => {
   const { dir } = await leaked();
   const bad = await commitBoth(dir, { "app.ts": `${SECRET}-2\n` });
+  const base = git(dir, "rev-parse", "HEAD~1").out;
   assert.match(rust(["undo", "--purge", "--no-git", ...bad], dir).out, /git: --no-git/);
+  const second = rust(["undo", "--purge", ...bad], dir).out;
+  assert.match(second, /git: removed 1 commit/);
+  assert.doesNotMatch(second, /could not be told/);
+  assert.equal(git(dir, "rev-parse", "HEAD").out, base);
+  // 이제 이름으로 물을 수 없으니, 없다고 하지 않는다.
   const again = rust(["undo", "--purge", ...bad], dir);
-  assert.match(again.out, /it cannot be told which commits have them/);
-  assert.match(again.out, /other operations wrote app\.ts as well/);
-  assert.equal(inGit(dir), true);
+  assert.equal(again.code, 0, again.err);
+  assert.match(again.out, /only asked about app\.ts — whether it has them elsewhere could not be told/);
 
-  // 하나라도 모르면 그 파일을 쓴 커밋을 모두 본다.
+  // 먼저 지운 것과 함께 부른다.
   const two = await leaked();
   const last = await commitBoth(two.dir, { "config.ts": `${SECRET}-2\n` });
   assert.match(rust(["undo", "--purge", "--no-git", ...last], two.dir).out, /git: --no-git/);
   assert.match(rust(["undo", "--purge", ...two.bad, ...last], two.dir).out, /git: removed 2 commit/);
   assert.equal(inGit(two.dir), false);
+
+  // git 이 줄 끝을 바꿔 저장한 것도 알아본다.
+  const crlf = await leaked();
+  await commitBoth(crlf.dir, { ".gitattributes": "*.txt text\n" });
+  const lines = await commitBoth(crlf.dir, { "crlf.txt": "other\r\n" });
+  assert.match(rust(["undo", "--purge", "--no-git", ...lines], crlf.dir).out, /git: --no-git/);
+  assert.match(rust(["undo", "--purge", ...lines], crlf.dir).out, /git: removed 1 commit/);
+});
+
+/** git 에만 손으로 커밋한다. */
+const commitGit = async (dir: string, files: Record<string, string>): Promise<string> => {
+  for (const [path, text] of Object.entries(files)) await writeFile(join(dir, path), text);
+  assert.equal(git(dir, "add", "-A").code, 0);
+  assert.equal(git(dir, "commit", "-q", "-m", "by hand").code, 0);
+  return git(dir, "rev-parse", "HEAD").out;
+};
+const NOT_IN_AVCS = /git: \d version\(s\) of [^]* in git are not in avcs/;
+const STILL = /git: git still has those bytes, and avcs did NOT remove them/;
+
+test("undo --purge 는 git 에만 있는 판의 커밋을 남기고, 그런 판이 있다고 알린다", async () => {
+  // 내용이 같은 파일 둘을 함께 되돌린다.
+  const { dir } = await leaked();
+  const base = await commitGit(dir, { "one.env": "by hand 1\n", "two.env": "by hand 2\n" });
+  const both = await commitBoth(dir, { "one.env": `${SECRET}-2\n`, "two.env": `${SECRET}-2\n` });
+  const later = await copyOf(dir);
+  const done = rust(["undo", "--purge", ...both], dir);
+  assert.equal(done.code, 0, done.err);
+  assert.match(done.out, /git: removed 1 commit\(s\)[^\n]*pruned/);
+  assert.match(done.out, /git: 2 version\(s\) of one\.env, two\.env in git are not in avcs/);
+  assert.equal(git(dir, "rev-parse", "HEAD").out, base);
+
+  // avcs 의 내용을 먼저 지우고 나중에 git 을 고친다.
+  assert.match(rust(["undo", "--purge", "--no-git", ...both], later).out, /git: --no-git/);
+  assert.match(rust(["undo", "--purge", ...both], later).out, /git: removed 1 commit/);
+  assert.equal(git(later, "rev-parse", "HEAD").out, base);
+
+  // 지울 커밋에 git 에만 있는 판이 함께 들었다.
+  const mixed = await leaked();
+  const ops = await commitBoth(mixed.dir, { "one.env": `${SECRET}-2\n`, "two.env": `${SECRET}-3\n` });
+  await writeFile(join(mixed.dir, "two.env"), "by hand\n");
+  assert.equal(git(mixed.dir, "commit", "-q", "-a", "--amend", "-m", "mixed").code, 0);
+  const head = git(mixed.dir, "rev-parse", "HEAD").out;
+  assert.match(rust(["undo", "--purge", ...ops], mixed.dir).out, /it has a version of two\.env that avcs does not have/);
+  assert.equal(git(mixed.dir, "rev-parse", "HEAD").out, head);
+});
+
+test("undo --purge 는 git 에만 있는 빈 판의 커밋을 남기고, 다른 판이라고 알리지 않는다", async () => {
+  // 앞의 커밋에 있다.
+  const { dir } = await leaked();
+  const base = await commitGit(dir, { "new.env": "" });
+  const ops = await commitBoth(dir, { "new.env": `${SECRET}-2\n` });
+  const done = rust(["undo", "--purge", ...ops], dir);
+  assert.equal(done.code, 0, done.err);
+  assert.match(done.out, /git: removed 1 commit\(s\)[^\n]*pruned/);
+  assert.doesNotMatch(done.out, /WARNING|not in avcs|could not be told/);
+  assert.equal(git(dir, "rev-parse", "HEAD").out, base);
+
+  // 되돌린 내용과 같은 커밋에 있다.
+  const mixed = await leaked();
+  const both = await commitBoth(mixed.dir, { "one.env": `${SECRET}-2\n`, "two.env": `${SECRET}-3\n` });
+  await writeFile(join(mixed.dir, "two.env"), "");
+  assert.equal(git(mixed.dir, "commit", "-q", "-a", "--amend", "-m", "mixed").code, 0);
+  const head = git(mixed.dir, "rev-parse", "HEAD").out;
+  assert.match(rust(["undo", "--purge", ...both], mixed.dir).out, /it has a version of two\.env that avcs does not have/);
+  assert.equal(git(mixed.dir, "rev-parse", "HEAD").out, head);
+
+  // 비지 않은 판만 센다.
+  const two = await leaked();
+  await commitGit(two.dir, { "new.env": "" });
+  await commitGit(two.dir, { "new.env": "by hand\n" });
+  const last = await commitBoth(two.dir, { "new.env": `${SECRET}-2\n` });
+  assert.match(rust(["undo", "--purge", ...last], two.dir).out, /git: 1 version\(s\) of new\.env in git are not in avcs/);
+
+  // 브랜치에 그것만 있고 되돌린 내용은 git 에 없다.
+  const only = await leaked();
+  await writeFile(join(only.dir, "config.ts"), "");
+  git(only.dir, "commit", "-q", "-a", "--amend", "-m", "empty");
+  git(only.dir, "reflog", "expire", "--expire=now", "--all");
+  git(only.dir, "gc", "-q", "--prune=now");
+  const kept = git(only.dir, "rev-parse", "HEAD").out;
+  const none = rust(["undo", "--purge", ...only.bad], only.dir);
+  assert.equal(none.code, 0, none.err);
+  assert.doesNotMatch(none.out, /git:/);
+  assert.equal(git(only.dir, "rev-parse", "HEAD").out, kept);
+});
+
+test("undo --purge 는 git 의 커밋에 다른 판이 있으면 알린다", async () => {
+  const { dir, bad } = await leaked();
+  await writeFile(join(dir, "config.ts"), `${SECRET}\nmore\n`);
+  assert.equal(git(dir, "commit", "-q", "-a", "--amend", "-m", "more").code, 0);
+  const head = git(dir, "rev-parse", "HEAD").out;
+  const done = rust(["undo", "--purge", ...bad], dir);
+  assert.equal(done.code, 0, done.err);
+  assert.match(done.out, NOT_IN_AVCS);
+  assert.match(done.out, STILL);
+  assert.equal(git(dir, "rev-parse", "HEAD").out, head);
+  // 빈 파일이 avcs 에 있고 줄 끝이 달라도 다른 판이다.
+  const crlf = await leaked();
+  await commitBoth(crlf.dir, { "empty.txt": "" });
+  await commitGit(crlf.dir, { "win.txt": "by hand\r\n" });
+  const win = await commitBoth(crlf.dir, { "win.txt": `${SECRET}-2\n` });
+  assert.match(rust(["undo", "--purge", ...win], crlf.dir).out, /removed 1 commit[^]*git: 1 version\(s\) of win\.txt/);
+  // reflog 에 앞의 판이 없어도 그렇다.
+  const clean = await leaked();
+  await writeFile(join(clean.dir, "config.ts"), `${SECRET}\nmore\n`);
+  git(clean.dir, "commit", "-q", "-a", "--amend", "-m", "more");
+  git(clean.dir, "reflog", "expire", "--expire=now", "--all");
+  git(clean.dir, "gc", "-q", "--prune=now");
+  const said = rust(["undo", "--purge", ...clean.bad], clean.dir).out;
+  assert.match(said, /git: 1 version\(s\) of config\.ts in git are not in avcs/);
+  assert.doesNotMatch(said, STILL);
+});
+
+test("undo --purge 는 모든 stash 를 보고 하나라도 그 내용이 있으면 git 을 그대로 둔다", async () => {
+  const { dir } = await leaked();
+  const bad = async (): Promise<string[]> => commitBoth(dir, { "app.ts": `${SECRET}-2\n` });
+  // 앞의 커밋 위에서 넣어 둔 것이라, 지울 커밋으로 이어지지 않는다.
+  for (const text of [`${SECRET}-2\n`, "mine\n"]) {
+    await writeFile(join(dir, "app.ts"), text);
+    assert.equal(git(dir, "stash").code, 0);
+  }
+  const ops = await bad();
+  const head = git(dir, "rev-parse", "HEAD").out;
+  const done = rust(["undo", "--purge", ...ops], dir);
+  assert.equal(done.code, 0, done.err);
+  assert.match(done.out, /avcs did NOT remove them/);
+  assert.match(done.out, /is not on the first-parent line of main/);
+  assert.equal(git(dir, "rev-parse", "HEAD").out, head);
+  assert.equal(git(dir, "stash", "drop", "-q", "stash@{1}").code, 0);
+  assert.match(rust(["undo", "--purge", ...ops], dir).out, /git: removed 1 commit/);
+  assert.equal(git(dir, "stash", "list").out.trim().split("\n").length, 1);
+});
+
+test("undo --purge 는 브랜치에 없어도 git 에 남은 내용을 알린다", async () => {
+  const cases: [string, (dir: string) => Promise<unknown>][] = [
+    ["reflog", async (dir) => git(dir, "reset", "-q", "--hard", "HEAD~1")],
+    ["index", async (dir) => {
+      git(dir, "reset", "-q", "--soft", "HEAD~1");
+      git(dir, "reflog", "expire", "--expire=now", "--all");
+      git(dir, "update-ref", "-d", "ORIG_HEAD");
+      return git(dir, "gc", "-q", "--prune=now");
+    }],
+    ["다른 이름", async (dir) => {
+      git(dir, "mv", "config.ts", "moved.ts");
+      git(dir, "commit", "-q", "--amend", "-m", "moved");
+      git(dir, "reflog", "expire", "--expire=now", "--all");
+      return git(dir, "gc", "-q", "--prune=now");
+    }],
+  ];
+  for (const [what, before] of cases) {
+    const { dir, bad } = await leaked();
+    await before(dir);
+    const kept = await copyOf(dir);
+    const done = rust(["undo", "--purge", ...bad], dir);
+    assert.equal(done.code, 0, `${what}: ${done.err}`);
+    assert.match(done.out, STILL, what);
+    const check = /as this must fail: {2}git cat-file -e (\w+)/.exec(done.out)![1]!;
+    assert.equal(git(dir, "cat-file", "-p", check).out, `${SECRET}\n`, what);
+    assert.match(rust(["undo", "--purge", "--no-git", ...bad], kept).out, /git: --no-git/, what);
+    // 내용이 없어진 뒤에 다시 불러도, 그 파일의 것이면 찾는다.
+    if (what !== "다른 이름") assert.match(rust(["undo", "--purge", ...bad], kept).out, STILL, what);
+    else assert.match(rust(["undo", "--purge", ...bad], kept).out, /whether it has them elsewhere could not be told/);
+  }
+  // 알려 준 대로 하면 없어진다.
+  const { dir, bad } = await leaked();
+  git(dir, "reset", "-q", "--hard", "HEAD~1");
+  const check = /git cat-file -e (\w+)/.exec(rust(["undo", "--purge", ...bad], dir).out)![1]!;
+  assert.equal(git(dir, "reflog", "expire", "--expire-unreachable=now", "HEAD", "main").code, 0);
+  assert.equal(git(dir, "update-ref", "-d", "ORIG_HEAD").code, 0);
+  assert.equal(git(dir, "gc", "-q", "--prune=now").code, 0);
+  assert.notEqual(git(dir, "cat-file", "-e", check).code, 0);
+});
+
+test("undo --purge 는 커밋을 지운 뒤에도 같은 내용이 git 에 있으면 실패로 끝난다", async () => {
+  const { dir } = await leaked();
+  await commitGit(dir, { "copy.txt": `${SECRET}-2\n` });
+  await rm(join(dir, "copy.txt"));
+  const base = await commitGit(dir, {});
+  const bad = await commitBoth(dir, { "new.ts": `${SECRET}-2\n` });
+  const done = rust(["undo", "--purge", ...bad], dir);
+  assert.equal(done.code, 1, done.out);
+  assert.match(done.out, /git: removed 1 commit\(s\) holding those bytes from `main`\.\n/);
+  assert.match(done.out, /WARNING: git can still read \w+/);
+  assert.equal(git(dir, "rev-parse", "HEAD").out, base);
+});
+
+test("undo --purge 는 첫 커밋까지 지워 브랜치가 비어도 남은 것이 없음을 확인한다", async () => {
+  const dir = fresh();
+  await mkdir(dir);
+  assert.equal(git(dir, "init", "-q", "-b", "main").code, 0);
+  assert.equal(rust(["init", "--no-hooks"], dir).code, 0);
+  const only = await commitBoth(dir, { "app.ts": `${SECRET}\n` });
+  const ran = rust(["undo", "--purge", ...only], dir);
+  assert.equal(ran.code, 0, ran.out + ran.err);
+  assert.match(ran.out, /git: removed 1 commit\(s\)[^\n]*, and pruned the objects/);
+  assert.match(ran.out, /main is unborn now/);
+  assert.doesNotMatch(ran.out, /WARNING|could not be told/);
+});
+
+test("undo --purge 는 전에 지운 다른 판은 알 수 없는 것으로, 그 자리의 다른 저장소는 없는 것으로 본다", async () => {
+  const { dir } = await leaked();
+  const first = await commitBoth(dir, { "app.ts": "first\n" });
+  assert.match(rust(["undo", "--purge", "--no-git", ...first], dir).out, /git: --no-git/);
+  const second = await commitBoth(dir, { "app.ts": `${SECRET}-2\n` });
+  const done = rust(["undo", "--purge", ...second], dir).out;
+  assert.match(done, /git: removed 1 commit/);
+  assert.match(done, /git: 1 version\(s\) of app\.ts in git are not in avcs/);
+
+  // 커밋된 것과 스테이징한 것.
+  const sub = await leaked();
+  const at = git(sub.dir, "rev-parse", "HEAD").out.trim();
+  const link = (): number | null => git(sub.dir, "update-index", "--add", "--cacheinfo", `160000,${at},mod`).code;
+  assert.equal(link(), 0);
+  assert.equal(git(sub.dir, "commit", "-q", "-m", "link").code, 0);
+  assert.equal(git(sub.dir, "rm", "-q", "--cached", "mod").code, 0);
+  assert.equal(git(sub.dir, "commit", "-q", "-m", "no link").code, 0);
+  await writeFile(join(sub.dir, "mod"), "never in git\n");
+  assert.equal(rust(["commit", "-m", "x"], sub.dir).code, 0);
+  assert.equal(link(), 0);
+  assert.doesNotMatch(rust(["undo", "--last", "--purge"], sub.dir).out, /git:/);
+});
+
+test("undo --purge 는 병합 커밋, 폴더의 이름, git 에 없는 객체가 어떻든 같은 것을 찾는다", async () => {
+  // 병합 커밋에만 있고, git 은 병합의 차이를 보이지 않게 설정되어 있다.
+  const merged = await leaked();
+  assert.equal(git(merged.dir, "checkout", "-q", "-b", "side").code, 0);
+  await commitGit(merged.dir, { "side.txt": "side\n" });
+  assert.equal(git(merged.dir, "checkout", "-q", "main").code, 0);
+  assert.equal(git(merged.dir, "merge", "-q", "--no-ff", "--no-commit", "side").code, 0);
+  assert.equal(rust(["commit", "-m", "side"], merged.dir).code, 0);
+  const inMerge = await commitBoth(merged.dir, { "new.env": `${SECRET}-2\n` });
+  assert.equal(git(merged.dir, "rev-parse", "--verify", "HEAD^2").code, 0);
+  assert.equal(git(merged.dir, "config", "log.diffMerges", "off").code, 0);
+  assert.match(rust(["undo", "--purge", ...inMerge], merged.dir).out, /a merge commit is in the run/);
+
+  // 저장소의 사본이 든 폴더의 이름이 무늬처럼 생겼다.
+  const top = fresh();
+  const odd = join(top, "[a]");
+  await mkdir(odd, { recursive: true });
+  assert.equal(git(top, "init", "-q", "-b", "main").code, 0);
+  assert.equal(rust(["init", "--no-hooks", "--mode", "committed"], odd).code, 0);
+  await commitBoth(odd, { "app.ts": "one\n" });
+  const base = await commitGit(odd, {});
+  await writeFile(join(odd, "config.ts"), `${SECRET}\n`);
+  assert.equal(rust(["commit", "-m", "x"], odd).code, 0);
+  assert.equal(git(odd, "add", ".avcs").code, 0);
+  assert.equal(git(odd, "commit", "-q", "-m", "store").code, 0);
+  assert.match(rust(["undo", "--last", "--purge"], odd).out, /git: removed 1 commit/);
+  assert.equal(git(odd, "rev-parse", "HEAD").out, base);
+
+  // 커밋이 말하는 판이 git 에 없으면 무엇인지 알 수 없다.
+  const { dir, bad } = await leaked();
+  await writeFile(join(dir, "config.ts"), `${SECRET}\nmore\n`);
+  assert.equal(git(dir, "commit", "-q", "-a", "--amend", "-m", "more").code, 0);
+  const name = git(dir, "rev-parse", "HEAD:config.ts").out.trim();
+  await rm(join(dir, ".git/objects", name.slice(0, 2), name.slice(2)));
+  assert.match(rust(["undo", "--purge", ...bad], dir).out, /git: 1 version\(s\) of config\.ts in git are not in avcs/);
+
+  // 내용이 남은 파일의 다른 판은 말하지 않는다.
+  const kept = await leaked();
+  await commitGit(kept.dir, { "same.ts": "by hand\n" });
+  const two = await commitBoth(kept.dir, { "same.ts": "one\n", "new.env": `${SECRET}-2\n` });
+  const said = rust(["undo", "--purge", ...two], kept.dir).out;
+  assert.match(said, /git: removed 1 commit/);
+  assert.doesNotMatch(said, /are not in avcs/);
+});
+
+test("undo --purge 는 커밋이 없는 브랜치와 작업 폴더가 없는 git 에서도 남은 커밋을 알린다", async () => {
+  const { dir, bad } = await leaked();
+  const bare = await copyOf(dir);
+  const old = await copyOf(dir);
+  assert.equal(git(dir, "checkout", "-q", "--orphan", "new").code, 0);
+  git(dir, "rm", "-rfq", "--cached", ".");
+  const unborn = rust(["undo", "--purge", ...bad], dir);
+  assert.equal(unborn.code, 0, unborn.err);
+  assert.match(unborn.out, /avcs did NOT remove them — the branch here has no commit yet/);
+  assert.equal(git(dir, "checkout", "-q", "-f", "main").code, 0);
+  assert.match(rust(["undo", "--purge", ...bad], dir).out, /git: removed 1 commit/);
+
+  assert.equal(git(bare, "config", "core.bare", "true").code, 0);
+  for (const again of [1, 2]) {
+    const done = rust(["undo", "--purge", ...bad], bare);
+    assert.equal(done.code, 0, done.err);
+    assert.match(done.out, /avcs did NOT remove them — this repository of git has no working tree/, String(again));
+  }
+  // 그 안의 폴더에서도 어느 파일인지 안다.
+  const inner = join(old, "sub");
+  await mkdir(inner);
+  await rm(join(old, ".avcs"), { recursive: true });
+  assert.equal(rust(["init", "--no-hooks"], inner).code, 0);
+  const deep = await commitBoth(inner, { "deep.ts": `${SECRET}-2\n` });
+  assert.equal(git(old, "config", "core.bare", "true").code, 0);
+  assert.match(rust(["undo", "--purge", "--no-git", ...deep], inner).out, /git: --no-git/);
+  assert.match(rust(["undo", "--purge", ...deep], inner).out, /has no working tree/);
+});
+
+test("undo --purge 는 저장소가 다른 git 에 있으면 그곳에 남은 것도 알린다", async () => {
+  const { dir, bad } = await leaked();
+  const [work, plain] = [fresh(), fresh()];
+  for (const at of [work, plain]) await mkdir(at);
+  assert.equal(git(work, "init", "-q", "-b", "main").code, 0);
+  for (const at of [work, plain]) {
+    assert.equal(rust(["worktree", "attach", "--to", dir], at).code, 0);
+    const done = rust(["undo", "--purge", ...bad], at);
+    assert.equal(done.code, 0, done.err);
+    assert.ok(done.out.includes(`git: the store is in ${dir}, and git still has those bytes there.`), done.out);
+  }
+  assert.match(rust(["undo", "--purge", ...bad], dir).out, /git: removed 1 commit/);
+
+  // 다른 판만 있거나, 물을 수 없다.
+  const other = await leaked();
+  await writeFile(join(other.dir, "config.ts"), `${SECRET}\nmore\n`);
+  git(other.dir, "commit", "-q", "-a", "--amend", "-m", "more");
+  git(other.dir, "reflog", "expire", "--expire=now", "--all");
+  git(other.dir, "gc", "-q", "--prune=now");
+  await rm(join(work, ".avcs"));
+  assert.equal(rust(["worktree", "attach", "--to", other.dir], work).code, 0);
+  assert.match(rust(["undo", "--purge", ...other.bad], work).out, /which has a git of its own:\ngit: 1 version/);
+  await rm(join(plain, ".avcs"));
+  assert.equal(rust(["worktree", "attach", "--to", other.dir], plain).code, 0);
+  await writeFile(join(other.dir, "HEAD"), "1\n");
+  await mkdir(join(other.dir, "refs"));
+  assert.match(rust(["undo", "--purge", ...other.bad], work).out, /whether git has those bytes there could not be told: .* has a HEAD/);
+  assert.match(rust(["undo", "--purge", ...other.bad], plain).out, /whether git has those bytes there could not be told: .* has a HEAD/);
+
+  // 그곳의 옛 커밋에 저장소의 사본으로만 있다.
+  const { dir: copied } = await leaked();
+  await writeFile(join(copied, "new.env"), `${SECRET}-2\n`);
+  assert.equal(rust(["commit", "-m", "x"], copied).code, 0);
+  git(copied, "add", "-f", ".avcs/objects");
+  assert.equal(git(copied, "commit", "-q", "-m", "store").code, 0);
+  assert.equal(git(copied, "rm", "-rq", "--cached", ".avcs").code, 0);
+  assert.equal(git(copied, "commit", "-q", "-m", "no store").code, 0);
+  await rm(join(plain, ".avcs"));
+  assert.equal(rust(["worktree", "attach", "--to", copied], plain).code, 0);
+  assert.match(rust(["undo", "--last", "--purge"], plain).out, /and git still has those bytes there\. avcs did NOT remove them/);
+
+  // 그곳에 없으면 말하지 않는다. 같은 git 의 작업 폴더도 그렇다.
+  const none = await leaked();
+  await writeFile(join(none.dir, "new.ts"), "never in git\n");
+  assert.equal(rust(["commit", "-m", "x"], none.dir).code, 0);
+  await rm(join(work, ".avcs"));
+  assert.equal(rust(["worktree", "attach", "--to", none.dir], work).code, 0);
+  assert.doesNotMatch(rust(["undo", "--last", "--purge"], work).out, /git:/);
+  await writeFile(join(none.dir, "new.ts"), "never in git either\n");
+  assert.equal(rust(["commit", "-m", "x"], none.dir).code, 0);
+  await rm(join(plain, ".avcs"));
+  assert.equal(rust(["worktree", "attach", "--to", none.dir], plain).code, 0);
+  assert.doesNotMatch(rust(["undo", "--last", "--purge"], plain).out, /git:/);
+  const linked = fresh();
+  assert.equal(git(none.dir, "worktree", "add", "-q", linked, "-b", "topic").code, 0);
+  assert.equal(rust(["worktree", "attach"], linked).code, 0);
+  assert.doesNotMatch(rust(["undo", "--purge", ...none.bad], linked).out, /the store is in/);
+});
+
+test("undo --purge 는 git 에 남은 것이 없으면 경고하지 않는다", async () => {
+  // 앞의 판은 모두 avcs 에도 있다.
+  const { dir } = await leaked();
+  await commitBoth(dir, { "app.ts": "two\n" });
+  await commitBoth(dir, { "app.ts": `${SECRET}-2\n` });
+  const done = rust(["undo", "--last", "--purge"], dir);
+  assert.equal(done.code, 0, done.err);
+  assert.equal(done.out.match(/^git: /gm)?.length, 1, done.out);
+  assert.match(done.out, /git: removed 1 commit\(s\)[^\n]*pruned/);
+  assert.doesNotMatch(done.out, /WARNING|could not be told/);
+  // git 에 넣은 적이 없다. 빈 내용은 어디에나 있다.
+  await commitGit(dir, { "empty.txt": "" });
+  await rm(join(dir, "empty.txt"));
+  await commitGit(dir, { "app.ts": "one\n" });
+  for (const text of ["only in avcs\n", ""]) {
+    await writeFile(join(dir, "fresh.ts"), text);
+    assert.equal(rust(["commit", "-m", "x"], dir).code, 0);
+    assert.doesNotMatch(rust(["undo", "--last", "--purge"], dir).out, /git:/);
+  }
+  // 커밋이 아직 없는 브랜치에서도 그렇다.
+  assert.equal(git(dir, "checkout", "-q", "--orphan", "new").code, 0);
+  await writeFile(join(dir, "fresh.ts"), "still only in avcs\n");
+  assert.equal(rust(["commit", "-m", "x"], dir).code, 0);
+  const unborn = rust(["undo", "--last", "--purge"], dir);
+  assert.equal(unborn.code, 0, unborn.err);
+  assert.doesNotMatch(unborn.out, /git:/);
+});
+
+test("undo --purge 는 git 에 담긴 저장소의 사본이 커밋되지 않고 남아도 알린다", async () => {
+  const dir = fresh();
+  await bothIn(dir, "--mode", "committed");
+  await commitBoth(dir, { "app.ts": "one\n" });
+  await commitGit(dir, {});
+  await writeFile(join(dir, "config.ts"), `${SECRET}\n`);
+  assert.equal(rust(["commit", "-m", "x"], dir).code, 0);
+  git(dir, "add", ".avcs");
+  const kept = await copyOf(dir);
+  // 버린 커밋에만 있어도 그렇다.
+  const dropped = await copyOf(dir);
+  assert.equal(git(dropped, "commit", "-q", "-m", "store").code, 0);
+  assert.equal(git(dropped, "reset", "-q", "HEAD~1").code, 0);
+  assert.match(rust(["undo", "--last", "--purge"], dropped).out, STILL);
+  assert.match(rust(["undo", "--last", "--purge"], dir).out, STILL);
+  // 그 자리를 채운 것은 내용이 아니다.
+  const last = (await (await Repo.open(kept)).store.collect<Operation>("operation")).find((o) => o.body.path === "config.ts")!.oid!;
+  assert.match(rust(["undo", "--purge", "--no-git", last], kept).out, /git: --no-git/);
+  git(kept, "add", ".avcs");
+  assert.doesNotMatch(rust(["undo", "--purge", last], kept).out, STILL);
 });
 
 test("undo --purge 는 git 이 내용을 놓지 않으면 실패로 끝난다", async () => {
@@ -1443,7 +1851,7 @@ test("undo 는 브랜치의 워크스페이스에서 되돌리고, 거절하면 
   assert.match(rust(["undo", ops[2]!], lines).err, /\n {2}others may have them and build on them/);
 });
 
-test("bare 저장소의 폴더에서는 git 이 무시하는 파일도 지울 커밋도 없다", async () => {
+test("bare 저장소의 폴더에서는 git 이 무시하는 파일이 없고, git 에 없는 내용은 말하지 않는다", async () => {
   const dir = fresh();
   await bothIn(dir);
   assert.equal(git(dir, "config", "core.bare", "true").code, 0);

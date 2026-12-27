@@ -1,6 +1,6 @@
 //! Work that goes on beside the base view, and the directories it goes on in.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -18,7 +18,7 @@ use crate::error::CliError;
 use crate::git;
 use crate::open::{open, open_to_write};
 use crate::plain::word;
-use crate::purge::{Purged, settle_git};
+use crate::purge::{Purged, other_git, settle_git};
 use crate::setup::{ignore_caches, is_committed};
 use crate::views::{Scope, fold, ready};
 use crate::worktree::{explained, state_of, tell};
@@ -159,12 +159,16 @@ pub fn undo(args: &Args, output: &mut Output) -> Result<(), CliError> {
         false => Undoing::Operations(&oids),
     };
     // What git calls the contents can only be asked while they are here.
-    let mut known = HashSet::new();
+    let elsewhere = other_git(&dir, &store);
+    let mut known: HashMap<String, Vec<String>> = HashMap::new();
     let mut to = Writer::new(&store);
     let done = match is_purge {
         true => to.purge(view, what, by, reason, &mut |oid, content| {
             let path = store.get(oid).ok().and_then(|op| path_of(&op));
-            known.extend(path.and_then(|path| git::name_of(&dir, &path, content)));
+            let Some(path) = path else { return };
+            let all = [Some(&dir), elsewhere.as_ref()].into_iter().flatten();
+            let names = all.filter_map(|dir| git::name_of(dir, &path, content));
+            known.entry(oid.to_owned()).or_default().extend(names);
         }),
         false => to.undo(view, what, by, reason),
     };
@@ -195,7 +199,15 @@ pub fn undo(args: &Args, output: &mut Output) -> Result<(), CliError> {
             blobs,
             known: std::mem::take(&mut known),
         };
-        is_purge && settle_git(&dir, &store, &purged, args.has("--no-git"), output)
+        is_purge
+            && settle_git(
+                &dir,
+                elsewhere.as_deref(),
+                &store,
+                &purged,
+                args.has("--no-git"),
+                output,
+            )
     };
     let Some(undo) = &done.undo else {
         output.say(format!(
