@@ -20,7 +20,7 @@ use crate::args::Args;
 use crate::commands::here;
 use crate::error::CliError;
 use crate::open::open;
-use crate::setup::configured_actor;
+use crate::setup::{config_of, configured_actor};
 
 /// The keys that can be used in one store. Those of this device sign. One in the store itself may
 /// have come with the store, so it does not.
@@ -83,6 +83,33 @@ impl<'s> Keys<'s> {
         }
         let mut all = self.machine.list()?.into_iter();
         Ok(all.next().filter(|_| all.next().is_none()))
+    }
+
+    /// Who wrote what is committed: like [`who`](Self::who), with the name and the address that are
+    /// set for them. If nobody is named and only the store has keys, it is an error: they do not
+    /// sign, and what is written would silently be nobody's.
+    pub fn author(&self, named: Option<&str>) -> Result<Actor, CliError> {
+        let Some(id) = self.who(named)? else {
+            if self.machine.list()?.is_empty() {
+                for id in self.own.list()? {
+                    if let Some(file) = self.in_store(&id)? {
+                        return Err(self.whose(&id, &file, None));
+                    }
+                }
+            }
+            return Ok(actor("human:cli"));
+        };
+        let config = config_of(self.store)?;
+        let set = |variable: &str, key: &str| {
+            let known = std::env::var(variable).ok();
+            let known = known.or_else(|| config.get(key)?.as_str().map(str::to_owned));
+            known.filter(|value| !value.is_empty())
+        };
+        Ok(Actor {
+            name: set("AVCS_AUTHOR_NAME", "authorName"),
+            email: set("AVCS_AUTHOR_EMAIL", "authorEmail"),
+            ..actor(&id)
+        })
     }
 
     /// What to sign as `id` with: the key that this device holds for them. It is an error if the store
@@ -154,10 +181,13 @@ impl<'s> Keys<'s> {
                  the place of the other, and then delete the file"
             ),
         };
-        CliError::told(format!(
-            "this repo has a key of {id} in {shown}. A key can come with a repo, so it does not say \
-             whose it is, and nothing was done\n  {next}"
-        ))
+        CliError::Lines(vec![
+            format!(
+                "this repo has a key of {id} in {shown}. A key can come with a repo, so it does not \
+                 say whose it is, and nothing was done"
+            ),
+            format!("  {next}"),
+        ])
     }
 
     /// List `key` in the store as that of `id`, whatever is listed so far.

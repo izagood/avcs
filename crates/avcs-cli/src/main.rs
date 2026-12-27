@@ -16,6 +16,7 @@ mod plain;
 mod roots;
 mod setup;
 mod views;
+mod worktree;
 
 use std::io::{self, Write};
 use std::process::ExitCode;

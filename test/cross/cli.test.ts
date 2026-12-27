@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { computeOid } from "../../src/core/canonical.ts";
 import { generateKeypair, signMessage, verifyMessage } from "../../src/core/identity.ts";
 import { Repo } from "../../src/api/repo.ts";
-import type { Actor, AnyObject } from "../../src/objects/types.ts";
+import type { Actor, AnyObject, Intent, Operation } from "../../src/objects/types.ts";
 
 const RUST = process.env.AVCS_BIN ?? fileURLToPath(new URL("../../target/debug/avcs", import.meta.url));
 const TS = fileURLToPath(new URL("../../src/cli.ts", import.meta.url));
@@ -410,7 +410,9 @@ test("손상된 저장소에는 아무것도 저장하지 않는다", async () =
   await rm(join(s.repo.store.root, "refs"), { recursive: true });
   await mkdir(join(s.repo.store.root, "refs"));
   const before = (await s.repo.store.listOids()).sort();
-  for (const args of [["init"], ["checkpoint"], ["decide", id, "--choose", "operation_"]]) {
+  const writes = [["init"], ["checkpoint"], ["decide", id, "--choose", "operation_"], ["commit", "-m", "x"], ["commit", "-m", "x", "--line", "new"], ["import", "."]];
+  await writeFile(join(s.dir, "new.txt"), "new");
+  for (const args of writes) {
     const stopped = rust(args, s.dir, home);
     assert.equal(stopped.code, 1, args[0]);
     assert.match(stopped.err, /damaged or may have lost/, args[0]);
@@ -578,6 +580,162 @@ test("효력이 없을 결정은 쓰지 않는다", async () => {
   const made = rust(["decide", id, "--choose", a!, "--as", "human:r"], s.dir, home);
   assert.equal(made.code, 0, made.err);
   assert.match(rust(["conflicts"], s.dir, home).out, /no open conflicts/);
+});
+
+test("checkout 과 materialize --out 은 두 구현이 같은 파일을 쓴다", async () => {
+  const { dir, repo } = await sample();
+  const files = async (at: string): Promise<Record<string, string>> => {
+    const all: Record<string, string> = {};
+    for (const e of await readdir(at, { recursive: true, withFileTypes: true })) {
+      const path = join(e.parentPath, e.name);
+      if (e.isFile() && !path.includes("/.avcs/")) all[path.slice(at.length)] = await readFile(path, "utf8");
+    }
+    return all;
+  };
+  const record = async (at: string): Promise<unknown> => JSON.parse(await readFile(join(at, ".avcs/projection.json"), "utf8"));
+  const first = await sameOnCopies(["checkout"], dir);
+  assert.match(first.answer.out, /checked out 3 file/);
+  assert.deepEqual(await files(first.rust), await files(first.ts));
+  assert.deepEqual(await record(first.rust), await record(first.ts));
+  await sameOnCopies(["checkout", "rel/1"], dir);
+
+  const out = await sameOnCopies(["materialize", "--out", "out"], dir);
+  assert.equal(Object.keys(await files(join(out.rust, "out"))).length, 4); // 파일 셋과 표지
+  assert.deepEqual(await files(join(out.rust, "out")), await files(join(out.ts, "out")));
+  assert.equal(rust(["materialize", "--out", "."], dir).code, 1);
+
+  // 한 도구가 푼 것을 다른 도구가 이어서 바꾼다.
+  await cp(join(first.ts, ".avcs/projection.json"), join(dir, ".avcs/projection.json"));
+  for (const [path, text] of Object.entries(await files(first.ts))) {
+    await mkdir(join(dir, path, ".."), { recursive: true });
+    await writeFile(join(dir, path), text);
+  }
+  const intentOid = await repo.createIntent({ title: "two", owner: "human:h" });
+  const sessionOid = await repo.startSession({ intentOid, actor });
+  const blobOid = await repo.putBlob("new\n");
+  await repo.proposeOperation({
+    sessionOid, intentOid, actor, target: { entityKind: "file", entityId: "a.txt" },
+    body: { kind: "put_file", path: "a.txt", blobOid }, declaredPurpose: "p",
+    causalDeps: (await repo.materialize()).headOps,
+  });
+  const next = await sameOnCopies(["checkout"], dir);
+  assert.equal(await readFile(join(next.rust, "a.txt"), "utf8"), "new\n");
+  assert.deepEqual(await record(next.rust), await record(next.ts));
+});
+
+test("checkout 은 커밋하지 않은 변경을 덮지 않는다", async () => {
+  const { dir } = await sample();
+  await writeFile(join(dir, "a.txt"), "mine");
+  const refused = rust(["checkout"], dir);
+  assert.equal(refused.code, 1);
+  assert.match(refused.err, /not committed\n {2}a\.txt\n.*--force/);
+  assert.equal(await readFile(join(dir, "a.txt"), "utf8"), "mine");
+  assert.equal(rust(["checkout", "--force"], dir).code, 0);
+  assert.equal(await readFile(join(dir, "a.txt"), "utf8"), "a.txt\n");
+});
+
+test("commit 과 import 는 두 구현이 같은 작업을 쓴다", async () => {
+  const { dir } = await sample();
+  assert.equal(rust(["checkout"], dir).code, 0);
+  const long = Array.from({ length: 20 }, (_, n) => `line ${n}\n`).join("");
+  await writeFile(join(dir, "long.txt"), long);
+  await writeFile(join(dir, ".avcsignore"), "node_modules/\n*.log\n");
+  await mkdir(join(dir, "node_modules"));
+  await writeFile(join(dir, "node_modules/x"), "x");
+  await writeFile(join(dir, "y.log"), "x");
+
+  /** 작업이 말하는 것. 시각과 그것에 딸린 oid 는 빼고 견준다. */
+  const said = async (at: string): Promise<unknown> => {
+    const repo = await Repo.open(at);
+    const ops = await repo.store.collect<Operation>("operation");
+    const parts = ops.map((o) => {
+      const { oid: _o, sig: _s, createdAt: _c, sessionOid: _e, intentOid: _i, causalDeps, ...rest } = o;
+      return { ...rest, deps: causalDeps.length };
+    });
+    const intents = (await repo.store.collect<Intent>("intent")).map((i) => [i.title, i.owner]).sort();
+    return { ops: parts.sort((a, b) => (JSON.stringify(a) < JSON.stringify(b) ? -1 : 1)), intents, tree: (await repo.materialize()).treeHash };
+  };
+  const both = async (args: string[], from: string): Promise<{ answer: Ran; rust: string }> => {
+    const ran = await sameOnCopies(args, from);
+    assert.deepEqual(await said(ran.rust), await said(ran.ts), args.join(" "));
+    return ran;
+  };
+  const first = await both(["commit", "-m", "하나"], dir);
+  assert.match(first.answer.out, /A long\.txt\ncommitted 1 change/);
+  assert.match((await both(["commit", "-m", "없음"], first.rust)).answer.out, /nothing to commit/);
+
+  const at = first.rust;
+  await writeFile(join(at, "a.txt"), "edited\n");
+  await writeFile(join(at, "moved.txt"), `${long}more\n`);
+  await rm(join(at, "long.txt"));
+  await rm(join(at, "c.txt"));
+  await writeFile(join(at, "bin"), Buffer.from([0, 1, 255]));
+  const second = await both(["commit", "-m", "둘", "--author", "human:h"], at);
+  assert.match(second.answer.out, /A bin\n {2}M a\.txt\n {2}D c\.txt\n {2}R long\.txt -> moved\.txt\ncommitted 5 change/);
+
+  // 라인을 함께 만든다. 다른 뷰의 이름은 쓰지 않는다.
+  await writeFile(join(second.rust, "a.txt"), "on a line\n");
+  for (const args of [["commit"], ["commit", "-m", "x", "--intent", "intent_1"]]) assert.equal(rust(args, second.rust).code, 1);
+  const line = await both(["commit", "-m", "셋", "--line", "rel/2"], second.rust);
+  assert.match(line.answer.out, /into line rel\/2/);
+  await (await Repo.open(second.rust)).createView("mine", { includeStatuses: ["accepted"] });
+  assert.match(rust(["commit", "-m", "x", "--line", "mine"], second.rust).err, /name already: mine/);
+
+  const source = fresh();
+  await mkdir(join(source, "src"), { recursive: true });
+  for (const path of ["a.txt", "src/n.txt"]) await writeFile(join(source, path), "imported\n");
+  const [r, t] = [await copyOf(dir), await copyOf(dir)];
+  const [ofRust, ofTs] = [rust(["import", source], r), ts(["import", source], t)];
+  assert.deepEqual([ofRust.out, ofRust.code], [ofTs.out, ofTs.code]);
+  assert.match(ofRust.err, /deleted from the base view/);
+  assert.deepEqual(await said(r), await said(t));
+});
+
+test("checkout --at 은 체크포인트의 파일을 쓴다", async () => {
+  const { dir } = await sample();
+  const at = rust(["checkpoint", "main", "-m", "cp"], dir).out.trim();
+  assert.equal(rust(["checkout"], dir).code, 0);
+  await writeFile(join(dir, "a.txt"), "later\n");
+  assert.equal(rust(["commit", "-m", "later"], dir).code, 0);
+  const { answer, rust: r, ts: t } = await sameOnCopies(["checkout", "--at", at], dir);
+  assert.match(answer.out, /from main at checkpoint_/);
+  for (const copy of [r, t]) assert.equal(await readFile(join(copy, "a.txt"), "utf8"), "a.txt\n");
+  assert.equal(rust(["checkout", "--at"], dir).code, 1);
+  assert.equal(rust(["checkout", "--at", "checkpoint_0"], dir).code, 1);
+  assert.equal(rust(["checkout", "rel/1", "--at", at], dir).code, 1);
+  assert.equal(await readFile(join(dir, "a.txt"), "utf8"), "later\n");
+});
+
+test("commit 은 git 의 브랜치와 무시 규칙을 따른다", async () => {
+  const dir = (await sample()).dir;
+  const git = (...args: string[]): string => {
+    const ran = run("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], dir);
+    assert.equal(ran.code, 0, `${args.join(" ")}: ${ran.err}`);
+    return ran.out.trim();
+  };
+  git("init", "-q", "-b", "main");
+  assert.equal(rust(["checkout"], dir).code, 0);
+  await writeFile(join(dir, ".gitignore"), ".avcs/\nout/\n*.tmp\n");
+  await writeFile(join(dir, "trunk.txt"), "trunk\n");
+  git("add", "-A");
+  git("commit", "-q", "-m", "trunk");
+  git("checkout", "-q", "-b", "topic");
+  await mkdir(join(dir, "out"));
+  for (const path of ["out/x", "x.tmp", "topic.txt"]) await writeFile(join(dir, path), "topic\n");
+
+  const [r, t] = [await copyOf(dir), await copyOf(dir)];
+  const [ofRust, ofTs] = [rust(["commit", "-m", "topic"], r), ts(["commit", "-m", "topic"], t)];
+  assert.deepEqual([ofRust.out, ofRust.code], [ofTs.out, ofTs.code], ofRust.err);
+  assert.match(ofRust.out, /^ {2}A topic\.txt\ncommitted 1 change\(s\) into workspace topic/);
+  assert.match(ofRust.err, /base caught up to trunk/);
+  for (const copy of [r, t]) {
+    const repo = await Repo.open(copy);
+    assert.deepEqual([...(await repo.materialize()).tree.keys()].sort(), [".gitignore", "a.txt", "b/한글.txt", "c.txt", "trunk.txt"]);
+    assert.ok(await repo.gitCheckpoint(git("rev-parse", "main")));
+  }
+  await writeFile(join(r, "topic.txt"), "again\n");
+  const again = rust(["commit", "-m", "again"], r);
+  assert.deepEqual([again.code, /caught up/.test(again.err)], [0, false]);
 });
 
 test("키 파일은 --force 없이 다른 것으로 바뀌지 않는다", async () => {
@@ -893,7 +1051,7 @@ test("저장소의 키는 다른 저장소에서도 이 기기의 키가 되지 
   const other = (await sample()).dir;
 
   // 명령마다 새 기기에서, 이름을 줄 때와 주지 않을 때.
-  for (const command of ["provision", "decide", "approve"]) {
+  for (const command of ["provision", "decide", "approve", "commit"]) {
     for (const as of command === "provision" ? [[]] : [["--as", id], []]) {
       const dir = await copyOf(s.dir);
       const home = { AVCS_CONFIG_HOME: fresh() };
@@ -905,6 +1063,7 @@ test("저장소의 키는 다른 저장소에서도 이 기기의 키가 되지 
         provision: ["key", "provision", id],
         decide: ["decide", conflict, "--choose", a!, ...as],
         approve: ["approve", point, "--replaces", "none", ...as],
+        commit: ["commit", "-m", "x", ...(as.length ? ["--author", id] : [])],
       }[command]!;
       const what = args.join(" ");
       assert.equal(go(...args).code, 1, what);
@@ -914,6 +1073,72 @@ test("저장소의 키는 다른 저장소에서도 이 기기의 키가 되지 
       assert.match(rust(["key", "ls"], other, home).out, /signable on this machine \(0\):/, what);
     }
   }
+});
+
+test("이름을 주지 않았고 저장소에만 키가 있으면 commit 과 import 는 멈춘다", async () => {
+  const [mine, other] = [generateKeypair(), generateKeypair()];
+  const id = "human:h";
+  const base = (await sample()).dir;
+  assert.equal(rust(["checkout"], base).code, 0);
+  const source = fresh();
+  await mkdir(source);
+  for (const at of [base, source]) await writeFile(join(at, "new.txt"), "new\n");
+  const text = (key: { privateKey: string }): string => JSON.stringify({ actorId: id, privateKey: key.privateKey });
+  await mkdir(join(base, ".avcs", "private"), { recursive: true });
+  const held = join(".avcs", "private", `${id}.json`);
+  await writeFile(join(base, held), text(mine));
+
+  for (const command of [["commit", "-m", "x"], ["import", source, "-m", "x"]]) {
+    const dir = await copyOf(base);
+    const home = { AVCS_CONFIG_HOME: fresh() };
+    const { store } = await Repo.open(dir);
+    const before = await store.listOids();
+    const go = (...args: string[]): Ran => rust(args, dir, home);
+    for (const named of [[], ["--author", id]]) {
+      const what = [...command, ...named].join(" ");
+      const refused = go(...command, ...named);
+      assert.deepEqual([refused.code, refused.out], [1, ""], what);
+      assert.match(refused.err, /has a key of human:h in .*nothing was done\n.*if you made this key/, what);
+      assert.deepEqual(await store.listOids(), before, what);
+    }
+    // 다른 이름을 주면 그 이름으로 쓴다. 키가 없으니 서명은 없다.
+    const written = async (at: string): Promise<Operation[]> => {
+      const known = new Set(before);
+      const ops = await (await Repo.open(at)).store.collect<Operation>("operation");
+      return ops.filter((o) => !known.has(o.oid!));
+    };
+    const named = await copyOf(dir);
+    assert.equal(rust([...command, "--author", "ai:z"], named, home).code, 0);
+    for (const o of await written(named)) assert.deepEqual([o.actor.id, o.sig], ["ai:z", undefined]);
+
+    // 안내대로 옮기면 이름을 주지 않아도 그 키로 서명한다.
+    assert.equal(go("key", "import", join(dir, held)).code, 0);
+    await rm(join(dir, held));
+    const done = go(...command);
+    assert.equal(done.code, 0, done.err);
+    const ops = await written(dir);
+    assert.ok(ops.length > 0);
+    for (const o of ops) {
+      assert.equal(o.actor.id, id);
+      assert.ok(verifyMessage(mine.publicKey, o.oid!, o.sig!.sig));
+    }
+  }
+
+  // 이 기기에 다른 사람의 키가 하나 있으면 그 사람이 쓴다.
+  const home = { AVCS_CONFIG_HOME: fresh() };
+  const file = fresh();
+  await writeFile(file, JSON.stringify({ actorId: "human:o", privateKey: other.privateKey }));
+  assert.equal(rust(["key", "import", file], base, home).code, 0);
+  assert.equal(rust(["commit", "-m", "x"], base, home).code, 0);
+  const authors = (await (await Repo.open(base)).store.collect<Operation>("operation")).map((o) => o.actor.id);
+  assert.ok(authors.includes("human:o") && !authors.includes(id) && !authors.includes("human:cli"));
+  // 여럿 있어 고를 수 없으면 전처럼 이름 없이 쓴다.
+  await writeFile(file, JSON.stringify({ actorId: "human:p", privateKey: other.privateKey }));
+  assert.equal(rust(["key", "import", file], base, home).code, 0);
+  await writeFile(join(base, "new.txt"), "again\n");
+  assert.equal(rust(["commit", "-m", "y"], base, home).code, 0);
+  const last = (await (await Repo.open(base)).store.collect<Operation>("operation")).filter((o) => o.actor.id === "human:cli");
+  assert.deepEqual(last.map((o) => o.sig), [undefined]);
 });
 
 test("key ls 는 서명할 수 있는 키와 아닌 키를 나눈다", async () => {

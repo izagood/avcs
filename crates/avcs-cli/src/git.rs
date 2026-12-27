@@ -9,6 +9,10 @@ use crate::error::CliError;
 
 /// What `git <args>` prints in `dir`, if it succeeds.
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
+    String::from_utf8(output(dir, args)?).ok()
+}
+
+fn output(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let git = Command::new("git")
         .args(args)
         .current_dir(dir)
@@ -16,8 +20,7 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
         .stderr(Stdio::null())
         .output()
         .ok()?;
-    git.status.success().then_some(())?;
-    String::from_utf8(git.stdout).ok()
+    git.status.success().then_some(git.stdout)
 }
 
 /// The line that `git <args>` prints in `dir`, unless it is empty.
@@ -51,6 +54,99 @@ pub fn main_checkout(dir: &Path) -> Option<PathBuf> {
     let main = fs::canonicalize(dir.join(common)).ok()?;
     let main = main.parent()?.to_path_buf();
     (fs::canonicalize(dir).ok()? != main).then_some(main)
+}
+
+/// The commit that the branch of `dir` left the first of `trunks` at that is here.
+pub fn fork_of(dir: &Path, trunks: &[String]) -> Option<(String, String)> {
+    let is_here = |trunk: &&String| {
+        let name = format!("refs/heads/{trunk}");
+        line(dir, &["rev-parse", "--verify", "--quiet", &name]).is_some()
+    };
+    let trunk = format!("refs/heads/{}", trunks.iter().find(is_here)?);
+    Some((line(dir, &["merge-base", &trunk, "HEAD"])?, trunk))
+}
+
+/// The commits of `branch` that `commit` does not have.
+pub fn since(dir: &Path, commit: &str, branch: &str) -> Vec<String> {
+    let range = format!("{commit}..{branch}");
+    let all = git(dir, &["rev-list", &range]).unwrap_or_default();
+    all.lines().map(str::to_owned).collect()
+}
+
+/// The first line of what `commit` says.
+pub fn subject(dir: &Path, commit: &str) -> String {
+    line(dir, &["log", "-1", "--format=%s", commit]).unwrap_or_default()
+}
+
+/// Write the files that `commit` has for `dir` below `to`, an empty directory, as git would check
+/// them out. Returns where they are.
+pub fn write_files(dir: &Path, commit: &str, to: &Path) -> Result<PathBuf, CliError> {
+    let failed = || CliError::told(format!("git could not write the files of {commit}"));
+    // Where `dir` is in the working tree, ending in `/` unless it is all of it.
+    let below = git(dir, &["rev-parse", "--show-prefix"]).ok_or_else(failed)?;
+    let files = to.join("files").join(below.trim_end_matches('\n'));
+    fs::create_dir_all(&files).map_err(CliError::at(&files))?;
+    let mut prefix = std::ffi::OsString::from("--prefix=");
+    prefix.push(to.join("files"));
+    prefix.push("/");
+    let steps: [&[&std::ffi::OsStr]; 2] = [
+        &["read-tree".as_ref(), commit.as_ref()],
+        &["checkout-index".as_ref(), "-a".as_ref(), prefix.as_ref()],
+    ];
+    for step in steps {
+        let done = Command::new("git")
+            .args(step)
+            .current_dir(dir)
+            .env("GIT_INDEX_FILE", to.join("index"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if !done.is_ok_and(|status| status.success()) {
+            return Err(failed());
+        }
+    }
+    Ok(files)
+}
+
+/// What git ignores below `dir`.
+pub struct Ignored(HashSet<String>);
+
+impl Ignored {
+    /// Nothing outside of the repositories of git. Fails if there is one and git does not answer,
+    /// since everything in it would be taken for the user's work.
+    pub fn of(dir: &Path) -> Result<Self, CliError> {
+        let inside = line(dir, &["rev-parse", "--is-inside-work-tree"]);
+        if inside.as_deref() != Some("true") {
+            let is_there = dir.ancestors().any(|above| above.join(".git").exists());
+            return match inside.is_none() && is_there {
+                true => Err(CliError::told(
+                    "this is a working tree of git, but git does not tell which files it ignores",
+                )),
+                false => Ok(Self(HashSet::new())),
+            };
+        }
+        let list = [
+            "ls-files",
+            "-i",
+            "-o",
+            "--exclude-standard",
+            "--directory",
+            "-z",
+        ];
+        let listed = output(dir, &list).ok_or_else(|| {
+            CliError::told("git does not tell which files it ignores — nothing was read")
+        })?;
+        // A directory that is ignored as a whole has a `/` at its end.
+        let listed = String::from_utf8_lossy(&listed);
+        let paths = listed.split('\0').map(|path| path.trim_end_matches('/'));
+        Ok(Self(paths.map(str::to_owned).collect()))
+    }
+
+    /// Whether this file or directory is ignored. What is in a directory that is, is not asked for.
+    pub fn has(&self, path: &str) -> bool {
+        self.0.contains(path)
+    }
 }
 
 /// How many files there are below `dir` that are neither git's nor AVCS's own, nor ignored by git.

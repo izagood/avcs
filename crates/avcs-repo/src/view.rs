@@ -243,6 +243,42 @@ pub fn fold_view_until(
     Ok(fold)
 }
 
+/// The state that the checkpoint `oid` was made of, with the name of its view, or that of `view` if
+/// that is not known.
+///
+/// `None` if what is here now does not give the tree of the checkpoint: something has not arrived,
+/// or was decided otherwise since. Then nobody should take other files for those.
+pub fn fold_checkpoint(
+    store: &ObjectStore,
+    oid: &str,
+    view: &str,
+) -> Result<Option<(String, Fold)>, RepoError> {
+    let (source, trust) = (Source::new(store), Trust::load(store)?);
+    let made = checkpoint(source, oid)?;
+    let own: Result<avcs_objects::View, _> = read_typed(source, &made.view_oid, "view");
+    let name = own.map_or_else(|_| view.to_owned(), |own| own.name);
+    let options = FoldOptions {
+        workspace: made.workspace.filter(|w| !w.is_empty()),
+        ..FoldOptions::default()
+    };
+    let within = closure(source, made.head_ops, false, &HashSet::new())?;
+    // What was contended or lost is not part of what it was built on, but may have had a say.
+    for within in [Some(&within), None] {
+        let scope = Scope {
+            within,
+            gaps: true,
+            lenient: true,
+            filter: FILTER,
+            ..Scope::default()
+        };
+        let fold = fold(source, &trust, &name, &options, scope)?;
+        if fold.reduction.tree_hash == made.tree_hash {
+            return Ok(Some((name, fold)));
+        }
+    }
+    Ok(None)
+}
+
 /// Whether edits are set aside where one file has too many, see [`Scope::filter`]. Whatever folds a
 /// view has to do the same.
 pub(crate) const FILTER: bool = true;
