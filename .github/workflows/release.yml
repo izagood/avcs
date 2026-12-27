@@ -1,0 +1,161 @@
+name: Release
+
+# `v1.2.3` 태그를 올리면 실행 파일을 만들어 GitHub Release 로 낸다(`v1.2.3-rc.1` 은 pre-release).
+# 태그가 아니면 묶음과 체크섬까지만 만들고 끝난다: 손으로 돌리거나(workflow_dispatch), 이 파일이나
+# 버전을 바꾸는 PR 에서 돈다. 만든 묶음은 그 실행의 artifact `release` 로 받아 볼 수 있다.
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+', 'v[0-9]+.[0-9]+.[0-9]+-*']
+  workflow_dispatch:
+  pull_request:
+    paths: [.github/workflows/release.yml, Cargo.toml]
+
+# 쓰기는 마지막 publish 잡에만 준다.
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RUSTUP_TOOLCHAIN: 1.98.1
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    # 태그와 Cargo.toml 의 버전이 다르거나 main 에 없는 커밋이면 아무것도 만들지 않는다.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - id: read
+        run: |
+          set -euo pipefail
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "avcs-cli") | .version')
+          echo "version=$version" | tee -a "$GITHUB_OUTPUT"
+          [ "$GITHUB_REF_TYPE" = tag ] || exit 0
+          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "::error::태그 $GITHUB_REF_NAME 이 Cargo.toml 의 버전 $version 과 다르다"; exit 1; }
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "::error::태그가 main 에 있는 커밋을 가리키지 않는다"; exit 1; }
+
+  build:
+    needs: version
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # Linux 는 manylinux_2_28 이미지 안에서 만든다: glibc 2.28 부터 돌고, 러너의 판이 올라가도 그대로다.
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+            image: quay.io/pypa/manylinux_2_28_x86_64@sha256:277f0f39fe27975b3e40beaab66f459089f574bd0429b84baa319052a9fada8a
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+            image: quay.io/pypa/manylinux_2_28_aarch64@sha256:26d6f1dc5123defd732bff3c3684b6b641176f73f1fedd14bf232193169de671
+    env:
+      TARGET: ${{ matrix.target }}
+      IMAGE: ${{ matrix.image }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - name: Build
+        run: |
+          set -euo pipefail
+          build=(cargo build --release --locked -p avcs-cli --target "$TARGET")
+          if [ -z "$IMAGE" ]; then
+            "${build[@]}"
+          else
+            # 러너에 깐 Rust 를 그대로 쓰고, 링크만 이미지의 오래된 glibc 에 한다.
+            docker run --rm --user "$(id -u):$(id -g)" \
+              -v "$PWD:/src" -w /src -v "$(rustc --print sysroot):/rust:ro" \
+              -e CARGO_HOME=/src/target/cargo-home -e CARGO_TERM_COLOR \
+              "$IMAGE" bash -c 'PATH=/rust/bin:$PATH exec "$@"' build "${build[@]}"
+          fi
+      - name: Pack
+        run: |
+          set -euo pipefail
+          mkdir pack
+          cp "target/$TARGET/release/avcs" LICENSE NOTICE pack/
+          tar -czf "avcs-$TARGET.tar.gz" -C pack avcs LICENSE NOTICE
+      - name: Run the packed binary
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/try/repo"
+          tar -xzf "avcs-$TARGET.tar.gz" -C "$RUNNER_TEMP/try"
+          cat > "$RUNNER_TEMP/try/check.sh" <<'EOF'
+          set -eu
+          cd "$(dirname "$0")"
+          export HOME="$PWD"
+          [ "$(./avcs version)" = "avcs $VERSION" ]
+          cd repo
+          ../avcs init .
+          echo hello > a.txt
+          ../avcs commit -m first
+          ../avcs fsck
+          EOF
+          if [ -z "$IMAGE" ]; then
+            bash "$RUNNER_TEMP/try/check.sh"
+          else
+            docker run --rm --user "$(id -u):$(id -g)" -e VERSION -v "$RUNNER_TEMP/try:/try" "$IMAGE" bash /try/check.sh
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: build-${{ matrix.target }}
+          path: 'avcs-*.tar.gz'
+          if-no-files-found: error
+
+  bundle:
+    # Release 에 올라갈 파일을 그대로 모은다. 태그 없이 돌린 시험도 여기까지는 온다.
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: build-*
+          merge-multiple: true
+      - run: |
+          set -euo pipefail
+          sha256sum avcs-{aarch64-apple-darwin,x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu}.tar.gz | tee SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release
+          path: |
+            SHA256SUMS
+            avcs-*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          sha256sum -c SHA256SUMS
+          flags=(--verify-tag --title "$GITHUB_REF_NAME" --generate-notes)
+          case "$GITHUB_REF_NAME" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" "${flags[@]}" SHA256SUMS avcs-*.tar.gz
