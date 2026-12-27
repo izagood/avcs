@@ -363,6 +363,34 @@ pub(crate) fn diff_bytes(a: usize, b: usize) -> u64 {
     (b.saturating_mul(128)).saturating_add(a.saturating_mul(b) / 8)
 }
 
+/// The most bytes that [`diff_hunks`] takes for the lines `a` and `b`, with the two lists of them and
+/// a number for each line. This leaves out the lines that both start with.
+pub fn diff_size<'t>(
+    a: impl IntoIterator<Item = &'t str>,
+    b: impl IntoIterator<Item = &'t str>,
+) -> u64 {
+    /// For each line: its place in a list, and a number before and after.
+    const HELD: u64 = 32;
+    /// For each line after the common ones: its number, where it is found, and its hunk. About 110
+    /// were measured.
+    const COMPARED: u64 = 128;
+    let (mut a, mut b) = (a.into_iter(), b.into_iter());
+    let (mut same, mut n, mut m) = (0u64, 0u64, 0u64);
+    loop {
+        match (a.next(), b.next()) {
+            (None, None) => break,
+            (x, y) if x == y && n + m == 0 => same += 1,
+            (x, y) => {
+                n += u64::from(x.is_some());
+                m += u64::from(y.is_some());
+            }
+        }
+    }
+    let table = (n + 1).saturating_mul(m.div_ceil(64) * 8);
+    let lines = HELD * (2 * same + n + m) + COMPARED * (n + m);
+    table.saturating_add(lines)
+}
+
 /// The changed segments that turn `a` into `b`, by longest common subsequence.
 ///
 /// Which of several equally long subsequences is chosen decides the hunks and so the merged
