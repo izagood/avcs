@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
-# AVCS uninstaller — removes the `avcs` launcher created by install.sh.
-# This only deletes the launcher; your repo checkout and any .avcs data are
+# AVCS uninstaller — removes the `avcs` executable put there by install.sh.
+# This only deletes that file; your repos and any .avcs data are
 # left untouched — including the machine keystore (~/.avcs/private, or
 # $XDG_CONFIG_HOME/avcs/private). Signing keys are credentials whose signatures
 # already exist in history: an uninstaller must never destroy them silently.

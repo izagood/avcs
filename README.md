@@ -157,34 +157,40 @@ Branches become **views**, commits become **checkpoints**, tags become **release
 
 ## Install
 
-Requires **Node ≥ 22.6** — AVCS runs TypeScript directly via type stripping, so there is **no build step and zero runtime dependencies**.
-
-AVCS is installed from source. The bundled `install.sh` clones the repo and puts an `avcs` command on your `PATH` that points back at the checkout:
+AVCS is one executable without dependencies. The installer downloads it from the latest [GitHub Release](https://github.com/izagood/avcs/releases), checks it against the release's `SHA256SUMS`, and puts it into `~/.local/bin`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/izagood/avcs/main/install.sh | bash
 avcs version
 ```
 
-That clones to `~/.local/share/avcs` (override with `--dir`/`AVCS_HOME`) and writes the launcher to `~/.local/bin` (override with `--bin-dir <dir>` or `AVCS_BIN_DIR`). If `~/.local/bin` isn't on your `PATH` yet, the installer prints the line to add. Already have a clone? Run the installer from inside it instead:
+If a download or its checksum fails, nothing is installed and an `avcs` you already have stays as it is. To upgrade, run it again.
+
+| System | Archive in the release |
+|---|---|
+| macOS 11 or newer, Apple silicon | `avcs-aarch64-apple-darwin.tar.gz` |
+| Linux x86_64, glibc 2.28 or newer | `avcs-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux arm64, glibc 2.28 or newer | `avcs-aarch64-unknown-linux-gnu.tar.gz` |
+
+Options go after `bash -s --`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/izagood/avcs/main/install.sh | bash -s -- --version 0.52.0
+#   --version <version>    a certain release (or AVCS_VERSION)
+#   --bin-dir <dir>        another directory (or AVCS_BIN_DIR)
+#   --name <cmd>           another command name
+```
+
+To uninstall, delete the executable, or run `./uninstall.sh` from a checkout. Your repos and keys stay.
+
+**Coming from an earlier install?** The same command replaces the launcher that ran AVCS from a checkout with Node. `--ref` and `--dir` are gone. The old checkout in `~/.local/share/avcs` is no longer used, and you can delete it.
+
+**On another system**, build it from source with Rust 1.88 or newer:
 
 ```bash
 git clone https://github.com/izagood/avcs.git && cd avcs
-./install.sh
+cargo build --release --locked -p avcs-cli    # the executable is target/release/avcs
 ```
-
-Other options:
-
-```bash
-./install.sh --bin-dir /usr/local/bin   # system-wide (may need sudo)
-./install.sh --name avcs-dev            # install under a different command name
-curl -fsSL https://raw.githubusercontent.com/izagood/avcs/main/install.sh | bash -s -- --dir ~/src/avcs --ref v0.51.0   # clone dir + branch, tag or full commit id
-./uninstall.sh                          # remove the launcher (data is left intact)
-```
-
-To upgrade, re-run the one-liner, or `git pull` in a clone you made yourself. If `node` isn't on your `PATH` at runtime, point the launcher at one with `AVCS_NODE=/path/to/node`.
-
-The CLI needs nothing else. The **MCP server** additionally needs the MCP SDK, which `npm ci` in the checkout installs — see [Connect agents](#connect-agents-mcp).
 
 ### Your first five minutes (no server, no git required)
 
@@ -277,10 +283,9 @@ format, lifetime and scope belong to the server — see [docs/26](docs/26-hub-pr
 
 ### Connect agents (MCP)
 
-Agents drive AVCS through its MCP server. Once `avcs` is installed, add the MCP SDK to the checkout and register the server with the Claude Code CLI:
+Agents drive AVCS through its MCP server. Once `avcs` is installed, register the server with the Claude Code CLI:
 
 ```bash
-npm ci --prefix ~/.local/share/avcs   # the checkout `avcs` runs from; repeat after an upgrade
 avcs mcp install            # runs `claude mcp add avcs -- avcs mcp` for you (scope: user)
 claude mcp list             # confirm "avcs" is Connected
 ```

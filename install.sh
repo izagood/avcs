@@ -1,217 +1,163 @@
 #!/usr/bin/env bash
 #
-# AVCS installer — puts an `avcs` launcher on your PATH so you can run the CLI
-# from anywhere as `avcs <command>`.
+# AVCS installer: downloads the `avcs` executable of a GitHub Release, checks it
+# against the SHA256SUMS of that release, and puts it on your PATH.
 #
-# Two ways to run it:
-#
-#   # 1) One-liner (clones the repo for you, then installs):
 #   curl -fsSL https://raw.githubusercontent.com/izagood/avcs/main/install.sh | bash
 #
-#   # 2) From inside a checkout you already have:
-#   ./install.sh
-#
-# AVCS runs its TypeScript sources directly via Node's type-stripping
-# (`--experimental-strip-types`), so there is no build step: the launcher is a
-# thin wrapper that execs `node ... src/cli.ts`. Re-running this script (e.g.
-# after `git pull`) is safe and just refreshes the launcher.
+# Run it again to upgrade. If anything fails, nothing is installed and an `avcs`
+# that is already there stays as it is.
 #
 # Usage:
-#   ./install.sh [--bin-dir <dir>] [--name <cmd>] [--dir <dir>] [--ref <ref>]
+#   install.sh [--version <version>] [--bin-dir <dir>] [--name <cmd>]
 #
 # Options:
-#   --bin-dir <dir>   where to write the launcher (default: $AVCS_BIN_DIR,
-#                     else ~/.local/bin)
-#   --name <cmd>      launcher name (default: avcs)
-#   --dir <dir>       where to clone the repo in one-liner mode
-#                     (default: $AVCS_HOME, else ~/.local/share/avcs)
-#   --ref <ref>       branch, tag or full 40-character commit id to install in
-#                     one-liner mode (default: $AVCS_REF, else main). If it
-#                     cannot be fetched, nothing is installed. An error when
-#                     run from a checkout, which is installed as it is.
-#   -h, --help        show this help
-#
-# Environment:
-#   AVCS_BIN_DIR      default launcher directory
-#   AVCS_HOME         default clone directory (one-liner mode)
-#   AVCS_REPO_URL     git URL to clone (default: https://github.com/izagood/avcs.git)
-#   AVCS_REF          default ref to clone (one-liner mode)
-#   AVCS_NODE         node binary to use if `node` isn't on PATH
+#   --version <version>  release to install, such as 0.52.0
+#                        (default: $AVCS_VERSION, else the latest)
+#   --bin-dir <dir>      where to put it (default: $AVCS_BIN_DIR, else ~/.local/bin)
+#   --name <cmd>         name of the command (default: avcs)
+#   -h, --help           show this help
 #
 set -euo pipefail
 
-MIN_NODE_MAJOR=22
-MIN_NODE_MINOR=6
+usage() {
+  cat <<'EOF'
+usage: install.sh [--version <version>] [--bin-dir <dir>] [--name <cmd>]
+
+  --version <version>  release to install, such as 0.52.0
+                       (default: $AVCS_VERSION, else the latest)
+  --bin-dir <dir>      where to put it (default: $AVCS_BIN_DIR, else ~/.local/bin)
+  --name <cmd>         name of the command (default: avcs)
+EOF
+}
 
 err() { echo "avcs install: $*" >&2; exit 1; }
 
-# A new checkout is built in a staging directory inside the target and moved into
-# place only once the requested ref is checked out, so a failed run leaves nothing
-# behind that the next run could trip over or mistake for an install.
-STAGE=""
-MADE_CLONE_DIR=""
+TMP=""
+NEW=""
 cleanup() {
-  [ -z "$STAGE" ] || rm -rf "$STAGE"
-  # rmdir, not rm: only ever removes the directory this run created, and only if empty.
-  [ -z "$MADE_CLONE_DIR" ] || rmdir "$CLONE_DIR" 2>/dev/null || true
+  [ -z "$TMP" ] || rm -rf "$TMP"
+  [ -z "$NEW" ] || rm -f "$NEW"
 }
 
-# --- resolve the repo root (directory this script lives in, if any) -----------
-# When piped via `curl … | bash` there is no script file on disk, so REPO_ROOT
-# stays empty and we fall into clone mode below.
-REPO_ROOT=""
-SOURCE="${BASH_SOURCE[0]:-}"
-if [ -n "$SOURCE" ] && [ -f "$SOURCE" ]; then
-  while [ -h "$SOURCE" ]; do
-    DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
-    SOURCE="$(readlink "$SOURCE")"
-    [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
-  done
-  REPO_ROOT="$(cd -P "$(dirname "$SOURCE")" && pwd)"
-fi
-
-# --- parse args ---------------------------------------------------------------
-BIN_DIR="${AVCS_BIN_DIR:-$HOME/.local/bin}"
-CMD_NAME="avcs"
-CLONE_DIR="${AVCS_HOME:-$HOME/.local/share/avcs}"
-REPO_URL="${AVCS_REPO_URL:-https://github.com/izagood/avcs.git}"
-REF="${AVCS_REF:-}"
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --bin-dir) BIN_DIR="${2:?--bin-dir needs a value}"; shift 2 ;;
-    --name)    CMD_NAME="${2:?--name needs a value}"; shift 2 ;;
-    --dir)     CLONE_DIR="${2:?--dir needs a value}"; shift 2 ;;
-    --ref)     REF="${2:?--ref needs a value}"; shift 2 ;;
-    -h|--help)
-      if [ -n "$SOURCE" ] && [ -f "$SOURCE" ]; then
-        sed -n '2,39p' "$SOURCE" | sed 's/^# \{0,1\}//'
-      else
-        echo "usage: ./install.sh [--bin-dir <dir>] [--name <cmd>] [--dir <dir>] [--ref <ref>]"
-      fi
-      exit 0 ;;
-    *) echo "avcs install: unknown option '$1'" >&2; exit 2 ;;
+# The build for this machine, by the name it has in the release.
+target() {
+  local os arch
+  os="$(uname -s)"
+  arch="$(uname -m)"
+  # A shell under Rosetta calls an Apple silicon Mac x86_64.
+  if [ "$os" = Darwin ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || true)" = 1 ]; then
+    arch=arm64
+  fi
+  case "$os-$arch" in
+    Darwin-arm64) echo aarch64-apple-darwin ;;
+    Linux-x86_64) echo x86_64-unknown-linux-gnu ;;
+    Linux-aarch64 | Linux-arm64) echo aarch64-unknown-linux-gnu ;;
+    *) err "there is no build for $os $arch. Build it from source: https://github.com/izagood/avcs#install" ;;
   esac
-done
+}
 
-# --- clone mode: no checkout around this script, so fetch one -----------------
-if [ -z "$REPO_ROOT" ] || [ ! -f "$REPO_ROOT/src/cli.ts" ]; then
-  command -v git >/dev/null 2>&1 || err "git is required to bootstrap from $REPO_URL — install git, or run ./install.sh from a checkout."
-  REF="${REF:-main}"
-  git check-ref-format "refs/heads/$REF" || err "'$REF' is not a valid branch, tag or commit id."
-  IS_COMMIT=""
-  [[ "$REF" =~ ^[0-9a-fA-F]{40}$ ]] && IS_COMMIT=1
-  NO_REF="could not fetch '$REF' — nothing was installed or changed. Check the network, and that it is an existing branch, tag or full 40-character commit id (short ids are not supported)."
-
-  if [ -d "$CLONE_DIR/.git" ]; then
-    echo "updating: $CLONE_DIR ($REF)"
-    if [ -n "$IS_COMMIT" ]; then
-      git -C "$CLONE_DIR" fetch --depth 1 origin "$REF" >/dev/null 2>&1 || err "$NO_REF"
-    else
-      # Branch before tag, the same order `git clone --branch` uses below.
-      git -C "$CLONE_DIR" fetch --depth 1 origin "refs/heads/$REF" >/dev/null 2>&1 \
-        || git -C "$CLONE_DIR" fetch --depth 1 origin "refs/tags/$REF" >/dev/null 2>&1 \
-        || err "$NO_REF"
-    fi
-    git -C "$CLONE_DIR" checkout -q --detach FETCH_HEAD || err "git checkout of '$REF' failed in $CLONE_DIR."
+sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum <"$1"
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 <"$1"
   else
-    # Set here, not at the top: with an EXIT trap in place bash 3.2 (macOS) turns the
-    # failure of a `${2:?…}` check above into exit status 0.
-    trap cleanup EXIT
-    [ -e "$CLONE_DIR" ] && [ ! -d "$CLONE_DIR" ] && err "$CLONE_DIR exists and is not a directory."
-    if [ -d "$CLONE_DIR" ]; then
-      # A staging directory left by a killed run does not count as content.
-      ENTRIES="$(ls -A "$CLONE_DIR" 2>/dev/null)" || err "cannot read $CLONE_DIR — check its permissions or pass another --dir."
-      [ -z "$(printf '%s\n' "$ENTRIES" | grep -v '^\.avcs-install\.' || true)" ] \
-        || err "$CLONE_DIR is not empty and is not a git checkout — move it away or pass another --dir."
-    else
-      mkdir -p "$CLONE_DIR"
-      MADE_CLONE_DIR=1
-    fi
-    echo "cloning:  $REPO_URL -> $CLONE_DIR ($REF)"
-    STAGE="$(mktemp -d "$CLONE_DIR/.avcs-install.XXXXXX")"
-    if [ -n "$IS_COMMIT" ]; then
-      # `git clone --branch` takes names only, so fetch the commit by id.
-      { git -c init.defaultBranch=main init -q "$STAGE" \
-        && git -C "$STAGE" remote add origin "$REPO_URL" \
-        && git -C "$STAGE" fetch --depth 1 origin "$REF" \
-        && git -C "$STAGE" checkout -q --detach FETCH_HEAD; } >/dev/null 2>&1 || err "$NO_REF"
-    else
-      git clone --depth 1 --branch "$REF" "$REPO_URL" "$STAGE" >/dev/null 2>&1 || err "$NO_REF"
-    fi
-    # Move into place, .git last: it is what marks the directory as a checkout above.
-    trap '' INT TERM HUP
-    for entry in "$STAGE"/* "$STAGE"/.[!.]*; do
-      [ "$entry" != "$STAGE/.git" ] || continue
-      [ -e "$entry" ] || [ -h "$entry" ] || continue   # an unmatched glob
-      mv "$entry" "$CLONE_DIR/"
-    done
-    mv "$STAGE/.git" "$CLONE_DIR/"
-    trap - INT TERM HUP
-    MADE_CLONE_DIR=""
+    err "neither sha256sum nor shasum was found, so the download cannot be checked. Nothing was installed."
+  fi | cut -d ' ' -f 1
+}
+
+# In a function that is called on the last line, so a script that was cut off while
+# downloading does nothing.
+main() {
+  local version="${AVCS_VERSION:-}" bin_dir="${AVCS_BIN_DIR:-}" name=avcs
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --version | --bin-dir | --name)
+        [ -n "${2:-}" ] || err "$1 needs a value"
+        case "$1" in
+          --version) version="$2" ;;
+          --bin-dir) bin_dir="$2" ;;
+          --name) name="$2" ;;
+        esac
+        shift 2
+        ;;
+      --ref | --dir) err "$1 is gone: this installs a released executable and keeps no checkout. Choose a release with --version." ;;
+      -h | --help) usage; exit 0 ;;
+      *) echo "avcs install: unknown option '$1'" >&2; exit 2 ;;
+    esac
+  done
+  [ -z "${AVCS_REF:-}" ] || err "AVCS_REF is gone: choose a release with --version or AVCS_VERSION."
+  case "$name" in */* | . | ..) err "'$name' is not a command name" ;; esac
+  if [ -z "$bin_dir" ]; then
+    [ -n "${HOME:-}" ] || err "HOME is not set, so pass --bin-dir."
+    bin_dir="$HOME/.local/bin"
   fi
-  REPO_ROOT="$CLONE_DIR"
-elif [ -n "$REF" ]; then
-  err "--ref / AVCS_REF only applies when this script is piped from curl; this run would install the checkout at $REPO_ROOT as it is. Check out '$REF' there and run ./install.sh without it."
-fi
 
-# --- locate a usable node -----------------------------------------------------
-NODE_BIN=""
-if [ -n "${AVCS_NODE:-}" ] && [ -x "$AVCS_NODE" ]; then
-  NODE_BIN="$AVCS_NODE"
-elif command -v node >/dev/null 2>&1; then
-  NODE_BIN="$(command -v node)"
-else
-  err "Node.js (>= ${MIN_NODE_MAJOR}.${MIN_NODE_MINOR}) was not found on PATH. Install it (https://nodejs.org) or set AVCS_NODE=/path/to/node."
-fi
+  command -v curl >/dev/null 2>&1 || err "curl is required"
+  # AVCS_RELEASES_URL is for the tests. Only they may go without https.
+  local url="${AVCS_RELEASES_URL:-https://github.com/izagood/avcs/releases}" proto='=https'
+  case "$url" in http://127.0.0.1:*) proto='=http' ;; esac
+  local get=(curl -fsSL --proto "$proto" --retry 2 --connect-timeout 20)
 
-# --- check the version (type-stripping needs >= 22.6) -------------------------
-NODE_VERSION="$("$NODE_BIN" --version 2>/dev/null | sed 's/^v//')"
-NODE_MAJOR="${NODE_VERSION%%.*}"
-NODE_REST="${NODE_VERSION#*.}"
-NODE_MINOR="${NODE_REST%%.*}"
-if [ "${NODE_MAJOR:-0}" -lt "$MIN_NODE_MAJOR" ] ||
-   { [ "${NODE_MAJOR:-0}" -eq "$MIN_NODE_MAJOR" ] && [ "${NODE_MINOR:-0}" -lt "$MIN_NODE_MINOR" ]; }; then
-  err "Node ${NODE_VERSION} is too old; AVCS needs >= ${MIN_NODE_MAJOR}.${MIN_NODE_MINOR} for --experimental-strip-types."
-fi
-
-CLI_ENTRY="$REPO_ROOT/src/cli.ts"
-[ -f "$CLI_ENTRY" ] || err "could not find the CLI entry at $CLI_ENTRY — the checkout at $REPO_ROOT looks incomplete."
-
-# --- write the launcher -------------------------------------------------------
-mkdir -p "$BIN_DIR"
-LAUNCHER="$BIN_DIR/$CMD_NAME"
-
-cat > "$LAUNCHER" <<EOF
-#!/usr/bin/env bash
-# AVCS launcher — generated by install.sh. Do not edit by hand; re-run install.sh.
-set -euo pipefail
-AVCS_HOME="$REPO_ROOT"
-# Prefer a node on PATH so version managers (nvm/fnm/volta) keep working;
-# fall back to the node this was installed with.
-NODE_BIN="\${AVCS_NODE:-}"
-if [ -z "\$NODE_BIN" ]; then
-  if command -v node >/dev/null 2>&1; then
-    NODE_BIN="node"
-  elif [ -x "$NODE_BIN" ]; then
-    NODE_BIN="$NODE_BIN"
-  else
-    echo "avcs: Node.js (>= ${MIN_NODE_MAJOR}.${MIN_NODE_MINOR}) not found on PATH. Set AVCS_NODE=/path/to/node." >&2
-    exit 1
+  # Settle on one version first, so that the archive and its checksum are of the same release.
+  if [ -z "$version" ]; then
+    version="$("${get[@]}" -o /dev/null -w '%{url_effective}' "$url/latest")" || err "could not find the latest release at $url. Nothing was installed."
+    case "$version" in
+      */tag/v*) version="${version##*/tag/}" ;;
+      *) err "there is no release at $url yet. Nothing was installed." ;;
+    esac
   fi
-fi
-exec "\$NODE_BIN" --disable-warning=ExperimentalWarning --experimental-strip-types "\$AVCS_HOME/src/cli.ts" "\$@"
-EOF
-chmod +x "$LAUNCHER"
+  version="${version#v}"
+  [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || err "'$version' is not a version such as 0.52.0"
 
-echo "installed: $LAUNCHER -> $CLI_ENTRY"
-echo "node:      $NODE_BIN (v$NODE_VERSION)"
+  local target archive
+  target="$(target)"
+  archive="avcs-$target.tar.gz"
+  trap cleanup EXIT
+  TMP="$(mktemp -d)"
 
-# --- PATH hint ----------------------------------------------------------------
-case ":$PATH:" in
-  *":$BIN_DIR:"*) echo "ready:     run \`$CMD_NAME help\` to get started." ;;
-  *)
-    echo
-    echo "NOTE: $BIN_DIR is not on your PATH. Add it, e.g.:"
-    echo "  echo 'export PATH=\"$BIN_DIR:\$PATH\"' >> ~/.bashrc && source ~/.bashrc"
-    ;;
-esac
+  echo "downloading: avcs $version ($target)"
+  local file
+  for file in SHA256SUMS "$archive"; do
+    "${get[@]}" -o "$TMP/$file" "$url/download/v$version/$file" ||
+      err "could not download $file of version $version. Check the network, and that the release exists and has it: $url. Nothing was installed."
+  done
+
+  local want got
+  want="$(awk -v file="$archive" '$2 == file { print $1 }' "$TMP/SHA256SUMS")"
+  [[ "$want" =~ ^[0-9a-f]{64}$ ]] || err "SHA256SUMS of version $version has no checksum for $archive. Nothing was installed."
+  got="$(sha256 "$TMP/$archive")"
+  [ "$got" = "$want" ] || err "the checksum of $archive is wrong (expected $want, got $got). Nothing was installed."
+
+  tar -xzf "$TMP/$archive" -C "$TMP" avcs || err "could not unpack $archive. Nothing was installed."
+  # Run it before it replaces one that works: an old glibc or musl shows here.
+  got="$("$TMP/avcs" version)" || err "avcs $version does not run on this system (Linux needs glibc 2.28 or newer). Nothing was installed."
+  [ "$got" = "avcs $version" ] || err "the executable says '$got' and not 'avcs $version'. Nothing was installed."
+
+  mkdir -p "$bin_dir"
+  local installed="$bin_dir/$name"
+  [ ! -d "$installed" ] || err "$installed is a directory"
+  # Renamed into place, so there is always either the old one or the new one.
+  NEW="$(mktemp "$bin_dir/.avcs-install.XXXXXX")"
+  cp "$TMP/avcs" "$NEW"
+  chmod 755 "$NEW"
+  mv -f "$NEW" "$installed"
+  NEW=""
+  echo "installed:   $installed"
+
+  local old="${AVCS_HOME:-${HOME:-}/.local/share/avcs}"
+  if [ -f "$old/src/cli.ts" ]; then
+    echo "note:        $old is from an earlier installer and is no longer used. You can delete it."
+  fi
+  case ":$PATH:" in
+    *":$bin_dir:"*) echo "ready:       run \`$name help\` to get started." ;;
+    *)
+      echo
+      echo "NOTE: $bin_dir is not on your PATH. Add it, e.g.:"
+      echo "  echo 'export PATH=\"$bin_dir:\$PATH\"' >> ~/.bashrc && source ~/.bashrc"
+      ;;
+  esac
+}
+
+main "$@"
