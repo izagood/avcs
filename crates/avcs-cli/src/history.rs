@@ -58,14 +58,15 @@ pub fn release(args: &Args, output: &mut Output) -> Result<(), CliError> {
     let summary = summary.map_or_else(|| format!("release of {view}"), str::to_owned);
     // Tells what the view lacks.
     fold(&store, view, None, output)?;
-    let (oid, release) = match Writer::new(&store).release(view, &summary)? {
-        Released::Done(oid, release) => (oid, release),
-        Released::Refused(why) => {
-            output.warn(format!("cannot release: {why}"));
-            output.failed = true;
-            return Ok(());
-        }
-    };
+    let (oid, release) =
+        match Writer::new(&store).release(view, &summary, Vec::new(), Vec::new())? {
+            Released::Done(oid, release) => (oid, release),
+            Released::Refused(why) => {
+                output.warn(format!("cannot release: {why}"));
+                output.failed = true;
+                return Ok(());
+            }
+        };
     let evidence = serde_json::to_string(&release.evidence)
         .map_err(|e| CliError::told(format!("{oid}: {e}")))?;
     output.say(format!("released {oid}"));

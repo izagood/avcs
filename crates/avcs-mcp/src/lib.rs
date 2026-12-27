@@ -21,6 +21,7 @@ use std::path::Path;
 use avcs_objects::Actor;
 use avcs_repo::Signer;
 use avcs_store::ObjectStore;
+use serde_json::Value as Json;
 
 pub use server::{Options, serve};
 pub use tools::TOOLS;
@@ -43,6 +44,16 @@ pub trait Host {
 
     /// Keep the caches of the shared paths out of git.
     fn ignore_caches(&self, store: &ObjectStore) -> Result<(), String>;
+
+    /// Call the tool `name`, one that needs a hub, with the arguments `i`. The store was
+    /// [opened to be written](Self::open_to_write). Returns the answer, and what whoever asked should
+    /// know besides it.
+    fn exchange(
+        &self,
+        store: &ObjectStore,
+        name: &str,
+        i: &Json,
+    ) -> Result<(Json, Vec<String>), String>;
 
     /// Who works in this repository, if that is known.
     fn actor(&self, store: &ObjectStore) -> Result<Option<String>, String>;

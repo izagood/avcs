@@ -2,7 +2,7 @@
 
 AVCS의 Rust 구현이다. TypeScript 구현(`src/`)과 **형식으로만** 맞물린다 — 같은 `.avcs` 디렉터리를
 서로 읽고 쓰고, 같은 이력을 같은 트리로 접는다. `Repo` 계층은 쓰기, 뷰를 골라 접는 것,
-finalize·integrate 판정까지 있다. CLI 와 MCP 서버는 일부만 있다. 허브는 아직 TypeScript 에만 있고, npm 패키지에도 Rust 코드는 들어가지 않는다.
+finalize·integrate 판정까지 있다. MCP 서버의 도구는 모두 있고, CLI 는 일부만 있다. 허브는 아직 TypeScript 에만 있고, npm 패키지에도 Rust 코드는 들어가지 않는다.
 
 | crate | 맡은 것 | 대응하는 TS |
 |---|---|---|
@@ -13,7 +13,7 @@ finalize·integrate 판정까지 있다. CLI 와 MCP 서버는 일부만 있다.
 | `avcs-repo` | 쓰기·뷰의 작업 고르기·서명 관문·격리·finalize·integrate 판정 | `src/api/repo.ts` 의 일부 |
 | `avcs-import` | git 이력을 작업으로 옮겨 쓰기 | `src/importer` |
 | `avcs-cli` | 명령줄 도구 `avcs` | `src/cli.ts` 의 일부 |
-| `avcs-mcp` | 에이전트가 쓰는 MCP 서버(`avcs mcp`) | `src/mcp` 의 일부 |
+| `avcs-mcp` | 에이전트가 쓰는 MCP 서버(`avcs mcp`) | `src/mcp` |
 
 ```sh
 cargo test --workspace   # 단위 시험 + spec/canonical-vectors.json
@@ -662,7 +662,7 @@ CLI(`avcs-cli`): 명령 이름·옵션·출력·종료 코드는 TS 와 같고, 
 
 MCP 서버(`avcs-mcp`): 도구의 이름·설명·입력과 답은 TS 와 같고, `test/cross/mcp.test.ts` 가 같은 저장소에서 두 답을
 견준다. 도구·자료·프롬프트의 글은 `crates/avcs-mcp/src/surface.json` 에 있고, 시험이 TS 와 같은지 본다.
-아직 없는 도구는 `tools/list` 에 넣지 않고, 부르면 그렇다고 답한다. 다른 곳은 이렇다.
+다른 곳은 이렇다.
 
 | 곳 | TS | Rust |
 |---|---|---|
@@ -681,4 +681,8 @@ MCP 서버(`avcs-mcp`): 도구의 이름·설명·입력과 답은 TS 와 같고
 | `avcs.operation.backport` 에 `actor` 가 없고, 옮길 작업에 멤버의 서명이 없음 | 그 작업에 적힌 이름으로 적음 | 멤버가 있으면 오류로 답한다. `actor` 를 적으면 그 이름으로 서명한다 |
 | 멤버가 서명하지 않은 작업이 빠졌을 때 | 빠지지 않음 | `avcs.validate.run`·`avcs.checkpoint.create`·`avcs.line.create`·`avcs.workspace.land`·`avcs.workspace.project` 가 답 뒤에 `{"warnings": […]}` 를 하나 더 붙인다. 워크스페이스의 작업이 모두 그러면 `land` 는 착지시키지 않고 오류로 답한다 |
 | `foreign-op-hot-key` 알림 | 비공개 작업도 알림 | 비공개 작업은 알리지 않는다 |
-| `avcs.sync.*`·`avcs.integration.*`·`avcs.release.cut` | 있음 | 아직 없음 |
+| `avcs.sync.*`·`avcs.integration.*` 가 읽는 요청 | 서명하지 않는 것이 있음 | 서명하거나 토큰을 보낸다 |
+| 멤버가 서명하지 않은 작업이 `avcs.sync.land`·`avcs.integration.submit` 로 만든 head 에 없을 때 | 빠지지 않음 | 답의 `leftOut` 에 자기 것(`own`)과 남의 것(`others`)의 수를 적고 `warnings` 로도 알린다. 이름 없이 쓴 작업은 자기 것으로 센다. 자기 것이 있으면 `avcs.sync.land` 는 head 를 옮겼어도 `landed: false`, `reason: "left_out"` 으로 답한다. `avcs.integration.submit` 의 `verdict` 는 허브가 말한 그대로다 |
+| `avcs.sync.land` 의 `workspace` 에 있는 작업이 모두 그럴 때 | 착지시킴 | 아무것도 착지시키지 않고 오류로 답한다 |
+| 멤버가 서명하지 않은 작업이 있는 뷰의 `avcs.release.cut` | 빠지지 않음 | 빼고 릴리스하고 `warnings` 로 알린다 |
+| `avcs.sync.*`·`avcs.integration.*` 를 부르다 알게 된 것(덜 온 작업, 허브가 거절한 까닭 등) | 알리지 않음 | `warnings` 로 알린다 |
