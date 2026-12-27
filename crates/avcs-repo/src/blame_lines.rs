@@ -13,7 +13,7 @@ use crate::{CheckoutError, file_content};
 
 /// The most bytes that comparing two versions of a file may take, by [`diff_size`]. Enough for any two
 /// that a merge compares by line: those have up to 50,000 lines.
-const MAX_DIFF: u64 = 320 << 20;
+pub(crate) const MAX_DIFF: u64 = 320 << 20;
 
 /// A line of a file, and who it is by.
 #[derive(Debug, Clone, PartialEq)]

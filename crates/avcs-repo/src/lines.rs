@@ -5,10 +5,11 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use avcs_objects::{Oids, Operation, OperationKind, OperationStatus};
-use avcs_reducer::merge3::diff_hunks;
+use avcs_reducer::merge3::{diff_hunks, diff_size};
 use avcs_reducer::{Reduction, SynthBlob};
 
 use crate::RepoError;
+use crate::blame_lines::MAX_DIFF;
 use crate::read::{Contents, Source};
 
 /// The edits of files where not all of them were built on each other, also those that others
@@ -102,7 +103,7 @@ impl Edits {
 
     /// The edits among `head` whose lines the files had `before`, but do not have `now`, as others
     /// have changed the same lines that were not built on them. Those for which that takes too long
-    /// to find out are taken for it.
+    /// or too much memory to find out are taken for it.
     pub fn outdone(
         &self,
         store: Source,
@@ -228,7 +229,7 @@ struct Look<'a> {
 impl Look<'_> {
     /// Whether some lines that `edit` wrote were in one of `was` and are in none of `is`, because of
     /// an edit of the `file` that was not built on it. `above` is what was built on what. Nothing if
-    /// that is too much work.
+    /// that is too much to compare.
     fn is_outdone(
         &mut self,
         edit: &Edit,
@@ -343,7 +344,7 @@ impl Look<'_> {
 
     /// What `blob` has in place of the lines `span` of `base` and of those next to them that it
     /// changed together with them. The inner one is `None` if it changed none of them, the outer one
-    /// if that is too much work.
+    /// if that is too much to compare.
     fn at(
         &mut self,
         base: &str,
@@ -367,7 +368,7 @@ impl Look<'_> {
         Ok(Some(Some(text[start..end].to_vec())))
     }
 
-    /// What `blob` changed of `base`. Nothing if that is too much work.
+    /// What `blob` changed of `base`. Nothing if that is too much work or takes more than [`MAX_DIFF`].
     fn changes(&mut self, base: &str, blob: &str) -> Result<Option<Rc<Vec<Change>>>, RepoError> {
         let key = [base, blob].map(str::to_owned);
         if let Some(known) = self.changes.get(&key) {
@@ -377,6 +378,10 @@ impl Look<'_> {
         let (a, b) = (self.text(base)?, self.text(blob)?);
         let (n, m) = (a.len() as u64, b.len() as u64);
         if !self.spend(n * m / 64 + 8 * (n + m) + 1_000) {
+            return Ok(None);
+        }
+        // Before anything is taken for it.
+        if diff_size(a.iter().map(String::as_str), b.iter().map(String::as_str)) > MAX_DIFF {
             return Ok(None);
         }
         let [a, b] = [&a, &b].map(|t| t.iter().map(String::as_str).collect::<Vec<_>>());
@@ -491,6 +496,60 @@ mod tests {
             let store = Source::new(&r.store);
             let outdone = edits.outdone(store, &head, [&before, &now]).unwrap();
             assert_eq!(outdone.contains("own"), lost, "{outdone:?}");
+        }
+    }
+    /// Up to as many lines as a merge compares, the answer is about the lines. Of longer files, an
+    /// edit that is still there may be taken for a lost one, but never the other way round.
+    #[test]
+    fn lost_lines_of_long_files_are_never_taken_for_kept() {
+        // Up to there all are compared, and from the last one on it was too much work before too.
+        for (count, compared) in [
+            (1_000, true),
+            (50_000, true),
+            (60_000, false),
+            (360_000, false),
+        ] {
+            let r = Repo::new();
+            let text = |second: &str, last: &str| {
+                let mut text = format!("first\n{second}\n");
+                text.extend((3..count).map(|i| format!("{i:x}\n")));
+                r.blob(&(text + last))
+            };
+            let base = text("two", "end");
+            let [own, other] = ["own", "other"].map(|op| Edit {
+                op: op.to_owned(),
+                base: Some(base.clone()),
+                blob: Some(text(op, "end")),
+                whole: false,
+            });
+            let file = Edited {
+                paths: BTreeSet::from(["a".to_owned()]),
+                edits: vec![own, other],
+            };
+            let edits = Edits {
+                files: vec![file],
+                deps: ["own", "other"]
+                    .map(|op| (op.to_owned(), Oids::default()))
+                    .into(),
+            };
+            let empty = fold_view(&r.store, "main", &FoldOptions::default());
+            let empty = empty.unwrap().reduction;
+            let holding = |blob: String| {
+                let mut r = empty.clone();
+                r.tree.insert("a".to_owned(), blob);
+                r
+            };
+            let before = holding(text("own", "end"));
+            let head = HashSet::from(["own".to_owned()]);
+            for (now, lost) in [
+                (text("own", "next"), false),
+                (text("other", "end"), true),
+                (text("other", "next"), true),
+            ] {
+                let trees = [&before, &holding(now)];
+                let outdone = edits.outdone(Source::new(&r.store), &head, trees).unwrap();
+                assert_eq!(outdone.contains("own"), lost || !compared, "{count} {lost}");
+            }
         }
     }
 }
