@@ -8,6 +8,7 @@
 #[cfg(test)]
 extern crate self as avcs_repo;
 
+mod blame;
 mod capture;
 mod error;
 mod file;
@@ -22,6 +23,7 @@ mod lines;
 mod members;
 mod memo;
 mod read;
+mod release;
 mod shared;
 mod trust;
 mod undo;
@@ -30,6 +32,7 @@ mod worktree;
 mod write;
 
 pub use avcs_store::Listed;
+pub use blame::{Blame, blame, history_of};
 pub use capture::{Capture, CaptureError, Captured, evicted};
 pub use error::{Absent, RepoError, SettledShare, Share};
 pub use file::{FileLimits, checkpoint_file, checkpoint_file_until};
@@ -49,6 +52,7 @@ pub use lease::{
     Concern, LeaseConflict, LeaseHolder, Rival, Warning, active_leases, contention, scopes_overlap,
 };
 pub use read::{active_policy, get_view, landed_workspaces, workspace_names};
+pub use release::{Released, files_of};
 pub use shared::{
     Instead, Linked, SharedMode, SharedPath, drop_cache, remove_unused_caches, share, shared_paths,
     unshare,

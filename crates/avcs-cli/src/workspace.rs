@@ -420,7 +420,7 @@ pub fn worktree(args: &Args, output: &mut Output) -> Result<(), CliError> {
 }
 
 /// Make `path`, the `.avcs` of `dir`, point to the store of `to`, or of the main working tree.
-fn attach(dir: &Path, path: &Path, to: Option<&str>) -> Result<String, CliError> {
+pub fn attach(dir: &Path, path: &Path, to: Option<&str>) -> Result<String, CliError> {
     let owner = match to {
         Some(to) => dir.join(to),
         None => git::main_checkout(dir).ok_or_else(|| {

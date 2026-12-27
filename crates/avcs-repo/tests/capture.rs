@@ -52,6 +52,7 @@ impl Work {
             all_gone: false,
             without_evicted: false,
             ignored: &|_| false,
+            stop: &|| false,
         };
         change(&mut what);
         let reduction = self.fold().reduction;
@@ -363,6 +364,7 @@ fn what_a_cut_off_checkout_left_is_no_change() {
         all_gone: false,
         without_evicted: false,
         ignored: &|_| false,
+        stop: &|| false,
     };
     let reduction = work.fold().reduction;
     Writer::new(&work.store)
@@ -441,6 +443,7 @@ fn what_would_not_count_is_not_written() {
             all_gone: false,
             without_evicted: false,
             ignored: &|_| false,
+            stop: &|| false,
         };
         to.capture(&dir.0, &fold.reduction, what)
     };
