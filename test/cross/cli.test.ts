@@ -7,7 +7,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { chmod, cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { computeOid } from "../../src/core/canonical.ts";
 import { generateKeypair, signMessage, verifyMessage } from "../../src/core/identity.ts";
@@ -2593,24 +2593,41 @@ const seenLong = new Set<string>();
 const seenOf = (ran: Ran): string => /--seen (\w{16})/.exec(ran.out + ran.err)![1]!;
 
 test("도중에 끊긴 redact 는 다시 부르면 있는 서명으로 끝까지 지운다", async () => {
-  const { dir, go, ok, blob, parts, text, files, gone } = await withLong(6);
-  const looked = ok("redact", blob, "--reason", "r");
-  assert.ok(looked.out.includes(`${blob}  ${text.length} byte(s)\n  stored in 7 blobs, all of which go\n`));
-  assert.ok(!looked.out.includes("share a part"));
-  const at = dirname((await files("blob")).find((f) => f.endsWith(`${blob}.json`))!);
-  await chmod(at, 0o555);
-  const cut = go("redact", blob, "--reason", "r", "--seen", seenOf(looked), "--as", "human:d");
-  const before = await gone();
-  assert.ok(before > 0 && before < 7);
-  assert.equal(cut.code, 1);
-  assert.match(cut.err, new RegExp(`not all of it[^]*${before} of 7 blob\\(s\\) are gone`));
-  const signed = (await files("redaction")).length;
-  assert.equal(signed, 7);
-  // 여전히 지울 수 없으면 그렇다고 알리고 실패한다.
-  const still = go("redact", blob);
-  assert.deepEqual([still.code, still.out], [1, ""]);
-  assert.match(still.err, new RegExp(`${before} of 7`));
-  await chmod(at, 0o755);
+  // 본체가 있는 폴더를 막아 도중에 멈추게 한다. redaction 의 이름은 매번 달라서 드물게 그 폴더에
+  // 놓이는데, 그러면 지우기 전에 멈춘다. 그때는 지운 것이 없는지 보고 새 저장소에서 다시 한다.
+  const cutOff = async (tries: number) => {
+    const s = await withLong(6);
+    const { go, ok, blob, text, files, gone } = s;
+    const looked = ok("redact", blob, "--reason", "r");
+    assert.ok(looked.out.includes(`${blob}  ${text.length} byte(s)\n  stored in 7 blobs, all of which go\n`));
+    assert.ok(!looked.out.includes("share a part"));
+    const at = dirname((await files("blob")).find((f) => f.endsWith(`${blob}.json`))!);
+    await chmod(at, 0o555);
+    try {
+      const cut = go("redact", blob, "--reason", "r", "--seen", seenOf(looked), "--as", "human:d");
+      const before = await gone();
+      assert.equal(cut.code, 1);
+      if (tries > 1 && cut.err.includes(join("objects", basename(at), "redaction_"))) {
+        assert.equal(before, 0);
+        return undefined;
+      }
+      assert.ok(before > 0 && before < 7, `${before}: ${cut.err}`);
+      assert.match(cut.err, new RegExp(`not all of it[^]*${before} of 7 blob\\(s\\) are gone`));
+      const signed = (await files("redaction")).length;
+      assert.equal(signed, 7);
+      // 여전히 지울 수 없으면 그렇다고 알리고 실패한다.
+      const still = go("redact", blob);
+      assert.deepEqual([still.code, still.out], [1, ""]);
+      assert.match(still.err, new RegExp(`${before} of 7`));
+      return { ...s, before, signed };
+    } finally {
+      await chmod(at, 0o755);
+    }
+  };
+  let left = 5;
+  let state = await cutOff(left);
+  while (!state) state = await cutOff(--left);
+  const { dir, go, ok, blob, parts, files, gone, before, signed } = state;
 
   const done = ok("redact", blob);
   assert.match(done.out, new RegExp(`${before} of 7 blobs of ${blob} were evicted here before, and now ${7 - before} more are`));
