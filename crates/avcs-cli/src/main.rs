@@ -11,6 +11,7 @@ mod error;
 mod git;
 mod govern;
 mod keys;
+mod mcp;
 mod members;
 mod open;
 mod plain;

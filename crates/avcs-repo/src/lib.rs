@@ -56,8 +56,8 @@ pub use shared::{
 pub use trust::{Trust, missing_role};
 pub use undo::{Evicting, Undoing, Undone};
 pub use view::{
-    Fold, FoldOptions, Missing, SetAside, Unknown, Unmerged, fold_checkpoint, fold_view,
+    Fold, FoldOptions, Missing, SetAside, Unknown, Unmerged, fold_at, fold_checkpoint, fold_view,
     fold_view_until,
 };
-pub use worktree::{CheckoutError, Written, check_out, export, project};
+pub use worktree::{CheckoutError, Written, check_out, export, file_content, project};
 pub use write::{Signer, WriteError, Writer, oid_of_content};

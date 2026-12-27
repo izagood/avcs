@@ -18,7 +18,7 @@ use crate::open::{
     tell_unverified,
 };
 use crate::roots::{Root, Roots, is_inside, read_key};
-use crate::{approve, decide, keys, members, setup, views, workspace, worktree};
+use crate::{approve, decide, keys, mcp, members, setup, views, workspace, worktree};
 
 const HELP: &str = "\
 avcs <command>
@@ -76,12 +76,14 @@ avcs <command>
                               show what evicting a content is about; with --seen, evict it for good (admin)
   metrics [view]              fold a view and print how long it took
   show <oid>                  dump an object
+  mcp [--profile core]        serve the MCP tools for agents over stdio (this version only has those that read)
+  mcp install [-s scope] [--repo dir]  register the server with Claude Code
   version | --version | -v    print the avcs version
   help | --help | -h          show this help
 ";
 
 /// Commands of the reference that this version does not have yet.
-const MISSING: [&str; 18] = [
+const MISSING: [&str; 17] = [
     "blame",
     "bundle",
     "clone",
@@ -90,7 +92,6 @@ const MISSING: [&str; 18] = [
     "git-sync",
     "install-hooks",
     "land",
-    "mcp",
     "pull",
     "push",
     "release",
@@ -117,6 +118,7 @@ pub fn run(args: &Args, output: &mut Output) -> Result<(), CliError> {
         Some("protection") => govern::protection(args, output)?,
         Some("promote") => govern::promote(args, output)?,
         Some("redact") => govern::redact(args, output)?,
+        Some("mcp") => mcp::mcp(args, output)?,
         Some("pack") => pack(output)?,
         Some("compact") => compact(args, output)?,
         Some("fsck") => fsck(args, output)?,

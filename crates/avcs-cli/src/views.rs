@@ -61,7 +61,12 @@ impl Scope {
 
 /// The store here, ready for its views to be folded.
 pub fn ready(output: &mut Output) -> Result<ObjectStore, CliError> {
-    let store = open(&here()?)?;
+    ready_at(&here()?, output)
+}
+
+/// [`ready`] for the store at `dir`.
+pub fn ready_at(dir: &Path, output: &mut Output) -> Result<ObjectStore, CliError> {
+    let store = open(dir)?;
     // Who counts is judged only where there are members. Another implementation writes here too, so
     // the best copy of what they signed has to be found first, each time.
     if store.has_roots() || !store.list_oids(Some("membership"))?.is_empty() {

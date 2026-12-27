@@ -12,6 +12,7 @@ homepage = "https://github.com/izagood/avcs#readme"
 
 [workspace.dependencies]
 avcs-core = { path = "crates/avcs-core", version = "0.1.0" }
+avcs-mcp = { path = "crates/avcs-mcp", version = "0.1.0" }
 avcs-objects = { path = "crates/avcs-objects", version = "0.1.0" }
 avcs-reducer = { path = "crates/avcs-reducer", version = "0.1.0" }
 avcs-repo = { path = "crates/avcs-repo", version = "0.1.0" }

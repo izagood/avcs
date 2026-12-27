@@ -2,7 +2,7 @@
 
 AVCS의 Rust 구현이다. TypeScript 구현(`src/`)과 **형식으로만** 맞물린다 — 같은 `.avcs` 디렉터리를
 서로 읽고 쓰고, 같은 이력을 같은 트리로 접는다. `Repo` 계층은 쓰기, 뷰를 골라 접는 것,
-finalize·integrate 판정까지 있다. CLI 는 명령 일부만 있다. 허브와 MCP 는 아직 TypeScript 에만 있고, npm 패키지에도 Rust 코드는 들어가지 않는다.
+finalize·integrate 판정까지 있다. CLI 와 MCP 서버는 일부만 있다. 허브는 아직 TypeScript 에만 있고, npm 패키지에도 Rust 코드는 들어가지 않는다.
 
 | crate | 맡은 것 | 대응하는 TS |
 |---|---|---|
@@ -12,6 +12,7 @@ finalize·integrate 판정까지 있다. CLI 는 명령 일부만 있다. 허브
 | `avcs-store` | 디스크 저장소·로그·팩·ref·잠금·redaction·키 파일 | `src/store`, `src/api/keystore.ts` |
 | `avcs-repo` | 쓰기·뷰의 작업 고르기·서명 관문·격리·finalize·integrate 판정 | `src/api/repo.ts` 의 일부 |
 | `avcs-cli` | 명령줄 도구 `avcs` | `src/cli.ts` 의 일부 |
+| `avcs-mcp` | 에이전트가 쓰는 MCP 서버(`avcs mcp`) | `src/mcp` 의 일부 |
 
 ```sh
 cargo test --workspace   # 단위 시험 + spec/canonical-vectors.json
@@ -637,3 +638,15 @@ CLI(`avcs-cli`): 명령 이름·옵션·출력·종료 코드는 TS 와 같고, 
 - 라인은 같은 이름의 뷰가 있으면 만들지 않는다. 라인을 보여 주지 않는 뷰의 이름을 `commit --line` 에 주어도 거절한다.
 - 나중에 등록한 것이 앞선다. 등록하거나 빼면 여는 순서를 다시 거치고, 확인되지 않는 멤버십이 남으면 허브에서 다시 받으라고 알린다.
 - 어떤 폐기를 확인해 주는 root 가 그것뿐이면 `root rm` 은 거절한다. 다른 root 로 다시 서명한 뒤에 빼거나 `--force` 를 준다.
+
+MCP 서버(`avcs-mcp`): 도구의 이름·설명·입력과 답은 TS 와 같고, `test/cross/mcp.test.ts` 가 같은 저장소에서 두 답을
+견준다. 도구·자료·프롬프트의 글은 `crates/avcs-mcp/src/surface.json` 에 있고, 시험이 TS 와 같은지 본다.
+아직 없는 도구는 `tools/list` 에 넣지 않고, 부르면 그렇다고 답한다. 다른 곳은 이렇다.
+
+| 곳 | TS | Rust |
+|---|---|---|
+| 답의 JSON | 적은 순서 | 키 순서와 상태의 순서가 다를 수 있다. 값은 같다 |
+| 저장소를 여는 때 | 한 번 열어 둠 | 부를 때마다 연다. 멤버십이나 root 키가 있으면 먼저 여는 순서(위)를 거친다. 손상이 있으면 오류로 답한다 |
+| `avcs.metrics` | 접은 결과의 캐시도 셈 | 캐시가 없으므로 접은 횟수와 걸린 시간만 있다 |
+| `avcs.key.list` | 저장소에 있는 키를 이 기기로 옮긴 것을 `keystoreNotices` 로 알림 | 옮기지 않으므로 언제나 비어 있다 |
+| 설치된 판이 바뀜 | 알림 | 알리지 않는다 |
