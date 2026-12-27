@@ -94,9 +94,52 @@ pub fn git(dir: &Path, args: &[&str]) -> Option<String> {
     String::from_utf8(output(dir, args)?).ok()
 }
 
-fn output(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
+/// [`git`], for what need not be text.
+pub fn output(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let git = command(dir).ok()?.args(args).output().ok()?;
     git.status.success().then_some(git.stdout)
+}
+
+/// Run `git <args>` in `dir` for the person, who sees what it prints. Returns whether it succeeded.
+pub fn run(dir: &Path, args: &[&str]) -> bool {
+    let Ok(mut git) = command(dir) else {
+        return false;
+    };
+    let git = git.args(args).stdin(Stdio::inherit());
+    let done = git.stderr(Stdio::inherit()).status();
+    done.is_ok_and(|status| status.success())
+}
+
+/// Stage what is at `paths` now, also if that is nothing.
+pub fn stage(dir: &Path, paths: &[String]) -> bool {
+    let list = ["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"];
+    let Ok(mut git) = command(dir) else {
+        return false;
+    };
+    let git = git
+        .args(list)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::inherit());
+    let Ok(mut git) = git.spawn() else {
+        return false;
+    };
+    let text = paths.iter().map(|path| format!("{path}\0"));
+    let text: String = text.collect();
+    let fed = git.stdin.take().map(|mut to| to.write_all(text.as_bytes()));
+    let done = git.wait();
+    fed.is_some_and(|fed| fed.is_ok()) && done.is_ok_and(|status| status.success())
+}
+
+/// The names that `git <args>` prints, each with a NUL after it.
+pub fn names(dir: &Path, args: &[&str]) -> Option<Vec<String>> {
+    let text = git(dir, args)?;
+    let names = text.split('\0').filter(|name| !name.is_empty());
+    Some(names.map(str::to_owned).collect())
+}
+
+/// Where the hooks of the repository that `dir` belongs to are.
+pub fn hooks(dir: &Path) -> Option<PathBuf> {
+    Some(dir.join(line(dir, &["rev-parse", "--git-path", "hooks"])?))
 }
 
 /// The line that `git <args>` prints in `dir`, unless it is empty.
@@ -222,11 +265,6 @@ pub fn default_branch(dir: &Path) -> Option<String> {
         &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
     )?;
     head.strip_prefix("origin/").map(str::to_owned)
-}
-
-/// Whether `dir` belongs to a repository of git.
-pub fn is_in_repo(dir: &Path) -> bool {
-    line(dir, &["rev-parse", "--show-toplevel"]).is_some()
 }
 
 /// The main working tree of the repository that `dir` belongs to, unless it is `dir`.

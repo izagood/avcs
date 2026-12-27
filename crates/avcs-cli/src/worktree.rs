@@ -107,26 +107,13 @@ pub fn commit(args: &Args, output: &mut Output) -> Result<(), CliError> {
         CliError::told("usage: avcs commit -m <message> [--author <id>] [--line <line>] [--intent <oid>] [--allow-mass-delete]")
     })?;
     let store = open_to_write(&dir, NOTHING, output)?;
-    let keys = Keys::of(&store)?;
-    let author = keys.author(args.needed_value("--author")?)?;
-    let signer = keys.signer(&author.id)?;
-    let scope = match args.needed_value("--line")? {
-        Some("main") => Scope::default(),
-        Some(line) => {
-            has_line(&store, line)?;
-            Scope {
-                line: Some(line.to_owned()),
-                workspace: None,
-            }
-        }
-        None => Scope::of(&store, &dir)?,
-    };
+    let by = By::of(&store, args.needed_value("--author")?)?;
+    let scope = scope_of(&store, &dir, args.needed_value("--line")?)?;
     let ignored = Ignored::of(&dir)?;
-    let by = By { author, signer };
-    catch_up(&store, &dir, &scope, &by, output)?;
-    let intent = std::env::var("AVCS_INTENT").ok().filter(|i| !i.is_empty());
+    catch_up(&store, &dir, &scope, &by, &|| false, output)?;
+    let intent = intent_of(args)?;
     let what = Capture {
-        intent: args.needed_value("--intent")?.or(intent.as_deref()),
+        intent: intent.as_deref(),
         all_gone: args.has("--allow-mass-delete"),
         ignored: &|path| ignored.has(path),
         ..by.capture(message, &scope)
@@ -136,6 +123,39 @@ pub fn commit(args: &Args, output: &mut Output) -> Result<(), CliError> {
         output.say("nothing to commit (working tree matches the view)");
         return Ok(());
     }
+    list_changes(&done, output);
+    tell_contention(&store, &scope, &done, output);
+    output.say(format!(
+        "committed {} change(s) into {} as \"{message}\"",
+        done.operations.len(),
+        scope.label()
+    ));
+    Ok(())
+}
+
+/// Where to commit to: the line `line`, or else what goes with the git branch of `dir`.
+pub fn scope_of(store: &ObjectStore, dir: &Path, line: Option<&str>) -> Result<Scope, CliError> {
+    match line {
+        Some("main") => Ok(Scope::default()),
+        Some(line) => {
+            has_line(store, line)?;
+            Ok(Scope {
+                line: Some(line.to_owned()),
+                workspace: None,
+            })
+        }
+        None => Scope::of(store, dir),
+    }
+}
+
+/// The intent that a commit is part of, if somebody said so.
+pub fn intent_of(args: &Args) -> Result<Option<String>, CliError> {
+    let set = std::env::var("AVCS_INTENT").ok().filter(|i| !i.is_empty());
+    Ok(args.needed_value("--intent")?.map(str::to_owned).or(set))
+}
+
+/// Print which files were committed.
+pub fn list_changes(done: &Captured, output: &mut Output) {
     for (mark, paths) in [
         ("A", &done.added),
         ("M", &done.modified),
@@ -148,13 +168,6 @@ pub fn commit(args: &Args, output: &mut Output) -> Result<(), CliError> {
     for (from, to) in &done.renamed {
         output.say(format!("  R {from} -> {to}"));
     }
-    tell_contention(&store, &scope, &done, output);
-    output.say(format!(
-        "committed {} change(s) into {} as \"{message}\"",
-        done.operations.len(),
-        scope.label()
-    ));
-    Ok(())
 }
 
 /// `avcs import`
@@ -165,13 +178,11 @@ pub fn import(args: &Args, output: &mut Output) -> Result<(), CliError> {
     })?;
     let store = open_to_write(&home, NOTHING, output)?;
     let dir = home.join(from);
-    let keys = Keys::of(&store)?;
-    let author = keys.author(args.needed_value("--author")?)?;
-    let signer = keys.signer(&author.id)?;
+    let by = By::of(&store, args.needed_value("--author")?)?;
     let message = args.value("-m").or(args.value("--message"));
     let message = message.map_or_else(|| format!("import {from}"), str::to_owned);
     let ignored = Ignored::of(&dir)?;
-    let (by, base) = (By { author, signer }, Scope::default());
+    let base = Scope::default();
     let what = Capture {
         ignored: &|path| ignored.has(path),
         ..by.capture(&message, &base)
@@ -195,13 +206,21 @@ pub fn import(args: &Args, output: &mut Output) -> Result<(), CliError> {
 const NOTHING: &str = "nothing was committed";
 
 /// Whose work it is, and what they sign with.
-struct By {
-    author: Actor,
-    signer: Option<Signer>,
+pub struct By {
+    pub author: Actor,
+    pub signer: Option<Signer>,
 }
 
 impl By {
-    fn capture<'a>(&self, message: &'a str, scope: &'a Scope) -> Capture<'a> {
+    /// Whoever `named` is, or who works here.
+    pub fn of(store: &ObjectStore, named: Option<&str>) -> Result<Self, CliError> {
+        let keys = Keys::of(store)?;
+        let author = keys.author(named)?;
+        let signer = keys.signer(&author.id)?;
+        Ok(Self { author, signer })
+    }
+
+    pub fn capture<'a>(&self, message: &'a str, scope: &'a Scope) -> Capture<'a> {
         Capture {
             message,
             actor: self.author.clone(),
@@ -211,10 +230,11 @@ impl By {
             all_gone: false,
             without_evicted: false,
             ignored: &|_| false,
+            stop: &|| false,
         }
     }
 
-    fn writer<'s>(&self, store: &'s ObjectStore) -> Writer<'s> {
+    pub fn writer<'s>(&self, store: &'s ObjectStore) -> Writer<'s> {
         let to = Writer::new(store);
         match &self.signer {
             Some(signer) => to.signed_by(signer.clone()),
@@ -223,7 +243,7 @@ impl By {
     }
 
     /// Commit what is in `dir`, and tell about what is not.
-    fn write(
+    pub fn write(
         &self,
         store: &ObjectStore,
         dir: &Path,
@@ -307,27 +327,31 @@ impl Drop for Scratch {
 
 /// Commit to the base view what the trunk had when this branch left it, if that was not done yet.
 /// Otherwise it would be taken for the work of this branch.
-fn catch_up(
+///
+/// If `stop` says so before all of it was, this returns what to tell. Nothing may be committed to the
+/// workspace then.
+pub fn catch_up(
     store: &ObjectStore,
     dir: &Path,
     scope: &Scope,
     by: &By,
+    stop: &dyn Fn() -> bool,
     output: &mut Output,
-) -> Result<(), CliError> {
+) -> Result<Option<String>, CliError> {
     let Some(workspace) = &scope.workspace else {
-        return Ok(());
+        return Ok(None);
     };
     let trunks = match trunk_of(store)? {
         Some(trunk) => vec![trunk],
         None => vec!["main".to_owned(), "master".to_owned()],
     };
     let Some((fork, trunk)) = git::fork_of(dir, &trunks) else {
-        return Ok(());
+        return Ok(None);
     };
     // If the base view has a later commit, this would take it back.
     for commit in [vec![fork.clone()], git::since(dir, &fork, &trunk)].concat() {
         if store.get_ref(&format!("git:{commit}"))?.is_some() {
-            return Ok(());
+            return Ok(None);
         }
     }
     let scratch = Scratch::new()?;
@@ -338,9 +362,17 @@ fn catch_up(
     let what = Capture {
         // Nobody can change what this commit has.
         without_evicted: true,
+        stop,
         ..by.capture(message.trim(), &base)
     };
     let done = by.write(store, &files, what, output)?;
+    if done.remaining > 0 {
+        return Ok(Some(format!(
+            "base is catching up to trunk {short} — {} op(s) captured, {} remaining; this branch itself was NOT captured this time and will be once base is level",
+            done.operations.len(),
+            done.remaining
+        )));
+    }
     if !done.evicted.is_empty() {
         output.note(format!(
             "{} file(s) of trunk {short} were left out of the base view, since their content was evicted from this repo: {}",
@@ -360,11 +392,11 @@ fn catch_up(
         "base caught up to trunk {short} ({} op(s)) before capturing {workspace} — trunk had advanced outside avcs",
         done.operations.len()
     ));
-    Ok(())
+    Ok(None)
 }
 
 /// Tell who else works on what was committed. That it was is not changed by that.
-fn tell_contention(store: &ObjectStore, scope: &Scope, done: &Captured, output: &mut Output) {
+pub fn tell_contention(store: &ObjectStore, scope: &Scope, done: &Captured, output: &mut Output) {
     let asked = Concern {
         session: done.session.as_deref(),
         line: scope.line.as_deref(),
