@@ -12,6 +12,7 @@ mod git;
 mod govern;
 mod hub;
 mod keys;
+mod land;
 mod members;
 mod open;
 mod plain;
@@ -80,6 +81,11 @@ impl Output {
         let mut lines = lines.iter();
         self.complain("error", lines.next().map_or("", String::as_str));
         lines.for_each(|line| self.err.push_str(&format!("{}\n", plain(line))));
+    }
+
+    /// Print a line for the person without saying who speaks, as some answers go there as a whole.
+    fn complain_as_is(&mut self, line: &str) {
+        self.err.push_str(&format!("{}\n", plain(line)));
     }
 
     fn complain(&mut self, who: &str, line: &str) {

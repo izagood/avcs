@@ -152,7 +152,7 @@ AVCS_CROSS_SEED=<seed> npm run cross   # 차분 시험이 어긋났을 때 그 s
 
 허브와 주고받을 때(`avcs-hub` 의 `Hub`):
 
-- `pull` 과 `push`, 그 아래의 요청 서명과 재시도만 있다. 허브의 `finalize`·`integrate` 를 부르는 것은 아직 없다.
+- `pull` 과 `push`, 체크포인트를 head 로 만들어 달라는 `integrate` 와 `finalize`, 그 아래의 요청 서명과 재시도가 있다. `integrate` 의 답이 대는 없는 오브젝트는 `lacking` 으로 찾아 `pull` 로 받는다.
 - 비공개 작업과, 그 작업만 가리키는 내용은 보내지 않는다. 읽지 못하는 작업이
   있으면 공개된 오브젝트가 가리키지 않는 내용도 보내지 않고 `Pushed::unclear` 로 알린다. `pull_from_store` 도 같고, 지워진 내용의 표시는 옮기지 않는다.
 - `pull` 은 받기 전에 `.avcs/redactions-due` 를 만들고 redaction 을 적용한 뒤 지운다. 내용을 보여 주거나 쓰기 전에 `apply_due` 를
@@ -504,6 +504,9 @@ CLI(`avcs-cli`): 명령 이름·옵션·출력·종료 코드는 TS 와 같고, 
 | 허브가 착지한 워크스페이스의 이름을 받지 않음 | 알리지 않음 | 표준 오류로 알리고 1 로 끝난다 |
 | `clone` 한 저장소에 멤버십이 있음 | 파일을 씀 | 이 기기가 믿는 root 키가 없으면 파일을 쓰지 않고 1 로 끝난다. `root add` 뒤에 `checkout` 한다 |
 | `clone` 할 폴더에 있는 파일 | 덮음 | 저장되지 않은 파일을 덮어야 하면 아무 파일도 쓰지 않고 1 로 끝난다 |
+| 허브 없이 `land` | 서명 없이 head 를 바꿈 | 멤버가 있으면 `--as` 의 키로 서명해야 하고, 규칙은 `finalize` 와 같다 |
+| `land --workspace` | 없는 이름도 받음 | 그 이름의 작업이 없으면 오류로 끝난다 |
+| 허브가 까닭 없이 거절함 | `undefined` 로 적음 | HTTP 상태와 허브의 답을 적는다 |
 | `sync --watch` | 있음 | 아직 없음 |
 | `init` 이 까는 git 훅 | 있음 | 아직 없음. git 저장소이면 표준 오류로 알린다. `--no-hooks` 를 주면 알리지 않는다 |
 | 있는 저장소에서 `init`, 그리고 `decide`·`checkpoint` | 바로 씀 | 먼저 여는 순서(위)를 거치고, 손상이 있으면 아무것도 저장하지 않고 1 로 끝난다 |

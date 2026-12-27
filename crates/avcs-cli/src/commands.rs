@@ -15,6 +15,7 @@ use crate::args::Args;
 use crate::error::CliError;
 use crate::govern;
 use crate::hub;
+use crate::land;
 use crate::open::{
     LEFT_BEHIND, open, open_to_write, settle, settle_and_tell, tell_no_root, tell_redactions,
     tell_unverified,
@@ -69,6 +70,10 @@ avcs <command>
   push <hub-url> [--as <id>]  send a hub the objects it lacks (private operations stay)
   clone <hub-url> [dir] [--at <checkpoint>] [--as <id>] [--key <repo-dir|key-file>]
                               get a repo from a hub and write its files
+  submit [--view <v>] [-m <summary>] [--as <id>] [--remote <name|url>]
+                              send a checkpoint of a view to the hub, which joins it with the head there
+  land [--view <v>] [-m <summary>] [--as <id>] [--remote <name|url>] [--workspace <name>] [--max-attempts <n>]
+                              sync, make a checkpoint and have it become the head, or tell what has to be decided
   worktree attach [--to <dir>] | detach | status
                               use the store of another working tree here
   checkpoint <view> [-m msg]  freeze a verified state
@@ -91,18 +96,16 @@ avcs <command>
 ";
 
 /// Commands of the reference that this version does not have yet.
-const MISSING: [&str; 13] = [
+const MISSING: [&str; 11] = [
     "blame",
     "bundle",
     "git-hook",
     "git-mode",
     "git-sync",
     "install-hooks",
-    "land",
     "mcp",
     "release",
     "serve",
-    "submit",
     "unbundle",
     "verify-git",
 ];
@@ -141,6 +144,8 @@ pub fn run(args: &Args, output: &mut Output) -> Result<(), CliError> {
         Some("clone") => hub::clone(args, output)?,
         Some("remote") => hub::remote(args, output)?,
         Some("sync") => hub::sync(args, output)?,
+        Some("submit") => land::submit(args, output)?,
+        Some("land") => land::land(args, output)?,
         Some("gc") => gc(args, output)?,
         Some("shared") => workspace::shared(args, output)?,
         Some("undo") => workspace::undo(args, output)?,

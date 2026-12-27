@@ -181,3 +181,59 @@ test("멤버가 있는 허브는 키로 서명해 받고, root 키가 있어야 
     await hub.close();
   }
 });
+
+/** 두 구현이 따로 만든 오브젝트의 이름과 시각만 다르다. */
+const plainly = ({ out, err, code }: Ran): Ran => {
+  const same = (s: string): string => s.replace(/(checkpoint|operation)_[0-9a-f]+/g, "$1_…").replace(/^avcs: .*\n/gm, "");
+  return { out: same(out), err: same(err), code };
+};
+
+test("land 와 submit 은 두 구현이 같은 답을 내고 같은 파일을 head 로 만든다", async () => {
+  const { close, sides } = await pair((await seed()).dir);
+  const both = async (args: string[], sub = ""): Promise<Ran> => {
+    const [r, t] = await Promise.all(sides.map(async ({ cli, at, home, hub }) => {
+      const ran = await cli(args, join(at, sub), { AVCS_CONFIG_HOME: home, AVCS_ACTOR: "" });
+      return plainly({ ...ran, out: ran.out.replaceAll(hub.url, "<hub>"), err: ran.err.replaceAll(hub.url, "<hub>") });
+    }));
+    assert.deepEqual(r, t, args.join(" "));
+    return r!;
+  };
+  const heads = async (sub: string): Promise<void> => {
+    const trees = await Promise.all(sides.map(async ({ at }) => {
+      const repo = await Repo.open(join(at, sub));
+      const head = await repo.protectedHead("main");
+      return head ? (await repo.store.get(head) as unknown as { treeHash: string }).treeHash : null;
+    }));
+    assert.ok(trees[0]);
+    assert.equal(trees[0], trees[1]);
+  };
+  try {
+    // 허브가 없으면 여기서 head 를 만든다.
+    assert.equal((await both(["land"])).code, 1);
+    assert.match((await both(["land", "--as", actor.id])).out, /^✓ landed — head is now checkpoint_….* \(1 attempt\(s\), via local\)\n$/);
+    await heads("");
+    assert.equal((await both(["submit", "--as", actor.id])).code, 1);
+
+    for (const { cli, at, home, hub } of sides) {
+      const env = { AVCS_CONFIG_HOME: home };
+      for (const args of [["push", hub.url], ["clone", hub.url, "one"], ["clone", hub.url, "two"]]) assert.equal((await cli(args, at, env)).code, 0);
+      for (const [name, by] of [["one", "human:a"], ["two", "human:b"]] as const) {
+        await writeFile(join(at, name, "a.txt"), `${name}\n`);
+        const done = await cli(["commit", "-m", name, "--author", by], join(at, name), env);
+        assert.equal(done.code, 0, done.err);
+      }
+    }
+    assert.match((await both(["land", "--as", "human:a", "-m", "first"], "one")).out, /via hub\)\n$/);
+    assert.match((await both(["submit", "--as", "human:a"], "one")).out, /^✓ advanced/);
+    // 다른 쪽이 같은 줄을 고쳤으니 사람이 정해야 한다.
+    const refused = await both(["submit", "--as", "human:b"], "two");
+    assert.equal(refused.code, 1);
+    assert.match(refused.err, /^✗ conflict — 1 key\(s\)/);
+    const open = await both(["land", "--as", "human:b"], "two");
+    assert.equal(open.code, 1);
+    assert.match(open.err, /^✗ not landed \(conflict\) after 1 attempt/);
+    for (const { hub } of sides) assert.equal(await fetch(`${hub.url}/version`).then((r) => r.ok), true);
+  } finally {
+    await close();
+  }
+});

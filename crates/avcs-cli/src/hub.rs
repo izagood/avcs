@@ -45,17 +45,25 @@ fn keep(store: &ObjectStore, file: &str, all: Map<String, Json>) -> Result<(), C
 }
 
 /// The address that `name` stands for, which may be one itself.
-fn url_of(store: &ObjectStore, name: &str) -> Result<String, CliError> {
+pub fn url_of(store: &ObjectStore, name: &str) -> Result<String, CliError> {
     if is_url(name) {
         return Ok(without_slash(name).to_owned());
     }
-    let remotes = kept(store, REMOTES)?;
-    let url = remotes.get(name).and_then(|r| r["url"].as_str());
-    url.map(str::to_owned).ok_or_else(|| {
+    known_url(store, name)?.ok_or_else(|| {
         CliError::told(format!(
             "unknown remote: {name} (run `avcs remote add {name} <url>`)"
         ))
     })
+}
+
+/// Like [`url_of`], but `None` if there is no such remote.
+pub fn known_url(store: &ObjectStore, name: &str) -> Result<Option<String>, CliError> {
+    if is_url(name) {
+        return Ok(Some(without_slash(name).to_owned()));
+    }
+    let remotes = kept(store, REMOTES)?;
+    let url = remotes.get(name).and_then(|r| r["url"].as_str());
+    Ok(url.map(str::to_owned))
 }
 
 fn add_remote(store: &ObjectStore, name: &str, url: &str, more: Json) -> Result<(), CliError> {
@@ -72,7 +80,7 @@ fn add_remote(store: &ObjectStore, name: &str, url: &str, more: Json) -> Result<
 }
 
 /// A hub, with the key and the token that this device has for it. Also returns who signs.
-fn connect(
+pub fn connect(
     store: &ObjectStore,
     url: &str,
     named: Option<&str>,
@@ -91,6 +99,16 @@ fn connect(
 
 /// Get what the store lacks, and what is damaged in it.
 fn pull_from(store: &ObjectStore, hub: &Hub, output: &mut Output) -> Result<Pulled, CliError> {
+    pull_with(store, hub, Vec::new(), output)
+}
+
+/// [`pull_from`], also asking for the objects `more`.
+pub fn pull_with(
+    store: &ObjectStore,
+    hub: &Hub,
+    more: Vec<String>,
+    output: &mut Output,
+) -> Result<Pulled, CliError> {
     let _ = store.remove_leftovers(LEFT_BEHIND)?;
     let comparison = store.compare_copies()?;
     let report = store.fsck(true)?;
@@ -98,6 +116,7 @@ fn pull_from(store: &ObjectStore, hub: &Hub, output: &mut Output) -> Result<Pull
     again.extend(report.lost.first);
     again.extend(comparison.lost.first);
     let was_damaged = !again.is_empty();
+    again.extend(more);
     let options = PullOptions {
         again,
         ..PullOptions::default()
@@ -154,7 +173,7 @@ fn tell_applied(done: &Redactions, output: &mut Output) {
     }
 }
 
-fn push_to(store: &ObjectStore, hub: &Hub, output: &mut Output) -> Result<Pushed, CliError> {
+pub fn push_to(store: &ObjectStore, hub: &Hub, output: &mut Output) -> Result<Pushed, CliError> {
     let done = hub.push(store, &PushOptions::default())?;
     if let Some(first) = done.refused.first.first() {
         output.note(format!(
@@ -249,6 +268,21 @@ pub fn push(args: &Args, output: &mut Output) -> Result<(), CliError> {
     Ok(())
 }
 
+/// Pull from the hub `remote`, then push to it. Returns how many objects came, and what was sent.
+pub fn sync_with(
+    store: &ObjectStore,
+    remote: &str,
+    hub: &Hub,
+    output: &mut Output,
+) -> Result<(usize, Pushed), CliError> {
+    let pulled = pull_from(store, hub, output)?.pulled;
+    let done = push_to(store, hub, output)?;
+    let mut last = kept(store, LAST_SYNC)?;
+    last.insert(remote.to_owned(), iso(SystemTime::now()).into());
+    keep(store, LAST_SYNC, last)?;
+    Ok((pulled, done))
+}
+
 /// `avcs sync`
 pub fn sync(args: &Args, output: &mut Output) -> Result<(), CliError> {
     let store = open(&here()?)?;
@@ -260,11 +294,7 @@ pub fn sync(args: &Args, output: &mut Output) -> Result<(), CliError> {
     }
     let url = url_of(&store, remote)?;
     let (hub, _) = connect(&store, &url, args.value("--as"))?;
-    let pulled = pull_from(&store, &hub, output)?.pulled;
-    let done = push_to(&store, &hub, output)?;
-    let mut last = kept(&store, LAST_SYNC)?;
-    last.insert(remote.to_owned(), iso(SystemTime::now()).into());
-    keep(&store, LAST_SYNC, last)?;
+    let (pulled, done) = sync_with(&store, remote, &hub, output)?;
     output.say(format!(
         "synced with {remote}: pulled {pulled}, pushed {}{}",
         done.pushed,
