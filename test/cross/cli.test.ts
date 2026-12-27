@@ -821,6 +821,9 @@ test("commit 과 import 는 .git 이 있는 폴더만 git 저장소로 본다", 
   const old = await oldGit();
   for (const env of [{}, old.env]) {
     const work = await gitRepo();
+    // 어느 폴더 때문인지 알린다.
+    const names = async (err: string, dir: string): Promise<void> =>
+      assert.ok(err.includes(`git does not tell which files it ignores: ${await realpath(dir)} has a HEAD`), err);
     // 이름에 `:` 이 있어도 같다.
     for (const bare of [fresh(), `${fresh()}:x`]) {
       gitOk(work, "clone", "-q", "--bare", ".", bare);
@@ -838,6 +841,7 @@ test("commit 과 import 는 .git 이 있는 폴더만 git 저장소로 본다", 
       assert.equal(rust(["init"], broken, env).code, 0);
       const refused = rust(["commit", "-m", "x"], broken, env);
       assert.deepEqual([refused.code, refused.out], [1, ""]);
+      if (bare.includes(":")) await names(refused.err, bare);
     }
 
     // git 저장소 안에 있으면 무시하는 파일을 알 수 없으니 담지 않는다.
@@ -849,9 +853,6 @@ test("commit 과 import 는 .git 이 있는 폴더만 git 저장소로 본다", 
     await symlink("refs/heads/topic", join(work, "sub/shared/HEAD"));
     await writeFile(join(work, "sub/shared/commondir"), "../bare\n");
     assert.equal(rust(["init"], work, env).code, 0);
-    // 어느 폴더 때문인지 알린다.
-    const names = async (err: string, dir: string): Promise<void> =>
-      assert.ok(err.includes(`git does not tell which files it ignores: ${await realpath(dir)} has a HEAD`), err);
     for (const [from, other] of [
       ["sub/bare", "sub/bare"],
       ["sub/bare/deep/er", "sub/bare"],
@@ -1409,6 +1410,34 @@ test("안내에 나오는 명령은 그대로 붙여 넣을 수 있다", { skip:
   assert.ok(shell(show).err.includes(`no local signing key for ${id}`));
   assert.ok(shell(provision).out.includes(`provisioned signing key for ${id} `));
   assert.match(shell(show).out, /BEGIN PUBLIC KEY/);
+
+  // 뷰와 작업 공간의 이름도 감싼다.
+  const s = await sample();
+  const [mine] = await contested(s, [{ by: "ai:a" }, { by: "ai:b" }]);
+  const go = (...args: string[]): Ran => rust(args, s.dir, home);
+  const inShell = (command: string): Ran => run("sh", ["-c", command], s.dir, { ...home, PATH: `${bin}:${process.env.PATH}` });
+  const odd = "it's $(x)";
+  await s.repo.createView(odd, { includeStatuses: ["accepted"] });
+  for (const scope of [["--workspace", odd], [odd]]) {
+    const review = /run `(avcs conflicts .*)` to review/.exec(go("status", ...scope).out)![1]!;
+    assert.deepEqual(inShell(review), go("conflicts", ...scope), review);
+  }
+  const conflict = /● (\S+)/.exec(go("conflicts").out)![1]!;
+  const other = `${id}2`;
+  const make = /`(avcs key provision .*?)`\n/.exec(go("decide", conflict, "--as", other).err)![1]!;
+  assert.ok(inShell(make).out.includes(`provisioned signing key for ${other} `), make);
+  const decided = go("decide", conflict, "--as", other, "--choose", mine!);
+  assert.equal(decided.code, 0, decided.err);
+  assert.ok(decided.out.includes(`avcs land --as 'human:o'\\''b $(x)2'`), decided.out);
+
+  assert.equal(go("root", "add", `${root}.pub`).code, 0);
+  assert.equal(go("member", "add", id, "--role", "reviewer", "--root-key", root).code, 0);
+  const second = /checkpoint_[0-9a-f]+/.exec(go("checkpoint").out)![0];
+  const again = /`(avcs approve .*)`/.exec(go("approve", second, "--view", odd, "--replaces", second, "--as", id).err)![1]!;
+  const seen = inShell(again);
+  assert.ok(seen.out.includes(`head of ${odd} now: none`), again + seen.err);
+  const approve = /To approve: (avcs approve .*)/.exec(seen.out)![1]!;
+  assert.equal(inShell(`${approve} --as '${id.replaceAll("'", "'\\''")}'`).code, 0, approve);
 });
 
 test("key import 는 이름이 서로 다르면 아무것도 쓰지 않는다", async () => {
