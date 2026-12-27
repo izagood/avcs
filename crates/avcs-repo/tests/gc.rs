@@ -116,3 +116,76 @@ fn nothing_is_removed_if_an_object_cannot_be_read() {
     assert!(remove_unused(&store, NOW, false).is_err());
     assert!(store.has(&orphan).unwrap());
 }
+
+#[test]
+fn whatever_marks_an_evicted_content_stays() {
+    let dir = common::Dir::new();
+    let store = ObjectStore::new(&dir.0);
+    store.init().unwrap();
+    let mut to = Writer::new(&store);
+    let marks = [
+        json!({ "redacted": true }),
+        json!({ "undoOid": "undo_1" }),
+        json!({ "redactionOid": "redaction_1" }),
+    ];
+    let mut all = Vec::new();
+    for (n, mark) in marks.into_iter().enumerate() {
+        let oid = to.blob(&[n as u8]).unwrap();
+        to.flush().unwrap();
+        let mut stub = json!({ "type": "blob", "oid": oid, "data": "", "encoding": "base64" });
+        let fields = mark.as_object().unwrap().clone();
+        stub.as_object_mut().unwrap().extend(fields);
+        store.overwrite_at(&oid, &stub.into()).unwrap();
+        all.push(oid);
+    }
+    assert!(remove_unused(&store, NOW, false).unwrap().blobs.is_empty());
+    assert!(all.iter().all(|oid| store.has(oid).unwrap()));
+}
+
+#[test]
+fn a_content_in_a_pack_stays_where_it_is() {
+    let dir = common::Dir::new();
+    let store = ObjectStore::new(&dir.0);
+    store.init().unwrap();
+    let write = || {
+        let mut to = Writer::new(&store);
+        let oid = to.blob(b"packed").unwrap();
+        to.flush().unwrap();
+        oid
+    };
+    let oid = write();
+    let loose = store.root().join("objects").join(&oid[5..7]);
+    let loose = loose.join(format!("{oid}.json"));
+    let raw = std::fs::read(&loose).unwrap();
+    let packs = store.root().join("packs");
+    std::fs::create_dir_all(&packs).unwrap();
+    let index = format!("{oid} 0 {}\n", raw.len());
+    std::fs::write(packs.join("pack-1.pack"), raw).unwrap();
+    std::fs::write(packs.join("pack-1.idx"), index).unwrap();
+    std::fs::remove_file(&loose).unwrap();
+    let store = ObjectStore::new(&dir.0);
+    assert!(remove_unused(&store, NOW, false).unwrap().blobs.is_empty());
+    // Nor is it written a second time.
+    let mut to = Writer::new(&store);
+    assert_eq!(to.blob(b"packed").unwrap(), oid);
+    to.flush().unwrap();
+    assert!(!loose.exists() && store.has(&oid).unwrap());
+}
+
+#[test]
+fn a_content_from_the_future_counts_as_new() {
+    let dir = common::Dir::new();
+    let store = ObjectStore::new(&dir.0);
+    store.init().unwrap();
+    let mut to = Writer::new(&store);
+    let oid = to.blob(b"later").unwrap();
+    to.flush().unwrap();
+    let path = store.root().join("objects").join(&oid[5..7]);
+    let path = path.join(format!("{oid}.json"));
+    let file = std::fs::File::options().write(true).open(path).unwrap();
+    let hour = Duration::from_secs(3600);
+    file.set_modified(std::time::SystemTime::now() + hour)
+        .unwrap();
+    let unused = remove_unused(&store, hour, false).unwrap();
+    assert_eq!((unused.blobs.len(), unused.recent), (0, 1));
+}

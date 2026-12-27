@@ -17,6 +17,7 @@ use avcs_repo::{
 };
 use avcs_store::ObjectStore;
 use common::Repo;
+use serde_json::json;
 
 fn human(id: &str) -> Actor {
     Actor::new(ActorKind::Human, id)
@@ -519,6 +520,12 @@ fn a_workspace_lands_once_and_only_if_something_is_in_it() {
     let fold = fold_view(&store, "main", &Default::default()).unwrap();
     assert!(fold.reduction.tree.keys().eq(&names));
 
+    // An empty name is that of no workspace.
+    store
+        .put(&json!({ "type": "operation", "workspace": "" }).into())
+        .unwrap();
+    assert!(!avcs_repo::workspace_names(&store).unwrap().contains(""));
+
     // What cannot be read is not taken for none.
     store
         .set_ref("workspaces.landed", &to.blob(b"[").unwrap())
@@ -751,4 +758,133 @@ fn make_one(store: &ObjectStore, path: &str) -> String {
     let oid = put(&mut to, "a", path, path, &[]);
     to.flush().unwrap();
     oid
+}
+
+fn operation_with(store: &ObjectStore, path: &str, blob: &str) -> String {
+    let mut to = Writer::new(store);
+    let mut op = Operation::on_file("s", "i", human("a"), OperationKind::PutFile, path);
+    op.body.blob_oid = Some(blob.to_owned());
+    let oid = to.operation(op).unwrap();
+    to.flush().unwrap();
+    oid
+}
+
+fn parts_of(store: &ObjectStore, blob: &str) -> Vec<String> {
+    match store.get(blob).unwrap().get("chunks") {
+        Some(avcs_core::Value::Arr(all)) => {
+            let all = all.iter().map(|p| p.as_str().unwrap().to_owned());
+            all.collect()
+        }
+        _ => panic!("in one piece"),
+    }
+}
+
+fn purge(store: &ObjectStore, oids: &[&str]) -> Result<avcs_repo::Undone, WriteError> {
+    let oids: Vec<String> = oids.iter().map(|o| o.to_string()).collect();
+    let what = Undoing::Operations(&oids);
+    Writer::new(store).purge("main", what, "human:a", None, &mut |_, _| {})
+}
+
+#[test]
+fn a_purge_keeps_what_a_ref_or_another_large_content_needs() {
+    let (_dir, store) = alone();
+    let mut to = Writer::new(&store);
+    let by_ref = to.blob(b"by a ref").unwrap();
+    // Two that begin alike, and one that two operations have.
+    let large = |last: u8| {
+        let mut content: Vec<u8> = (0..700_000u32).map(|i| (i / 7 % 251) as u8).collect();
+        *content.last_mut().unwrap() = last;
+        content
+    };
+    let (one, other) = (to.blob(&large(1)).unwrap(), to.blob(&large(2)).unwrap());
+    to.flush().unwrap();
+    store.set_ref("mine", &by_ref).unwrap();
+    let of_ref = operation_with(&store, "r", &by_ref);
+    let of_one = operation_with(&store, "a", &one);
+    let twice = ["b", "c"].map(|path| operation_with(&store, path, &other));
+    let nothing = operation_with(&store, "n", "");
+    let is_stub = |blob: &String| store.get(blob).unwrap().get("undoOid").is_some();
+
+    let done = purge(&store, &[&of_ref, &nothing]).unwrap();
+    assert_eq!((done.purged, done.retained), (vec![], vec![by_ref]));
+    let (parts, others) = (parts_of(&store, &one), parts_of(&store, &other));
+    let done = purge(&store, &[&of_one, &of_one]).unwrap();
+    assert_eq!(done.excluded, [of_one]);
+    assert!(is_stub(&one));
+    assert!(parts.iter().any(|part| others.contains(part)));
+    for part in parts {
+        assert_eq!(is_stub(&part), !others.contains(&part));
+    }
+    // Nor do the parts go while another operation has the whole.
+    purge(&store, &[&twice[0]]).unwrap();
+    assert!(others.iter().chain([&other]).all(|blob| !is_stub(blob)));
+}
+
+#[test]
+fn a_purge_takes_away_what_writers_left_and_the_folded_views_each_time() {
+    let (_dir, store) = alone();
+    let oid = make_one(&store, "a");
+    let kept = store.root().join("snapshot");
+    let left = store.root().join("objects/00/blob_00.json.tmp-1-0");
+    // Also if nothing is left to evict.
+    for _ in 0..2 {
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::create_dir_all(left.parent().unwrap()).unwrap();
+        std::fs::write(&left, "secret").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
+        let file = std::fs::File::options().write(true).open(&left).unwrap();
+        file.set_modified(old).unwrap();
+        purge(&store, &[&oid]).unwrap();
+        assert!(!kept.exists() && !left.exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_purge_that_was_cut_off_can_still_evict_every_part() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_dir, store) = alone();
+    let mut to = Writer::new(&store);
+    let large: Vec<u8> = (0..1_400_000u32).map(|i| (i / 7 % 251) as u8).collect();
+    let whole = to.blob(&large).unwrap();
+    to.flush().unwrap();
+    let oid = operation_with(&store, "a", &whole);
+    let parts = parts_of(&store, &whole);
+    let dir_of = |blob: &str| store.root().join("objects").join(&blob[5..7]);
+    let stuck = parts.iter().find(|p| dir_of(p) != dir_of(&whole)).unwrap();
+    let set = |mode| std::fs::set_permissions(dir_of(stuck), PermissionsExt::from_mode(mode));
+    set(0o555).unwrap();
+    if std::fs::write(dir_of(stuck).join("x"), "").is_ok() {
+        return; // Nothing keeps this user from writing.
+    }
+    let first = purge(&store, &[&oid]);
+    set(0o755).unwrap();
+    assert!(first.is_err());
+    // What lists the parts is still there, and one of them may be gone.
+    let other = parts.iter().find(|p| *p != stuck).unwrap();
+    let stub = json!({ "type": "blob", "oid": other, "data": "", "encoding": "base64",
+        "redacted": true, "undoOid": "undo_1" });
+    store.overwrite_at(other, &stub.into()).unwrap();
+    // What is left of it is not told as the content.
+    let what = [oid];
+    let what = Undoing::Operations(&what);
+    let mut to = Writer::new(&store);
+    to.purge("main", what, "human:a", None, &mut |_, _| panic!("told"))
+        .unwrap();
+    for blob in parts.iter().chain([&whole]) {
+        assert!(store.get(blob).unwrap().get("undoOid").is_some());
+    }
+}
+
+#[test]
+fn an_undo_on_a_line_takes_back_only_what_was_made_there() {
+    let (_dir, store) = alone();
+    make_one(&store, "a");
+    let mut to = Writer::new(&store);
+    let head = to.checkpoint("main", "x", None).unwrap();
+    to.line("rel/1", "main", Some(&head)).unwrap();
+    to.flush().unwrap();
+    let last = Undoing::Last { workspace: None };
+    let refused = to.undo("rel/1", last, "human:a", None);
+    assert!(matches!(refused, Err(WriteError::NothingToUndo(of)) if of == "line rel/1"));
 }

@@ -470,11 +470,14 @@ mod shared {
         fs::write(cache.join("tool"), "t").unwrap();
         fs::set_permissions(cache.join("tool"), PermissionsExt::from_mode(0o755)).unwrap();
         symlink("../tool", cache.join("bin/tool")).unwrap();
+        fs::set_permissions(cache.join("bin"), PermissionsExt::from_mode(0o700)).unwrap();
         assert_eq!(work.check_out().shared[0].instead, None);
         let link = fs::read_link(work.at("deps/bin/tool")).unwrap();
         assert_eq!(link, PathBuf::from("../tool"));
         let mode = fs::metadata(work.at("deps/tool")).unwrap().permissions();
         assert_eq!(mode.mode() & 0o777, 0o755);
+        let mode = fs::metadata(work.at("deps/bin")).unwrap().permissions();
+        assert_eq!(mode.mode() & 0o777, 0o700);
         work.write("deps/tool", "changed");
         assert_eq!(work.check_out().shared[0].instead, None);
         assert_eq!(work.read("deps/tool"), "changed");
@@ -485,6 +488,23 @@ mod shared {
         let _socket = std::os::unix::net::UnixListener::bind(cache.join("z")).unwrap();
         assert!(work.check_out_with(false).is_err());
         assert_eq!(fs::read_dir(&work.dir.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_pipe_in_a_cache_is_not_read() {
+        let work = Work::new();
+        work.share("deps", &[], SharedMode::Copy);
+        let cache = work.store.root().join("shared/unkeyed/deps");
+        fs::create_dir_all(&cache).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(cache.join("pipe"))
+            .status();
+        assert!(made.unwrap().success());
+        // Reading it would never end.
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(work.check_out_with(false).is_err()));
+        let wait = std::time::Duration::from_secs(30);
+        assert_eq!(ended.recv_timeout(wait), Ok(true));
     }
 
     #[test]
@@ -528,8 +548,66 @@ mod shared {
     fn nothing_is_written_if_the_shared_paths_are_not_known() {
         let work = Work::new();
         work.put("a", "1");
-        work.store.write_aux("shared-paths.json", b"{").unwrap();
-        assert!(work.check_out_with(false).is_err());
-        assert!(!there(work.at("a")));
+        let bad = br#"{"version":1,"shared":[{"path":"../x"}]}"#;
+        for config in [&b"{"[..], bad] {
+            work.store.write_aux("shared-paths.json", config).unwrap();
+            assert!(work.check_out_with(false).is_err());
+            assert!(!there(work.at("a")));
+        }
+    }
+
+    #[test]
+    fn a_shared_path_is_one_that_a_working_directory_can_have() {
+        let new = |path: &str| SharedPath::new(path, Vec::new(), SharedMode::Symlink);
+        for path in [
+            "", "/", "/a", "../a", "a/../b", ".git/a", ".avcs", ".avcs2", " a", "a ",
+        ] {
+            assert!(new(path).is_err(), "{path:?}");
+        }
+        assert_eq!(new("a\\b/").unwrap().path, "a/b");
+
+        // Some systems take this for `.git`.
+        let work = Work::new();
+        work.share("git~1/hooks", &[], SharedMode::Symlink);
+        assert_eq!(work.check_out().shared[0].instead, Some(Instead::Other));
+        assert!(!there(work.at("git~1")));
+    }
+
+    #[test]
+    fn two_at_once_do_not_lose_what_the_other_shared() {
+        let work = Work::new();
+        let names: Vec<String> = (0..8).map(|n| format!("d{n}")).collect();
+        std::thread::scope(|s| {
+            for name in &names {
+                let new = SharedPath::new(name, Vec::new(), SharedMode::Symlink).unwrap();
+                s.spawn(|| share(&work.store, new).unwrap());
+            }
+        });
+        let shared = avcs_repo::shared_paths(&work.store).unwrap();
+        let mut shared: Vec<String> = shared.into_iter().map(|one| one.path).collect();
+        shared.sort();
+        assert_eq!(shared, names);
+
+        // What changes nothing is not written.
+        let file = work.store.root().join("shared-paths.json");
+        let text = fs::read_to_string(&file).unwrap() + " ";
+        fs::write(&file, &text).unwrap();
+        assert!(!unshare(&work.store, "none").unwrap());
+        assert_eq!(fs::read_to_string(&file).unwrap(), text);
+    }
+
+    #[test]
+    fn the_order_and_number_of_the_files_does_not_change_the_cache() {
+        let work = Work::new();
+        work.put("\u{1f600}", "1");
+        work.put("\u{ff21}", "2");
+        work.share("a", &["\u{1f600}", "\u{ff21}"], SharedMode::Symlink);
+        work.share(
+            "b",
+            &["\u{ff21}", "\u{1f600}", "\u{ff21}"],
+            SharedMode::Symlink,
+        );
+        let shared = work.check_out().shared;
+        assert_eq!(shared[0].cache.parent(), shared[1].cache.parent());
     }
 }
