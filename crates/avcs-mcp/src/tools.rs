@@ -14,8 +14,8 @@ use crate::write::{self, WRITING};
 use crate::{Host, surface};
 
 /// The tools that this version has.
-pub const TOOLS: [&str; 33] = {
-    let mut all = [""; 33];
+pub const TOOLS: [&str; 39] = {
+    let mut all = [""; 39];
     let (mut at, mut from) = (0, 0);
     while from < READING.len() {
         all[at] = READING[from];

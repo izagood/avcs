@@ -1,18 +1,23 @@
 //! `avcs mcp`
 
+use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::process::Command;
 
+use avcs_hub::Submission;
 use avcs_mcp::{Host, Options, serve};
 use avcs_objects::Actor;
-use avcs_repo::Signer;
+use avcs_repo::{Signer, Writer};
 use avcs_store::ObjectStore;
+use serde_json::{Value as Json, json};
 
 use crate::Output;
 use crate::args::Args;
 use crate::error::CliError;
+use crate::hub::{connect, pull_from, push_to, url_of};
 use crate::keys::Keys;
+use crate::land::{Land, Landing, explain, integrate, try_to_land};
 use crate::open::open_to_write;
 use crate::setup::ignore_caches;
 use crate::views::ready_in;
@@ -52,9 +57,139 @@ impl Host for Device {
         ignore_caches(store).map_err(|e| e.to_string())
     }
 
+    fn exchange(
+        &self,
+        store: &ObjectStore,
+        name: &str,
+        i: &Json,
+    ) -> Result<(Json, Vec<String>), String> {
+        let mut output = Output::default();
+        let answer = exchange(store, name, i, &mut output);
+        eprint!("{}", output.err);
+        let answer = answer.map_err(|e| e.to_string())?;
+        Ok((answer, notes(&output.err)))
+    }
+
     fn actor(&self, store: &ObjectStore) -> Result<Option<String>, String> {
         let keys = Keys::of(store).map_err(|e| e.to_string())?;
         keys.who(None).map_err(|e| e.to_string())
+    }
+}
+
+/// What was [noted](Output::note), each note once: what is tried again says the same again.
+fn notes(said: &str) -> Vec<String> {
+    let mut notes: Vec<String> = Vec::new();
+    for line in said.lines() {
+        match (line.strip_prefix("  "), notes.last_mut()) {
+            (Some(more), Some(last)) => last.push_str(&format!(" — {more}")),
+            _ => notes.push(line.strip_prefix("avcs: ").unwrap_or(line).to_owned()),
+        }
+    }
+    let mut seen = HashSet::new();
+    notes.retain(|note| seen.insert(note.clone()));
+    notes
+}
+
+/// The tools that need a hub.
+fn exchange(
+    store: &ObjectStore,
+    name: &str,
+    i: &Json,
+    output: &mut Output,
+) -> Result<Json, CliError> {
+    let word = |key: &str| i[key].as_str();
+    let view = word("view").unwrap_or("main");
+    let at = |key: &str| url_of(store, word(key).unwrap_or("origin"));
+    match name {
+        "avcs.sync.pull" => {
+            let (hub, _) = connect(store, &at("hub")?, None)?;
+            // An older hub does not tell its heads.
+            let there = hub.head("main").unwrap_or_default();
+            let mut answer = json!({});
+            if i["dryRun"] == true {
+                answer["pulled"] = hub.count_new(store)?.into();
+                answer["dryRun"] = true.into();
+            } else {
+                answer["pulled"] = pull_from(store, &hub, output)?.pulled.into();
+            }
+            let here = store.get_ref("head:main")?;
+            answer["converged"] = (here == there).into();
+            answer["head"] = json!({ "local": here, "hub": there });
+            Ok(answer)
+        }
+        "avcs.sync.push" => {
+            let (hub, _) = connect(store, &at("hub")?, word("as"))?;
+            let done = push_to(store, &hub, output)?;
+            Ok(json!({ "pushed": done.pushed, "rejected": done.refused.count }))
+        }
+        "avcs.sync.land" => {
+            let by = word("by").ok_or_else(|| CliError::told("`by` has to say who lands this"))?;
+            let summary = format!("land {view}");
+            let attempts = i["maxAttempts"].as_f64().unwrap_or(5.0);
+            let asked = Land {
+                view,
+                summary: word("summary").unwrap_or(&summary),
+                by,
+                remote: word("hub").unwrap_or("origin"),
+                workspace: word("workspace"),
+                // One that is too large or too small becomes the nearest that is not.
+                attempts: attempts as u32,
+            };
+            let (attempts, landing) = try_to_land(store, &asked, output)?;
+            let (reason, detail, next) = explain(&landing);
+            let mut answer = json!({ "landed": false, "reason": reason, "attempts": attempts, "nextActions": next });
+            if !detail.is_empty() {
+                answer["detail"] = detail.into();
+            }
+            match landing {
+                Landing::Landed {
+                    head,
+                    tree_hash,
+                    via,
+                    ..
+                } => {
+                    answer = json!({
+                        "landed": true, "head": head, "treeHash": tree_hash,
+                        "attempts": attempts, "via": via,
+                    });
+                }
+                Landing::Conflict { conflicts, packet } => {
+                    answer["conflicts"] = conflicts;
+                    if let Some(packet) = packet {
+                        answer["packet"] = packet;
+                    }
+                }
+                _ => {}
+            }
+            Ok(answer)
+        }
+        "avcs.integration.submit" => {
+            let by = i["actor"]["id"].as_str();
+            let by = by.ok_or_else(|| CliError::told("`actor` has to say who submits this"))?;
+            let made;
+            let checkpoint = match word("checkpoint") {
+                Some(checkpoint) => checkpoint,
+                None => {
+                    let summary = format!("submit {view}");
+                    let summary = word("message").unwrap_or(&summary);
+                    made = Writer::new(store).checkpoint(view, summary, None)?;
+                    &made
+                }
+            };
+            let (hub, _) = connect(store, &at("remote")?, Some(by))?;
+            let asked = Submission {
+                view,
+                checkpoint,
+                by,
+                ticket: word("ticketId"),
+            };
+            Ok(Json::Object(integrate(store, &hub, &asked, output)?))
+        }
+        "avcs.integration.status" => {
+            let (hub, _) = connect(store, &at("remote")?, None)?;
+            Ok(hub.integration(view, word("ticketId").unwrap_or_default())?)
+        }
+        _ => Err(CliError::told(format!("unknown tool: {name}"))),
     }
 }
 

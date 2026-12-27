@@ -99,7 +99,7 @@ pub fn connect(
 }
 
 /// Get what the store lacks, and what is damaged in it.
-fn pull_from(store: &ObjectStore, hub: &Hub, output: &mut Output) -> Result<Pulled, CliError> {
+pub fn pull_from(store: &ObjectStore, hub: &Hub, output: &mut Output) -> Result<Pulled, CliError> {
     pull_with(store, hub, Vec::new(), output)
 }
 

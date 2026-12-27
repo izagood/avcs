@@ -40,7 +40,7 @@ fn who(store: &ObjectStore, args: &Args, what: &str) -> Result<String, CliError>
 
 /// Have the hub make a checkpoint the head. An older hub has no queue: there the head may move in
 /// between, so it is tried a few times. The answer then has `legacy`.
-fn integrate(
+pub fn integrate(
     store: &ObjectStore,
     hub: &Hub,
     asked: &Submission,
@@ -94,6 +94,7 @@ pub fn submit(args: &Args, output: &mut Output) -> Result<(), CliError> {
         view,
         checkpoint: &checkpoint,
         by: &by,
+        ticket: None,
     };
     let answer = Json::Object(integrate(&store, &hub, &asked, output)?);
     match text(&answer, "verdict") {
@@ -178,14 +179,18 @@ fn list<'a>(from: &'a Json, key: &str) -> &'a [Json] {
 }
 
 /// How an attempt to land something ended.
-enum Landing {
+pub enum Landing {
     Landed {
         head: String,
+        tree_hash: String,
         via: &'static str,
         left_out: LeftOut,
     },
-    /// The conflicts to decide, each with its id, key and reason.
-    Conflict(Vec<[String; 3]>),
+    /// The conflicts to decide, and what the hub says about them if it was the one to find them.
+    Conflict {
+        conflicts: Json,
+        packet: Option<Json>,
+    },
     NeedsEvidence(String),
     Rejected(String),
     /// Somebody else was first. That is worth another attempt.
@@ -194,7 +199,7 @@ enum Landing {
 
 /// How many operations of the view are not in the head, because they do not count.
 #[derive(Default)]
-struct LeftOut {
+pub struct LeftOut {
     /// Those by whoever lands, or by nobody in particular.
     own: usize,
     others: usize,
@@ -238,79 +243,140 @@ impl LeftOut {
     }
 }
 
+/// What is to become the head of a view.
+pub struct Land<'a> {
+    pub view: &'a str,
+    pub summary: &'a str,
+    pub by: &'a str,
+    pub remote: &'a str,
+    /// Let this workspace join the base first.
+    pub workspace: Option<&'a str>,
+    /// How often to try.
+    pub attempts: u32,
+}
+
+/// Try to land something until it is clear how that ends. Returns also how often it was tried. If
+/// that was not often enough, it is still [`Landing::Again`].
+pub fn try_to_land(
+    store: &ObjectStore,
+    asked: &Land,
+    output: &mut Output,
+) -> Result<(u32, Landing), CliError> {
+    if let Some(workspace) = asked.workspace {
+        Writer::new(store).land(workspace)?;
+    }
+    let hub = match known_url(store, asked.remote)? {
+        Some(url) => Some(connect(store, &url, Some(asked.by))?.0),
+        None => None,
+    };
+    let most = asked.attempts.max(1);
+    let mut attempt = 1;
+    loop {
+        let landing = match &hub {
+            Some(hub) => land_there(store, asked, hub, output)?,
+            None => land_here(store, asked, output)?,
+        };
+        if !matches!(landing, Landing::Again(_)) {
+            return Ok((attempt, landing));
+        }
+        let wait = (50 << (attempt - 1).min(4)).min(800) + u64::from(attempt % 3) * 17;
+        sleep(Duration::from_millis(wait));
+        if attempt == most {
+            return Ok((attempt, landing));
+        }
+        attempt += 1;
+    }
+}
+
+/// What to call an ending that is not [`Landing::Landed`], why it came to that, and what an agent
+/// can do next.
+pub fn explain(landing: &Landing) -> (&'static str, &str, &'static [&'static str]) {
+    match landing {
+        Landing::Landed { .. } => ("landed", "", &[]),
+        Landing::Conflict { .. } => (
+            "conflict",
+            "",
+            &[
+                "avcs.conflict.list",
+                "present the options to a human, then avcs.decision.record",
+                "avcs.sync.land (again, once the decision is recorded)",
+            ],
+        ),
+        Landing::NeedsEvidence(why) => (
+            "needs_evidence",
+            why,
+            &[
+                "avcs.validate.run",
+                "avcs.evidence.attach",
+                "avcs.sync.land (again, to advance the same ticket)",
+            ],
+        ),
+        Landing::Rejected(why) => ("rejected", why, recovery_for(why)),
+        Landing::Again(why) => (
+            "exhausted",
+            why,
+            &[
+                "avcs.sync.land (retry — contention, not a defect)",
+                "avcs.integration.status",
+            ],
+        ),
+    }
+}
+
 /// `avcs land`
 pub fn land(args: &Args, output: &mut Output) -> Result<(), CliError> {
     let store = open_to_write(&here()?, "nothing was landed", output)?;
     let view = args.value("--view").unwrap_or("main");
     let summary = format!("land {view}");
-    let summary = args.value("-m").unwrap_or(&summary);
     let most = args.value("--max-attempts").map(|n| {
         let n: Result<u32, _> = n.parse();
         n.map_err(|_| CliError::told("usage: avcs land [--max-attempts <n>]"))
     });
-    let most = most.transpose()?.unwrap_or(5).max(1);
     let by = who(&store, args, "land")?;
-    if let Some(workspace) = args.value("--workspace") {
-        Writer::new(&store).land(workspace)?;
-    }
-    let remote = args.value("--remote").unwrap_or("origin");
-    let hub = match known_url(&store, remote)? {
-        Some(url) => Some(connect(&store, &url, Some(&by))?.0),
-        None => None,
+    let asked = Land {
+        view,
+        summary: args.value("-m").unwrap_or(&summary),
+        by: &by,
+        remote: args.value("--remote").unwrap_or("origin"),
+        workspace: args.value("--workspace"),
+        attempts: most.transpose()?.unwrap_or(5),
     };
-
-    let mut last = String::new();
-    for attempt in 1..=most {
-        let landing = match &hub {
-            Some(hub) => land_there(&store, view, summary, &by, remote, hub, output)?,
-            None => land_here(&store, view, summary, &by, output)?,
-        };
-        let (what, detail, next): (_, _, &[&str]) = match &landing {
-            Landing::Landed {
-                head,
-                via,
-                left_out,
-            } => {
-                // Whoever reads only this line must not take it that everything is in.
-                let what = match left_out.own {
-                    0 => "✓ landed".to_owned(),
-                    own => format!("✗ landed without {own} operation(s) of yours"),
-                };
-                output.say(format!(
-                    "{what} — head is now {}… ({attempt} attempt(s), via {via})",
-                    short(head, 24)
-                ));
-                left_out.tell(output);
-                output.failed = left_out.own > 0;
-                return Ok(());
-            }
-            Landing::Again(why) => {
-                last.clone_from(why);
-                let wait = (50 << (attempt - 1).min(4)).min(800) + u64::from(attempt % 3) * 17;
-                sleep(Duration::from_millis(wait));
-                continue;
-            }
-            Landing::Conflict(_) => ("conflict", "", &[]),
-            Landing::NeedsEvidence(why) => (
-                "needs_evidence",
-                why.as_str(),
-                &[
-                    "avcs.validate.run",
-                    "avcs.evidence.attach",
-                    "avcs.sync.land (again, to advance the same ticket)",
-                ],
-            ),
-            Landing::Rejected(why) => ("rejected", why.as_str(), recovery_for(why)),
-        };
-        tell_not_landed(what, attempt, detail, output);
-        if let Landing::Conflict(open) = &landing {
-            for [_, key, reason] in open {
-                output.warn(format!("  ● {key} — {reason}"));
+    let (attempts, landing) = try_to_land(&store, &asked, output)?;
+    let (what, detail, next) = explain(&landing);
+    match &landing {
+        Landing::Landed {
+            head,
+            via,
+            left_out,
+            ..
+        } => {
+            // Whoever reads only this line must not take it that everything is in.
+            let what = match left_out.own {
+                0 => "✓ landed".to_owned(),
+                own => format!("✗ landed without {own} operation(s) of yours"),
+            };
+            output.say(format!(
+                "{what} — head is now {}… ({attempts} attempt(s), via {via})",
+                short(head, 24)
+            ));
+            left_out.tell(output);
+            output.failed = left_out.own > 0;
+        }
+        Landing::Conflict { conflicts, packet } => {
+            tell_not_landed(what, attempts, detail, output);
+            let open = conflicts.as_array().filter(|open| !open.is_empty());
+            let open = open.map(Vec::as_slice);
+            let open = open.or(packet.as_ref().map(|packet| list(packet, "conflicts")));
+            let open = open.unwrap_or_default();
+            for c in open {
+                output.warn(format!("  ● {} — {}", text(c, "key"), text(c, "reason")));
             }
             output.warn("  next:");
             output
                 .warn("    - avcs conflicts    (the options on each conflict, and who wrote them)");
-            for [id, ..] in open {
+            for c in open {
+                let id = c["id"].as_str().map(str::to_owned);
+                let id = id.unwrap_or_else(|| conflict_id_for(text(c, "key")));
                 output.warn(format!(
                     "    - avcs decide {id} --choose <op-oid> --reason \"…\""
                 ));
@@ -318,19 +384,12 @@ pub fn land(args: &Args, output: &mut Output) -> Result<(), CliError> {
             output.warn(
                 "    - avcs land …       (the same command again, once the decision is recorded)",
             );
-        } else {
+        }
+        _ => {
+            tell_not_landed(what, attempts, detail, output);
             tell_next(next, output);
         }
-        return Ok(());
     }
-    tell_not_landed("exhausted", most, &last, output);
-    tell_next(
-        &[
-            "avcs.sync.land (retry — contention, not a defect)",
-            "avcs.integration.status",
-        ],
-        output,
-    );
     Ok(())
 }
 
@@ -364,26 +423,28 @@ fn recovery_for(reason: &str) -> &'static [&'static str] {
     }
 }
 
-/// The conflicts of a view, which nobody has to make a checkpoint of before they are decided.
-fn conflicts(fold: Fold) -> Vec<[String; 3]> {
-    let all = fold.reduction.conflicts.into_iter();
-    all.map(|c| [c.id, c.key, c.reason]).collect()
+/// The conflicts of a view, if it has any. Nobody has to make a checkpoint of it before they are
+/// decided.
+fn undecided(fold: &Fold, view: &str) -> Result<Option<Landing>, CliError> {
+    if fold.reduction.conflicts.is_empty() {
+        return Ok(None);
+    }
+    let conflicts = serde_json::to_value(&fold.reduction.conflicts)
+        .map_err(|e| CliError::told(format!("{view}: {e}")))?;
+    Ok(Some(Landing::Conflict {
+        conflicts,
+        packet: None,
+    }))
 }
 
-fn land_here(
-    store: &ObjectStore,
-    view: &str,
-    summary: &str,
-    by: &str,
-    output: &mut Output,
-) -> Result<Landing, CliError> {
+fn land_here(store: &ObjectStore, asked: &Land, output: &mut Output) -> Result<Landing, CliError> {
+    let (view, by) = (asked.view, asked.by);
     let fold = fold(store, view, None, output)?;
     let left_out = LeftOut::of(store, &fold, by)?;
-    let open = conflicts(fold);
-    if !open.is_empty() {
-        return Ok(Landing::Conflict(open));
+    if let Some(open) = undecided(&fold, view)? {
+        return Ok(open);
     }
-    let checkpoint = Writer::new(store).checkpoint(view, summary, None)?;
+    let checkpoint = Writer::new(store).checkpoint(view, asked.summary, None)?;
     let parent = store.get_ref(&format!("head:{view}"))?;
     let message = finalize_message(view, &checkpoint, parent.as_deref());
     let signer = Keys::of(store)?.signer(by)?;
@@ -401,6 +462,7 @@ fn land_here(
     Ok(match finalize(store, &asked)? {
         Verdict::Finalized => Landing::Landed {
             head: checkpoint,
+            tree_hash: fold.reduction.tree_hash,
             via: "local",
             left_out,
         },
@@ -411,43 +473,41 @@ fn land_here(
 
 fn land_there(
     store: &ObjectStore,
-    view: &str,
-    summary: &str,
-    by: &str,
-    remote: &str,
+    asked: &Land,
     hub: &Hub,
     output: &mut Output,
 ) -> Result<Landing, CliError> {
-    sync_with(store, remote, hub, output)?;
-    let open = conflicts(fold(store, view, None, output)?);
-    if !open.is_empty() {
-        return Ok(Landing::Conflict(open));
+    sync_with(store, asked.remote, hub, output)?;
+    let fold = fold(store, asked.view, None, output)?;
+    if let Some(open) = undecided(&fold, asked.view)? {
+        return Ok(open);
     }
-    let checkpoint = Writer::new(store).checkpoint(view, summary, None)?;
+    let checkpoint = Writer::new(store).checkpoint(asked.view, asked.summary, None)?;
     let asked = Submission {
-        view,
+        view: asked.view,
         checkpoint: &checkpoint,
-        by,
+        by: asked.by,
+        ticket: None,
     };
     let answer = Json::Object(integrate(store, hub, &asked, output)?);
     let reason = text(&answer, "reason");
     Ok(match text(&answer, "verdict") {
         "advanced" => Landing::Landed {
             head: answer["head"].as_str().unwrap_or(&checkpoint).to_owned(),
+            tree_hash: fold.reduction.tree_hash,
             via: match answer["legacy"] == true {
                 true => "local",
                 false => "hub",
             },
             left_out: LeftOut::default(),
         },
-        "conflict" => {
-            let packet = &answer["packet"];
-            let open = list(packet, "conflicts").iter().map(|c| {
-                let key = text(c, "key");
-                [conflict_id_for(key), key.into(), text(c, "reason").into()]
-            });
-            Landing::Conflict(open.collect())
-        }
+        "conflict" => Landing::Conflict {
+            conflicts: match &answer["conflicts"] {
+                Json::Null => json!([]),
+                open => open.clone(),
+            },
+            packet: Some(answer["packet"].clone()),
+        },
         "needs_evidence" => Landing::NeedsEvidence(match reason {
             "" => "the integration queue requires fresh evidence for the reserved tree".into(),
             _ => reason.to_owned(),
