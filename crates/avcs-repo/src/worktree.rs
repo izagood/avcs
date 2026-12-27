@@ -63,6 +63,20 @@ pub enum CheckoutError {
         /// Why.
         source: io::Error,
     },
+    /// Two versions of this file differ in too many lines to tell where each line is from.
+    #[error(
+        "cannot tell where each line of {path} is from: {operation} changed too much of it at once ({before} lines before, {after} after)"
+    )]
+    TooManyLines {
+        /// The file.
+        path: String,
+        /// The operation that made the later version.
+        operation: String,
+        /// How many lines the earlier version has.
+        before: usize,
+        /// How many lines the later version has.
+        after: usize,
+    },
     /// The repository could not be read.
     #[error(transparent)]
     Repo(#[from] RepoError),

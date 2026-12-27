@@ -4,12 +4,16 @@ use std::collections::HashMap;
 
 use avcs_objects::{Actor, Operation, OperationStatus};
 use avcs_reducer::Reduction;
-use avcs_reducer::merge3::diff_hunks;
+use avcs_reducer::merge3::{diff_hunks, diff_size};
 use avcs_store::{ObjectStore, StoreError};
 
 use crate::read::Source;
 use crate::view::fold_from;
 use crate::{CheckoutError, file_content};
+
+/// The most bytes that comparing two versions of a file may take, by [`diff_size`]. Enough for any two
+/// that a merge compares by line: those have up to 50,000 lines.
+const MAX_DIFF: u64 = 320 << 20;
 
 /// A line of a file, and who it is by.
 #[derive(Debug, Clone, PartialEq)]
@@ -32,6 +36,9 @@ pub struct BlamedLine {
 
 /// The lines of the file at `path` in the view `view`, whose state is `reduction`. `key` is the
 /// entity of the file, such as `file:a.txt`. None if the view has no such file.
+///
+/// If an operation changed too much of a long file at once, this is
+/// [`CheckoutError::TooManyLines`].
 pub fn blame_lines(
     store: &ObjectStore,
     view: &str,
@@ -75,6 +82,15 @@ pub fn blame_lines_until(
         let then = fold_from(source, view, vec![oid.clone()])?;
         let after = text_at(store, &then.reduction, path)?.unwrap_or_default();
         source.go_on()?;
+        // Before anything is taken for it, also the lists of lines.
+        if diff_size(lines_of(&before), lines_of(&after)) > MAX_DIFF {
+            return Err(CheckoutError::TooManyLines {
+                path: path.to_owned(),
+                operation: oid.clone(),
+                before: lines_of(&before).count(),
+                after: lines_of(&after).count(),
+            });
+        }
         owners = {
             let (old, new) = (text_lines(&before), text_lines(&after));
             let mut next = Vec::with_capacity(new.len());
@@ -142,8 +158,12 @@ fn text_at(
 
 /// The lines of `text`. A line break at its end does not start another one.
 pub fn text_lines(text: &str) -> Vec<&str> {
-    match text.strip_suffix('\n').unwrap_or(text) {
-        "" if text.is_empty() => Vec::new(),
-        body => body.split('\n').collect(),
-    }
+    lines_of(text).collect()
+}
+
+/// [`text_lines`], one at a time.
+fn lines_of(text: &str) -> impl Iterator<Item = &str> {
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    let lines = (!text.is_empty()).then(|| body.split('\n'));
+    lines.into_iter().flatten()
 }
