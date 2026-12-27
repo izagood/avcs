@@ -7,7 +7,9 @@ use avcs_reducer::Reduction;
 use avcs_reducer::merge3::diff_hunks;
 use avcs_store::{ObjectStore, StoreError};
 
-use crate::{CheckoutError, file_content, fold_at};
+use crate::read::Source;
+use crate::view::fold_from;
+use crate::{CheckoutError, file_content};
 
 /// A line of a file, and who it is by.
 #[derive(Debug, Clone, PartialEq)]
@@ -37,6 +39,25 @@ pub fn blame_lines(
     key: &str,
     path: &str,
 ) -> Result<Vec<BlamedLine>, CheckoutError> {
+    blame_lines_until(store, view, reduction, key, path, &|| false)
+}
+
+/// [`blame_lines`], which gives up soon after `stop` returns true; [`CheckoutError::is_stopped`]
+/// tells that this is why there is no answer.
+///
+/// The view is folded once for each operation on the file, so this can take much longer than
+/// folding it. `stop` is asked as by [`fold_view_until`](crate::fold_view_until) in each of these, and
+/// between them. It is not asked while two versions of the file are compared.
+pub fn blame_lines_until(
+    store: &ObjectStore,
+    view: &str,
+    reduction: &Reduction,
+    key: &str,
+    path: &str,
+    stop: &dyn Fn() -> bool,
+) -> Result<Vec<BlamedLine>, CheckoutError> {
+    let source = Source::until(store, stop);
+    source.go_on()?;
     let Some(content) = text_at(store, reduction, path)? else {
         return Ok(Vec::new());
     };
@@ -51,8 +72,9 @@ pub fn blame_lines(
     let mut before = String::new();
     let mut owners: Vec<usize> = Vec::new();
     for (i, (oid, _)) in history.iter().enumerate() {
-        let then = fold_at(store, view, vec![oid.clone()])?;
+        let then = fold_from(source, view, vec![oid.clone()])?;
         let after = text_at(store, &then.reduction, path)?.unwrap_or_default();
+        source.go_on()?;
         owners = {
             let (old, new) = (text_lines(&before), text_lines(&after));
             let mut next = Vec::with_capacity(new.len());
