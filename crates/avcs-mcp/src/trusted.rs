@@ -176,27 +176,52 @@ pub fn own(store: &ObjectStore, held: &[String], by: &str) -> Result<usize, Fail
     Ok(own)
 }
 
-/// The operations that the checkpoint `head` consists of, as far as they are here.
-pub fn behind(store: &ObjectStore, head: &str) -> HashSet<String> {
-    let names = |oid: &str, field: &str| -> Vec<String> {
-        let Ok(object) = store.get(oid) else {
-            return Vec::new();
-        };
-        let names = match object.get(field) {
-            Some(Value::Arr(names)) => names.iter().filter_map(Value::as_str),
-            _ => return Vec::new(),
-        };
-        names.map(str::to_owned).collect()
+/// The operations that a checkpoint consists of.
+pub struct Behind {
+    pub ops: HashSet<String>,
+    /// Whether these are all. If not, the checkpoint or some of the operations cannot be read here,
+    /// so nothing is known of an operation that is not among `ops`.
+    pub is_whole: bool,
+}
+
+/// What the checkpoint `head` consists of, as far as that is here.
+pub fn behind(store: &ObjectStore, head: &str) -> Behind {
+    let names = |oid: &str, field: &str| -> Option<Vec<String>> {
+        match store.get(oid).ok()?.get(field) {
+            Some(Value::Arr(names)) => {
+                let names = names.iter().map(|name| name.as_str().map(str::to_owned));
+                names.collect()
+            }
+            _ => None,
+        }
     };
-    let mut found = HashSet::new();
-    let mut next = names(head, "headOps");
-    while let Some(op) = next.pop() {
-        if !found.contains(&op) {
-            next.extend(names(&op, "causalDeps"));
-            found.insert(op);
+    let mut found = Behind {
+        ops: HashSet::new(),
+        is_whole: true,
+    };
+    let mut next = vec![names(head, "headOps")];
+    while let Some(ops) = next.pop() {
+        let Some(ops) = ops else {
+            found.is_whole = false;
+            continue;
+        };
+        for op in ops {
+            if !found.ops.contains(&op) {
+                next.push(names(&op, "causalDeps"));
+                found.ops.insert(op);
+            }
         }
     }
     found
+}
+
+/// The names of the first of `ops`, and how many more there are.
+fn some(ops: &[String]) -> String {
+    let named = ops[..ops.len().min(NAMED)].join(", ");
+    match ops.len().saturating_sub(NAMED) {
+        0 => named,
+        more => format!("{named} and {more} more"),
+    }
 }
 
 impl Repo<'_> {
@@ -205,15 +230,21 @@ impl Repo<'_> {
         if held.is_empty() {
             return;
         }
-        let named = held[..held.len().min(NAMED)].join(", ");
-        let more = match held.len().saturating_sub(NAMED) {
-            0 => String::new(),
-            more => format!(" and {more} more"),
-        };
         self.notes.push(format!(
             "{} operation(s) of {place} do not count, as no member vouches for them, and are left out: \
-             {named}{more}. {PROMOTE}",
-            held.len()
+             {}. {PROMOTE}",
+            held.len(),
+            some(held)
+        ));
+    }
+
+    /// Tell that it is not known whether the operations `held` of `view` are in its new head.
+    pub fn note_unclear(&mut self, held: &[String], view: &str) {
+        self.notes.push(format!(
+            "{} operation(s) of {view} do not count here, as no member vouches for them. Whether they \
+             are in the new head is not known, as not all of it could be had from the hub: {}",
+            held.len(),
+            some(held)
         ));
     }
 

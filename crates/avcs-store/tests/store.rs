@@ -3532,7 +3532,14 @@ fn a_damaged_file_is_told_whatever_letters_its_name_has() {
 #[test]
 fn a_copy_that_was_moved_aside_is_put_back_from_any_directory() {
     let g = Governed::new();
-    let key = keypair();
+    // Its directory is to go with it, so the blob must not be there too.
+    let key = loop {
+        let key = keypair();
+        let oid = oid_of(&obj(&membership("human:a", &key.public_key, REVOKED)));
+        if object_file(&g.store, &oid).parent() != object_file(&g.store, &g.blob).parent() {
+            break key;
+        }
+    };
     let oid = g.member("human:a", &key, REVOKED, Some(&g.root));
     let file = object_file(&g.store, &oid);
     let elsewhere = g.store.root().join("objects/ZZ");
