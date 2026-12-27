@@ -872,7 +872,7 @@ fn a_file_that_takes_more_than_expected_is_shown_as_it_was_settled() {
     let [(path, limit)] = &r.unmerged[..] else {
         panic!("{:?}", r.unmerged);
     };
-    assert_eq!((path.as_str(), *limit), ("f", Limit::ComparedLines));
+    assert_eq!((path.as_str(), *limit), ("f", Limit::ReadBytes));
     // It was begun.
     assert!(r.used.compared_lines > 1_000_000);
     assert_eq!(aside(&r), open);
@@ -912,7 +912,7 @@ fn what_was_not_merged_in_the_end_counts_for_whoever_it_was_for() {
         Limit::MergedBytes => l.max(),
         _ => u64::MAX,
     });
-    assert_eq!(r.unmerged, [("f".into(), Limit::ComparedLines)]);
+    assert_eq!(r.unmerged, [("f".into(), Limit::ReadBytes)]);
     // What is somebody else's comes first after that.
     let merged: Vec<&str> = r.merged.iter().map(|m| m.0.as_str()).collect();
     assert_eq!(merged, ["h", "g"]);
@@ -1100,4 +1100,136 @@ fn files_that_are_gone_are_not_held_beyond_the_limit() {
     let r = case.filtered(&most(held - 1));
     let refused: Vec<Limit> = r.unmerged.iter().map(|u| u.1).collect();
     assert_eq!(refused, [Limit::MergedBytes]);
+}
+
+/// `f` is edited from `n` lines: one leaves `kept` at both ends and adds `more` after them, the
+/// others change a line each of what is gone.
+fn rewritten_and_edited(n: usize, kept: usize, more: usize, others: usize, first: bool) -> Case {
+    let mut case = Case::default();
+    case.blob("base", &lines(n, &[]));
+    let there = put(&mut case, "f", "base", &[]);
+    let rewrite = |case: &mut Case| {
+        let ends = (0..kept).chain(n - kept..n).map(|i| format!("line {i}"));
+        let all: Vec<String> = ends.chain((0..more).map(|i| format!("more {i}"))).collect();
+        case.edit("a", "f", "base", &all.join("\n"), &[&there]);
+    };
+    if first {
+        rewrite(&mut case);
+    }
+    for i in 0..others {
+        let by = format!("p{i}");
+        let new = lines(n, &[(n / 2 + 9 * i, &by)]);
+        case.edit(&by, "f", "base", &new, &[&there]);
+    }
+    if !first {
+        rewrite(&mut case);
+    }
+    case
+}
+
+/// No merge took more than was expected of it.
+fn assert_expected(r: &Filtered) {
+    for (path, expected, used) in &r.merged {
+        for limit in [
+            |c: &Cost| c.total_lines,
+            |c: &Cost| c.compared_lines,
+            |c: &Cost| c.read_bytes,
+            |c: &Cost| c.held_bytes,
+            |c: &Cost| c.merging_bytes,
+        ] {
+            let (expected, used) = (limit(expected), limit(used));
+            assert!(expected >= used, "{path}: {expected} {used}");
+        }
+    }
+}
+
+#[test]
+fn lines_that_one_edit_leaves_out_can_stay_next_to_those_it_adds() {
+    for (n, more) in [(5_000, 4_000), (20_000, 8_000), (300, 3_000)] {
+        for (others, first) in [(1, true), (1, false), (3, true), (3, false)] {
+            let case = rewritten_and_edited(n, 50, more, others, first);
+            let r = assert_same(&case, USUAL);
+            assert_eq!(r.file_conflicts.len(), 1);
+            assert_expected(&r);
+        }
+    }
+    let r = assert_same(&rewritten_and_edited(5_000, 50, 4_000, 1, false), USUAL);
+    let used = r.merged[0].2.held_bytes;
+    assert!(used > 80_000, "{used}");
+}
+
+#[test]
+fn an_edit_of_what_was_there_before_can_bring_lines_back() {
+    // The file is rewritten in two steps. Another changes a line that the second leaves out.
+    let mut case = Case::default();
+    case.blob("base", &lines(5_000, &[]));
+    let there = put(&mut case, "f", "base", &[]);
+    let next = lines(5_000, &[(10, "next")]);
+    let one = case.edit("a", "f", "base", &next, &[&there]);
+    let blob = case.ops.last().unwrap().body.blob_oid.clone().unwrap();
+    let more: Vec<String> = (0..4_000).map(|i| format!("more {i}")).collect();
+    let new = format!("{}\n{}", lines(50, &[(10, "next")]), more.join("\n"));
+    case.edit("a", "f", &blob, &new, &[&one]);
+    case.edit("b", "f", "base", &lines(5_000, &[(3_000, "b")]), &[&there]);
+    assert_expected(&assert_same(&case, USUAL));
+}
+
+#[test]
+fn small_changes_of_a_file_are_not_expected_to_make_it_much_larger() {
+    // Each changes a line at both ends of it, or adds one there. Many lines can be the same.
+    for (alike, adds) in [(false, false), (false, true), (true, false)] {
+        let mut case = Case::default();
+        let line = |i: usize| match alike {
+            true => format!("a line like others {}", i % 7),
+            false => format!("line {i}"),
+        };
+        let base: Vec<String> = (0..5_000).map(line).collect();
+        case.blob("base", &base.join("\n"));
+        for i in 0..40 {
+            let by = format!("p{i}");
+            let mut new = base.clone();
+            for at in [4_990 - 9 * i, 9 * i] {
+                new.splice(at..at + usize::from(!adds), [by.clone()]);
+            }
+            case.edit(&by, "f", "base", &new.join("\n"), &[]);
+        }
+        let r = assert_same(&case, USUAL);
+        assert_expected(&r);
+        let [(_, expected, used)] = &r.merged[..] else {
+            panic!("{:?}", r.merged);
+        };
+        for (expected, used) in [
+            (expected.held_bytes, used.held_bytes),
+            (expected.compared_lines, used.compared_lines),
+        ] {
+            assert!(4 * expected < 6 * used, "{expected} {used}");
+        }
+    }
+}
+
+#[test]
+fn a_text_in_the_place_of_a_binary_file_is_merged() {
+    let mut case = Case::default();
+    case.blob("binary", "\0");
+    case.blob("base", &lines(5_000, &[]));
+    case.edit("a", "f", "binary", &lines(5_000, &[(9, "a")]), &[]);
+    case.edit("b", "f", "base", &lines(5_000, &[(4_000, "b")]), &[]);
+    let r = assert_same(&case, USUAL);
+    assert!(r.merged[0].2.merging_bytes > 100_000, "{:?}", r.merged);
+    assert_expected(&r);
+}
+
+#[test]
+fn a_file_that_may_be_too_long_to_merge_by_line_counts_as_if_it_was_not() {
+    // With all that is added it could be too long, but most of that is the same.
+    let mut case = Case::default();
+    case.blob("base", &lines(41_000, &[]));
+    let more: Vec<String> = (0..6_000).map(|i| format!("more {i}")).collect();
+    for (n, by) in ["a", "b", "c"].into_iter().enumerate() {
+        let new = lines(41_000, &[(100 * n + 5, by), (40_999, &more.join("\n"))]);
+        case.edit(by, "f", "base", &new, &[]);
+    }
+    let r = assert_same(&case, USUAL);
+    assert!(r.merged[0].2.compared_lines > 40_000_000, "{:?}", r.merged);
+    assert_expected(&r);
 }

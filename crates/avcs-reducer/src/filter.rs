@@ -9,7 +9,7 @@
 //!
 //! Everything follows from the operations alone, so replicas that hold the same agree.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
@@ -207,6 +207,8 @@ struct Work<'a> {
     /// Whether somebody else built on each operation.
     leaned_on: Option<Vec<bool>>,
     links: Links,
+    /// What [`Work::added`] found, by base and content.
+    added: RefCell<HashMap<[&'a str; 2], [u64; 2]>>,
 }
 
 /// [`materialize_until`](crate::materialize_until), which sets edits aside instead of failing
@@ -341,6 +343,7 @@ impl<'a> Work<'a> {
             aside: vec![None; run.g.ops.len()],
             leaned_on: None,
             links,
+            added: RefCell::default(),
             run,
         })
     }
@@ -1328,8 +1331,8 @@ impl Links {
 #[derive(Clone, Copy, PartialEq)]
 enum Holds<'a> {
     Blob(&'a str),
-    /// The result of a merge: its lines and bytes, and whether it is binary.
-    Merged(u64, u64, bool),
+    /// What a merge left: lines of a blob, if of any, and up to this many other lines and bytes.
+    Merged(Option<&'a str>, [u64; 2]),
 }
 
 /// What an estimate knows about a path.
@@ -1345,11 +1348,17 @@ struct Path<'a> {
     long: Option<[u64; 2]>,
     /// By base, what `all` was when an edit of it was compared with them last.
     seen: HashMap<Option<&'a str>, Texts>,
-    /// The most lines and bytes of a content, and how much edits added.
-    longest: [u64; 2],
-    grown: [u64; 2],
     /// The most bytes that a merge may have left.
     merged: u64,
+}
+
+/// The most lines and bytes of a file of up to `whole`, of which `more` were added. Which lines are
+/// added is decided by how many there are, so there can be longer ones than it was reckoned with.
+fn merged_size(whole: [u64; 2], more: [u64; 2]) -> [u64; 2] {
+    match more[1] {
+        0 => whole,
+        _ => [whole[0], whole[1] * 5 / 4],
+    }
 }
 
 /// How many contents, and their lines and bytes.
@@ -1394,10 +1403,90 @@ impl<'a> Path<'a> {
     }
 }
 
+/// At most how many lines, and bytes with their ends, of `new` a comparison with `base` finds to be
+/// added. Any lines that both have in the same order will do to tell, so it takes no table.
+fn added(base: &[u8], new: &[u8]) -> [u64; 2] {
+    let split = |text| <[u8]>::split(text, |b| *b == b'\n').collect::<Vec<_>>();
+    let (x, y) = (split(base), split(new));
+    // Lines that are there once in each, in the longest run that has the same order.
+    let mut once: HashMap<&[u8], (usize, u32, u32)> = HashMap::with_capacity(x.len());
+    for (at, line) in x.iter().enumerate() {
+        let seen = once.entry(line).or_default();
+        *seen = (at, seen.1 + 1, 0);
+    }
+    for line in &y {
+        once.entry(line).or_default().2 += 1;
+    }
+    let mut pairs: Vec<(usize, usize, Option<usize>)> = Vec::new();
+    let mut ends: Vec<usize> = Vec::new();
+    for (j, line) in y.iter().enumerate() {
+        if let (i, 1, 1) = once[line] {
+            let len = ends.partition_point(|&p| pairs[p].0 < i);
+            let before = len.checked_sub(1).map(|l| ends[l]);
+            match ends.get_mut(len) {
+                Some(end) => *end = pairs.len(),
+                None => ends.push(pairs.len()),
+            }
+            pairs.push((i, j, before));
+        }
+    }
+    let mut run = Vec::new();
+    let mut at = ends.last().copied();
+    while let Some((i, j, before)) = at.map(|p| pairs[p]) {
+        run.push((i, j));
+        at = before;
+    }
+    run.reverse();
+    run.push((x.len(), y.len()));
+
+    let mut left = [0, 0];
+    let (mut i, mut j) = (0, 0);
+    for (next_i, next_j) in run {
+        let (mut x, mut y) = (&x[i..next_i], &y[j..next_j]);
+        while let ([a, x_rest @ ..], [b, y_rest @ ..]) = (x, y)
+            && a == b
+        {
+            (x, y) = (x_rest, y_rest);
+        }
+        while let ([x_rest @ .., a], [y_rest @ .., b]) = (x, y)
+            && a == b
+        {
+            (x, y) = (x_rest, y_rest);
+        }
+        for (n, line) in y.iter().enumerate() {
+            // Of as many lines, each may have been changed where it is.
+            if x.len() != y.len() || x[n] != *line {
+                left[0] += 1;
+                left[1] += line.len() as u64 + 1;
+            }
+        }
+        (i, j) = (next_i + 1, next_j + 1);
+    }
+    left
+}
+
 impl<'a> Work<'a> {
+    /// [`added`] between two blobs. For what is not merged by line it is all of `new`.
+    fn added(&self, base: Option<&'a str>, new: Option<&'a str>) -> [u64; 2] {
+        let Some(new) = new.filter(|_| base != new) else {
+            return [0, 0];
+        };
+        let shape = self.run.shapes.get(Some(new));
+        let all = [shape.lines as u64, shape.text.bytes + 1];
+        let Some(base) = base.filter(|_| shape.mergeable && shape.text.utf8) else {
+            return all;
+        };
+        if !self.run.shapes.get(Some(base)).mergeable {
+            return all;
+        }
+        let content = |oid: &str| self.run.input.blobs.get(oid).map_or(&[][..], |b| &b[..]);
+        let find = || added(content(base), content(new));
+        let mut known = self.added.borrow_mut();
+        *known.entry([base, new]).or_insert_with(find)
+    }
+
     /// What it takes to merge `b`, about, by the sizes of what it names. It goes the way that
-    /// [`replay`] goes, without the contents, and takes about the same time for each operation
-    /// however many there are.
+    /// [`replay`] goes. Of the contents it only finds out once what each edit added.
     fn estimate(&self, b: &Bundle, side: &Side<'a>) -> Cost {
         let (g, blobs) = (&self.run.g, self.run.input.blobs);
         let mut cost = Cost::default();
@@ -1467,7 +1556,6 @@ impl<'a> Work<'a> {
                         let new = sizes(&shape(Some(blob)));
                         let mut put = Path {
                             holds: Some(Holds::Blob(blob)),
-                            longest: new,
                             ..Path::default()
                         };
                         put.apply(blob, new);
@@ -1494,31 +1582,29 @@ impl<'a> Work<'a> {
                     let known = name.filter(|o| blobs.contains_key(*o));
                     let (base, new) = (shape(known), shape(Some(blob)));
                     let there = blobs.contains_key(blob);
-                    for size in 0..2 {
-                        let of = |s: &Shape| sizes(s)[size];
-                        path.longest[size] = path.longest[size].max(of(&base)).max(of(&new));
-                    }
+                    let [n_lines, n_bytes] = sizes(&new);
+                    // What is there: lines of a blob, and others.
+                    let (root, more) = match path.holds {
+                        None => (known, [0, 0]),
+                        Some(Holds::Blob(o)) => (Some(o), [0, 0]),
+                        Some(Holds::Merged(root, more)) => (root, more),
+                    };
+                    let current = root.map(|o| shape(Some(o)));
+                    let c_binary = current.as_ref().is_some_and(|c| c.binary);
+                    let whole = current.as_ref().map_or([0, 0], sizes);
+                    let whole = [0, 1].map(|n| whole[n] + more[n]);
+                    let [c_lines, c_bytes] = merged_size(whole, more);
                     // A base that is not here can be the result of a merge.
                     let [b_lines, b_bytes] = match name == known {
                         true => sizes(&base),
-                        false => path.longest,
-                    };
-                    let [n_lines, n_bytes] = sizes(&new);
-                    let (c_lines, c_bytes, c_binary) = match path.holds {
-                        None => (b_lines, b_bytes, base.binary),
-                        Some(Holds::Blob(o)) => {
-                            let current = shape(Some(o));
-                            let [lines, bytes] = sizes(&current);
-                            (lines, bytes, current.binary)
-                        }
-                        Some(Holds::Merged(lines, bytes, binary)) => (lines, bytes, binary),
+                        false => [c_lines.max(n_lines), c_bytes.max(n_bytes)],
                     };
                     let same = path.holds.is_none_or(|h| known.map(Holds::Blob) == Some(h));
                     let binary = base.binary || new.binary || c_binary;
                     if same && !binary && new.text.utf8 {
                         path.holds = Some(match there {
                             true => Holds::Blob(blob),
-                            false => Holds::Merged(1, 0, false),
+                            false => Holds::Merged(None, [1, 0]),
                         });
                         path.apply(blob, [n_lines, n_bytes]);
                         continue;
@@ -1527,7 +1613,7 @@ impl<'a> Work<'a> {
                     if binary {
                         if path.holds.is_none() {
                             cost.merging_bytes = cost.merging_bytes.max(n_bytes);
-                            path.holds = Some(Holds::Merged(n_lines, n_bytes, true));
+                            path.holds = Some(Holds::Merged(Some(blob), [0, 0]));
                             held += path.grow(n_bytes);
                             most_held = most_held.max(held);
                             path.apply(blob, [n_lines, n_bytes]);
@@ -1541,8 +1627,11 @@ impl<'a> Work<'a> {
                     }
                     let texts = b_bytes + n_bytes + c_bytes;
                     cost.merging_bytes = cost.merging_bytes.max(texts);
-                    let by_line = [b_lines, n_lines, c_lines];
-                    if by_line.iter().all(|&n| n <= MAX_LINES as u64) {
+                    let most = MAX_LINES as u64;
+                    // Of a merged file only the most that it can have is known.
+                    let long = b_lines.max(n_lines) > most || (more == [0, 0] && c_lines > most);
+                    if !long {
+                        let c_lines = c_lines.min(most);
                         cost.compared_lines += comparison(b_lines, c_lines);
                         cost.compared_lines += comparison(b_lines, n_lines);
                         let each = places(b_lines, n_lines) + LOOKUP as u64;
@@ -1557,13 +1646,27 @@ impl<'a> Work<'a> {
                             cost.merging_bytes = cost.merging_bytes.max(texts + bytes + diff);
                         }
                     }
-                    // Where edits contend not all that one leaves out is gone.
-                    path.grown[0] += n_lines.saturating_sub(b_lines) + 16;
-                    path.grown[1] += n_bytes.saturating_sub(b_bytes) + 512;
-                    let result = [0, 1].map(|n| (path.longest[n] + path.grown[n]) * 5 / 4);
-                    held += path.grow(result[1]);
+                    let (root, more) = if long {
+                        // One of them, as it is.
+                        let sizes = [sizes(&base), sizes(&new), whole];
+                        (
+                            None,
+                            [0, 1].map(|n| sizes.map(|s| s[n]).into_iter().max().unwrap_or(0)),
+                        )
+                    } else if name == known {
+                        // Where edits contend, lines that one leaves out can stay, and so can all
+                        // that any of them added.
+                        let others = self.added(known, root);
+                        let own = self.added(known, Some(blob));
+                        (known, [0, 1].map(|n| more[n] + others[n] + own[n] + 1))
+                    } else {
+                        (root, [more[0] + n_lines, more[1] + n_bytes + 1])
+                    };
+                    let whole = root.map_or([0, 0], |o| sizes(&shape(Some(o))));
+                    let whole = [0, 1].map(|n| whole[n] + more[n]);
+                    held += path.grow(merged_size(whole, more)[1]);
                     most_held = most_held.max(held);
-                    path.holds = Some(Holds::Merged(result[0], result[1], false));
+                    path.holds = Some(Holds::Merged(root, more));
                     path.apply(blob, [n_lines, n_bytes]);
                 }
                 OperationKind::Note | OperationKind::Other(_) => {}
