@@ -11,7 +11,10 @@ use std::time::Duration;
 
 use avcs_core::identity::{Keypair, PublicKey, generate_keypair, sign_message, verify_message};
 use avcs_core::{Value, compute_oid, sha256_hex};
-use avcs_hub::{Address, Hub, HubError, PullOptions, Pulled, PushOptions, Retry, Signer};
+use avcs_hub::{
+    Address, Hub, HubError, PullOptions, Pulled, PushOptions, Retry, Signer, apply_due,
+    pull_from_store,
+};
 use avcs_store::ObjectStore;
 use avcs_store::redaction::apply_redactions;
 use serde_json::{Value as Json, json};
@@ -592,6 +595,127 @@ fn private_operations_and_their_content_stay() {
     assert_eq!((pushed.pushed, pushed.private, pushed.evicted), (2, 1, 1));
     assert_eq!(sent(&fake), [oid(&shared), oid(&public)]);
     assert_eq!(ledger(&store), json!({ oid(&public): [&fake.url] }));
+}
+
+#[test]
+fn a_private_operation_that_the_hub_names_keeps_its_content_here() {
+    let secret = blob("secret");
+    let mine = operation("a", &secret, json!({ "private": true }));
+    let base = holding(Vec::new());
+    let named = json!([oid(&mine)]);
+    let fake = Fake::new(move |asked| match asked.path.as_str() {
+        "/have" => ok(named.clone()),
+        _ => base(asked),
+    });
+    let dir = Dir::new();
+    let store = dir.store();
+    for obj in [&secret, &mine] {
+        store.put(&obj.clone().into()).unwrap();
+    }
+    let pushed = fake.hub(None).push(&store, &PushOptions::default());
+    let pushed = pushed.unwrap();
+    assert_eq!((pushed.pushed, pushed.private), (0, 1));
+    assert!(sent(&fake).is_empty());
+}
+
+#[test]
+fn content_that_only_an_unreadable_operation_may_name_stays() {
+    let (unclear, shared, noted) = (blob("unclear"), blob("shared"), blob("noted"));
+    let broken = operation("a", &unclear, json!({ "private": true }));
+    let public = operation("b", &shared, json!({}));
+    let note = object(json!({ "type": "evidence", "logs": [oid(&noted)] }), None);
+    let dir = Dir::new();
+    let store = dir.store();
+    for obj in [&unclear, &shared, &noted, &public, &note] {
+        store.put(&obj.clone().into()).unwrap();
+    }
+    // It has lost that it is private.
+    let mut other = broken.clone();
+    other.as_object_mut().unwrap().remove("private");
+    store.overwrite_at(oid(&broken), &other.into()).unwrap();
+
+    let fake = Fake::new(holding(Vec::new()));
+    let pushed = fake.hub(None).push(&store, &PushOptions::default());
+    let pushed = pushed.unwrap();
+    assert_eq!((pushed.unclear, pushed.damaged.count), (1, 1));
+    let sent = sent(&fake);
+    assert!(!sent.iter().any(|o| o == oid(&unclear)), "{sent:?}");
+    for obj in [&shared, &noted, &public, &note] {
+        assert!(sent.iter().any(|o| o == oid(obj)), "{sent:?}");
+    }
+}
+
+#[test]
+fn a_hub_that_does_not_take_the_landed_workspaces_is_told_of() {
+    for (status, headers, asked) in [(413, "", 1), (503, "Retry-After: 0\r\n", 4)] {
+        let base = holding(Vec::new());
+        let fake = Fake::new(move |asked| match asked.path.as_str() {
+            "/landed" => Some((status, headers, r#"{"error":"no"}"#.into())),
+            _ => base(asked),
+        });
+        let dir = Dir::new();
+        let store = dir.store();
+        let names = blob(r#"["w"]"#);
+        store.put(&names.clone().into()).unwrap();
+        store.set_ref("workspaces.landed", oid(&names)).unwrap();
+        let pushed = fake.hub(None).push(&store, &PushOptions::default());
+        let why = pushed.unwrap().landed.unwrap();
+        assert!(why.contains(&status.to_string()), "{why}");
+        let told = fake.asked();
+        let told = told.iter().filter(|a| a.is("POST /landed"));
+        assert_eq!(told.count(), asked);
+    }
+}
+
+#[test]
+fn a_pull_from_a_store_leaves_what_is_private_there() {
+    let (secret, shared) = (blob("secret"), blob("shared"));
+    let mine = operation("a", &secret, json!({ "private": true }));
+    let public = operation("b", &shared, json!({}));
+    let (from, to) = (Dir::new(), Dir::new());
+    let (other, store) = (from.store(), to.store());
+    for obj in [&secret, &shared, &mine, &public] {
+        other.put(&obj.clone().into()).unwrap();
+    }
+    let done = pull_from_store(&store, &other).unwrap();
+    assert_eq!((done.copied, done.private), (2, 1));
+    let mut here = store.list_oids(None).unwrap();
+    here.sort();
+    let mut meant = oids(&[shared, public.clone()])
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    meant.sort();
+    assert_eq!(here, meant);
+    assert_eq!(store.read_entity_index("file:b").unwrap(), [oid(&public)]);
+    assert_eq!(pull_from_store(&store, &other).unwrap().copied, 0);
+}
+
+#[test]
+fn redactions_that_a_pull_has_left_are_applied_before_anything_is_shown() {
+    let (root, admin) = (generate_keypair().unwrap(), generate_keypair().unwrap());
+    let secret = blob("secret");
+    let objects = vec![
+        secret.clone(),
+        membership("human:a", &admin, "admin", Some(&root)),
+        redaction(&secret, Some(&admin)),
+    ];
+    let fake = Fake::new(holding(objects));
+    let dir = Dir::new();
+    let is_evicted = |store: &ObjectStore| {
+        let blob = store.get(oid(&secret)).unwrap();
+        blob.get("redacted").is_some()
+    };
+    // Without a root key nobody can tell that the redaction counts.
+    let store = dir.store();
+    pull(&fake, &store).unwrap();
+    apply_due(&store).unwrap();
+    assert!(!is_evicted(&store));
+    let key = PublicKey::from_pem(&root.public_key).unwrap();
+    let store = dir.store().with_roots([key]);
+    apply_due(&store).unwrap();
+    assert!(is_evicted(&store));
+    assert!(!store.root().join("redactions-due").exists());
 }
 
 #[test]
