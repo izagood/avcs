@@ -57,6 +57,9 @@ pub struct Pushed {
     pub refused: Listed<Refused>,
     /// How many blobs belong only to operations that stay here, so they stay as well.
     pub private: usize,
+    /// How many blobs stay because an operation here cannot be read: it may be a private one that they
+    /// belong to, and nothing else names them.
+    pub unclear: usize,
     /// How many blobs were evicted here, so there is nothing to send.
     pub evicted: usize,
     /// Objects that cannot be read here or are not what their oid stands for. They were not sent.
@@ -147,7 +150,7 @@ fn chunks_of(blob: &Value) -> Vec<String> {
 }
 
 /// An object, or `None` if it is damaged or gone.
-fn read(store: &ObjectStore, oid: &str) -> Result<Option<Value>, StoreError> {
+pub(crate) fn read(store: &ObjectStore, oid: &str) -> Result<Option<Value>, StoreError> {
     match store.get(oid) {
         Ok(obj) => Ok(Some(obj)),
         Err(StoreError::Corrupt { .. } | StoreError::NotFound(_)) => Ok(None),
@@ -155,48 +158,100 @@ fn read(store: &ObjectStore, oid: &str) -> Result<Option<Value>, StoreError> {
     }
 }
 
-/// What stays here of `lacks`: the private operations, and the blobs that only they name.
-fn staying(store: &ObjectStore, lacks: &[String]) -> Result<HashSet<String>, StoreError> {
-    let (mut private, mut blobs) = (HashSet::new(), HashSet::new());
-    for oid in lacks.iter().filter(|oid| type_of(oid) == "operation") {
-        if let Some(op) = read(store, oid)?.filter(is_private) {
-            blobs.extend(blobs_of(&op).map(str::to_owned));
-            private.insert(oid.clone());
+/// Whether `obj` is what `oid` stands for. One that is not may have lost that it is private.
+fn is_what_it_says(obj: &Value, oid: &str) -> bool {
+    let map = obj.as_obj();
+    map.and_then(|map| compute_oid(type_of(oid), map).ok())
+        .as_deref()
+        == Some(oid)
+}
+
+/// What does not leave a store.
+#[derive(Default)]
+pub(crate) struct Staying {
+    /// The private operations, and the blobs that only they name.
+    pub private: HashSet<String>,
+    /// Blobs that may be such ones, as an operation cannot be read.
+    pub unclear: HashSet<String>,
+}
+
+impl Staying {
+    pub fn has(&self, oid: &String) -> bool {
+        self.private.contains(oid) || self.unclear.contains(oid)
+    }
+}
+
+/// Add every text in `value` that can be the oid of a blob.
+fn name_all(value: &Value, to: &mut HashSet<String>) {
+    match value {
+        Value::Str(text) if type_of(text) == "blob" => {
+            to.insert(text.clone());
+        }
+        Value::Arr(all) => all.iter().for_each(|v| name_all(v, to)),
+        Value::Obj(all) => all.values().for_each(|v| name_all(v, to)),
+        _ => {}
+    }
+}
+
+/// Add the parts of the blobs in `to`.
+fn add_parts(store: &ObjectStore, to: &mut HashSet<String>) -> Result<(), StoreError> {
+    let whole: Vec<String> = to.iter().filter(|oid| is_oid(oid)).cloned().collect();
+    for oid in whole {
+        to.extend(read(store, &oid)?.iter().flat_map(chunks_of));
+    }
+    Ok(())
+}
+
+/// What stays of `lacks`. All private operations of the store count, also one that the other side
+/// says it has.
+pub(crate) fn staying(store: &ObjectStore, lacks: &[String]) -> Result<Staying, StoreError> {
+    let has_blobs = lacks.iter().any(|oid| type_of(oid) == "blob");
+    let ops = match has_blobs {
+        true => store.list_oids(Some("operation"))?,
+        // Then only the operations themselves are in question.
+        false => lacks.to_vec(),
+    };
+    let mut stay = Staying::default();
+    let (mut secret, mut public) = (HashSet::new(), HashSet::new());
+    let mut is_unread = false;
+    for oid in ops.iter().filter(|oid| type_of(oid) == "operation") {
+        match read(store, oid)?.filter(|op| is_what_it_says(op, oid)) {
+            Some(op) if is_private(&op) => {
+                secret.extend(blobs_of(&op).map(str::to_owned));
+                stay.private.insert(oid.clone());
+            }
+            Some(op) => public.extend(blobs_of(&op).map(str::to_owned)),
+            None => is_unread = true,
         }
     }
-    let mut parts = HashSet::new();
-    for oid in &blobs {
-        parts.extend(read(store, oid)?.iter().flat_map(chunks_of));
+    if !has_blobs || (secret.is_empty() && !is_unread) {
+        return Ok(stay);
     }
-    blobs.extend(parts.iter().cloned());
-    let lacks: HashSet<&String> = lacks.iter().collect();
-    blobs.retain(|oid| lacks.contains(oid));
-    if blobs.is_empty() {
-        return Ok(private);
-    }
-    // Others may name them, too.
-    let mut public = HashSet::new();
-    for oid in store.list_oids(Some("operation"))? {
-        if let Some(op) = read(store, &oid)?.filter(|op| !is_private(op)) {
-            public.extend(blobs_of(&op).map(str::to_owned));
-        }
-    }
-    if blobs.iter().any(|oid| parts.contains(oid)) {
-        let whole: Vec<String> = public.iter().cloned().collect();
-        for oid in whole.iter().filter(|oid| type_of(oid) == "blob") {
-            if is_oid(oid) {
-                public.extend(read(store, oid)?.iter().flat_map(chunks_of));
+    add_parts(store, &mut secret)?;
+    add_parts(store, &mut public)?;
+    let blobs = || lacks.iter().filter(|oid| type_of(oid) == "blob");
+    let only_secret = blobs().filter(|oid| secret.contains(*oid) && !public.contains(*oid));
+    stay.private.extend(only_secret.cloned());
+    if is_unread {
+        for oid in store.list_oids(None)? {
+            if !matches!(type_of(&oid), "blob" | "operation")
+                && let Some(object) = read(store, &oid)?
+            {
+                name_all(&object, &mut public);
             }
         }
+        public.extend(store.list_refs()?.into_values());
+        add_parts(store, &mut public)?;
+        let unnamed = blobs().filter(|oid| !public.contains(*oid) && !stay.private.contains(*oid));
+        stay.unclear = unnamed.cloned().collect();
     }
-    private.extend(blobs.into_iter().filter(|oid| !public.contains(oid)));
-    Ok(private)
+    Ok(stay)
 }
 
 /// Bring objects into an order in which a hub can take them one after the other: who is a member
 /// comes first, content before the operations with it, and operations after those they were built
 /// on.
-fn arrange(store: &ObjectStore, oids: &mut [String]) -> Result<(), StoreError> {
+pub(crate) fn arrange(store: &ObjectStore, oids: &mut [String]) -> Result<(), StoreError> {
     let log = store.read_op_log()?;
     let place: HashMap<String, usize> = log.into_iter().map(|e| e.oid).zip(1..).collect();
     oids.sort_by_cached_key(|oid| {
@@ -227,9 +282,10 @@ struct Push<'a> {
 impl Push<'_> {
     fn all(&mut self, store: &ObjectStore, mut lacks: Vec<String>) -> Result<(), HubError> {
         let staying = staying(store, &lacks)?;
-        let private = staying.iter().filter(|oid| type_of(oid) == "blob");
-        self.done.private = private.count();
-        lacks.retain(|oid| !staying.contains(oid));
+        let private = staying.private.iter();
+        self.done.private = private.filter(|oid| type_of(oid) == "blob").count();
+        self.done.unclear = staying.unclear.len();
+        lacks.retain(|oid| !staying.has(oid));
         arrange(store, &mut lacks)?;
         let (mut items, mut bytes) = (Vec::new(), 0);
         for oid in lacks {

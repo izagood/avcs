@@ -5,6 +5,7 @@ use std::env::current_dir;
 use std::path::{Path, PathBuf};
 
 use avcs_core::Value;
+use avcs_hub::apply_due;
 use avcs_repo::{remove_unused, remove_unused_caches};
 use avcs_store::{FsckReport, Listed, ObjectStore, Unverified, is_repo};
 use serde_json::Value as Json;
@@ -13,6 +14,7 @@ use crate::Output;
 use crate::args::Args;
 use crate::error::CliError;
 use crate::govern;
+use crate::hub;
 use crate::open::{
     LEFT_BEHIND, open, open_to_write, settle, settle_and_tell, tell_no_root, tell_redactions,
     tell_unverified,
@@ -59,6 +61,14 @@ avcs <command>
                               leave operations out of a view again, before they are pushed
   workspace project <name> [--out <dir>] [--view <v>] [--force] | land <name> | list
                               write a workspace over its base into a directory, or let it join the base for good
+  remote add <name> <url> [--auto-sync] [--freshness-ms n] | remote rm <name> | remote ls
+                              the hubs that this repo syncs with, by name
+  sync [remote] [--as <id>]   pull from a remote (default origin), then push to it
+  pull <hub-url | dir> [--as <id>]
+                              get the objects that a hub, or another repo here, has
+  push <hub-url> [--as <id>]  send a hub the objects it lacks (private operations stay)
+  clone <hub-url> [dir] [--at <checkpoint>] [--as <id>] [--key <repo-dir|key-file>]
+                              get a repo from a hub and write its files
   worktree attach [--to <dir>] | detach | status
                               use the store of another working tree here
   checkpoint <view> [-m msg]  freeze a verified state
@@ -81,23 +91,18 @@ avcs <command>
 ";
 
 /// Commands of the reference that this version does not have yet.
-const MISSING: [&str; 18] = [
+const MISSING: [&str; 13] = [
     "blame",
     "bundle",
-    "clone",
     "git-hook",
     "git-mode",
     "git-sync",
     "install-hooks",
     "land",
     "mcp",
-    "pull",
-    "push",
     "release",
-    "remote",
     "serve",
     "submit",
-    "sync",
     "unbundle",
     "verify-git",
 ];
@@ -131,6 +136,11 @@ pub fn run(args: &Args, output: &mut Output) -> Result<(), CliError> {
         Some("checkout") => worktree::checkout(args, output)?,
         Some("commit") => worktree::commit(args, output)?,
         Some("import") => worktree::import(args, output)?,
+        Some("pull") => hub::pull(args, output)?,
+        Some("push") => hub::push(args, output)?,
+        Some("clone") => hub::clone(args, output)?,
+        Some("remote") => hub::remote(args, output)?,
+        Some("sync") => hub::sync(args, output)?,
         Some("gc") => gc(args, output)?,
         Some("shared") => workspace::shared(args, output)?,
         Some("undo") => workspace::undo(args, output)?,
@@ -523,7 +533,13 @@ fn show(args: &Args, output: &mut Output) -> Result<(), CliError> {
         .word(1)
         .filter(|w| !w.is_empty())
         .ok_or_else(|| CliError::told("usage: avcs show <oid>"))?;
-    let object = ObjectStore::new(here()?).get(oid)?;
+    let dir = here()?;
+    let store = match is_repo(&dir) {
+        true => open(&dir)?,
+        false => ObjectStore::new(dir),
+    };
+    apply_due(&store)?;
+    let object = store.get(oid)?;
     let json =
         serde_json::to_string_pretty(&object).map_err(|e| CliError::told(format!("{oid}: {e}")))?;
     output.lines(&json);

@@ -5,6 +5,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use avcs_core::Value;
+use avcs_hub::apply_due;
 use avcs_reducer::{ConflictOption, keys_of};
 use avcs_repo::{Fold, FoldOptions, RepoError, fold_view};
 use avcs_store::ObjectStore;
@@ -61,12 +62,18 @@ impl Scope {
 
 /// The store here, ready for its views to be folded.
 pub fn ready(output: &mut Output) -> Result<ObjectStore, CliError> {
-    let store = open(&here()?)?;
+    ready_in(&here()?, output)
+}
+
+/// The store in `dir`, ready for its views to be folded.
+pub fn ready_in(dir: &Path, output: &mut Output) -> Result<ObjectStore, CliError> {
+    let store = open(dir)?;
     // Who counts is judged only where there are members. Another implementation writes here too, so
     // the best copy of what they signed has to be found first, each time.
     if store.has_roots() || !store.list_oids(Some("membership"))?.is_empty() {
         settle_and_tell(&store, "no view was folded", output)?;
     }
+    apply_due(&store)?;
     Ok(store)
 }
 
