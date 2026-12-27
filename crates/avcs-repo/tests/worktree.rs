@@ -6,7 +6,9 @@ use std::fs;
 use std::path::PathBuf;
 
 use avcs_objects::{Actor, ActorKind, Operation, OperationKind};
-use avcs_repo::{CheckoutError, FoldOptions, Writer, Written, check_out, export, fold_view};
+use avcs_repo::{
+    CheckoutError, FoldOptions, Writer, Written, check_out, export, fold_view, project,
+};
 use avcs_store::ObjectStore;
 use serde_json::json;
 
@@ -335,4 +337,277 @@ fn an_export_replaces_only_exports() {
     fs::remove_file(out.0.join(".avcs-workspace")).unwrap();
     assert!(matches!(export(), Err(CheckoutError::NotExported(_))));
     assert!(out.0.join("b").exists());
+}
+
+#[test]
+fn a_workspace_is_written_next_to_what_is_there() {
+    let work = Work::new();
+    work.put("a.txt", "one\n");
+    work.put("d/b.txt", "one\n");
+    work.put_anywhere("../out.txt", "out\n");
+    let other = common::Dir::new();
+    let dir = other.0.join("new");
+    let project_with = |force| {
+        let fold = fold_view(&work.store, "main", &FoldOptions::default()).unwrap();
+        project(&work.store, &dir, &fold.reduction, force)
+    };
+    let written = project_with(false).unwrap();
+    assert_eq!(written.files, ["a.txt", "d/b.txt"]);
+    assert_eq!(written.unsafe_paths, ["../out.txt"]);
+    assert!(!other.0.join("out.txt").exists());
+
+    // It is not the checkout of the repository.
+    assert!(work.store.read_aux("projection.json").unwrap().is_none());
+    // What an operation has put there can go, and nothing else.
+    work.put("a.txt", "two\n");
+    fs::write(dir.join("built"), "mine\n").unwrap();
+    project_with(false).unwrap();
+    assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "two\n");
+    work.put("a.txt", "three\n");
+    fs::write(dir.join("a.txt"), "mine\n").unwrap();
+    fs::write(dir.join("d/b.txt"), "one\n").unwrap();
+    let refused = project_with(false);
+    assert!(matches!(refused, Err(CheckoutError::Changed(paths)) if paths == ["a.txt"]));
+    assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "mine\n");
+    project_with(true).unwrap();
+    assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "three\n");
+    assert_eq!(fs::read_to_string(dir.join("built")).unwrap(), "mine\n");
+
+    #[cfg(unix)]
+    {
+        fs::remove_dir_all(dir.join("d")).unwrap();
+        fs::create_dir(other.0.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(other.0.join("elsewhere"), dir.join("d")).unwrap();
+        for force in [false, true] {
+            assert!(matches!(
+                project_with(force),
+                Err(CheckoutError::Blocked(_))
+            ));
+        }
+        assert!(!other.0.join("elsewhere/b.txt").exists());
+    }
+}
+
+#[cfg(unix)]
+mod shared {
+    use super::*;
+    use avcs_repo::{Instead, SharedMode, SharedPath, share, unshare};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    impl Work {
+        fn share(&self, path: &str, key_from: &[&str], mode: SharedMode) {
+            let key_from = key_from.iter().map(|&p| p.to_owned()).collect();
+            share(&self.store, SharedPath::new(path, key_from, mode).unwrap()).unwrap();
+        }
+    }
+
+    fn there(path: PathBuf) -> bool {
+        fs::symlink_metadata(path).is_ok()
+    }
+
+    #[test]
+    fn a_shared_path_leads_to_the_cache_for_the_files_of_the_view() {
+        let work = Work::new();
+        work.put("lock", "1");
+        work.share("in/deps", &["lock", "none"], SharedMode::Symlink);
+        let first = work.check_out().shared.remove(0);
+        assert_eq!((first.populated, &first.instead), (false, &None));
+        assert_eq!(first.missing, ["none"]);
+        work.write("in/deps/lib", "x");
+        assert_eq!(fs::read(first.cache.join("lib")).unwrap(), b"x");
+        let again = work.check_out().shared.remove(0);
+        assert_eq!((again.populated, &again.cache), (true, &first.cache));
+
+        // Other files, another cache. The first one stays, and is found again.
+        work.put("lock", "2");
+        let second = work.check_out().shared.remove(0);
+        assert_eq!((second.populated, second.instead), (false, None));
+        assert!(second.cache != first.cache && !there(work.at("in/deps/lib")));
+        work.put("lock", "1");
+        work.check_out();
+        assert_eq!(work.read("in/deps/lib"), "x");
+
+        // Also if the cache that the link led to is gone.
+        fs::remove_dir_all(first.cache.parent().unwrap()).unwrap();
+        work.put("lock", "2");
+        assert_eq!(work.check_out().shared[0].instead, None);
+        assert_eq!(
+            fs::canonicalize(work.at("in/deps")).unwrap(),
+            fs::canonicalize(&second.cache).unwrap()
+        );
+    }
+
+    #[test]
+    fn what_somebody_put_in_place_of_a_shared_path_stays() {
+        let work = Work::new();
+        let outside = common::Dir::new();
+        work.put("a", "1");
+        work.share("dir", &[], SharedMode::Symlink);
+        work.share("link", &[], SharedMode::Symlink);
+        work.share("up/deps", &[], SharedMode::Copy);
+        fs::create_dir(work.at("dir")).unwrap();
+        work.write("dir/own", "mine");
+        symlink(&outside.0, work.at("link")).unwrap();
+        symlink(&outside.0, work.at("up")).unwrap();
+        let instead: Vec<_> = work.check_out().shared;
+        let instead: Vec<_> = instead.into_iter().map(|one| one.instead).collect();
+        let to = Instead::Link(outside.0.clone());
+        assert_eq!(
+            instead,
+            [Some(Instead::Other), Some(to), Some(Instead::Other)]
+        );
+        assert_eq!(work.read("dir/own"), "mine");
+        assert_eq!(fs::read_link(work.at("link")).unwrap(), outside.0);
+        assert_eq!(fs::read_dir(&outside.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_copy_of_a_cache_is_like_it_and_stays_as_it_was_changed() {
+        let work = Work::new();
+        work.share("deps", &[], SharedMode::Copy);
+        let cache = work.store.root().join("shared/unkeyed/deps");
+        fs::create_dir_all(cache.join("bin")).unwrap();
+        fs::write(cache.join("tool"), "t").unwrap();
+        fs::set_permissions(cache.join("tool"), PermissionsExt::from_mode(0o755)).unwrap();
+        symlink("../tool", cache.join("bin/tool")).unwrap();
+        fs::set_permissions(cache.join("bin"), PermissionsExt::from_mode(0o700)).unwrap();
+        assert_eq!(work.check_out().shared[0].instead, None);
+        let link = fs::read_link(work.at("deps/bin/tool")).unwrap();
+        assert_eq!(link, PathBuf::from("../tool"));
+        let mode = fs::metadata(work.at("deps/tool")).unwrap().permissions();
+        assert_eq!(mode.mode() & 0o777, 0o755);
+        let mode = fs::metadata(work.at("deps/bin")).unwrap().permissions();
+        assert_eq!(mode.mode() & 0o777, 0o700);
+        work.write("deps/tool", "changed");
+        assert_eq!(work.check_out().shared[0].instead, None);
+        assert_eq!(work.read("deps/tool"), "changed");
+        assert_eq!(fs::read(cache.join("tool")).unwrap(), b"t");
+
+        // One that could not be copied is not taken for a whole one.
+        fs::remove_dir_all(work.at("deps")).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(cache.join("z")).unwrap();
+        assert!(work.check_out_with(false).is_err());
+        assert_eq!(fs::read_dir(&work.dir.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_pipe_in_a_cache_is_not_read() {
+        let work = Work::new();
+        work.share("deps", &[], SharedMode::Copy);
+        let cache = work.store.root().join("shared/unkeyed/deps");
+        fs::create_dir_all(&cache).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(cache.join("pipe"))
+            .status();
+        assert!(made.unwrap().success());
+        // Reading it would never end.
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(work.check_out_with(false).is_err()));
+        let wait = std::time::Duration::from_secs(30);
+        assert_eq!(ended.recv_timeout(wait), Ok(true));
+    }
+
+    #[test]
+    fn a_file_of_the_view_in_a_shared_path_is_neither_written_nor_removed() {
+        let work = Work::new();
+        work.put("deps/a", "1");
+        work.put("deps/b", "1");
+        work.put("depstore", "1");
+        work.check_out();
+        work.share("deps", &[], SharedMode::Symlink);
+        work.put("deps/a", "2");
+        work.delete("deps/b");
+        let written = work.check_out();
+        assert_eq!(work.read("deps/b"), "1");
+        assert_eq!(written.in_shared, ["deps/a"]);
+        assert_eq!(written.files, ["depstore"]);
+        assert_eq!(written.shared[0].instead, Some(Instead::Other));
+        work.delete("deps/a");
+        assert!(work.check_out().kept.is_empty());
+        assert_eq!(work.read("deps/a"), "1");
+
+        // Nor does it get into the cache.
+        fs::remove_dir_all(work.at("deps")).unwrap();
+        work.put("deps/a", "3");
+        let written = work.check_out();
+        assert_eq!(written.in_shared, ["deps/a"]);
+        assert_eq!(fs::read_dir(&written.shared[0].cache).unwrap().count(), 0);
+
+        // It is written once the path is not shared any more.
+        assert!(unshare(&work.store, "deps").unwrap());
+        assert!(matches!(
+            work.check_out_with(false),
+            Err(CheckoutError::Blocked(_))
+        ));
+        fs::remove_file(work.at("deps")).unwrap();
+        work.check_out();
+        assert_eq!(work.read("deps/a"), "3");
+    }
+
+    #[test]
+    fn nothing_is_written_if_the_shared_paths_are_not_known() {
+        let work = Work::new();
+        work.put("a", "1");
+        let bad = br#"{"version":1,"shared":[{"path":"../x"}]}"#;
+        for config in [&b"{"[..], bad] {
+            work.store.write_aux("shared-paths.json", config).unwrap();
+            assert!(work.check_out_with(false).is_err());
+            assert!(!there(work.at("a")));
+        }
+    }
+
+    #[test]
+    fn a_shared_path_is_one_that_a_working_directory_can_have() {
+        let new = |path: &str| SharedPath::new(path, Vec::new(), SharedMode::Symlink);
+        for path in [
+            "", "/", "/a", "../a", "a/../b", ".git/a", ".avcs", ".avcs2", " a", "a ",
+        ] {
+            assert!(new(path).is_err(), "{path:?}");
+        }
+        assert_eq!(new("a\\b/").unwrap().path, "a/b");
+
+        // Some systems take this for `.git`.
+        let work = Work::new();
+        work.share("git~1/hooks", &[], SharedMode::Symlink);
+        assert_eq!(work.check_out().shared[0].instead, Some(Instead::Other));
+        assert!(!there(work.at("git~1")));
+    }
+
+    #[test]
+    fn two_at_once_do_not_lose_what_the_other_shared() {
+        let work = Work::new();
+        let names: Vec<String> = (0..8).map(|n| format!("d{n}")).collect();
+        std::thread::scope(|s| {
+            for name in &names {
+                let new = SharedPath::new(name, Vec::new(), SharedMode::Symlink).unwrap();
+                s.spawn(|| share(&work.store, new).unwrap());
+            }
+        });
+        let shared = avcs_repo::shared_paths(&work.store).unwrap();
+        let mut shared: Vec<String> = shared.into_iter().map(|one| one.path).collect();
+        shared.sort();
+        assert_eq!(shared, names);
+
+        // What changes nothing is not written.
+        let file = work.store.root().join("shared-paths.json");
+        let text = fs::read_to_string(&file).unwrap() + " ";
+        fs::write(&file, &text).unwrap();
+        assert!(!unshare(&work.store, "none").unwrap());
+        assert_eq!(fs::read_to_string(&file).unwrap(), text);
+    }
+
+    #[test]
+    fn the_order_and_number_of_the_files_does_not_change_the_cache() {
+        let work = Work::new();
+        work.put("\u{1f600}", "1");
+        work.put("\u{ff21}", "2");
+        work.share("a", &["\u{1f600}", "\u{ff21}"], SharedMode::Symlink);
+        work.share(
+            "b",
+            &["\u{ff21}", "\u{1f600}", "\u{ff21}"],
+            SharedMode::Symlink,
+        );
+        let shared = work.check_out().shared;
+        assert_eq!(shared[0].cache.parent(), shared[1].cache.parent());
+    }
 }

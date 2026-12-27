@@ -5,11 +5,10 @@ use std::path::{Path, PathBuf};
 
 use avcs_objects::Actor;
 use avcs_repo::{
-    Capture, CaptureError, Captured, CheckoutError, Concern, Fold, Signer, WriteError, Writer,
-    Written, check_out, contention, export, fold_checkpoint, get_view,
+    Capture, CaptureError, Captured, CheckoutError, Concern, Fold, Instead, Linked, Signer,
+    WriteError, Writer, Written, check_out, contention, export, fold_checkpoint, get_view,
 };
 use avcs_store::ObjectStore;
-use serde_json::Value as Json;
 
 use crate::Output;
 use crate::args::Args;
@@ -18,6 +17,7 @@ use crate::error::CliError;
 use crate::git::{self, Ignored};
 use crate::keys::Keys;
 use crate::open::open_to_write;
+use crate::setup::ignore_caches;
 use crate::views::{Scope, fold, ready};
 
 /// How many files are named, where there can be many.
@@ -27,8 +27,7 @@ const NAMED: usize = 10;
 pub fn checkout(args: &Args, output: &mut Output) -> Result<(), CliError> {
     let at = args.needed_value("--at")?;
     let store = ready(output)?;
-    // Their files must not be mixed with what an install put there.
-    refuse_shared(&store, "written")?;
+    ignore_caches(&store)?;
     let mut view = args.name(1).unwrap_or("main").to_owned();
     let (fold, what) = match at {
         None => (fold(&store, &view, None, output)?, view.clone()),
@@ -57,6 +56,13 @@ pub fn checkout(args: &Args, output: &mut Output) -> Result<(), CliError> {
         written.files.len()
     ));
     tell(&written, output);
+    for one in &written.shared {
+        let (state, why) = state_of(one);
+        if state != READY || !one.missing.is_empty() {
+            output.note(format!("shared: {} ({state})", one.path));
+            why.iter().for_each(|why| output.note_more(why));
+        }
+    }
     if !written.kept.is_empty() {
         let kept = &written.kept;
         output.note(format!(
@@ -76,7 +82,6 @@ pub fn commit(args: &Args, output: &mut Output) -> Result<(), CliError> {
         CliError::told("usage: avcs commit -m <message> [--author <id>] [--line <line>] [--intent <oid>] [--allow-mass-delete]")
     })?;
     let store = open_to_write(&dir, NOTHING, output)?;
-    refuse_shared(&store, "committed")?;
     let keys = Keys::of(&store)?;
     let author = keys.author(args.needed_value("--author")?)?;
     let signer = keys.signer(&author.id)?;
@@ -134,7 +139,6 @@ pub fn import(args: &Args, output: &mut Output) -> Result<(), CliError> {
         CliError::told("usage: avcs import <source-dir> [-m message] [--author id]")
     })?;
     let store = open_to_write(&home, NOTHING, output)?;
-    refuse_shared(&store, "committed")?;
     let dir = home.join(from);
     let keys = Keys::of(&store)?;
     let author = keys.author(args.needed_value("--author")?)?;
@@ -380,7 +384,7 @@ pub fn export_to(
 }
 
 /// Tell about files of the view that are not there. The command has failed then.
-fn tell(written: &Written, output: &mut Output) {
+pub fn tell(written: &Written, output: &mut Output) {
     let mut say = |paths: &[String], why: &str| {
         if !paths.is_empty() {
             let (n, names) = (paths.len(), some(paths).join(", "));
@@ -393,10 +397,52 @@ fn tell(written: &Written, output: &mut Output) {
         &written.same_place,
         "this file system takes the path for that of another file of the view",
     );
+    if let Some(first) = written.in_shared.first() {
+        output.note(format!(
+            "{} recorded file(s) live inside a shared path and were NOT written (e.g. {first}).",
+            written.in_shared.len()
+        ));
+        output.note_more(
+            "that history predates this shared-path rule; capture can no longer add to it.",
+        );
+    }
+}
+
+pub const READY: &str = "ready";
+
+/// What a shared path is good for, and what the user should know about it.
+pub fn state_of(one: &Linked) -> (&'static str, Vec<String>) {
+    let state = match (&one.instead, one.populated) {
+        (Some(_), _) => "NOT LINKED",
+        (None, true) => READY,
+        (None, false) => "EMPTY — run your install once",
+    };
+    let mut why = Vec::new();
+    if one.unkeyed {
+        why.push("no keyFrom, so every workspace shares this one cache".to_owned());
+    }
+    if !one.missing.is_empty() {
+        let missing = one.missing.join(", ");
+        why.push(format!(
+            "keyFrom absent from the view, hashed as empty: {missing}"
+        ));
+    }
+    let path = &one.path;
+    match &one.instead {
+        Some(Instead::Link(to)) => why.push(format!(
+            "{path} is a symlink to {}, outside this store's cache — left alone",
+            to.display()
+        )),
+        Some(Instead::Other) => why.push(format!(
+            "{path} exists and is not a link to the cache — left alone (your data)"
+        )),
+        None => (),
+    }
+    (state, why)
 }
 
 /// `e`, with every file that it is about and what to do.
-fn explained(e: CheckoutError) -> CliError {
+pub fn explained(e: CheckoutError) -> CliError {
     let (paths, what, then) = match &e {
         CheckoutError::Changed(paths) => (
             paths,
@@ -423,22 +469,4 @@ fn some(paths: &[String]) -> Vec<String> {
         some.push(format!("… and {} more", paths.len() - NAMED));
     }
     some
-}
-
-fn refuse_shared(store: &ObjectStore, what: &str) -> Result<(), CliError> {
-    match has_shared_paths(store)? {
-        true => Err(CliError::told(format!(
-            "this repo has shared paths, which the Rust version does not know yet — nothing was {what}"
-        ))),
-        false => Ok(()),
-    }
-}
-
-fn has_shared_paths(store: &ObjectStore) -> Result<bool, CliError> {
-    let Some(raw) = store.read_aux("shared-paths.json")? else {
-        return Ok(false);
-    };
-    // The reference takes one that it cannot read for none. Here it is not known, so be careful.
-    let all: Json = serde_json::from_slice(&raw).unwrap_or(Json::Bool(true));
-    Ok(all["shared"].as_array().is_none_or(|all| !all.is_empty()))
 }

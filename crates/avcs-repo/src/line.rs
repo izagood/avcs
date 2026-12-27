@@ -7,8 +7,11 @@ use avcs_objects::{
     Actor, ActorKind, Checkpoint, Evidence, Line, Operation, OperationStatus, RoleName, ViewQuery,
 };
 use avcs_reducer::policy::MATERIALIZER_VERSION;
+use avcs_store::lock::LockOptions;
 
-use crate::read::{Source, get_view, if_present, read, read_typed, typed};
+use crate::read::{
+    LANDED, Source, get_view, if_present, landed, read, read_typed, typed, workspace_names,
+};
 use crate::view::{Fold, FoldOptions, fold_view};
 use crate::write::{WriteError, Writer};
 use crate::{RepoError, Trust};
@@ -152,6 +155,27 @@ impl Writer<'_> {
         self.view(name, query, None)?;
         self.flush()?;
         Ok(oid)
+    }
+
+    /// Let the operations of the workspace `name` join the base view, for good. Returns whether they
+    /// had not yet. What was put here before is [flushed](Self::flush) first, and so is this.
+    pub fn land(&mut self, name: &str) -> Result<bool, WriteError> {
+        self.flush()?;
+        // Two at once must not lose the name of the other.
+        let _alone = self.store.lock(LANDED, &LockOptions::default())?;
+        let mut names = landed(Source::new(self.store))?;
+        if names.contains(name) {
+            return Ok(false);
+        }
+        if !workspace_names(self.store)?.contains(name) {
+            return Err(WriteError::NoWorkspace(name.to_owned()));
+        }
+        names.insert(name.to_owned());
+        let names = serde_json::to_vec(&names).expect("names can be written as JSON");
+        let oid = self.blob(&names)?;
+        self.set_ref(LANDED.to_owned(), &oid);
+        self.flush()?;
+        Ok(true)
     }
 
     /// Do what the operation `oid` does on `line` as well, as a new operation by `actor` on top of

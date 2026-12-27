@@ -209,14 +209,28 @@ pub fn active_policy(store: &ObjectStore) -> Result<Policy, RepoError> {
     }
 }
 
+/// The ref to the names of the landed workspaces, and the lock for changing it.
+pub(crate) const LANDED: &str = "workspaces.landed";
+
 /// The workspaces whose operations have joined their line.
 pub fn landed_workspaces(store: &ObjectStore) -> Result<BTreeSet<String>, RepoError> {
     landed(Source::new(store))
 }
 
+/// The workspaces that operations were made in. There is nothing else that a workspace is stored as.
+pub fn workspace_names(store: &ObjectStore) -> Result<BTreeSet<String>, RepoError> {
+    let mut names = BTreeSet::new();
+    for op in store.list(Some("operation"))? {
+        let op = op?;
+        let name = op.str_field("workspace").filter(|n| !n.is_empty());
+        names.extend(name.map(str::to_owned));
+    }
+    Ok(names)
+}
+
 /// [`landed_workspaces`], as far as `store` goes on.
 pub(crate) fn landed(store: Source) -> Result<BTreeSet<String>, RepoError> {
-    let Some(oid) = store.get_ref("workspaces.landed")? else {
+    let Some(oid) = store.get_ref(LANDED)? else {
         return Ok(BTreeSet::new());
     };
     let (content, _) = Contents::default().read(store, &oid, |_| Ok(()))?;

@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::env;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -88,7 +89,7 @@ fn command(dir: &Path) -> Result<Command, Refused> {
 }
 
 /// What `git <args>` prints in `dir`, if it succeeds.
-fn git(dir: &Path, args: &[&str]) -> Option<String> {
+pub fn git(dir: &Path, args: &[&str]) -> Option<String> {
     String::from_utf8(output(dir, args)?).ok()
 }
 
@@ -98,9 +99,24 @@ fn output(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
 }
 
 /// The line that `git <args>` prints in `dir`, unless it is empty.
-fn line(dir: &Path, args: &[&str]) -> Option<String> {
+pub fn line(dir: &Path, args: &[&str]) -> Option<String> {
     let text = git(dir, args)?.trim().to_owned();
     (!text.is_empty()).then_some(text)
+}
+
+/// The name that git has for `content` as the file `path` of `dir`.
+pub fn name_of(dir: &Path, path: &str, content: &[u8]) -> Option<String> {
+    let mut git = command(dir)
+        .ok()?
+        .args(["hash-object", "--stdin", "--path", path])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let fed = git.stdin.take()?.write_all(content);
+    let done = git.wait_with_output().ok()?;
+    let is_done = fed.is_ok() && done.status.success();
+    is_done.then(|| String::from_utf8_lossy(&done.stdout).trim().to_owned())
 }
 
 /// The branch that is checked out.
@@ -128,6 +144,29 @@ pub fn main_checkout(dir: &Path) -> Option<PathBuf> {
     let main = fs::canonicalize(dir.join(common)).ok()?;
     let main = main.parent()?.to_path_buf();
     (fs::canonicalize(dir).ok()? != main).then_some(main)
+}
+
+/// Keep `path`, which begins with `/`, out of git in every working tree of the repository that `dir`
+/// belongs to, if there is one.
+pub fn exclude(dir: &Path, path: &str, why: &str) -> Result<(), CliError> {
+    let Some(common) = line(dir, &["rev-parse", "--git-common-dir"]) else {
+        return Ok(());
+    };
+    let info = dir.join(common).join("info");
+    let file = info.join("exclude");
+    let mut text = match fs::read(&file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        found => found.map_err(CliError::at(&file))?,
+    };
+    if text.split(|b| *b == b'\n').any(|l| l == path.as_bytes()) {
+        return Ok(());
+    }
+    if !text.is_empty() && !text.ends_with(b"\n") {
+        text.push(b'\n');
+    }
+    text.extend(format!("\n# {why}\n{path}\n").bytes());
+    fs::create_dir_all(&info).map_err(CliError::at(&info))?;
+    fs::write(&file, text).map_err(CliError::at(&file))
 }
 
 /// The commit that the branch of `dir` left the first of `trunks` at that is here.
@@ -181,6 +220,22 @@ pub fn write_files(dir: &Path, commit: &str, to: &Path) -> Result<PathBuf, CliEr
     Ok(files)
 }
 
+/// Why git tells nothing about `dir`, although there is a `.git`.
+pub fn silent(dir: &Path) -> Option<String> {
+    let is_there = dir.ancestors().any(|above| above.join(".git").exists());
+    if !is_there || line(dir, &["rev-parse", "--git-dir"]).is_some() {
+        return None;
+    }
+    Some(match command(dir) {
+        Err(Refused::Unclear(other)) => format!(
+            "{} has a HEAD and refs or commondir, so git could take it for a repository — rename one \
+             of them, or move it",
+            other.display()
+        ),
+        _ => "there is a .git, but git does not take it for a repository".to_owned(),
+    })
+}
+
 /// What git ignores below `dir`.
 pub struct Ignored(HashSet<String>);
 
@@ -190,18 +245,11 @@ impl Ignored {
     pub fn of(dir: &Path) -> Result<Self, CliError> {
         let inside = line(dir, &["rev-parse", "--is-inside-work-tree"]);
         if inside.as_deref() != Some("true") {
-            let is_there = dir.ancestors().any(|above| above.join(".git").exists());
-            return match inside.is_none() && is_there {
-                true => Err(CliError::told(match command(dir) {
-                    Err(Refused::Unclear(other)) => format!(
-                        "git does not tell which files it ignores: {} has a HEAD and refs or commondir, \
-                         so git could take it for a repository — rename one of them, or move it",
-                        other.display()
-                    ),
-                    _ => "this is a working tree of git, but git does not tell which files it ignores"
-                        .to_owned(),
-                })),
-                false => Ok(Self(HashSet::new())),
+            return match inside.is_none().then(|| silent(dir)).flatten() {
+                Some(why) => Err(CliError::told(format!(
+                    "git does not tell which files it ignores: {why}"
+                ))),
+                None => Ok(Self(HashSet::new())),
             };
         }
         let list = [

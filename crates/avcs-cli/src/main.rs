@@ -13,9 +13,11 @@ mod keys;
 mod members;
 mod open;
 mod plain;
+mod purge;
 mod roots;
 mod setup;
 mod views;
+mod workspace;
 mod worktree;
 
 use std::io::{self, Write};
@@ -54,6 +56,11 @@ impl Output {
     /// Print a line for the person only, so that a script reading the output does not get it.
     fn note(&mut self, line: impl AsRef<str>) {
         self.complain("avcs", line.as_ref());
+    }
+
+    /// Go on with what was [noted](Self::note).
+    fn note_more(&mut self, line: impl AsRef<str>) {
+        self.err.push_str(&format!("  {}\n", plain(line.as_ref())));
     }
 
     /// Say why the command did not do what it was asked to.

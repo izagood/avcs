@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
 
 use avcs_core::identity::PublicKey;
 use avcs_core::value::Map;
@@ -10,6 +11,7 @@ use avcs_core::{CoreError, MAX_WEIGHT, Value, assert_interop_safe, compute_oid, 
 
 use crate::StoreError;
 use crate::condition::{Condition, condition, decode, object_in};
+use crate::error::AtPath;
 use crate::fsio::{Durability, Swaps, is_taken, is_temporary, mkdir, names, read_opt};
 use crate::leftovers::{Supplanted, needs_roots, remove};
 use crate::lock::{COPIES, LockGuard, LockOptions};
@@ -332,6 +334,16 @@ impl<'a> Judge<'a> {
     }
 }
 
+/// Make the file count as written now. Returns `false` if it is not there. Any other failure is let
+/// be: the content is stored, also where this may only be read.
+fn renew(path: &Path) -> bool {
+    let file = fs::OpenOptions::new().write(true).open(path);
+    match file.and_then(|file| file.set_modified(SystemTime::now())) {
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        Ok(()) => true,
+    }
+}
+
 impl ObjectStore {
     /// The store belonging to `repo_dir`. Touches no files; see [`init`](Self::init).
     pub fn new(repo_dir: impl AsRef<Path>) -> Self {
@@ -432,7 +444,8 @@ impl ObjectStore {
     /// Store an object and return its oid. Storing the same content again is a no-op, except
     /// that a membership signed by a root key, a redaction signed by an admin, or another object
     /// signed by the member it names replaces a copy that is not, and that a copy which can no
-    /// longer be read is written again. A blob that a redaction or an undo names is left as it is:
+    /// longer be read is written again. The loose copy of a blob counts as written now, see
+    /// [`loose_age`](Self::loose_age). A blob that a redaction or an undo names is left as it is:
     /// what was there may have been the mark of its eviction. If the object cannot be read after
     /// all this, the error is [`StoreError::Unreadable`]; [`Put::unreadable`] tells what to do
     /// then.
@@ -494,8 +507,8 @@ impl ObjectStore {
         Ok(in_place(results))
     }
 
-    /// Compare `p` with what is stored. `evicted` holds the blobs that the redactions and undos
-    /// stored in the same call name.
+    /// Compare `p` with what is stored. If that is the same blob, it counts as written now. `evicted`
+    /// holds the blobs that the redactions and undos stored in the same call name.
     pub(crate) fn standing(
         &self,
         p: &Prepared,
@@ -520,6 +533,11 @@ impl ObjectStore {
                 old => Ok(old),
             });
         match old {
+            // Nothing may name this content yet, and it is about to be used.
+            Ok(_) if p.value.str_field("type") == Some("blob") => {
+                let stays = renew(&self.path_for(&p.oid)?) || self.has(&p.oid)?;
+                Ok(wanted_if(!stays, Standing::Settled))
+            }
             Ok(old) => Ok(wanted_if(judge.supersedes(p, &old)?, Standing::Settled)),
             Err(StoreError::Corrupt { .. }) => {
                 let replace = match p.value.str_field("type") {
@@ -876,6 +894,18 @@ impl ObjectStore {
     /// read and that a person decided to replace (see [`Put::unreadable`]).
     pub fn delete_object(&self, oid: &str) -> Result<(), StoreError> {
         remove(&self.path_for(oid)?).map(drop)
+    }
+
+    /// How long ago the loose copy of `oid` was written, if there is one. For a blob that is when it
+    /// was last stored, also if it was there already, as far as the time of the file could be set. A
+    /// time in the future counts as now.
+    pub fn loose_age(&self, oid: &str) -> Result<Option<Duration>, StoreError> {
+        let path = self.path_for(oid)?;
+        match fs::symlink_metadata(&path).and_then(|found| found.modified()) {
+            Ok(written) => Ok(Some(written.elapsed().unwrap_or_default())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).at(path),
+        }
     }
 
     /// Read an object. A loose copy shadows a packed one.

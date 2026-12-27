@@ -38,6 +38,31 @@ pub enum WriteError {
     /// There is a view of this name that does not show a line, so the line could not be seen.
     #[error("a view that is not of a line has this name already: {0}")]
     ViewExists(String),
+    /// No operation was made in a workspace of this name. Landing cannot be taken back, so whatever
+    /// came under this name later would be landed as well.
+    #[error("no operation is in a workspace of this name: {0}")]
+    NoWorkspace(String),
+    /// Others may have these operations.
+    #[error("{count} of these op(s) have already been pushed ({first} → {})", .hubs.join(", "))]
+    Pushed {
+        /// How many they are.
+        count: usize,
+        /// The first of them.
+        first: String,
+        /// The hubs that have them.
+        hubs: Vec<String>,
+    },
+    /// Another view has this operation as well, so its content has to stay.
+    #[error("{operation} is also in {view}")]
+    InOtherView {
+        /// The operation.
+        operation: String,
+        /// The view.
+        view: String,
+    },
+    /// No commit that is left was made here, but maybe where this comes from.
+    #[error("{0} has no commit of its own left to undo")]
+    NothingToUndo(String),
     /// The repository could not be read, or not be written.
     #[error(transparent)]
     Repo(#[from] RepoError),
@@ -154,6 +179,11 @@ impl<'s> Writer<'s> {
     /// Put `obj` with the others as it is.
     pub(crate) fn put(&mut self, obj: impl Into<AnyObject>) -> Result<String, WriteError> {
         Ok(self.batch.put(&obj.into().to_value()?)?)
+    }
+
+    /// [`put`](Self::put) for a type of object that only has fields.
+    pub(crate) fn put_value(&mut self, obj: &Value) -> Result<String, WriteError> {
+        Ok(self.batch.put(obj)?)
     }
 
     /// `obj` with its oid and, if somebody signs, a signature.

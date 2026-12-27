@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::RepoError;
 use crate::read::{Condition, Contents, Inspection, Source, if_present, read, read_typed};
+use crate::shared::{Linked, SharedPath, link, shared_paths};
 use crate::write::{is_path, oid_of_content};
 
 /// Which files the last checkout wrote, and what was in them. The reference has the same file.
@@ -86,6 +87,10 @@ pub struct Written {
     /// Files that the last checkout wrote and are not in this view, but stay because they were
     /// changed since. Tell the user.
     pub kept: Vec<String>,
+    /// Files of the view that were not written because they are in a shared path. Tell the user.
+    pub in_shared: Vec<String>,
+    /// The shared paths.
+    pub shared: Vec<Linked>,
 }
 
 /// Bring the files of `reduction` into `dir`, the working directory of `store`, and take away those
@@ -93,7 +98,8 @@ pub struct Written {
 ///
 /// If this would overwrite a file that is not stored, nothing is changed, unless `force` is set. A
 /// file is stored if it is as the last checkout left it, or if an operation has put this very
-/// content there. Everything else in the directory is left alone.
+/// content there. Everything else in the directory is left alone, also what is in a shared path. Each
+/// of these is put there if nothing is.
 pub fn check_out(
     store: &ObjectStore,
     dir: &Path,
@@ -103,6 +109,7 @@ pub fn check_out(
     let _lock = store.lock("checkout", &LockOptions::default())?;
     let record = Record::read(store)?;
     let mut to = Target::new(store, dir, reduction);
+    to.shared = shared_paths(store)?;
     let removed = to.plan(&record, force)?;
 
     // Until all is done a file may hold the one or the other.
@@ -118,12 +125,40 @@ pub fn check_out(
         to.remove(path)?;
     }
     to.leaving.clear();
-    let written = to.write_all()?;
+    let shared = std::mem::take(&mut to.shared);
+    let mut written = to.write_all()?;
     let there: HashSet<&String> = written.files.iter().collect();
     next.files.retain(|path, _| there.contains(path));
     next.before.clear();
-    next.absent = [&written.unsafe_paths[..], &written.same_place].concat();
+    let absent = [
+        &written.unsafe_paths,
+        &written.same_place,
+        &written.in_shared,
+    ];
+    next.absent = absent.into_iter().flatten().cloned().collect();
     next.write(store)?;
+    written.shared = link(store, dir, &shared, &reduction.tree)?;
+    Ok(written)
+}
+
+/// Write the files of `reduction` into `dir`, which is made if needed, next to what is there. Unlike
+/// [`check_out`], this takes nothing away and keeps no record, so `dir` can be any directory that
+/// somebody builds or works in.
+///
+/// If this would overwrite a file that is not stored, nothing is changed, unless `force` is set.
+pub fn project(
+    store: &ObjectStore,
+    dir: &Path,
+    reduction: &Reduction,
+    force: bool,
+) -> Result<Written, CheckoutError> {
+    let mut to = Target::new(store, dir, reduction);
+    to.shared = shared_paths(store)?;
+    to.plan(&Record::default(), force)?;
+    fs::create_dir_all(dir).map_err(at(dir))?;
+    let shared = std::mem::take(&mut to.shared);
+    let mut written = to.write_all()?;
+    written.shared = link(store, dir, &shared, &reduction.tree)?;
     Ok(written)
 }
 
@@ -313,6 +348,8 @@ impl<'a> Tree<'a> {
 struct Target<'a> {
     dir: &'a Path,
     tree: Tree<'a>,
+    /// What is in these is neither written nor removed.
+    shared: Vec<SharedPath>,
     /// The files that go away.
     leaving: HashSet<Id>,
     /// The files that stay or were written, by what they are.
@@ -327,6 +364,7 @@ impl<'a> Target<'a> {
         Self {
             dir,
             tree: Tree { store, reduction },
+            shared: Vec::new(),
             leaving: HashSet::new(),
             taken: HashMap::new(),
             todo: Vec::new(),
@@ -339,7 +377,12 @@ impl<'a> Target<'a> {
         let tree = &self.tree.reduction.tree;
         let known: Vec<&String> = record.files.keys().chain(record.before.keys()).collect();
         let mut removed = Vec::new();
-        for path in known.iter().filter(|p| !tree.contains_key(**p)) {
+        let is_shared = |path: &str| self.shared.iter().any(|one| one.has(path));
+        let (shared, own): (Vec<&String>, Vec<_>) = tree.keys().partition(|p| is_shared(p));
+        self.written.in_shared = shared.into_iter().cloned().collect();
+        let gone = known.iter().filter(|p| !tree.contains_key(**p));
+        let gone: Vec<_> = gone.filter(|p| !is_shared(p)).collect();
+        for path in gone {
             let full = self.dir.join(path);
             if !is_safe(path) || removed.contains(*path) {
                 continue;
@@ -357,7 +400,7 @@ impl<'a> Target<'a> {
 
         // Where two paths are one, the file that is there belongs to the one it was written for.
         let is_known: HashSet<&String> = known.into_iter().collect();
-        let (first, then): (Vec<&String>, _) = tree.keys().partition(|p| is_known.contains(p));
+        let (first, then): (Vec<&String>, _) = own.into_iter().partition(|p| is_known.contains(p));
         let (mut changed, mut blocked) = (Vec::new(), Vec::new());
         for path in first.into_iter().chain(then) {
             if !is_safe(path) {

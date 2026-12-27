@@ -12,6 +12,7 @@ mod capture;
 mod error;
 mod file;
 mod finalize;
+mod gc;
 mod head;
 mod integrate;
 mod lease;
@@ -20,7 +21,9 @@ mod lines;
 mod members;
 mod memo;
 mod read;
+mod shared;
 mod trust;
+mod undo;
 mod view;
 mod worktree;
 mod write;
@@ -33,6 +36,7 @@ pub use finalize::{
     FileChange, Files, Finalize, Leaving, Named, Refusal, Verdict, finalize, finalize_message,
     finalize_until, leaving, leaving_until, proposal,
 };
+pub use gc::{Unused, remove_unused};
 pub use integrate::{
     Contention, Contestant, Integrate, Integrated, Ruling, integrate, integrate_message,
     integrate_until, ticket_of,
@@ -40,11 +44,16 @@ pub use integrate::{
 pub use lease::{
     Concern, LeaseConflict, LeaseHolder, Rival, Warning, active_leases, contention, scopes_overlap,
 };
-pub use read::{active_policy, get_view, landed_workspaces};
+pub use read::{active_policy, get_view, landed_workspaces, workspace_names};
+pub use shared::{
+    Instead, Linked, SharedMode, SharedPath, drop_cache, remove_unused_caches, share, shared_paths,
+    unshare,
+};
 pub use trust::{Trust, missing_role};
+pub use undo::{Evicting, Undoing, Undone};
 pub use view::{
     Fold, FoldOptions, Missing, SetAside, Unknown, Unmerged, fold_checkpoint, fold_view,
     fold_view_until,
 };
-pub use worktree::{CheckoutError, Written, check_out, export};
+pub use worktree::{CheckoutError, Written, check_out, export, project};
 pub use write::{Signer, WriteError, Writer};
