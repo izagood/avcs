@@ -14,7 +14,8 @@ particular every change to the **reduce/merge algorithm** or the **operation for
 - **A release is cut by hand, by pushing a tag.** Nothing is published to npm, tagged, or
   released on merge. Set the version in `Cargo.toml`, merge that, and push `v<version>` on the
   merged commit: `.github/workflows/release.yml` builds the executables and makes the GitHub
-  Release, or stops if the tag and `Cargo.toml` differ. `package.json#version` stays at the last
+  Release, or stops if the tag and `Cargo.toml` differ. Every archive has the licenses of the crates in
+  it (`scripts/third-party-notices.mjs`). `package.json#version` stays at the last
   version of the TypeScript package. A
   determinism-affecting change MUST still carry `!` in its commit subject
   (`fix(merge)!: …`) and an entry under *Unreleased* below, so the next release can pick
