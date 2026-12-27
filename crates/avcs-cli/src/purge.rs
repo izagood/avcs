@@ -13,7 +13,7 @@ use avcs_store::ObjectStore;
 
 use crate::Output;
 use crate::error::CliError;
-use crate::git::{self, git, line};
+use crate::git::{self, git, line, silent};
 
 /// What was evicted.
 pub struct Purged {
@@ -130,7 +130,10 @@ fn changed(dir: &Path, commit: &str) -> Result<Vec<String>, CliError> {
 /// Look at what git has, and decide. `store` is where the objects are.
 fn plan(dir: &Path, store: &ObjectStore, purged: &Purged) -> Result<Plan, CliError> {
     if line(dir, &["rev-parse", "--is-inside-work-tree"]).as_deref() != Some("true") {
-        return Ok(Plan::Nothing);
+        return match silent(dir) {
+            Some(why) => Err(CliError::told(why)),
+            None => Ok(Plan::Nothing),
+        };
     }
     let Some(head) = line(dir, &["rev-parse", "--verify", "--quiet", "HEAD"]) else {
         return Ok(Plan::Nothing);

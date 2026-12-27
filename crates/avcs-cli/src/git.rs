@@ -220,6 +220,22 @@ pub fn write_files(dir: &Path, commit: &str, to: &Path) -> Result<PathBuf, CliEr
     Ok(files)
 }
 
+/// Why git tells nothing about `dir`, although there is a `.git`.
+pub fn silent(dir: &Path) -> Option<String> {
+    let is_there = dir.ancestors().any(|above| above.join(".git").exists());
+    if !is_there || line(dir, &["rev-parse", "--git-dir"]).is_some() {
+        return None;
+    }
+    Some(match command(dir) {
+        Err(Refused::Unclear(other)) => format!(
+            "{} has a HEAD and refs or commondir, so git could take it for a repository — rename one \
+             of them, or move it",
+            other.display()
+        ),
+        _ => "there is a .git, but git does not take it for a repository".to_owned(),
+    })
+}
+
 /// What git ignores below `dir`.
 pub struct Ignored(HashSet<String>);
 
@@ -229,18 +245,11 @@ impl Ignored {
     pub fn of(dir: &Path) -> Result<Self, CliError> {
         let inside = line(dir, &["rev-parse", "--is-inside-work-tree"]);
         if inside.as_deref() != Some("true") {
-            let is_there = dir.ancestors().any(|above| above.join(".git").exists());
-            return match inside.is_none() && is_there {
-                true => Err(CliError::told(match command(dir) {
-                    Err(Refused::Unclear(other)) => format!(
-                        "git does not tell which files it ignores: {} has a HEAD and refs or commondir, \
-                         so git could take it for a repository — rename one of them, or move it",
-                        other.display()
-                    ),
-                    _ => "this is a working tree of git, but git does not tell which files it ignores"
-                        .to_owned(),
-                })),
-                false => Ok(Self(HashSet::new())),
+            return match inside.is_none().then(|| silent(dir)).flatten() {
+                Some(why) => Err(CliError::told(format!(
+                    "git does not tell which files it ignores: {why}"
+                ))),
+                None => Ok(Self(HashSet::new())),
             };
         }
         let list = [

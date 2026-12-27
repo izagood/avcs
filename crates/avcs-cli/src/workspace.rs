@@ -17,6 +17,7 @@ use crate::commands::{here, trunk_of};
 use crate::error::CliError;
 use crate::git;
 use crate::open::{open, open_to_write};
+use crate::plain::word;
 use crate::purge::{Purged, settle_git};
 use crate::setup::{ignore_caches, is_committed};
 use crate::views::{Scope, fold, ready};
@@ -233,7 +234,7 @@ pub fn undo(args: &Args, output: &mut Output) -> Result<(), CliError> {
     }
     let of = match view {
         "main" => String::new(),
-        view => format!(" {view}"),
+        view => format!(" {}", word(view)),
     };
     output.say(format!(
         "working tree not touched — run `avcs checkout{of}` to re-project {view}"

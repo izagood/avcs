@@ -1148,6 +1148,17 @@ test("undo --purge 는 이 브랜치 끝에만 있는 내용을 git 에서도 �
   assert.equal(git(dir, "status", "--porcelain").out, "?? config.ts\n");
 });
 
+test("undo --purge 는 git 에 물을 수 없으면 그렇다고 알린다", async () => {
+  const { dir, bad } = await leaked();
+  await writeFile(join(dir, "HEAD"), "1\n");
+  await mkdir(join(dir, "refs"));
+  const done = rust(["undo", "--last", "--purge"], dir);
+  assert.match(done.out, /git: those bytes may be in git too, and avcs did NOT remove them/);
+  assert.ok(done.out.includes(`${await realpath(dir)} has a HEAD`), done.out);
+  assert.equal(await evicted(dir, bad[0]!), true);
+  assert.equal(inGit(dir), true);
+});
+
 test("undo --purge 는 첫 커밋뿐인 브랜치도 비운다", async () => {
   const dir = fresh();
   await mkdir(dir);
