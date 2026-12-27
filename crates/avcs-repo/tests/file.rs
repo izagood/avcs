@@ -3,14 +3,17 @@
 mod common;
 
 use std::cell::Cell;
+use std::path::Path;
 
-use avcs_core::identity::Keypair;
+use avcs_core::identity::{Keypair, sign_message};
 use avcs_reducer::Limit;
 use avcs_repo::{
-    FileLimits, FoldOptions, Refusal, RepoError, checkpoint_file, checkpoint_file_until, fold_view,
+    FileLimits, Finalize, FoldOptions, Refusal, RepoError, Verdict, checkpoint_file,
+    checkpoint_file_until, finalize, finalize_message, fold_view,
 };
+use avcs_store::ObjectStore;
 use avcs_store::redaction::apply_redactions;
-use common::Repo;
+use common::{Dir, Repo};
 use serde_json::{Value as Json, json};
 
 const LINES: &str = "1\n2\n3\n4\n5\n";
@@ -25,6 +28,46 @@ fn team() -> (Repo, Keypair) {
 
 fn read(r: &Repo, checkpoint: &str, path: &str) -> Answer {
     checkpoint_file(&r.store, "main", checkpoint, path, &FileLimits::default())
+}
+
+/// A copy of the repository without its members, and without the heads unless `heads`.
+struct Copy {
+    store: ObjectStore,
+    _dir: Dir,
+}
+
+fn without_members(r: &Repo, heads: bool) -> Copy {
+    fn copy(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap().map(Result::unwrap) {
+            let to = to.join(entry.file_name());
+            match entry.file_type().unwrap().is_dir() {
+                true => copy(&entry.path(), &to),
+                false => std::fs::copy(entry.path(), to).map(|_| ()).unwrap(),
+            }
+        }
+    }
+    let dir = Dir::new();
+    copy(&r.dir.0, &dir.0);
+    let store = ObjectStore::new(&dir.0);
+    for oid in store.list_oids(Some("membership")).unwrap() {
+        store.delete_object(&oid).unwrap();
+    }
+    for (name, _) in store.list_refs().unwrap() {
+        if name.starts_with("member:") || !heads && name.starts_with("head:") {
+            std::fs::remove_file(store.root().join("refs").join(&name)).unwrap();
+        }
+    }
+    let fold = fold_view(&store, "main", &FoldOptions::default()).unwrap();
+    assert!(!fold.governed);
+    Copy { store, _dir: dir }
+}
+
+impl Copy {
+    fn read(&self, checkpoint: &str, path: &str) -> Answer {
+        let limits = FileLimits::default();
+        checkpoint_file(&self.store, "main", checkpoint, path, &limits)
+    }
 }
 
 /// What the file has, if there is one.
@@ -152,8 +195,10 @@ fn the_view_has_to_show_what_is_accepted_and_nothing_else() {
         let hash = r.tree_hash();
         let ops = [r.write("f", "ai:a", Some(&ai), json!({})), rejected.clone()];
         let cp = r.checkpoint(&[&ops[0], &ops[1]], &hash);
+        let copy = without_members(&r, false);
         for path in ["f", "g", "h"] {
             assert_eq!(code(read(&r, &cp, path)), "statuses", "{statuses} {path}");
+            assert_eq!(code(copy.read(&cp, path)), "statuses", "{statuses} {path}");
         }
     }
     shows(json!(["accepted"]));
@@ -203,6 +248,12 @@ fn a_decision_of_a_reviewer_has_to_be_read() {
                 "{of_head} {path}: {answer:?}"
             );
         }
+        // Without members nobody can tell who made it, so it stops nobody.
+        for heads in [true, false] {
+            let copy = without_members(&r, heads);
+            assert_eq!(text(copy.read(&cp, "f")).unwrap(), "f");
+            assert_eq!(text(copy.read(&cp, "h")), None);
+        }
     }
 }
 
@@ -230,8 +281,10 @@ fn nothing_of_the_history_may_be_left_out() {
         .collect();
     let edits: Vec<&str> = edits.iter().map(String::as_str).collect();
     let cp = r.checkpoint(&edits, &r.tree_hash());
+    let copy = without_members(&r, false);
     for path in ["f", "g"] {
         assert_eq!(code(read(&r, &cp, path)), "unmerged");
+        assert_eq!(code(copy.read(&cp, path)), "unmerged");
     }
     // The history of this one does not name what is left out.
     let without = text(read(&r, &now(&r), "f")).unwrap();
@@ -469,6 +522,116 @@ fn without_members_the_tree_is_looked_at_too() {
     };
     assert_eq!(text(read(&fold.reduction.tree_hash)).unwrap(), "f");
     assert_eq!(code(read("h")), "tree");
+}
+
+/// Everything that is said of `f` and the other files: merged, decided, tested, promoted, deleted
+/// and contended. `say` is called after each step.
+fn history_of_all_kinds(r: &Repo, keys: [&Keypair; 3], mut say: impl FnMut()) {
+    let [ai, ci, reviewer] = keys;
+    let first = r.write_blob("f", &r.blob(LINES), &[], ai);
+    say();
+    let one = edit(r, &LINES.replace('1', "one"), &[&first], ai);
+    let five = edit(r, &LINES.replace('5', "five"), &[&first], ai);
+    say();
+    let g = r.write("g", "ai:a", Some(ai), json!({}));
+    let rejected = r.write("rejected", "ai:a", Some(ai), json!({}));
+    reject(r, &rejected, reviewer);
+    say();
+    let risky = r.risky("risky", "ai:a", Some(ai));
+    say();
+    r.passes(&risky, "ci:x", Some(ci));
+    let promoted = r.write("promoted", "human:x", None, json!({}));
+    r.promote(&promoted, "human:r", reviewer);
+    say();
+    // More edits than count at once, but built on each other.
+    let mut last = vec![one, five];
+    for n in 0..12 {
+        let deps: Vec<&str> = last.iter().map(String::as_str).collect();
+        last = vec![r.write_blob("f", &r.blob(&format!("{n}\n")), &deps, ai)];
+    }
+    say();
+    let delete = json!({ "type": "operation", "sessionOid": "s", "intentOid": r.intent(),
+        "actor": { "kind": "ai_agent", "id": "ai:a" },
+        "target": { "entityKind": "file", "entityId": "g" },
+        "body": { "kind": "delete_file", "path": "g" }, "causalDeps": [g],
+        "declaredPurpose": "p", "lamport": 3, "createdAt": "t" });
+    r.put(delete, Some(ai));
+    say();
+    // Two at once, of different people.
+    r.write_blob("x", &r.blob("1"), &[], ai);
+    r.write("x", "ci:x", Some(ci), json!({}));
+    say();
+}
+
+const PATHS: [&str; 7] = ["f", "g", "rejected", "risky", "promoted", "x", "none"];
+
+#[test]
+fn a_finalized_checkpoint_is_read_without_the_members_too() {
+    let (r, ai) = team();
+    let ci = r.member("ci:x", "proposer");
+    let reviewer = r.member("human:r", "reviewer");
+    let maintainer = r.member("human:m", "maintainer");
+    r.protection(json!({}));
+    let mut found = 0;
+    history_of_all_kinds(&r, [&ai, &ci, &reviewer], || {
+        let cp = now(&r);
+        let parent = r.store.get_ref("head:main").unwrap();
+        let message = finalize_message("main", &cp, parent.as_deref());
+        let request = Finalize {
+            view: "main",
+            checkpoint: &cp,
+            parent: parent.as_deref(),
+            by: "human:m",
+            signature: Some(&sign_message(&maintainer.private_key, &message).unwrap()),
+        };
+        let is_head = parent.as_ref() == Some(&cp);
+        assert!(is_head || finalize(&r.store, &request).unwrap() == Verdict::Finalized);
+        for heads in [true, false] {
+            let copy = without_members(&r, heads);
+            for path in PATHS {
+                let content = text(read(&r, &cp, path));
+                found += usize::from(content.is_some());
+                assert_eq!(text(copy.read(&cp, path)), content, "{path} {heads}");
+            }
+        }
+    });
+    assert_eq!(found, 40);
+}
+
+#[test]
+fn a_repository_that_never_had_members_is_read_too() {
+    let r = Repo::new();
+    let store = r.unrooted();
+    let key = common::keypair();
+    let mut all = Vec::new();
+    let mut found = 0;
+    history_of_all_kinds(&r, [&key; 3], || {
+        let fold = fold_view(&store, "main", &FoldOptions::default()).unwrap();
+        let heads: Vec<&str> = fold.reduction.head_ops.iter().map(String::as_str).collect();
+        let cp = r.checkpoint(&heads, &fold.reduction.tree_hash);
+        let before = store.get_ref("head:main").unwrap();
+        for finalized in [false, true] {
+            if finalized && before.as_ref() != Some(&cp) {
+                let request = Finalize {
+                    view: "main",
+                    checkpoint: &cp,
+                    parent: before.as_deref(),
+                    by: "human:m",
+                    signature: None,
+                };
+                assert_eq!(finalize(&store, &request).unwrap(), Verdict::Finalized);
+            }
+            for path in PATHS {
+                let limits = FileLimits::default();
+                let answer = text(checkpoint_file(&store, "main", &cp, path, &limits));
+                let has = fold.reduction.tree.contains_key(path);
+                assert_eq!(answer.is_some(), has, "{path} {finalized}");
+                found += usize::from(has);
+            }
+        }
+        all.push(cp);
+    });
+    assert_eq!((all.len(), found), (8, 40));
 }
 
 #[test]

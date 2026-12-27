@@ -43,7 +43,8 @@ impl Default for FileLimits {
 /// refused does not mean that the checkpoint can become the head: that also depends on who asks, the
 /// checks, the approvals and what becomes of the head there is.
 ///
-/// - Without members the history and the tree are looked at, and nothing else.
+/// - Without members all of this is looked at too, except the decisions that are not read here: who
+///   made them cannot be told, so they stop nobody. `finalize` looks at less then.
 /// - What came after the checkpoint is not in the file. But a decision or evidence that came later
 ///   can change what its operations give, and then it is refused.
 /// - If the file was redacted it is [`RepoError::Redacted`]. If this copy of it is damaged it is
@@ -88,15 +89,9 @@ pub fn checkpoint_file_until(
         view,
         within: &within,
     };
-    let fold = if trust.is_governed() {
-        let head = store.get_ref(&format!("head:{view}"))?;
-        let state = folds.state(&proposed, head.as_deref())?;
-        state.map(|state| state.fold)
-    } else {
-        folds.matching(&proposed)?.map(|(fold, _)| fold)
-    };
-    let mut found = match fold {
-        Ok(fold) => fold.reduction,
+    let head = store.get_ref(&format!("head:{view}"))?;
+    let mut found = match folds.state(&proposed, head.as_deref())? {
+        Ok(state) => state.fold.reduction,
         Err(refusal) => return Ok(Err(refusal)),
     };
     let Some(blob) = found.tree.remove(path) else {
