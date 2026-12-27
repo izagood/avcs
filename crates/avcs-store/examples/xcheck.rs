@@ -11,6 +11,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use avcs_core::base64::decode_lenient;
 use avcs_core::identity::PublicKey;
 use avcs_core::{Value, assert_interop_safe, canonicalize, decode_cbor, encode_cbor, identity};
+use avcs_import::{GitCli, GitTarget, ImportOptions, import_git_history};
 use avcs_objects::{AnyObject, Decision};
 use avcs_reducer::merge3::{OnConflict, diff_hunks, merge3};
 use avcs_reducer::policy::{MATERIALIZER_VERSION, compute_reliability, default_policy, owners_for};
@@ -296,6 +297,23 @@ fn run(req: &Json) -> Res<Json> {
             })
         }
         "write" => write(req)?,
+        "import" => {
+            let store = rooted(req)?;
+            let at = UNIX_EPOCH + Duration::from_millis(typed(&req["at"])?);
+            let reference = req["ref"].as_str();
+            let target = GitTarget::guess(text("source")?);
+            let mut history = GitCli::open(&target, reference, Some(GitCli::TIMEOUT))?;
+            let mut seen = Vec::new();
+            let mut tell = |n: usize, sha: &str| seen.push(json!([n, sha]));
+            let options = ImportOptions {
+                line: req["line"].as_str(),
+                actor: typed(&req["actor"])?,
+                on_commit: Some(&mut tell),
+            };
+            let done = import_git_history(&mut Writer::new(&store).at(at), &mut history, options)?;
+            json!({ "result": { "commits": done.commits, "operations": done.operations,
+                "intents": done.intents }, "leftOut": done.left_out, "seen": seen })
+        }
         "contention" => json!(contention(
             &rooted(req)?,
             &Concern {

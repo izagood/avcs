@@ -26,5 +26,6 @@ rustix = { workspace = true }
 
 [dev-dependencies]
 # examples/xcheck only. No version, so publishing drops them.
+avcs-import = { path = "../avcs-import" }
 avcs-reducer = { path = "../avcs-reducer" }
 avcs-repo = { path = "../avcs-repo" }
