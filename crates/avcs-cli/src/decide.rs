@@ -11,6 +11,7 @@ use crate::commands::here;
 use crate::error::CliError;
 use crate::keys::{Keys, actor};
 use crate::open::{open, open_to_write, tell_no_root};
+use crate::plain::word;
 use crate::views::{Scope, attributed, fold};
 
 /// One side of a conflict, for a person to tell by.
@@ -75,7 +76,7 @@ pub fn decide(args: &Args, output: &mut Output) -> Result<(), CliError> {
     })?;
     let signer = keys.signer(&who)?.ok_or_else(|| {
         CliError::Lines(vec![
-            format!("no local signing key for {who} — run `avcs key provision {who}`"),
+            format!("no local signing key for {who} — run `avcs key provision {}`", word(&who)),
             "  an unsigned decision is dropped by the trust gate: the conflict would stay open with nothing to show for it".into(),
         ])
     })?;
@@ -123,7 +124,8 @@ pub fn decide(args: &Args, output: &mut Output) -> Result<(), CliError> {
         output.say(format!("  reject {}", side.who()));
     }
     output.part(format!(
-        "run `avcs land --as {who}` to land the work this conflict was blocking"
+        "run `avcs land --as {}` to land the work this conflict was blocking",
+        word(&who)
     ));
     Ok(())
 }

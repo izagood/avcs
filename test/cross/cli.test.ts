@@ -4,6 +4,7 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { computeOid } from "../../src/core/canonical.ts";
 import { generateKeypair, signMessage, verifyMessage } from "../../src/core/identity.ts";
 import { Repo } from "../../src/api/repo.ts";
+import { redactedStub } from "../../src/store/applyRedactions.ts";
 import type { Actor, AnyObject, Intent, Operation } from "../../src/objects/types.ts";
 
 const RUST = process.env.AVCS_BIN ?? fileURLToPath(new URL("../../target/debug/avcs", import.meta.url));
@@ -738,6 +740,180 @@ test("commit 은 git 의 브랜치와 무시 규칙을 따른다", async () => {
   assert.deepEqual([again.code, /caught up/.test(again.err)], [0, false]);
 });
 
+test("trunk 를 담을 때는 지워진 내용의 파일만 뺀다", async () => {
+  const { dir, repo } = await sample();
+  const git = (cwd: string, ...args: string[]): string => {
+    const ran = run("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], cwd);
+    assert.equal(ran.code, 0, `${args.join(" ")}: ${ran.err}`);
+    return ran.out.trim();
+  };
+  git(dir, "init", "-q", "-b", "main");
+  assert.equal(rust(["checkout"], dir).code, 0);
+  // 뷰에 있던 파일 하나와, 뷰가 모르는 파일 하나.
+  for (const path of ["a.txt", "new.txt"]) await writeFile(join(dir, path), "a.txt\n");
+  await writeFile(join(dir, ".gitignore"), ".avcs/\n");
+  await writeFile(join(dir, "trunk.txt"), "trunk\n");
+  git(dir, "add", "-A");
+  git(dir, "commit", "-q", "-m", "trunk");
+  git(dir, "checkout", "-q", "-b", "topic");
+  const blobOid = await repo.putBlob("a.txt\n");
+  const redactionOid = await repo.store.put({ type: "redaction", blobOid, sha256: "0", length: 6, reason: "r", by: "human:h", createdAt: "2026-01-01T00:00:00.000Z" } as unknown as AnyObject);
+  await repo.store.overwriteAt(blobOid, redactedStub("r", redactionOid));
+
+  // 작업 폴더에 있으면 거절한다.
+  await writeFile(join(dir, "topic.txt"), "topic\n");
+  const refused = rust(["commit", "-m", "topic"], await copyOf(dir));
+  assert.deepEqual([refused.code, refused.out], [1, ""]);
+  assert.match(refused.err, /nothing was committed: the content of a\.txt/);
+
+  // 하나는 고치고 하나는 지웠다.
+  await writeFile(join(dir, "a.txt"), "fixed\n");
+  await rm(join(dir, "new.txt"));
+  const [r, t] = [await copyOf(dir), await copyOf(dir)];
+  const [ofRust, ofTs] = [rust(["commit", "-m", "topic"], r), ts(["commit", "-m", "topic"], t)];
+  assert.deepEqual([ofRust.code, ofTs.code], [0, 0], ofRust.err + ofTs.err);
+  assert.match(ofRust.err, /2 file\(s\) of trunk \w+ were left out of the base view, .*: a\.txt, new\.txt\n/);
+  assert.match(ofRust.out, /^ {2}A topic\.txt\n {2}M a\.txt\ncommitted 2 change\(s\) into workspace topic/);
+  const base = async (at: string): Promise<string[]> => [...(await (await Repo.open(at)).materialize()).tree.keys()].sort();
+  const all = [".gitignore", "a.txt", "b/한글.txt", "c.txt", "trunk.txt"];
+  assert.deepEqual(await base(r), all);
+  // TS 는 빼지 않고, 내용이 지워진 채로 뷰에 넣는다.
+  assert.deepEqual(await base(t), [...all, "new.txt"].sort());
+  assert.ok(await (await Repo.open(r)).gitCheckpoint(git(dir, "rev-parse", "main")));
+
+  // 다음부터는 다시 담지도 알리지도 않는다.
+  await writeFile(join(r, "topic.txt"), "again\n");
+  const again = rust(["commit", "-m", "again"], r);
+  assert.deepEqual([again.code, /trunk/.test(again.err)], [0, false], again.err);
+});
+
+/** `safe.bareRepository` 를 모르는 git 이 있는 환경. 받지 못한 부름은 `missed` 에 적힌다. */
+const oldGit = async (): Promise<{ env: Record<string, string>; missed: string }> => {
+  const dir = fresh();
+  await mkdir(dir);
+  const missed = join(dir, "missed");
+  const script = `#!/bin/sh
+[ "$1 $2" = "-c safe.bareRepository=explicit" ] || { echo "$*" >> "$MISSED"; exit 1; }
+shift 2
+PATH="$REAL_PATH" exec git "$@"
+`;
+  await writeFile(join(dir, "git"), script, { mode: 0o755 });
+  const path = process.env.PATH ?? "";
+  return { env: { PATH: `${dir}:${path}`, REAL_PATH: path, MISSED: missed }, missed };
+};
+const gitOk = (cwd: string, ...args: string[]): void => {
+  const ran = run("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "protocol.file.allow=always", ...args], cwd);
+  assert.equal(ran.code, 0, `${args.join(" ")}: ${ran.err}`);
+};
+/** `topic` 브랜치에 커밋이 하나 있고 `out` 을 무시하는 git 저장소. */
+const gitRepo = async (): Promise<string> => {
+  const work = fresh();
+  await mkdir(join(work, "sub"), { recursive: true });
+  gitOk(work, "init", "-q", "-b", "topic");
+  await writeFile(join(work, ".gitignore"), "out\n.avcs/\n");
+  await writeFile(join(work, "sub/kept"), "1\n");
+  gitOk(work, "add", "-A");
+  gitOk(work, "commit", "-q", "-m", "one");
+  return work;
+};
+
+test("commit 과 import 는 .git 이 있는 폴더만 git 저장소로 본다", async () => {
+  const old = await oldGit();
+  for (const env of [{}, old.env]) {
+    const work = await gitRepo();
+    // 어느 폴더 때문인지 알린다.
+    const names = async (err: string, dir: string): Promise<void> =>
+      assert.ok(err.includes(`git does not tell which files it ignores: ${await realpath(dir)} has a HEAD`), err);
+    // 이름에 `:` 이 있어도 같다.
+    for (const bare of [fresh(), `${fresh()}:x`]) {
+      gitOk(work, "clone", "-q", "--bare", ".", bare);
+      // `.git` 이 저장소가 아니면 그 위도 저장소로 보지 않는다.
+      const [deep, broken] = [join(bare, "deep"), join(bare, "broken")];
+      await mkdir(deep);
+      await mkdir(join(broken, ".git/refs"), { recursive: true });
+      await writeFile(join(broken, ".git/HEAD"), "x\n");
+      for (const dir of [bare, deep]) {
+        assert.equal(rust(["init"], dir, env).code, 0);
+        await writeFile(join(dir, "file"), "1\n");
+        const done = rust(["commit", "-m", "x"], dir, env);
+        assert.deepEqual([done.code, /into base view as/.test(done.out)], [0, true], done.out + done.err);
+      }
+      assert.equal(rust(["init"], broken, env).code, 0);
+      const refused = rust(["commit", "-m", "x"], broken, env);
+      assert.deepEqual([refused.code, refused.out], [1, ""]);
+      if (bare.includes(":")) await names(refused.err, bare);
+    }
+
+    // git 저장소 안에 있으면 무시하는 파일을 알 수 없으니 담지 않는다.
+    gitOk(work, "clone", "-q", "--bare", ".", "sub/bare");
+    await mkdir(join(work, "sub/bare/deep/er"), { recursive: true });
+    await writeFile(join(work, "sub/bare/deep/er/file"), "1\n");
+    // 다른 저장소의 것을 함께 쓰는 폴더도 그렇다.
+    await mkdir(join(work, "sub/shared"));
+    await symlink("refs/heads/topic", join(work, "sub/shared/HEAD"));
+    await writeFile(join(work, "sub/shared/commondir"), "../bare\n");
+    assert.equal(rust(["init"], work, env).code, 0);
+    for (const [from, other] of [
+      ["sub/bare", "sub/bare"],
+      ["sub/bare/deep/er", "sub/bare"],
+      ["sub/shared", "sub/shared"],
+    ] as const) {
+      const refused = rust(["import", from], work, env);
+      assert.deepEqual([refused.code, refused.out], [1, ""], from);
+      await names(refused.err, join(work, other));
+    }
+    await writeFile(join(work, "HEAD"), "1\n");
+    await mkdir(join(work, "refs"));
+    const refused = rust(["commit", "-m", "x"], work, env);
+    assert.deepEqual([refused.code, refused.out], [1, ""]);
+    await names(refused.err, work);
+  }
+  assert.equal(existsSync(old.missed), false);
+});
+
+test("git 의 여러 작업 폴더에서 브랜치와 무시 규칙을 따른다", async () => {
+  const old = await oldGit();
+  for (const env of [{}, old.env]) {
+    const work = await gitRepo();
+    const [linked, bare, outer, colon] = [fresh(), fresh(), await gitRepo(), join(fresh(), "a:b", "work")];
+    gitOk(work, "clone", "-q", ".", colon);
+    gitOk(colon, "remote", "remove", "origin");
+    gitOk(work, "worktree", "add", "-q", "-b", "linked", linked);
+    gitOk(work, "clone", "-q", "--bare", ".", bare);
+    gitOk(bare, "worktree", "add", "-q", "-b", "inside", "tree");
+    gitOk(outer, "submodule", "--quiet", "add", work, "module");
+    gitOk(join(outer, "module"), "checkout", "-q", "-b", "module");
+    // git 은 빈 `.git` 을 지나친다.
+    await mkdir(join(outer, "sub/empty/.git"), { recursive: true });
+    for (const [dir, branch] of [
+      [work, "topic"],
+      [join(work, "sub"), "topic"],
+      [colon, "topic"],
+      [linked, "linked"],
+      [join(linked, "sub"), "linked"],
+      [join(bare, "tree"), "inside"],
+      [join(outer, "module/sub"), "module"],
+      [join(outer, "sub/empty"), "topic"],
+    ] as const) {
+      assert.equal(rust(["init", "--force"], dir, env).code, 0, dir);
+      for (const name of ["new", "out"]) await writeFile(join(dir, name), "1\n");
+      const done = rust(["commit", "-m", "x"], dir, env);
+      assert.equal(done.code, 0, done.err);
+      assert.match(done.out, new RegExp(`into workspace ${branch}`), dir);
+      assert.deepEqual([/ A new\n/.test(done.out), / A out\n/.test(done.out)], [true, false], done.out);
+      await rm(join(dir, ".avcs"), { recursive: true });
+    }
+    // 환경이 저장소를 정해 주면 그것을 쓴다.
+    const named = fresh();
+    await mkdir(named);
+    assert.equal(rust(["init"], named, env).code, 0);
+    await writeFile(join(named, "new"), "1\n");
+    const done = rust(["commit", "-m", "x"], named, { ...env, GIT_DIR: join(work, ".git") });
+    assert.match(done.out, /into workspace topic/, done.err);
+  }
+  assert.equal(existsSync(old.missed), false);
+});
+
 test("키 파일은 --force 없이 다른 것으로 바뀌지 않는다", async () => {
   const { dir } = await sample();
   const home = { AVCS_CONFIG_HOME: fresh() };
@@ -752,6 +928,7 @@ test("키 파일은 --force 없이 다른 것으로 바뀌지 않는다", async 
   const refused = rust(["key", "import", other], dir, home);
   assert.equal(refused.code, 1);
   assert.match(refused.err, /nothing was imported: .*--force/);
+  assert.match(refused.err, /or keep both, [^]*\n {4}AVCS_CONFIG_HOME=[^]*\n {4}then run every avcs command/);
   assert.equal(await readFile(at, "utf8"), held);
   assert.equal(rust(["key", "import", other, "--force"], dir, home).code, 0);
   assert.equal(await key(at), await key(other));
@@ -1139,6 +1316,195 @@ test("이름을 주지 않았고 저장소에만 키가 있으면 commit 과 imp
   assert.equal(rust(["commit", "-m", "y"], base, home).code, 0);
   const last = (await (await Repo.open(base)).store.collect<Operation>("operation")).filter((o) => o.actor.id === "human:cli");
   assert.deepEqual(last.map((o) => o.sig), [undefined]);
+});
+
+test("저장소마다 키가 다르면 안내대로 해서 두 키를 모두 쓴다", { skip: process.platform === "win32" }, async () => {
+  const id = "human:o'b $(x)";
+  const bin = fresh();
+  await mkdir(bin);
+  await symlink(RUST, join(bin, "avcs"));
+  const text = (key: { privateKey: string }): string => JSON.stringify({ actorId: id, privateKey: key.privateKey });
+  // 이 기기에 첫 저장소의 키가 있을 때와, 키가 저장소에만 있을 때.
+  for (const onDevice of [true, false]) {
+    const home = { AVCS_CONFIG_HOME: `${fresh()} it's` };
+    const repos: { dir: string; file: string; key: ReturnType<typeof generateKeypair>; env: Record<string, string> }[] = [];
+    for (let i = 0; i < 2; i++) {
+      const { dir: from, repo } = await sample();
+      const [key, root] = [generateKeypair(), { keyId: "root", ...generateKeypair() }];
+      await repo.registerMembership({ actorId: id, publicKey: key.publicKey, role: "maintainer", actorKind: "human", root });
+      const dir = `${fresh()} it's`;
+      await cp(from, dir, { recursive: true });
+      const [file, rootFile] = [join(dir, ".avcs", "private", `${id}.json`), fresh()];
+      await mkdir(join(file, ".."), { recursive: true });
+      await writeFile(file, text(key));
+      await writeFile(rootFile, root.publicKey);
+      assert.equal(rust(["root", "add", rootFile], dir, home).code, 0);
+      assert.equal(rust(["checkout"], dir, home).code, 0);
+      repos.push({ dir, file, key, env: home });
+    }
+    if (onDevice) {
+      const copy = fresh();
+      await writeFile(copy, text(repos[0]!.key));
+      assert.equal(rust(["key", "import", copy], repos[0]!.dir, home).code, 0);
+    }
+    const shell = (command: string, dir: string): Ran => run("sh", ["-c", command], dir, { ...home, PATH: `${bin}:${process.env.PATH}` });
+
+    for (const [i, repo] of repos.entries()) {
+      const { dir, file } = repo;
+      const { err } = rust(["key", "show", id], dir, home);
+      assert.ok(!err.includes("\\n"), err);
+      if (i === 0) {
+        const move = /`(avcs key import .*?)` and delete/.exec(err)?.[1];
+        assert.equal(move === undefined, onDevice, err);
+        if (move) assert.equal(shell(move, dir).code, 0, move);
+        if (move) assert.match(err, /if you have another key for other repos, do this instead:\n {4}AVCS_CONFIG_HOME=/);
+      } else {
+        assert.match(err, /holds another one[^]*if you made both, keep both:\n[^]*first keep a copy of .* --force/);
+        // 바로 가져와도 같은 길을 알려 준다.
+        const refused = rust(["key", "import", file], dir, home).err;
+        const commands = (said: string): string[] => said.split("\n").filter((line) => line.startsWith("    AVCS_CONFIG_HOME="));
+        const [take, trust, ...more] = commands(err);
+        assert.deepEqual([commands(refused), more], [[take, trust], []]);
+        for (const said of [err, refused]) {
+          assert.ok(said.includes(`then delete ${file} and run every avcs command`), said);
+          assert.match(said, /It must be outside of the repo and of every directory that you commit from/);
+        }
+        assert.equal(shell(take!, dir).code, 0, take);
+        repo.env = { AVCS_CONFIG_HOME: shell(`${take!.trim().split(" avcs ")[0]}; printf %s "$AVCS_CONFIG_HOME"`, dir).out };
+        assert.ok(!repo.env.AVCS_CONFIG_HOME!.startsWith(dir));
+        // root 키는 폴더마다 다시 등록해야 한다.
+        assert.match(rust(["root", "ls"], dir, repo.env).out, /\(0\)/);
+        assert.match(rust(["member", "ls"], dir, repo.env).err, /trusts no root key/);
+        assert.equal(shell(trust!, dir).code, 0, trust);
+        assert.match(rust(["root", "ls"], dir, repo.env).out, /\(1\)/);
+      }
+      await rm(file);
+    }
+    for (const { dir, key, env } of repos) {
+      assert.equal(rust(["key", "show", id], dir, env).out.trim(), key.publicKey.trim());
+      assert.match(rust(["member", "ls"], dir, env).out, /members \(1\)/);
+      await writeFile(join(dir, "new.txt"), "new\n");
+      const done = rust(["commit", "-m", "x", "--author", id], dir, env);
+      assert.equal(done.code, 0, done.err);
+      const mine = (await (await Repo.open(dir)).store.collect<Operation>("operation")).filter((o) => o.actor.id === id);
+      assert.ok(mine.length > 0);
+      for (const o of mine) assert.ok(verifyMessage(key.publicKey, o.oid!, o.sig!.sig));
+    }
+  }
+});
+
+test("안내에 나오는 명령은 그대로 붙여 넣을 수 있다", { skip: process.platform === "win32" }, async () => {
+  const { dir } = await sample();
+  const id = "human:o'b $(x)";
+  const [home, bin, at] = [{ AVCS_CONFIG_HOME: fresh() }, fresh(), `${fresh()} it's`];
+  for (const made of [bin, at]) await mkdir(made);
+  await symlink(RUST, join(bin, "avcs"));
+  const shell = (command: string): Ran => run("sh", ["-c", command], dir, { ...home, PATH: `${bin}:${process.env.PATH}` });
+  const root = join(at, "root");
+  const next = /next: (avcs root add .*)/.exec(rust(["root", "new", root], dir, home).out)![1]!;
+  assert.equal(shell(next).code, 0, next);
+  const show = /`(avcs key show .*?)` says/.exec(rust(["member", "add", id, "--role", "reader", "--root-key", root], dir, home).err)![1]!;
+  const point = /checkpoint_[0-9a-f]+/.exec(rust(["checkpoint"], dir, home).out)![0];
+  const refused = rust(["approve", point, "--request-changes", "--as", id], dir, home).err;
+  const provision = /`(avcs key provision .*?)`\n/.exec(refused)![1]!;
+  assert.ok(shell(show).err.includes(`no local signing key for ${id}`));
+  assert.ok(shell(provision).out.includes(`provisioned signing key for ${id} `));
+  assert.match(shell(show).out, /BEGIN PUBLIC KEY/);
+
+  // 뷰와 작업 공간의 이름도 감싼다.
+  const s = await sample();
+  const [mine] = await contested(s, [{ by: "ai:a" }, { by: "ai:b" }]);
+  const go = (...args: string[]): Ran => rust(args, s.dir, home);
+  const inShell = (command: string): Ran => run("sh", ["-c", command], s.dir, { ...home, PATH: `${bin}:${process.env.PATH}` });
+  const odd = "it's $(x)";
+  await s.repo.createView(odd, { includeStatuses: ["accepted"] });
+  for (const scope of [["--workspace", odd], [odd]]) {
+    const review = /run `(avcs conflicts .*)` to review/.exec(go("status", ...scope).out)![1]!;
+    assert.deepEqual(inShell(review), go("conflicts", ...scope), review);
+  }
+  const conflict = /● (\S+)/.exec(go("conflicts").out)![1]!;
+  const other = `${id}2`;
+  const make = /`(avcs key provision .*?)`\n/.exec(go("decide", conflict, "--as", other).err)![1]!;
+  assert.ok(inShell(make).out.includes(`provisioned signing key for ${other} `), make);
+  const decided = go("decide", conflict, "--as", other, "--choose", mine!);
+  assert.equal(decided.code, 0, decided.err);
+  assert.ok(decided.out.includes(`avcs land --as 'human:o'\\''b $(x)2'`), decided.out);
+
+  assert.equal(go("root", "add", `${root}.pub`).code, 0);
+  assert.equal(go("member", "add", id, "--role", "reviewer", "--root-key", root).code, 0);
+  const second = /checkpoint_[0-9a-f]+/.exec(go("checkpoint").out)![0];
+  const again = /`(avcs approve .*)`/.exec(go("approve", second, "--view", odd, "--replaces", second, "--as", id).err)![1]!;
+  const seen = inShell(again);
+  assert.ok(seen.out.includes(`head of ${odd} now: none`), again + seen.err);
+  const approve = /To approve: (avcs approve .*)/.exec(seen.out)![1]!;
+  assert.equal(inShell(`${approve} --as '${id.replaceAll("'", "'\\''")}'`).code, 0, approve);
+});
+
+test("key import 는 이름이 서로 다르면 아무것도 쓰지 않는다", async () => {
+  const { dir } = await sample();
+  const home = { AVCS_CONFIG_HOME: fresh() };
+  const machine = join(home.AVCS_CONFIG_HOME, "private");
+  const from = fresh();
+  await mkdir(from);
+  const put = async (name: string, actorId: string | undefined): Promise<string> => {
+    await writeFile(join(from, name), JSON.stringify({ actorId, privateKey: generateKeypair().privateKey }));
+    return join(from, name);
+  };
+  assert.equal(rust(["key", "import", await put("human:boss.json", "human:boss")], dir, home).code, 0);
+  const state = async (): Promise<string[]> => [
+    ...await readdir(machine), await readFile(join(machine, "human:boss.json"), "utf8"), ...await readdir(join(dir, ".avcs", "keys")),
+  ];
+  const before = await state();
+  const [renamed, plainName, silent] = [await put("human:h.json", "human:boss"), await put("key", "human:boss"), await put("k.json", undefined)];
+  const store = join((await sample()).dir, ".avcs");
+  await mkdir(join(store, "private"), { recursive: true });
+  await cp(renamed, join(store, "private", "human:h.json"));
+  for (const args of [[renamed], [renamed, "--as", "human:h"], [renamed, "--as", "human:boss"], [plainName, "--as", "human:h"], [store], [store, "--as", "human:h"]]) {
+    for (const force of [[], ["--force"]]) {
+      const refused = rust(["key", "import", ...args, ...force], dir, home);
+      const what = [...args, ...force].join(" ");
+      assert.deepEqual([refused.code, refused.out], [1, ""], what);
+      assert.match(refused.err, /nothing was imported: .* key of human:boss, but .* says human:h\n/, what);
+      assert.deepEqual(await state(), before, what);
+    }
+  }
+  // 이름이 맞거나 파일에 이름이 없으면 전과 같다.
+  assert.equal(rust(["key", "import", plainName, "--as", "human:boss", "--force"], dir, home).code, 0);
+  assert.equal(rust(["key", "import", silent, "--as", "human:n"], dir, home).code, 0);
+  assert.deepEqual(await readdir(machine).then((all) => all.sort()), ["human:boss.json", "human:n.json"]);
+});
+
+test("키로 읽히지 않는 파일은 서명할 수 있는 키로 세지 않고, 할 일을 알린다", async () => {
+  const { dir } = await sample();
+  assert.equal(rust(["checkout"], dir).code, 0);
+  await writeFile(join(dir, "new.txt"), "new\n");
+  const home = { AVCS_CONFIG_HOME: fresh() };
+  const file = join(home.AVCS_CONFIG_HOME, "private", "ai:i.json");
+  await mkdir(join(file, ".."), { recursive: true });
+  const { store } = await Repo.open(dir);
+  const before = await store.listOids();
+  for (const text of ["{", "", JSON.stringify({ actorId: "ai:i", privateKey: "x" })]) {
+    await writeFile(file, text);
+    const { out } = rust(["key", "ls"], dir, home);
+    assert.match(out, /signable on this machine \(0\):\nnot used to sign \(1\):\n {2}ai:i {2}\(machine keystore — holds no key that can be read\)\n/, text);
+    for (const args of [["key", "provision", "ai:i"], ["key", "show", "ai:i"], ["commit", "-m", "x"]]) {
+      const refused = rust(args, dir, home);
+      assert.deepEqual([refused.code, refused.out], [1, ""], args.join(" "));
+      assert.match(refused.err, /cannot be read as one, and nothing was done\n {2}put a copy .* move the file away .*`avcs key provision ai:i`\n/, args.join(" "));
+    }
+    assert.equal(await readFile(file, "utf8"), text);
+    assert.deepEqual(await store.listOids(), before);
+  }
+  // 저장소의 파일도 그렇다.
+  const own = join(dir, ".avcs", "private", "ai:i.json");
+  await mkdir(join(own, ".."), { recursive: true });
+  await writeFile(own, JSON.stringify({ actorId: "ai:i", privateKey: "x" }));
+  assert.match(rust(["key", "provision", "ai:i"], dir, home).err, /cannot be read as a key: delete it, or move it out/);
+  // 안내대로 치우면 새 키를 만든다.
+  await rm(own);
+  await rm(file);
+  assert.equal(rust(["key", "provision", "ai:i"], dir, home).code, 0);
+  assert.match(rust(["key", "ls"], dir, home).out, /signable on this machine \(1\)/);
 });
 
 test("key ls 는 서명할 수 있는 키와 아닌 키를 나눈다", async () => {

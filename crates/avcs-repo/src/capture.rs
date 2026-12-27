@@ -80,6 +80,9 @@ pub struct Capture<'a> {
     pub intent: Option<&'a str>,
     /// Go on although it deletes nearly all files and does nothing else.
     pub all_gone: bool,
+    /// Leave out a file with a content that was [evicted](evicted), instead of failing. What the view
+    /// has at its path stays.
+    pub without_evicted: bool,
     /// Whether to leave out a file, or a directory with all that is in it.
     pub ignored: &'a dyn Fn(&str) -> bool,
 }
@@ -101,6 +104,8 @@ pub struct Captured {
     pub renamed: Vec<(String, String)>,
     /// Files in the directory that no repository can have with this name. Tell the user.
     pub left_out: Vec<String>,
+    /// Files left out because their content was evicted, if that was asked for. Tell the user.
+    pub evicted: Vec<String>,
     /// Files of the view that are not in the directory because they could not be written there. They
     /// stay in the view.
     pub kept: Vec<String>,
@@ -241,8 +246,8 @@ impl Writer<'_> {
     /// Write what makes the files of `reduction`, the state of the view that `what` is for, into
     /// those of `dir`. What was put here before is [flushed](Self::flush) with it.
     ///
-    /// A file with a content that was [evicted](evicted) is an error, and so is an operation that
-    /// would not count. Then nothing is written.
+    /// A file with a content that was [evicted](evicted) is an error, unless `what` leaves it out, and
+    /// so is an operation that would not count. Then nothing is written.
     pub fn capture(
         &mut self,
         dir: &Path,
@@ -271,6 +276,10 @@ impl Writer<'_> {
             let content = fs::read(&full).map_err(at(&full))?;
             if let Some((oid, by)) = evictions.find(&content)? {
                 let path = path.clone();
+                if what.without_evicted {
+                    done.evicted.push(path);
+                    continue;
+                }
                 return Err(CaptureError::Evicted { path, oid, by });
             }
             // An unfinished checkout has not come to this one yet.

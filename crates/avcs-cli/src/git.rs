@@ -1,11 +1,91 @@
 //! What git knows about a directory. Without git, or outside of its repositories, nothing.
 
 use std::collections::HashSet;
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::error::CliError;
+
+/// Where git looks for a repository from.
+enum Found {
+    /// One that was named in the environment.
+    Named,
+    /// The closest directory with a `.git`.
+    At(PathBuf),
+    /// None, as git could take this other directory for one.
+    Unclear(PathBuf),
+}
+
+/// The repository of git that `dir` belongs to: only a `.git` makes a directory one, not what else is
+/// in it. If git could take another directory on the way there for a repository, there is none.
+fn find(dir: &Path) -> Option<Found> {
+    if env::var_os("GIT_DIR").is_some() {
+        return Some(Found::Named);
+    }
+    let dir = fs::canonicalize(dir).ok()?;
+    for at in dir.ancestors() {
+        if is_like_a_git_dir(at) {
+            return Some(Found::Unclear(at.to_path_buf()));
+        }
+        // Git goes on above a directory `.git` that is no repository.
+        let git = at.join(".git");
+        if git.is_file() || is_like_a_git_dir(&git) {
+            return Some(Found::At(at.to_path_buf()));
+        }
+    }
+    None
+}
+
+/// Whether git could take `dir` itself for a repository. More than it does, never less.
+fn is_like_a_git_dir(dir: &Path) -> bool {
+    let is_there = |name: &str| dir.join(name).symlink_metadata().is_ok();
+    // Git takes a symbolic link for a HEAD even if it leads nowhere.
+    let head = dir.join("HEAD").symlink_metadata();
+    head.is_ok_and(|head| !head.is_dir()) && (is_there("refs") || is_there("commondir"))
+}
+
+/// Why git is not asked.
+enum Refused {
+    /// The directory belongs to no repository.
+    NoRepo,
+    /// Git could take this directory for one, which it is not.
+    Unclear(PathBuf),
+}
+
+/// `git` in `dir`, unless it belongs to no repository. Every call has to start here.
+fn command(dir: &Path) -> Result<Command, Refused> {
+    let found = match find(dir).ok_or(Refused::NoRepo)? {
+        Found::Unclear(other) => return Err(Refused::Unclear(other)),
+        found => found,
+    };
+    let mut git = Command::new("git");
+    // `find` is enough for a git that does not know this setting, which is any before 2.38.
+    git.args(["-c", "safe.bareRepository=explicit"])
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    if let Found::At(top) = found
+        && let Some(above) = top.parent()
+    {
+        // Git does not look further up than we did.
+        let set = env::var_os("GIT_CEILING_DIRECTORIES");
+        let all = set.iter().flat_map(env::split_paths);
+        match env::join_paths(all.chain([above.to_path_buf()])) {
+            Ok(all) => {
+                git.env("GIT_CEILING_DIRECTORIES", all);
+            }
+            // A name with a `:` can not be told to git. Then nothing may be there that it could take.
+            Err(_) => {
+                if let Some(other) = above.ancestors().find(|above| is_like_a_git_dir(above)) {
+                    return Err(Refused::Unclear(other.to_path_buf()));
+                }
+            }
+        }
+    }
+    Ok(git)
+}
 
 /// What `git <args>` prints in `dir`, if it succeeds.
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
@@ -13,13 +93,7 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
 }
 
 fn output(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let git = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let git = command(dir).ok()?.args(args).output().ok()?;
     git.status.success().then_some(git.stdout)
 }
 
@@ -94,13 +168,11 @@ pub fn write_files(dir: &Path, commit: &str, to: &Path) -> Result<PathBuf, CliEr
         &["checkout-index".as_ref(), "-a".as_ref(), prefix.as_ref()],
     ];
     for step in steps {
-        let done = Command::new("git")
+        let done = command(dir)
+            .map_err(|_| failed())?
             .args(step)
-            .current_dir(dir)
             .env("GIT_INDEX_FILE", to.join("index"))
-            .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
             .status();
         if !done.is_ok_and(|status| status.success()) {
             return Err(failed());
@@ -120,9 +192,15 @@ impl Ignored {
         if inside.as_deref() != Some("true") {
             let is_there = dir.ancestors().any(|above| above.join(".git").exists());
             return match inside.is_none() && is_there {
-                true => Err(CliError::told(
-                    "this is a working tree of git, but git does not tell which files it ignores",
-                )),
+                true => Err(CliError::told(match command(dir) {
+                    Err(Refused::Unclear(other)) => format!(
+                        "git does not tell which files it ignores: {} has a HEAD and refs or commondir, \
+                         so git could take it for a repository — rename one of them, or move it",
+                        other.display()
+                    ),
+                    _ => "this is a working tree of git, but git does not tell which files it ignores"
+                        .to_owned(),
+                })),
                 false => Ok(Self(HashSet::new())),
             };
         }

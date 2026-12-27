@@ -206,6 +206,8 @@ fn no_file_gets_to_where_none_may_be() {
         ".g\u{200c}it/x",
         ".git::$INDEX_ALLOCATION/x",
         ".avcs-workspace",
+        ".avc\u{17f}/x",
+        ".avcs-wor\u{212a}space",
     ];
     for path in refused {
         work.put_anywhere(path, "bad");

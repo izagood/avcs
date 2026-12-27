@@ -9,6 +9,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use avcs_core::identity::{PublicKey, generate_keypair, public_key_from_private};
+use avcs_core::sha256_hex;
 use avcs_objects::{Actor, ActorKind};
 use avcs_repo::Signer;
 use avcs_store::keystore::{KeyFile, Keystore, config_home};
@@ -20,6 +21,8 @@ use crate::args::Args;
 use crate::commands::here;
 use crate::error::CliError;
 use crate::open::open;
+use crate::plain::word;
+use crate::roots::Roots;
 use crate::setup::{config_of, configured_actor};
 
 /// The keys that can be used in one store. Those of this device sign. One in the store itself may
@@ -44,12 +47,19 @@ fn kind_of(id: &str) -> String {
     actor(id).kind.as_str().to_owned()
 }
 
-/// The key that `keys` holds for `id`. An id that cannot name a file has none.
+/// The key that `keys` holds for `id`, if what is there is one. An id that cannot name a file has
+/// none.
 fn held(keys: &Keystore, id: &str) -> Result<Option<KeyFile>, CliError> {
     match keys.load(id) {
         Err(StoreError::Invalid(_)) => Ok(None),
-        key => Ok(key?),
+        key => Ok(key?.filter(|key| public_key_from_private(&key.private_key).is_ok())),
     }
+}
+
+/// The words of a command that takes the key in `file` as that of `id`.
+fn import_of(file: &Path, id: &str) -> String {
+    let file = file.display().to_string();
+    format!("avcs key import {} --as {}", word(&file), word(id))
 }
 
 impl<'s> Keys<'s> {
@@ -124,6 +134,9 @@ impl<'s> Keys<'s> {
                 return Err(self.whose(id, &file, key.as_ref()));
             }
         }
+        if key.is_none() {
+            self.is_readable(id)?;
+        }
         Ok(key.map(|key| Signer {
             key_id: id.to_owned(),
             private_key: key.private_key,
@@ -138,10 +151,34 @@ impl<'s> Keys<'s> {
         if let Some(file) = self.in_store(id)? {
             return Err(self.whose(id, &file, key.as_ref()));
         }
+        if key.is_none() {
+            self.is_readable(id)?;
+        }
         let public = key.map(|key| {
             public_key_from_private(&key.private_key).and_then(|pem| PublicKey::from_pem(&pem))
         });
         Ok(public.transpose().map_err(StoreError::from)?)
+    }
+
+    /// Fails if this device has a file for a key of `id`, but no key can be read from it.
+    fn is_readable(&self, id: &str) -> Result<(), CliError> {
+        let Ok(path) = self.machine.path(id) else {
+            return Ok(());
+        };
+        if !self.machine.is_taken(id)? || held(&self.machine, id)?.is_some() {
+            return Ok(());
+        }
+        Err(CliError::Lines(vec![
+            format!(
+                "{} is there for a key of {id}, but cannot be read as one, and nothing was done",
+                path.display()
+            ),
+            format!(
+                "  put a copy of the key in its place, or move the file away and make a new key with \
+                 `avcs key provision {}`",
+                word(id)
+            ),
+        ]))
     }
 
     /// The file in the store for a key of `id`, if there is one. The keys of this device are not
@@ -161,33 +198,94 @@ impl<'s> Keys<'s> {
 
     /// What to do about `file`, a key of `id` in the store, when this device holds `key` for them.
     fn whose(&self, id: &str, file: &Path, key: Option<&KeyFile>) -> CliError {
-        let shown = file.display();
         let machine = self.machine.path(id).unwrap_or_else(|_| self.machine.dir());
         let machine = machine.display();
         let own = held(&self.own, id).ok().flatten();
-        let next = match (key, own) {
-            (_, None) => "it cannot be read as a key: delete it".to_owned(),
-            (None, _) => format!(
-                "if you made this key, move it to this device with `avcs key import '{shown}'` and \
-                 delete the file; if not, only delete the file"
+        let mut lines = vec![format!(
+            "this repo has a key of {id} in {}. A key can come with a repo, so it does not say whose \
+             it is, and nothing was done",
+            file.display()
+        )];
+        let import = import_of(file, id);
+        match (key, own) {
+            (_, None) => lines.push(
+                "  it cannot be read as a key: delete it, or move it out of the repo if you may \
+                 still need it"
+                    .into(),
             ),
-            (Some(key), Some(own)) if key.private_key == own.private_key => format!(
-                "this device holds the same key, in {machine}: if you made it, delete the file in \
+            (_, Some(own)) if !own.actor_id.is_empty() && own.actor_id != id => {
+                lines.push(format!(
+                    "  the file says that it is a key of {}: move it out of the repo, or delete it if \
+                     you did not make it",
+                    own.actor_id
+                ));
+            }
+            (Some(key), Some(own)) if key.private_key == own.private_key => lines.push(format!(
+                "  this device holds the same key, in {machine}: if you made it, delete the file in \
                  the repo; if not, delete both"
-            ),
-            _ => format!(
-                "this device holds another one, in {machine}: if that is yours, delete the file in \
-                 the repo; if the one in the repo is, `avcs key import '{shown}' --force` puts it in \
-                 the place of the other, and then delete the file"
-            ),
+            )),
+            (None, _) if !self.machine.is_taken(id).unwrap_or(false) => {
+                lines.push(format!(
+                    "  if you made this key, move it to this device with `{import}` and delete the \
+                     file; if not, only delete the file"
+                ));
+                lines.push("  if you have another key for other repos, do this instead:".into());
+                lines.extend(self.apart(id, file));
+            }
+            (key, _) => {
+                let what = match key {
+                    Some(_) => "another one",
+                    None => "something that cannot be read as a key",
+                };
+                lines.push(format!("  this device holds {what}, in {machine}"));
+                lines.push(
+                    "  if you did not make the one in the repo, delete the file in the repo".into(),
+                );
+                lines.push("  if you made both, keep both:".into());
+                lines.extend(self.apart(id, file));
+                lines.push(format!(
+                    "  if only the one in the repo is yours, first keep a copy of {machine} in case it \
+                     is needed, then put the other in its place with `{import} --force` and delete \
+                     the file in the repo"
+                ));
+            }
+        }
+        CliError::Lines(lines)
+    }
+
+    /// How to use the key in `file` for this store only, next to the one that this device holds for
+    /// `id`: with a config home of its own. Root keys are trusted for each config home.
+    fn apart(&self, id: &str, file: &Path) -> Vec<String> {
+        let of = |store: &ObjectStore| {
+            let path = fs::canonicalize(store.root()).ok()?;
+            let name = sha256_hex(path.as_os_str().as_encoded_bytes());
+            let home = std::path::absolute(config_home().ok()?).ok()?;
+            Some(home.join("repos").join(&name[..16]))
         };
-        CliError::Lines(vec![
-            format!(
-                "this repo has a key of {id} in {shown}. A key can come with a repo, so it does not \
-                 say whose it is, and nothing was done"
-            ),
-            format!("  {next}"),
-        ])
+        let home = of(self.store).map_or_else(
+            || "<a directory outside of the repo>".to_owned(),
+            |home| word(&home.display().to_string()).into_owned(),
+        );
+        let set = format!("AVCS_CONFIG_HOME={home}");
+        let mut lines = vec![format!("    {set} {}", import_of(file, id))];
+        let roots = Roots::of(self.store).and_then(|roots| roots.files());
+        for root in roots.unwrap_or_default() {
+            let root = std::path::absolute(&root).unwrap_or(root);
+            let root = root.display().to_string();
+            lines.push(format!("    {set} avcs root add {}", word(&root)));
+        }
+        // One that is somewhere else may be the only copy that a person keeps.
+        let delete = match file.starts_with(self.own.dir()) {
+            true => format!("delete {} and ", file.display()),
+            false => String::new(),
+        };
+        lines.push(format!(
+            "    then {delete}run every avcs command in this repo with that AVCS_CONFIG_HOME. \
+             It must be outside of the repo and of every directory that you commit from, since it \
+             holds private keys. Each such directory has its own keys and root keys: what else this repo needs has to be \
+             added there too, with `avcs key import` and `avcs root add`"
+        ));
+        lines
     }
 
     /// List `key` in the store as that of `id`, whatever is listed so far.
@@ -317,16 +415,36 @@ fn import(keys: &Keys, args: &Args, output: &mut Output) -> Result<(), CliError>
         .and_then(|raw| serde_json::from_slice(&raw).ok());
     let json = json
         .ok_or_else(|| CliError::told(format!("key file is not valid JSON: {}", file.display())))?;
-    let id = json["actorId"]
-        .as_str()
-        .or(named)
-        .filter(|id| !id.is_empty());
+    let says = json["actorId"].as_str().filter(|id| !id.is_empty());
+    let id = says.or(named);
     let (Some(id), Some(private_key)) = (id, json["privateKey"].as_str()) else {
         return Err(CliError::told(format!(
             "not an avcs key file (expected {{ actorId, privateKey }}): {}",
             file.display()
         )));
     };
+    // Whose key is replaced must be what the person sees, not only what is in the file.
+    let stem = file.file_name().and_then(|name| name.to_str());
+    let stem = stem.and_then(|name| name.strip_suffix(".json"));
+    for (called, what) in [
+        (named, "--as"),
+        (stem.filter(|_| says.is_some()), "its name"),
+    ] {
+        if let Some(called) = called.filter(|called| *called != id) {
+            return Err(CliError::Lines(vec![
+                format!(
+                    "nothing was imported: {} says that it is a key of {id}, but {what} says {called}",
+                    file.display()
+                ),
+                format!(
+                    "  if it is your key of {id}, import a copy that is called {}, with --as {} or \
+                     without --as",
+                    word(&format!("{id}.json")),
+                    word(id)
+                ),
+            ]));
+        }
+    }
     let public = public_key_from_private(private_key)
         .map_err(|e| CliError::told(format!("{}: {e}", file.display())))?;
     let kind = json["actorKind"]
@@ -350,11 +468,16 @@ fn import(keys: &Keys, args: &Args, output: &mut Output) -> Result<(), CliError>
         if args.has("--force") {
             to.save(&key)?;
         } else if to.save_new(&key)?.is_none() {
-            return Err(CliError::told(format!(
+            let mut lines = vec![format!(
                 "nothing was imported: {} already holds something else for {id} — keep a copy of it if it may \
                  still be needed, and replace it with --force",
                 path.display()
-            )));
+            )];
+            if !args.has("--repo") {
+                lines.push("  or keep both, and use this one in this repo only:".into());
+                lines.extend(keys.apart(id, &std::path::absolute(&file).unwrap_or(file)));
+            }
+            return Err(CliError::Lines(lines));
         }
     }
     keys.list_public(id, &kind, private_key, false, output)?;

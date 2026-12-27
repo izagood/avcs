@@ -71,6 +71,11 @@ impl Roots {
         Ok(found.into_iter().map(|(.., root)| root).collect())
     }
 
+    /// The files of the registered roots, as [`list`](Self::list) orders them.
+    pub fn files(&self) -> Result<Vec<PathBuf>, CliError> {
+        Ok(self.list()?.iter().map(|root| self.path(root)).collect())
+    }
+
     /// Register `root`. Returns whether it was not registered before.
     pub fn add(&self, root: &Root) -> Result<bool, CliError> {
         if self.list()?.contains(root) {
