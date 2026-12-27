@@ -370,6 +370,17 @@ impl ObjectStore {
         self
     }
 
+    /// Do not wait for the disk when writing through this value, whatever `AVCS_NO_FSYNC` says.
+    /// Other values keep to that variable, also for the same directory.
+    ///
+    /// Only for a store that is thrown away: after a crash of the machine, what was written may
+    /// be missing or torn.
+    #[must_use]
+    pub fn without_fsync(mut self) -> Self {
+        self.disk = Durability { fsync: false };
+        self
+    }
+
     /// The root keys the store was given, the preferred one first.
     pub fn roots(&self) -> &[PublicKey] {
         &self.roots
