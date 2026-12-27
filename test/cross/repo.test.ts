@@ -175,6 +175,78 @@ test("같은 저장소의 뷰를 접은 결과가 같다", async () => {
       assert.ok((seen[what] ?? 0) >= SEEDS.length / 20, `「${what}」 이 거의 나오지 않았다: ${JSON.stringify(seen)}`);
 });
 
+/** 큰 파일 `f` 를 여럿이 같은 바탕에서 고친 저장소. `rounds` 는 바퀴마다 그때의 글을 받아 저마다의 글을 낸다. */
+async function edited(dir: string, base: string, rounds: ((now: string) => string[])[], people = PEOPLE.slice(0, 5)): Promise<Repo> {
+  const repo = await Repo.init(dir);
+  const intentOid = await repo.store.put({ type: "intent", title: "t", owner: "human:h", kind: "feature", priority: "normal", constraints: [], successCriteria: [], allowedScopes: [], createdAt: at(0) });
+  let n = 0, now = base;
+  const put = async (body: OperationBody, causalDeps: string[]): Promise<string> => {
+    const { actor } = people[n % people.length]!;
+    return repo.store.put({
+      type: "operation", sessionOid: "session_1", intentOid, actor, target: { entityKind: "file", entityId: "f" }, body, causalDeps, declaredPurpose: `p${n}`, lamport: ++n, createdAt: at(n),
+    } as unknown as AnyObject);
+  };
+  let baseBlobOid = await repo.putBlob(base);
+  let heads = [await put({ kind: "put_file", path: "f", blobOid: baseBlobOid }, [])];
+  for (const [i, round] of rounds.entries()) {
+    const made: string[] = [];
+    for (const text of round(now)) made.push(await put({ kind: "edit_file", path: "f", baseBlobOid, blobOid: await repo.putBlob(text) }, heads));
+    heads = made;
+    if (i === rounds.length - 1) break;
+    const { tree, synthBlobs } = await repo.materialize("main"), oid = tree.get("f")!;
+    now = (synthBlobs.get(oid) ?? await repo.readBlob(oid)).toString("utf8");
+    baseBlobOid = await repo.putBlob(now);
+  }
+  return repo;
+}
+
+const same = async (repo: Repo, dir: string, what: string): Promise<number> => {
+  const want = await repo.materialize("main");
+  const got = await rust<{ result: Json; fileConflicts: unknown }>("view", { dir, view: "main", roots: [] });
+  assert.deepEqual(got.result, show(want), what);
+  assert.deepEqual(got.fileConflicts, plain(want.fileConflicts), what);
+  await rm(dir, { recursive: true, force: true });
+  return want.fileConflicts.length + want.autoDecisions.length;
+};
+const numbered = (n: number, what: string): string[] => Array.from({ length: n }, (_, i) => `${what} ${i}`);
+
+test("거의 다 새로 쓴 편집과 그 안의 한 줄을 고친 편집을 같게 합친다", async () => {
+  for (const [n, more] of [[5_000, 4_000], [20_000, 8_000]] as const) for (const first of [true, false]) {
+    const dir = join(scratch, `rewritten-${n}-${first}`), base = numbered(n, "line");
+    const rewritten = [...base.slice(0, 50), ...base.slice(-50), ...numbered(more, "more")].join("\n");
+    const line = base.with(n / 2, "one").join("\n");
+    const repo = await edited(dir, base.join("\n"), [() => (first ? [rewritten, line] : [line, rewritten])], PEOPLE.slice(0, 2));
+    assert.equal(await same(repo, dir, dir), 1);
+  }
+});
+
+test("큰 파일을 크게 고친 것과 작게 고친 것을 같게 합친다", async () => {
+  // TS 의 비교가 줄 수의 곱만큼 걸려서 조금만 돌린다.
+  const seeds = ONE !== undefined ? SEEDS : SEEDS.filter((_, i) => i % 5 === 0);
+  let overlapped = 0;
+  const check = async (seed: number): Promise<void> => {
+    const float = mulberry32(seed), int = (n: number): number => Math.floor(float() * n), chance = (p: number): boolean => float() < p;
+    const rewrite = (l: string[], k: string): string[] => {
+      const from = int(l.length / 3), gone = l.splice(from, int(l.length - from));
+      const more = numbered([50, 800, 2_500][int(3)]!, `${k}${chance(0.3) ? " wide".repeat(20) : ""}`);
+      l.splice(chance(0.5) ? l.length : 0, 0, ...more, ...(chance(0.3) ? gone.slice(0, 1_000) : []));
+      return l;
+    };
+    let k = 0;
+    const round = (now: string): string[] => Array.from({ length: 2 + int(3) }, () => {
+      const l = now.split("\n");
+      if (chance(0.4)) return rewrite(l, `more ${++k}`).join("\n");
+      for (let c = 1 + int(3); c > 0; c--) l[int(l.length)] = `own ${++k}`;
+      return l.join("\n");
+    });
+    const dir = join(scratch, `large-${seed}`), base = numbered([300, 1_000, 2_500][int(3)]!, "line").join("\n");
+    const repo = await edited(dir, base, Array.from({ length: 1 + int(2) }, () => round));
+    if (await same(repo, dir, `seed ${seed} — 다시 돌리기: AVCS_CROSS_SEED=${seed} npm run cross`)) overlapped++;
+  };
+  await Promise.all(seeds.map(check));
+  if (ONE === undefined) assert.ok(overlapped >= seeds.length / 4, `겹친 것이 ${overlapped}개뿐이다`);
+});
+
 test("없는 뷰는 두 구현 모두 모른다고 답한다", async () => {
   const dir = join(scratch, "none");
   const repo = await Repo.init(dir);
