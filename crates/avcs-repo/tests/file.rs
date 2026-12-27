@@ -577,12 +577,13 @@ fn a_finalized_checkpoint_is_read_without_the_members_too() {
         let cp = now(&r);
         let parent = r.store.get_ref("head:main").unwrap();
         let message = finalize_message("main", &cp, parent.as_deref());
+        let signature = sign_message(&maintainer.private_key, &message).unwrap();
         let request = Finalize {
             view: "main",
             checkpoint: &cp,
             parent: parent.as_deref(),
             by: "human:m",
-            signature: Some(&sign_message(&maintainer.private_key, &message).unwrap()),
+            signature: Some(&signature),
         };
         let is_head = parent.as_ref() == Some(&cp);
         assert!(is_head || finalize(&r.store, &request).unwrap() == Verdict::Finalized);
