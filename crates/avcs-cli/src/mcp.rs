@@ -70,6 +70,16 @@ impl Host for Device {
         Ok((answer, notes(&output.err)))
     }
 
+    fn pull(&self, store: &ObjectStore, remote: &str, by: &str) -> Result<Vec<String>, String> {
+        let mut output = Output::default();
+        let done = url_of(store, remote)
+            .and_then(|url| connect(store, &url, Some(by)))
+            .and_then(|(hub, _)| pull_from(store, &hub, &mut output));
+        eprint!("{}", output.err);
+        done.map_err(|e| e.to_string())?;
+        Ok(notes(&output.err))
+    }
+
     fn actor(&self, store: &ObjectStore) -> Result<Option<String>, String> {
         let keys = Keys::of(store).map_err(|e| e.to_string())?;
         keys.who(None).map_err(|e| e.to_string())

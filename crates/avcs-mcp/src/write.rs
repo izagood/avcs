@@ -479,18 +479,28 @@ fn land_view(host: &dyn Host, repo: &mut Repo, i: &Json) -> Result<Json, Failure
         }
     }
     if answer["landed"] == true {
-        let own = tell_left_out(repo, i, &string(&i["by"]), &mut answer)?;
-        if own > 0 {
-            // Whoever looks only at whether it landed must not take it that their work is in.
+        let left = tell_left_out(host, repo, i, "hub", &string(&i["by"]), &mut answer)?;
+        // Whoever looks only at whether it landed must not take it that their work is in.
+        if left.own > 0 && left.is_known {
             answer["landed"] = json!(false);
             answer["reason"] = json!("left_out");
             answer["detail"] = json!(format!(
-                "the head moved, but {own} operation(s) of yours do not count and are not in it"
+                "the head moved, but {} operation(s) of yours do not count and are not in it",
+                left.own
             ));
             answer["nextActions"] = json!([
                 "have a reviewer look at them with `avcs promote`",
                 "avcs.sync.land (again, once they are promoted)",
             ]);
+        } else if left.own > 0 {
+            answer["landed"] = json!(false);
+            answer["reason"] = json!("unknown");
+            answer["detail"] = json!(format!(
+                "the head moved, but not all of it could be had from the hub, so it is not known \
+                 whether {} operation(s) of yours are in it",
+                left.own
+            ));
+            answer["nextActions"] = json!(["avcs.sync.pull", "avcs.sync.land (again)"]);
         }
     }
     Ok(answer)
@@ -500,31 +510,68 @@ fn land_view(host: &dyn Host, repo: &mut Repo, i: &Json) -> Result<Json, Failure
 fn submit(host: &dyn Host, repo: &mut Repo, i: &Json) -> Result<Json, Failure> {
     let mut answer = exchange(host, repo, "avcs.integration.submit", i)?;
     if answer["verdict"] == "advanced" {
-        tell_left_out(repo, i, &string(&i["actor"]["id"]), &mut answer)?;
+        let by = string(&i["actor"]["id"]);
+        tell_left_out(host, repo, i, "remote", &by, &mut answer)?;
     }
     Ok(answer)
 }
 
+/// What does not count and is not in the new head of a view.
+struct LeftOut {
+    /// How many operations of it are by whoever asked, or by nobody in particular.
+    own: usize,
+    /// If not, they may be in the head after all: not all of it is here.
+    is_known: bool,
+}
+
 /// Add to `answer`, which has the new head of a view, how many operations are not in it because they
-/// do not count. Returns how many of them are by `by`, or by nobody in particular.
-fn tell_left_out(repo: &mut Repo, i: &Json, by: &str, answer: &mut Json) -> Result<usize, Failure> {
+/// do not count. `by` is who asked, and `remote` the argument that names the hub.
+fn tell_left_out(
+    host: &dyn Host,
+    repo: &mut Repo,
+    i: &Json,
+    remote: &str,
+    by: &str,
+    answer: &mut Json,
+) -> Result<LeftOut, Failure> {
+    let mut left = LeftOut {
+        own: 0,
+        is_known: true,
+    };
     if !trusted::is_governed(&repo.store)? {
-        return Ok(0);
+        return Ok(left);
     }
     let view = text(&i["view"]).unwrap_or_else(|| "main".to_owned());
     let mut held = trusted::held(&repo.fold(&view)?);
     // A hub may count what does not count here.
     if answer["via"] != "local" && !held.is_empty() {
-        let within = trusted::behind(&repo.store, &string(&answer["head"]));
-        held.retain(|op| !within.contains(op));
+        let head = string(&answer["head"]);
+        let mut within = trusted::behind(&repo.store, &head);
+        held.retain(|op| !within.ops.contains(op));
+        // The hub makes a new checkpoint if its head has moved, and that is not here yet.
+        if !within.is_whole && !held.is_empty() {
+            let remote = i[remote].as_str().unwrap_or("origin");
+            match host.pull(&repo.store, remote, by) {
+                Ok(notes) => repo.notes.extend(notes),
+                Err(why) => repo.notes.push(format!("the new head did not come: {why}")),
+            }
+            within = trusted::behind(&repo.store, &head);
+            held.retain(|op| !within.ops.contains(op));
+        }
+        left.is_known = within.is_whole;
     }
     if held.is_empty() {
-        return Ok(0);
+        return Ok(left);
     }
-    let own = trusted::own(&repo.store, &held, by)?;
-    answer["leftOut"] = json!({ "own": own, "others": held.len() - own });
-    repo.note_held(&held, &view);
-    Ok(own)
+    left.own = trusted::own(&repo.store, &held, by)?;
+    if left.is_known {
+        answer["leftOut"] = json!({ "own": left.own, "others": held.len() - left.own });
+        repo.note_held(&held, &view);
+    } else {
+        answer["leftOut"] = json!({ "unknown": held.len() });
+        repo.note_unclear(&held, &view);
+    }
+    Ok(left)
 }
 
 fn release(repo: &mut Repo, i: &Json) -> Result<Json, Failure> {

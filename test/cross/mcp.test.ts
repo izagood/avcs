@@ -8,6 +8,8 @@ import type { ChildProcess } from "node:child_process";
 import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Repo } from "../../src/api/repo.ts";
 import { generateKeypair } from "../../src/core/identity.ts";
@@ -335,10 +337,14 @@ async function governed(name: string) {
   const repo = await Repo.init(dirs[0]);
   const root = { keyId: "root", ...generateKeypair() };
   const roles = { "ai:a": "proposer", "ai:b": "proposer", "ai:reader": "reader", "ai:nokey": "proposer", "ai:listed": "proposer", "ci:x": "proposer", "human:h": "admin", bob: "proposer", "ai:twin": "proposer",
-    "ai_agent:claude": "proposer", "ci_bot:runner": "proposer", "ai_agent:listed": "proposer", "ai_agent:twin": "proposer" } as const;
+    "ai_agent:claude": "proposer", "ci_bot:runner": "proposer", "ai_agent:listed": "proposer", "ai_agent:twin": "proposer",
+    "ai:same": "proposer", "ai_agent:same": "proposer", "ai:pair": "proposer", "ai_agent:pair": "proposer" } as const;
+  /** 키가 앞의 다른 멤버와 같은 이름. */
+  const shares: Record<string, string> = {
+    "ai:twin": "human:h", "ai_agent:twin": "human:h", "ai:same": "ai:listed", "ai_agent:same": "ai_agent:listed", "ai_agent:pair": "ai:pair" };
   const keys: Record<string, { publicKey: string; privateKey: string }> = {};
   for (const [id, role] of Object.entries(roles)) {
-    keys[id] = id.endsWith(":twin") ? keys["human:h"]! : generateKeypair();
+    keys[id] = shares[id] ? keys[shares[id]]! : generateKeypair();
     const actorKind = id === "human:h" || id.endsWith(":listed") ? "human" : id.startsWith("ci") ? "ci_bot" : "ai_agent";
     await repo.registerMembership({ actorId: id, publicKey: keys[id].publicKey, role, actorKind, root });
   }
@@ -482,6 +488,8 @@ test("효력이 없을 것과 사람 이름으로 쓰는 것은 거절하고 아
     ["`ai_agent:` 이름을 CI 라고 함", { kind: "ci_bot", id: "ai_agent:claude" }, /not the name of a ci_bot/],
     ["사람의 키로 적힌 `ai_agent:` 이름", { id: "ai_agent:listed" }, /is a person/],
     ["사람과 같은 키의 `ai_agent:` 이름", { id: "ai_agent:twin" }, /also that of human:h/],
+    ["사람으로 적힌 `ai:` 이름과 같은 키", { id: "ai:same" }, /also that of ai:listed/],
+    ["사람으로 적힌 `ai_agent:` 이름과 같은 키", { id: "ai_agent:same" }, /also that of ai_agent:listed/],
   ];
   const marker = join(scratch, "ran");
   for (const [what, actor, why] of refused) {
@@ -499,6 +507,17 @@ test("효력이 없을 것과 사람 이름으로 쓰는 것은 거절하고 아
   }
   assert.equal(await g.count(), before);
   await assert.rejects(readFile(marker), "검사도 돌리지 않는다");
+});
+
+test("키를 나누는 멤버가 모두 에이전트면 서명되어 뷰에 들어간다", async () => {
+  const g = await governed("pair");
+  const [rust] = await g.start();
+  for (const [id, path] of [["ai:pair", "p1.txt"], ["ai_agent:pair", "p2.txt"]] as const) {
+    const done = await told(rust, "avcs.operation.propose", { ...g.common, actor: { id }, path, content: "p\n" });
+    assert.equal(done.isError, false, `${id}: ${done.value?.error}`);
+    assert.deepEqual(done.warnings, [], id);
+  }
+  assert.deepEqual(await g.files(rust), ["base.txt", "p1.txt", "p2.txt"]);
 });
 
 test("멤버가 서명하지 않은 작업이 빠지면 알리고, 그 작업의 검사는 거절한다", async () => {
@@ -699,6 +718,99 @@ test("멤버가 서명하지 않은 작업이 head 나 릴리스에서 빠지면
     assert.deepEqual([sent.value.verdict, sent.value.leftOut], ["advanced", { own: 2, others: 1 }], JSON.stringify(sent));
     assert.ok(sent.warnings.some((w) => /do not count/.test(w)), sent.warnings.join());
   } finally {
+    await hub.close();
+  }
+});
+
+test("허브가 새로 만든 head 에 든 자기 작업은 빠졌다고 하지 않는다", async () => {
+  const g = await governed("moved");
+  const [rust] = await g.start();
+  const by = "human:h";
+  const hubDir = join(scratch, "moved-hub");
+  await mkdir(hubDir);
+  await Repo.init(hubDir);
+  const hub = await startHub({ repoDir: hubDir, port: 0, gated: false });
+  // 허브 앞에서 착지 직전에 끼어들고, 그 뒤로는 답하지 않게도 한다.
+  let meanwhile: (() => Promise<void>) | undefined;
+  let goesSilent = false;
+  let isSilent = false;
+  const front = createServer(async (req, res) => {
+    const parts: Buffer[] = [];
+    for await (const part of req) parts.push(part as Buffer);
+    const isLanding = req.method === "POST" && req.url === "/integrate";
+    if (isLanding) {
+      await meanwhile?.();
+      meanwhile = undefined;
+    }
+    if (isSilent) {
+      res.writeHead(500).end();
+      return;
+    }
+    const headers = Object.fromEntries(Object.entries(req.headers).filter(([k]) => !["host", "connection", "content-length", "transfer-encoding"].includes(k))) as Record<string, string>;
+    const answer = await fetch(`${hub.url}${req.url}`, { method: req.method, headers, ...(parts.length > 0 ? { body: Buffer.concat(parts) } : {}) });
+    const body = Buffer.from(await answer.arrayBuffer());
+    if (isLanding && goesSilent) isSilent = true;
+    res.writeHead(answer.status, { "content-type": answer.headers.get("content-type") ?? "application/json" }).end(body);
+  });
+  await new Promise<void>((done) => front.listen(0, "127.0.0.1", done));
+  try {
+    await (await Repo.open(g.dirs[0])).addRemote("origin", `http://127.0.0.1:${(front.address() as AddressInfo).port}`);
+    const there = await Repo.open(hubDir);
+    /** 허브에 온 모든 작업으로 체크포인트를 만든다. 서명 없는 것도 거기서는 센다. */
+    const everything = async (): Promise<string> => there.createCheckpoint("main", "모두");
+    const move = async (to: string): Promise<void> => there.store.setRef("head:main", to);
+    const push = async (): Promise<void> => {
+      const sent = await told(rust, "avcs.sync.push", { as: by });
+      assert.equal(sent.isError, false, JSON.stringify(sent));
+    };
+    const isHere = async (oid: string): Promise<boolean> => (await Repo.open(g.dirs[0])).store.has(oid);
+    const submit = async (): Promise<Awaited<ReturnType<typeof told>>> => told(rust, "avcs.integration.submit", { actor: { id: by } });
+
+    // 자기 작업이 든 head 를 다른 이가 허브에 만들었고, 여기에는 아직 없다.
+    await g.op("first.txt", by, false);
+    await push();
+    await move(await everything());
+    await g.op("signed-1.txt", "ai:b", true);
+    const sent = await submit();
+    assert.deepEqual([sent.value.verdict, sent.value.leftOut], ["advanced", undefined], JSON.stringify(sent));
+    assert.deepEqual(sent.warnings.filter((w) => /do not count/.test(w)), []);
+    assert.ok(await isHere(sent.value.head));
+
+    // 맞춘 뒤 착지하기 전에 head 가 옮겨져도 같다.
+    await g.op("second.txt", by, false);
+    await push();
+    const second = await everything();
+    await g.op("signed-2.txt", "ai:b", true);
+    meanwhile = () => move(second);
+    const landed = await told(rust, "avcs.sync.land", { by });
+    assert.deepEqual([landed.value.landed, landed.value.via, landed.value.leftOut], [true, "hub", undefined], JSON.stringify(landed));
+    assert.notEqual(landed.value.head, second);
+
+    // 정말 빠진 것은 그런 head 에서도 알린다.
+    await g.op("third.txt", by, false);
+    await push();
+    const third = await everything();
+    await g.op("gone.txt", by, false);
+    await g.op("signed-3.txt", "ai:b", true);
+    meanwhile = () => move(third);
+    const without = await told(rust, "avcs.sync.land", { by });
+    assert.deepEqual([without.value.landed, without.value.reason, without.value.leftOut], [false, "left_out", { own: 1, others: 0 }], JSON.stringify(without));
+
+    // 그 head 를 받지 못하면 든 것도 빠진 것도 모른다고 한다.
+    await g.op("fourth.txt", by, false);
+    await push();
+    const fourth = await everything();
+    await g.op("signed-4.txt", "ai:b", true);
+    [meanwhile, goesSilent] = [() => move(fourth), true];
+    const unknown = await told(rust, "avcs.sync.land", { by });
+    assert.deepEqual([unknown.isError, unknown.value.landed, unknown.value.reason], [false, false, "unknown"], JSON.stringify(unknown));
+    assert.deepEqual(Object.keys(unknown.value.leftOut), ["unknown"], JSON.stringify(unknown));
+    assert.ok(unknown.warnings.some((w) => /is not known/.test(w)), unknown.warnings.join());
+  } finally {
+    await new Promise((done) => {
+      front.close(done);
+      front.closeAllConnections();
+    });
     await hub.close();
   }
 });

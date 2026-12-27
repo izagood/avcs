@@ -55,6 +55,10 @@ pub trait Host {
         i: &Json,
     ) -> Result<(Json, Vec<String>), String>;
 
+    /// Get what the hub `remote` has and the store lacks, asking as `by`. The store was
+    /// [opened to be written](Self::open_to_write). Returns what whoever asked should know.
+    fn pull(&self, store: &ObjectStore, remote: &str, by: &str) -> Result<Vec<String>, String>;
+
     /// Who works in this repository, if that is known.
     fn actor(&self, store: &ObjectStore) -> Result<Option<String>, String>;
 }

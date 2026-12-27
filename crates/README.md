@@ -675,14 +675,14 @@ MCP 서버(`avcs-mcp`): 도구의 이름·설명·입력과 답은 TS 와 같고
 | `avcs.approval.record` | 서명 없이 적음 | `by` 의 키가 이 기기에 있고 reviewer 이상일 때만 서명해 적는다 |
 | `avcs.workspace.land` | 없는 이름도 받음 | 그 이름의 작업이 없으면 오류로 답한다 |
 | 멤버가 있는 저장소에서 `avcs.operation.propose`·`avcs.operation.backport`·`avcs.evidence.attach`·`avcs.validate.run` | 서명 없이 적고, 그 작업도 뷰에 들어감 | 적힌 이름의 키로 서명해 적는다. 이 기기에 키가 없거나 그 키가 proposer 이상의 멤버가 아니면 아무것도 쓰지 않고 오류로 답한다. 검사도 돌리지 않는다 |
-| 멤버가 있는 저장소에서 그 도구에 적는 이름 | 가리지 않음 | `ai:`·`ai_agent:`·`ci:`·`ci_bot:` 으로 시작하는 이름만 받는다. 이름이나 `kind` 가 사람이거나, 저장소의 `keys/` 가 사람의 키라고 적었거나, 그 키가 다른 이름의 멤버와 같고 그 이름이 이렇게 시작하지 않으면 키가 있어도 서명하지 않는다. `kind` 가 `ci_bot` 이면 `ci:` 나 `ci_bot:` 으로 시작하는 이름만 쓸 수 있다 |
+| 멤버가 있는 저장소에서 그 도구에 적는 이름 | 가리지 않음 | `ai:`·`ai_agent:`·`ci:`·`ci_bot:` 으로 시작하는 이름만 받는다. 이름이나 `kind` 가 사람이거나, 저장소의 `keys/` 가 사람의 키라고 적었거나, 그 키가 다른 이름의 멤버와 같고 그 이름이 이렇게 시작하지 않거나 `keys/` 에 사람으로 적혀 있으면 키가 있어도 서명하지 않는다. `kind` 가 `ci_bot` 이면 `ci:` 나 `ci_bot:` 으로 시작하는 이름만 쓸 수 있다 |
 | 멤버가 있는 저장소에서 `avcs.validate.run` 의 `ciActor` | 쓰지 않고 `ai:unknown` 으로 적음 | `ciActor` 의 이름으로 서명해 적는다. 자기 작업을 자기 이름으로 검사하면 검사를 요구하는 규칙을 채우지 못하고, 그렇다고 알린다. `ops` 가운데 뷰에 없는(세지 않거나 덜 온) 작업이 있으면 돌리지 않고 오류로 답한다 |
 | 멤버가 있는 저장소에서 `avcs.operation.backport` 에 `actor` 가 없고, 사람이 쓴 작업을 옮김 | 그 사람의 이름으로 적음 | 오류로 답하고, `actor` 에 옮기는 에이전트를 적으라고 알린다 |
 | `avcs.operation.backport` 에 `actor` 가 없고, 옮길 작업에 멤버의 서명이 없음 | 그 작업에 적힌 이름으로 적음 | 멤버가 있으면 오류로 답한다. `actor` 를 적으면 그 이름으로 서명한다 |
 | 멤버가 서명하지 않은 작업이 빠졌을 때 | 빠지지 않음 | `avcs.validate.run`·`avcs.checkpoint.create`·`avcs.line.create`·`avcs.workspace.land`·`avcs.workspace.project` 가 답 뒤에 `{"warnings": […]}` 를 하나 더 붙인다. 워크스페이스의 작업이 모두 그러면 `land` 는 착지시키지 않고 오류로 답한다 |
 | `foreign-op-hot-key` 알림 | 비공개 작업도 알림 | 비공개 작업은 알리지 않는다 |
 | `avcs.sync.*`·`avcs.integration.*` 가 읽는 요청 | 서명하지 않는 것이 있음 | 서명하거나 토큰을 보낸다 |
-| 멤버가 서명하지 않은 작업이 `avcs.sync.land`·`avcs.integration.submit` 로 만든 head 에 없을 때 | 빠지지 않음 | 답의 `leftOut` 에 자기 것(`own`)과 남의 것(`others`)의 수를 적고 `warnings` 로도 알린다. 이름 없이 쓴 작업은 자기 것으로 센다. 자기 것이 있으면 `avcs.sync.land` 는 head 를 옮겼어도 `landed: false`, `reason: "left_out"` 으로 답한다. `avcs.integration.submit` 의 `verdict` 는 허브가 말한 그대로다 |
+| 멤버가 서명하지 않은 작업이 `avcs.sync.land`·`avcs.integration.submit` 로 만든 head 에 없을 때 | 빠지지 않음 | 답의 `leftOut` 에 자기 것(`own`)과 남의 것(`others`)의 수를 적고 `warnings` 로도 알린다. 이름 없이 쓴 작업은 자기 것으로 센다. 자기 것이 있으면 `avcs.sync.land` 는 head 를 옮겼어도 `landed: false`, `reason: "left_out"` 으로 답한다. `avcs.integration.submit` 의 `verdict` 는 허브가 말한 그대로다. 허브가 새로 만든 head 가 이 기기에 없으면 받아 와서 센다. 다 받지 못하면 `leftOut` 에 `unknown` 으로 그 수만 적고, 자기 것이 있으면 `avcs.sync.land` 는 `landed: false`, `reason: "unknown"` 으로 답한다 |
 | `avcs.sync.land` 의 `workspace` 에 있는 작업이 모두 그럴 때 | 착지시킴 | 아무것도 착지시키지 않고 오류로 답한다 |
 | 멤버가 서명하지 않은 작업이 있는 뷰의 `avcs.release.cut` | 빠지지 않음 | 빼고 릴리스하고 `warnings` 로 알린다 |
 | `avcs.sync.*`·`avcs.integration.*` 를 부르다 알게 된 것(덜 온 작업, 허브가 거절한 까닭 등) | 알리지 않음 | `warnings` 로 알린다 |
