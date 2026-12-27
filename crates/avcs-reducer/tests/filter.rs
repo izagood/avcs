@@ -979,3 +979,125 @@ fn an_estimate_counts_each_comparison_once() {
         "{expected:?} {used:?}"
     );
 }
+
+/// Two edits of `path`, far apart, of some 49 KB that are there as `base`.
+fn edited_by_two(case: &mut Case, path: &str, base: &str, deps: &[&str]) -> [String; 2] {
+    [("a", 9), ("b", 4_000)].map(|(by, at)| {
+        let new = lines(5_000, &[(at, &format!("{base} {by}"))]);
+        case.edit(by, path, base, &new, deps)
+    })
+}
+
+fn put(case: &mut Case, path: &str, blob: &str, deps: &[&str]) -> String {
+    let body = json!({ "kind": "put_file", "path": path, "blobOid": blob });
+    case.op("a", deps, body)
+}
+
+/// `f` is merged, moved to `g`, and then `last` is done. What comes to `f` after that is merged too.
+fn merged_and_gone(last: impl Fn(&mut Case, &str) -> String) -> Case {
+    let mut case = Case::default();
+    case.blob("base", &lines(5_000, &[]));
+    case.blob("small", &lines(20, &[]));
+    let first = put(&mut case, "f", "base", &[]);
+    let [one, two] = edited_by_two(&mut case, "f", "base", &[&first]);
+    let moved = case.rename("a", "f", "g", &[&one, &two]);
+    let gone = last(&mut case, &moved);
+    let again = put(&mut case, "f", "small", &[&gone]);
+    for (by, at) in [("a", 3), ("b", 9)] {
+        case.edit(by, "f", "small", &lines(20, &[(at, by)]), &[&again]);
+    }
+    case
+}
+
+fn delete(case: &mut Case, path: &str, deps: &[&str]) -> String {
+    let body = json!({ "kind": "delete_file", "path": path });
+    case.op("a", deps, body)
+}
+
+#[test]
+fn what_a_merge_held_counts_though_its_file_was_deleted_or_written_anew() {
+    let deleted = |case: &mut Case, after: &str| delete(case, "g", &[after]);
+    let written = |case: &mut Case, after: &str| put(case, "g", "small", &[after]);
+    for case in [merged_and_gone(deleted), merged_and_gone(written)] {
+        let r = assert_same(&case, USUAL);
+        let small = lines(20, &[(3, "a"), (9, "b")]);
+        assert_eq!(case.text(&r.reduction, "f"), small);
+        let [(_, expected, used)] = &r.merged[..] else {
+            panic!("{:?}", r.merged);
+        };
+        assert!(used.held_bytes > 40_000, "{used:?}");
+        assert!(expected.held_bytes >= used.held_bytes, "{expected:?}");
+    }
+}
+
+#[test]
+fn what_a_merge_held_counts_though_another_file_was_moved_there() {
+    let mut case = Case::default();
+    case.blob("base", &lines(5_000, &[]));
+    case.blob("small", &lines(20, &[]));
+    let first = put(&mut case, "f", "small", &[]);
+    let there = put(&mut case, "g", "base", &[&first]);
+    let [a, b] = edited_by_two(&mut case, "g", "base", &[&there]);
+    // Moves to different places, both of them chosen, are carried out one after the other.
+    let one = case.rename("a", "f", "g", &[&a, &b]);
+    let two = case.rename("b", "f", "h", &[&a, &b]);
+    case.decide(&[&one, &two], &[]);
+    let r = assert_same(&case, USUAL);
+    assert_eq!(r.reduction.tree["g"], "small");
+    let held = r.merged.iter().map(|m| (m.1.held_bytes, m.2.held_bytes));
+    let (expected, used) = held.max_by_key(|h| h.1).unwrap();
+    assert!(used > 40_000 && expected >= used, "{expected} {used}");
+}
+
+#[test]
+fn files_that_are_gone_make_room_for_the_next() {
+    let mut case = Case::default();
+    case.blob("base", &lines(5_000, &[]));
+    let mut last = String::new();
+    for n in 0..20 {
+        let path = format!("f{n}");
+        let deps = [last.as_str()];
+        let first = put(&mut case, &path, "base", &deps[..n.min(1)]);
+        let [one, two] = edited_by_two(&mut case, &path, "base", &[&first]);
+        let moved = case.rename("a", &path, "g", &[&one, &two]);
+        last = delete(&mut case, "g", &[&moved]);
+    }
+    let size = case.blobs["base"].len() as u64;
+    let r = assert_same(&case, &|l| match l {
+        Limit::MergedBytes => 4 * size,
+        l => l.max(),
+    });
+    let [(_, expected, used)] = &r.merged[..] else {
+        panic!("{:?}", r.merged);
+    };
+    assert!(used.held_bytes > size / 2, "{used:?}");
+    assert!(expected.held_bytes < 2 * size, "{expected:?}");
+}
+
+#[test]
+fn files_that_are_gone_are_not_held_beyond_the_limit() {
+    // `g` goes only after `f` was merged too, so for a while there are both.
+    let mut case = Case::default();
+    case.blob("base", &lines(5_000, &[]));
+    case.blob("other", &lines(5_000, &[(1, "other")]));
+    let first = put(&mut case, "f", "base", &[]);
+    let [one, two] = edited_by_two(&mut case, "f", "base", &[&first]);
+    let moved = case.rename("a", "f", "g", &[&one, &two]);
+    let next = put(&mut case, "f", "other", &[&moved]);
+    let [three, four] = edited_by_two(&mut case, "f", "other", &[&next]);
+    delete(&mut case, "g", &[&three, &four]);
+    let size = case.blobs["base"].len() as u64;
+    let most = |n: u64| {
+        move |l: Limit| match l {
+            Limit::MergedBytes => n,
+            l => l.max(),
+        }
+    };
+    let r = assert_same(&case, &most(4 * size));
+    let held = r.merged[0].2.held_bytes;
+    assert!(held > 2 * size - 1_000, "{held} {size}");
+    // Whether there is room for that is told, and not only for what is left in the end.
+    let r = case.filtered(&most(held - 1));
+    let refused: Vec<Limit> = r.unmerged.iter().map(|u| u.1).collect();
+    assert_eq!(refused, [Limit::MergedBytes]);
+}

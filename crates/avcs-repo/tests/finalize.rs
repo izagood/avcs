@@ -4085,3 +4085,44 @@ fn a_proposal_shows_the_files_that_the_head_had() {
     let (_, known) = changes(&t.now());
     assert!(!known);
 }
+
+#[test]
+fn files_that_were_merged_and_moved_away_do_not_hold_up_the_head() {
+    let t = Team::new(json!({}));
+    let text = |n: usize, at: usize, to: &str| {
+        let line = |i| match i == at {
+            true => format!("{to}\n"),
+            false => format!("line {i}\n"),
+        };
+        (0..n).map(line).collect::<String>()
+    };
+    let op = |body: Json, deps: &[&str]| {
+        let path = &body["path"];
+        let op = json!({ "type": "operation", "sessionOid": "s", "intentOid": t.r.intent(),
+            "actor": { "kind": "ai_agent", "id": "ai:a" },
+            "target": { "entityKind": "file", "entityId": path }, "body": body,
+            "causalDeps": deps, "declaredPurpose": "p", "lamport": 1, "createdAt": "t" });
+        t.r.put(op, Some(&t.ai))
+    };
+    // Written as `n` lines, and edited in two places at a time.
+    let merged = |n: usize, deps: &[&str]| {
+        let base = t.r.blob(&text(n, n, ""));
+        let first = t.r.write_blob("a", &base, deps, &t.ai);
+        [1, n - 2].map(|at| {
+            let new = t.r.blob(&text(n, at, "new"));
+            let body = json!({ "kind": "edit_file", "path": "a", "blobOid": new,
+                "baseBlobOid": base });
+            op(body, &[&first])
+        })
+    };
+    let [one, two] = merged(5_000, &[]);
+    let body = json!({ "kind": "rename_file", "fromPath": "a", "path": "b" });
+    let moved = op(body, &[&one, &two]);
+    let gone = op(json!({ "kind": "delete_file", "path": "b" }), &[&moved]);
+    let last = merged(20, &[&gone]);
+    let fold = fold_view(&t.r.store, "main", &FoldOptions::default()).unwrap();
+    let cp =
+        t.r.checkpoint(&[&last[0], &last[1]], &fold.reduction.tree_hash);
+    assert_eq!(t.refusal(&cp), None);
+    assert_eq!(content(&t, "a").matches("new").count(), 2);
+}

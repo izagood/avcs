@@ -1376,6 +1376,13 @@ impl<'a> Path<'a> {
         }
     }
 
+    /// A merge may leave `bytes` bytes. Returns how many more that is than before.
+    fn grow(&mut self, bytes: u64) -> u64 {
+        let more = bytes.saturating_sub(self.merged);
+        self.merged += more;
+        more
+    }
+
     /// Those of the contents that an edit of `base` was not compared with yet. Now it is.
     fn unseen(&mut self, base: Option<&'a str>) -> Texts {
         let seen = self.seen.insert(base, self.all).unwrap_or_default();
@@ -1434,6 +1441,10 @@ impl<'a> Work<'a> {
         }
 
         let mut paths: HashMap<&str, Path> = HashMap::new();
+        // The bytes of the merged files that are there, and the most that were at one time. What
+        // goes makes room, but it was held until then.
+        let (mut held, mut most_held) = (0u64, 0u64);
+        let size = |gone: Option<Path>| gone.map_or(0, |p| p.merged);
         // Results of merges that are named are kept although they left the tree.
         let missing = b.projected[ALL].iter().flat_map(|&i| {
             let body = &g.ops[i].body;
@@ -1453,25 +1464,25 @@ impl<'a> Work<'a> {
             match body.kind {
                 OperationKind::PutFile => {
                     if let (Some(path), Some(blob)) = (path, named(&body.blob_oid)) {
-                        let size = sizes(&shape(Some(blob)));
+                        let new = sizes(&shape(Some(blob)));
                         let mut put = Path {
                             holds: Some(Holds::Blob(blob)),
-                            longest: size,
+                            longest: new,
                             ..Path::default()
                         };
-                        put.apply(blob, size);
-                        paths.insert(at(path), put);
+                        put.apply(blob, new);
+                        held -= size(paths.insert(at(path), put));
                     }
                 }
                 OperationKind::DeleteFile => {
-                    paths.remove(at(path_or_target(op, &body.path)));
+                    held -= size(paths.remove(at(path_or_target(op, &body.path))));
                 }
                 OperationKind::RenameFile => {
                     if let (Some(from), Some(to)) = (named(&body.from_path), path)
                         && !side.aliases[0].moves(from)
                         && let Some(moved) = paths.remove(from)
                     {
-                        paths.insert(to, moved);
+                        held -= size(paths.insert(to, moved));
                     }
                 }
                 OperationKind::EditFile => {
@@ -1517,7 +1528,8 @@ impl<'a> Work<'a> {
                         if path.holds.is_none() {
                             cost.merging_bytes = cost.merging_bytes.max(n_bytes);
                             path.holds = Some(Holds::Merged(n_lines, n_bytes, true));
-                            path.merged = path.merged.max(n_bytes);
+                            held += path.grow(n_bytes);
+                            most_held = most_held.max(held);
                             path.apply(blob, [n_lines, n_bytes]);
                         }
                         continue;
@@ -1549,15 +1561,15 @@ impl<'a> Work<'a> {
                     path.grown[0] += n_lines.saturating_sub(b_lines) + 16;
                     path.grown[1] += n_bytes.saturating_sub(b_bytes) + 512;
                     let result = [0, 1].map(|n| (path.longest[n] + path.grown[n]) * 5 / 4);
-                    path.merged = path.merged.max(result[1]);
+                    held += path.grow(result[1]);
+                    most_held = most_held.max(held);
                     path.holds = Some(Holds::Merged(result[0], result[1], false));
                     path.apply(blob, [n_lines, n_bytes]);
                 }
                 OperationKind::Note | OperationKind::Other(_) => {}
             }
         }
-        let merged: u64 = paths.values().map(|p| p.merged).sum();
-        cost.held_bytes = merged.saturating_mul(1 + missing);
+        cost.held_bytes = most_held.saturating_mul(1 + missing);
         cost
     }
 }
