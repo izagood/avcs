@@ -135,6 +135,11 @@ impl Admins {
             .is_some_and(|(oid, sig)| self.role_of(actor_id, &oid, sig) == Some(RoleName::Admin))
     }
 
+    /// Whether `obj`, an object of type `kind`, is signed with a key of any admin.
+    pub fn signed_by_any(&self, kind: &str, obj: &Value) -> bool {
+        signature(obj, kind).is_some_and(|(oid, sig)| self.any_signed_oid(&oid, sig))
+    }
+
     /// Whether `sig` is a signature of `oid` made with a key of the admin `actor_id`.
     pub(crate) fn signed_oid(&self, actor_id: &str, oid: &str, sig: &str) -> bool {
         self.role_of(actor_id, oid, sig) == Some(RoleName::Admin)

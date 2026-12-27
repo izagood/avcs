@@ -9,6 +9,7 @@ mod commands;
 mod decide;
 mod error;
 mod git;
+mod govern;
 mod keys;
 mod members;
 mod open;

@@ -3,11 +3,11 @@
 // 다른 곳은 crates/README.md 의 「CLI」 표에 적는다.
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { computeOid } from "../../src/core/canonical.ts";
 import { generateKeypair, signMessage, verifyMessage } from "../../src/core/identity.ts";
@@ -2392,4 +2392,337 @@ test("approve 는 바뀌는 것을 보여 주고, 본 head 에만 서명한다",
   ok("approve", first, "--request-changes", "--as", "human:r");
   assert.equal((await approvals()).length, 3);
   assert.match(go("approve", one).err, /is not a checkpoint/);
+});
+
+/** 멤버가 있고, `ai:a` 가 서명한 작업 하나와 아무도 서명하지 않은 작업 둘이 있는 저장소. */
+const governed = async () => {
+  const s = await sample();
+  const home = { AVCS_CONFIG_HOME: fresh() };
+  const root = fresh();
+  const go = (...args: string[]): Ran => rust(args, s.dir, home);
+  const ok = (...args: string[]): Ran => {
+    const ran = go(...args);
+    assert.equal(ran.code, 0, `${args.join(" ")}: ${ran.err}`);
+    return ran;
+  };
+  ok("root", "new", root);
+  ok("root", "add", `${root}.pub`);
+  for (const [id, role] of [["ai:a", "proposer"], ["human:r", "reviewer"], ["human:m", "maintainer"], ["human:d", "admin"]] as const) {
+    ok("key", "provision", id);
+    ok("member", "add", id, "--role", role, "--root-key", root);
+  }
+  const signWith = { keyId: "ai:a", privateKey: (await json(home.AVCS_CONFIG_HOME, "private", "ai:a.json")).privateKey as string };
+  const repo = await Repo.open(s.dir);
+  const intentOid = await repo.createIntent({ title: "t", owner: "human:h" });
+  const sessionOid = await repo.startSession({ intentOid, actor });
+  const put = async (path: string, text: string, causalDeps: string[], more: object, declaredPurpose = "p"): Promise<string> => repo.proposeOperation({
+    sessionOid, intentOid, actor, target: { entityKind: "file", entityId: path },
+    body: { kind: "put_file", path, blobOid: await repo.putBlob(text) }, declaredPurpose, causalDeps, ...more,
+  });
+  const good = await put("good.txt", `${SECRET}\n`, [], { signWith });
+  const one = await put("one.txt", "1\n", [], { actor: { kind: "human", id: "human:x" } }, "a\u001b[2J\nb");
+  const two = await put("two.txt", "2\n", [one], { actor: { kind: "human", id: "human:x" } });
+  const state = async (): Promise<unknown> => [(await repo.store.listOids()).sort(), await repo.store.listRefs()];
+  return { dir: s.dir, home, repo, go, ok, good, one, two, state };
+};
+
+test("promote 는 세지 않는 작업을 보여 주고, reviewer 가 서명하면 세게 한다", async () => {
+  const { dir, repo, go, ok, good, one, two, state } = await governed();
+  const listed = ok("promote").out;
+  for (const oid of [one, two]) assert.ok(listed.includes(oid));
+  assert.ok(!listed.includes(good));
+  assert.match(listed, /says it is by human:x :: a\\u001b\[2J\\nb\n/);
+
+  const before = await state();
+  const refused = go("promote", one, "--as", "ai:a");
+  assert.equal(refused.code, 1);
+  assert.match(refused.err, /nothing was promoted: .*reviewer/);
+  // 딛고 선 작업도 세지 않으면 함께 적어야 한다.
+  const below = go("promote", two, "--as", "human:r");
+  assert.equal(below.code, 1);
+  assert.ok(below.err.includes(one));
+  assert.equal(go("promote", await repo.putBlob("1\n"), "--as", "human:r").code, 1);
+  assert.deepEqual(await state(), before);
+
+  assert.match(ok("promote", one, two, two, good, "--as", "human:r", "--reason", "fine").out, new RegExp(`${good} counts already[^]*human:r answers for 2 operation`));
+  assert.ok(![one, two].some((oid) => ok("promote").out.includes(oid)));
+  // 이미 세면 서명하지 않는다.
+  const after = await state();
+  assert.equal(ok("promote", one).out, `${one} counts already\n`);
+  assert.deepEqual(await state(), after);
+  assert.match(ok("materialize").out, /one\.txt[^]*two\.txt/);
+  const [made] = await repo.store.collect<AnyObject>("promotion") as unknown as Record<string, unknown>[];
+  assert.deepEqual([made!.by, made!.reason, (made!.ops as string[]).length], ["human:r", "fine", 2]);
+  // TS 도 이 작업들을 센다.
+  assert.match(ts(["materialize"], dir).out, /one\.txt[^]*two\.txt/);
+  const rest = [...ok("promote").out.matchAll(/^ {2}(operation_\w+) /gm)].map((m) => m[1]!);
+  ok("promote", ...rest, "--as", "human:r");
+  assert.equal(ok("promote").out, "(every operation counts)\n");
+  assert.match(rust(["promote", "x"], (await sample()).dir).err, /has no members/);
+});
+
+test("protection 은 admin 이 서명한 규칙만 쓰고, 적지 않은 것은 그대로 둔다", async () => {
+  const { dir, repo, go, ok, state } = await governed();
+  assert.match(ok("protection").out, /main has no rules/);
+  const before = await state();
+  for (const args of [
+    ["--approvals", "2", "--as", "human:m"],
+    ["--approvals", "-1"], ["--approvals", "x"], ["--checks", "unit-test"], ["--finalize-role", "reviewer"],
+    ["--force-push", "maybe"], ["--evidence-mode", "x"], ["--view", "none"],
+  ]) {
+    const refused = go("protection", "set", ...(args.includes("--as") ? args : [...args, "--as", "human:d"]));
+    assert.deepEqual([refused.code, refused.out], [1, ""], args.join(" "));
+  }
+  assert.match(go("protection", "set", "--as", "human:m").err, /no rule was changed: .*admin/);
+  assert.deepEqual(await state(), before);
+
+  assert.match(ok("protection", "set", "--approvals", "2", "--as", "human:d").out, /approvals: 2[^]*up-to-date: yes[^]*force-push: no/);
+  const set = ok("protection", "set", "--checks", "unit_test,custom:x", "--carry-approvals", "no", "--as", "human:d").out;
+  assert.match(set, /approvals: 2\n[^]*checks: none → custom:x,unit_test[^]*carry-approvals: yes → no/);
+  assert.match(ok("protection").out, /approvals: 2\n[^]*checks: custom:x,unit_test/);
+  const { requiredApprovals, requiredChecks, finalizeRole, integration } = (await repo.getProtection("main"))!;
+  assert.deepEqual({ requiredApprovals, requiredChecks, finalizeRole, integration }, {
+    requiredApprovals: 2, requiredChecks: ["custom:x", "unit_test"], finalizeRole: "maintainer",
+    integration: { evidenceMode: "carry-disjoint", carryApprovals: false },
+  });
+  assert.match(ok("protection", "set", "--approvals", "2", "--as", "human:d").out, /they were like this before/);
+  // 규칙마다 적은 값이 저장된다.
+  for (const [option, value, was] of [
+    ["owner-approval", "yes", "no"], ["finalize-role", "admin", "maintainer"], ["signed-ops", "no", "yes"], ["up-to-date", "no", "yes"], ["force-push", "yes", "no"],
+    ["bound-evidence", "yes", "no"], ["evidence-mode", "fresh", "carry-disjoint"], ["reserve-ttl-ms", "5", "(default)"], ["checks", "none", "custom:x,unit_test"],
+  ] as const) {
+    assert.ok(ok("protection", "set", `--${option}`, value, "--as", "human:d").out.includes(`  ${option}: ${was} → ${value}\n`), option);
+    assert.ok(ok("protection").out.includes(`  ${option}: ${value}\n`), option);
+  }
+  assert.match(ts(["fsck"], dir).out, /healthy/);
+
+  // 멤버가 없으면 승인을 요구하는 규칙은 채울 수 없다.
+  const alone = (await sample()).dir;
+  assert.match(rust(["protection", "set"], alone).err, /has no members/);
+  assert.equal(rust(["protection", "set", "--approvals", "0", "--checks", "lint"], alone).code, 0);
+});
+
+test("redact 는 지울 것을 먼저 보여 주고, 본 것만 지운다", async () => {
+  const { dir, home, repo, go, ok, good, one, state } = await governed();
+  const blob = ((await repo.store.get(good)) as Operation).body.blobOid!;
+  const holds = async (at: string): Promise<boolean> => Buffer.from(((await (await Repo.open(at)).store.get(blob)) as unknown as { data: string }).data, "base64").toString().includes(SECRET);
+  const before = await state();
+  const peer = await copyOf(dir);
+  const shown = ok("redact", good, "--reason", "it's out").out;
+  assert.match(shown, new RegExp(`${blob} {2}12 byte[^]*good\\.txt\\n {4}${good}[^]*nothing is evicted yet`));
+  const again = /--seen (\w{16})/.exec(shown)![1]!;
+  assert.ok(shown.includes(`avcs redact ${blob} --reason 'it'\\''s out' --seen ${again}`));
+  for (const [args, why] of [
+    [["--reason", "r", "--seen", again, "--as", "human:m"], /admin/],
+    [["--seen", again, "--as", "human:d"], /--reason/],
+    [["--reason", "r", "--seen", "0", "--as", "human:d"], /does not name what is here now/],
+  ] as const) {
+    const refused = go("redact", blob, ...args);
+    assert.equal(refused.code, 1);
+    assert.match(refused.err, why);
+  }
+  assert.deepEqual(await state(), before);
+  assert.equal(await holds(dir), true);
+
+  // 보고 나서 같은 내용을 쓰는 작업이 늘면 다시 봐야 한다.
+  const op = (await repo.store.get(one)) as Operation;
+  await repo.proposeOperation({ ...op, target: { entityKind: "file", entityId: "more.txt" }, body: { kind: "put_file", path: "more.txt", blobOid: blob } } as never);
+  const stale = go("redact", blob, "--reason", "r", "--seen", again, "--as", "human:d");
+  assert.equal(stale.code, 1);
+  assert.match(stale.out, /more\.txt/);
+  assert.equal(await holds(dir), true);
+  const now = /--seen (\w{16})/.exec(stale.err)![1]!;
+  ok("redact", blob, "--reason", "r", "--seen", now, "--as", "human:d");
+  assert.equal(await holds(dir), false);
+  assert.match(go("redact", blob).err, /was evicted here before/);
+  // 저장만 되고 아직 지우지 못한 것이 있으면 다시 부를 때 지운다.
+  const admin = (await json(home.AVCS_CONFIG_HOME, "private", "human:d.json")).privateKey as string;
+  const rest = { type: "redaction", blobOid: await repo.putBlob("rest"), sha256: "0", length: 4, reason: "r", by: "human:d", createdAt: "2026-01-01T00:00:00.000Z" };
+  const signed = await repo.store.put({ ...rest, sig: { keyId: "human:d", alg: "ed25519", sig: signMessage(admin, computeOid("redaction", rest)) } } as unknown as AnyObject);
+  assert.match(ok("redact", blob).out, /^1 other blob\(s\) are evicted now[^]*was evicted here before\n$/);
+  assert.equal(((await (await Repo.open(dir)).store.get(rest.blobOid)) as unknown as { redactionOid: string }).redactionOid, signed);
+  assert.match(ts(["fsck"], dir).out, /healthy/);
+
+  // TS 를 쓰는 다른 저장소도 이 redaction 을 받으면 지운다.
+  const made = (await repo.store.collect<AnyObject>("redaction")).find((r) => (r as unknown as { blobOid: string }).blobOid === blob);
+  const other = await Repo.open(peer);
+  assert.equal(await holds(peer), true);
+  await other.store.put(made!);
+  assert.equal(await other.applyRedactions(), 1);
+  assert.equal(await holds(peer), false);
+  assert.match(rust(["redact", blob], (await sample()).dir).err, /has no members/);
+});
+
+test("손상된 저장소에서는 promote, protection set, redact 가 아무것도 쓰지 않는다", async () => {
+  const { dir, go, one, two, good, state } = await governed();
+  const files = (await readdir(join(dir, ".avcs/objects"), { recursive: true })).filter((f) => f.includes(two));
+  assert.equal(files.length, 1);
+  const at = join(dir, ".avcs/objects", files[0]!);
+  await writeFile(at, (await readFile(at, "utf8")).replace("two.txt", "TWO.txt"));
+  const before = await state();
+  for (const args of [["promote", one, "--as", "human:r"], ["protection", "set", "--as", "human:d"], ["redact", good, "--as", "human:d"]]) {
+    const refused = go(...args);
+    assert.deepEqual([refused.code, refused.out], [1, ""], args.join(" "));
+    assert.match(refused.err, /damaged/);
+  }
+  assert.deepEqual(await state(), before);
+});
+
+/** `governed` 에 조각 `count` 개로 나눠 저장한 내용 하나를 더한 저장소. */
+const withLong = async (count: number) => {
+  const s = await governed();
+  const files = async (type: string): Promise<string[]> => (await readdir(join(s.dir, ".avcs/objects"), { recursive: true })).filter((f) => f.includes(`${type}_`) && f.endsWith(".json")).map((f) => join(s.dir, ".avcs/objects", f));
+  const get = async (oid: string): Promise<{ redacted?: boolean; chunks?: string[] }> => (await (await Repo.open(s.dir)).store.get(oid)) as never;
+  // 조각들 사이에 오는 본체를 고른다. 본체에서 멈추면 앞의 조각만 지워진 채 남는다.
+  for (let n = 0; ; n++) {
+    const text = Array.from({ length: count }, (_, i) => `${n} ${i} `.padEnd(65535, "x") + "\n").join("");
+    await writeFile(join(s.dir, "long.txt"), text);
+    s.ok("commit", "-m", "long", "--author", "ai:a", "--allow-mass-delete");
+    const op = (await s.repo.store.collect<Operation>("operation")).find((o) => o.body.path === "long.txt" && (o as unknown as { body: { blobOid: string } }).body.blobOid !== undefined && !seenLong.has(o.oid!));
+    assert.ok(op);
+    seenLong.add(op.oid!);
+    const blob = op.body.blobOid!, parts = [...(await get(blob)).chunks!].sort();
+    assert.equal(parts.length, count);
+    if (parts[1]! < blob && blob < parts.at(-1)!) {
+      const gone = async (): Promise<number> => (await Promise.all([blob, ...parts].map(get))).filter((b) => b.redacted).length;
+      return { ...s, blob, parts, text, files, gone };
+    }
+  }
+};
+const seenLong = new Set<string>();
+const seenOf = (ran: Ran): string => /--seen (\w{16})/.exec(ran.out + ran.err)![1]!;
+
+test("도중에 끊긴 redact 는 다시 부르면 있는 서명으로 끝까지 지운다", async () => {
+  const { dir, go, ok, blob, parts, text, files, gone } = await withLong(6);
+  const looked = ok("redact", blob, "--reason", "r");
+  assert.ok(looked.out.includes(`${blob}  ${text.length} byte(s)\n  stored in 7 blobs, all of which go\n`));
+  assert.ok(!looked.out.includes("share a part"));
+  const at = dirname((await files("blob")).find((f) => f.endsWith(`${blob}.json`))!);
+  await chmod(at, 0o555);
+  const cut = go("redact", blob, "--reason", "r", "--seen", seenOf(looked), "--as", "human:d");
+  const before = await gone();
+  assert.ok(before > 0 && before < 7);
+  assert.equal(cut.code, 1);
+  assert.match(cut.err, new RegExp(`not all of it[^]*${before} of 7 blob\\(s\\) are gone`));
+  const signed = (await files("redaction")).length;
+  assert.equal(signed, 7);
+  // 여전히 지울 수 없으면 그렇다고 알리고 실패한다.
+  const still = go("redact", blob);
+  assert.deepEqual([still.code, still.out], [1, ""]);
+  assert.match(still.err, new RegExp(`${before} of 7`));
+  await chmod(at, 0o755);
+
+  const done = ok("redact", blob);
+  assert.match(done.out, new RegExp(`${before} of 7 blobs of ${blob} were evicted here before, and now ${7 - before} more are`));
+  assert.ok(!/--seen|nothing/.test(done.out));
+  assert.equal(await gone(), parts.length + 1);
+  assert.equal((await files("redaction")).length, signed);
+  assert.match(go("redact", blob).err, /^error: nothing was evicted: .*was evicted here before/);
+  assert.match(ts(["fsck"], dir).out, /healthy/);
+});
+
+test("강제로 끝난 redact 도 다시 부르면 있는 서명으로 끝까지 지운다", async () => {
+  const { dir, home, go, ok, blob, parts, files, gone } = await withLong(60);
+  const seen = seenOf(ok("redact", blob, "--reason", "r"));
+  const env = { ...process.env, ...home };
+  const running = spawn(RUST, ["redact", blob, "--reason", "r", "--seen", seen, "--as", "human:d"], { cwd: dir, env, stdio: "ignore" });
+  const ended = new Promise((done) => running.on("close", done));
+  const paths = (await files("blob")).filter((f) => parts.some((p) => f.endsWith(`${p}.json`)));
+  // 조각 하나가 짧아지면 지우는 중이다.
+  while (running.exitCode === null && (await Promise.all(paths.map(async (p) => (await stat(p)).size))).every((size) => size > 1000)) await new Promise((r) => setTimeout(r, 1));
+  running.kill("SIGKILL");
+  await ended;
+  const before = await gone();
+  assert.ok(before > 0 && before < 61, `${before}`);
+  const signed = (await files("redaction")).length;
+  assert.equal(signed, 61);
+  const again = go("redact", blob);
+  assert.equal(again.code, 0, again.err);
+  assert.equal(await gone(), 61);
+  assert.equal((await files("redaction")).length, signed);
+});
+
+test("admin 이 서명하지 않은 redaction 으로는 이어서 지우지 않고, 남은 것을 알린다", async () => {
+  const { home, repo, go, ok, blob, parts, gone } = await withLong(5);
+  const key = async (id: string): Promise<string> => (await json(home.AVCS_CONFIG_HOME, "private", `${id}.json`)).privateKey as string;
+  const put = async (blobOid: string, by: string, signer: string): Promise<void> => {
+    const r = { type: "redaction", blobOid, sha256: "0", length: 1, reason: "r", by, createdAt: "2026-01-01T00:00:00.000Z" };
+    const oid = computeOid("redaction", r);
+    await repo.store.put({ ...r, sig: { keyId: signer, alg: "ed25519", sig: signMessage(await key(signer), oid) } } as unknown as AnyObject);
+  };
+  await put(parts[0]!, "human:d", "human:m");
+  await put(parts[1]!, "human:m", "human:m");
+  assert.match(ok("redact", blob).out, /nothing is evicted yet/);
+  assert.equal(await gone(), 0);
+  // 하나만 유효하면 그것만 지우고, 나머지는 새로 확인해야 한다.
+  await put(parts[2]!, "human:d", "human:d");
+  const some = go("redact", blob);
+  assert.equal(some.code, 1);
+  assert.match(some.out, /0 of 6 blobs of [^]* and now 1 more are/);
+  assert.match(some.out, /left in 5 blobs, all of which go\. 1 are gone already/);
+  assert.match(some.err, /5 of 6 blobs [^]*still here/);
+  assert.equal(await gone(), 1);
+  await put(parts[3]!, "human:d", "human:d");
+  assert.match(go("redact", blob, "--reason", "r", "--seen", "0", "--as", "human:d").err, /^error: nothing else was evicted: --seen does not name/);
+  assert.equal(await gone(), 2);
+  // 본체가 지워지면 조각을 알 수 없으니, 세지 않는 redaction 이 적은 것을 알린다.
+  await put(blob, "human:d", "human:d");
+  const last = go("redact", blob);
+  assert.equal(last.code, 1);
+  assert.match(last.err, /3 of 6 blobs /);
+  for (const part of parts) assert.equal(last.err.includes(part), part !== parts[2] && part !== parts[3]);
+  const left = go("redact", blob);
+  assert.equal(left.code, 1);
+  for (const part of parts) assert.equal(left.err.includes(part), parts.indexOf(part) < 2);
+  assert.equal(await gone(), 3);
+  ok("redact", parts[0]!, "--reason", "r", "--seen", seenOf(ok("redact", parts[0]!)), "--as", "human:d");
+  assert.equal(await gone(), 4);
+});
+
+test("protection 은 admin 이 서명하지 않은 규칙을 이어받지 않고, 그렇다고 알린다", async () => {
+  const { dir, repo, go, ok, state } = await governed();
+  await repo.setProtection({ view: "main", requiredApprovals: 2, requireOwnerApproval: true, requiredChecks: [], finalizeRole: "maintainer", requireSignedOps: true, requireUpToDate: true, allowForcePush: false });
+  const shown = ok("protection");
+  assert.match(shown.out, /owner-approval: yes/);
+  assert.match(shown.err, /not confirmed that an admin has signed these rules of main/);
+  const before = await state();
+  const every = ["--approvals", "2", "--owner-approval", "yes", "--checks", "none", "--finalize-role", "maintainer", "--signed-ops", "yes", "--up-to-date", "yes",
+    "--force-push", "no", "--bound-evidence", "no", "--evidence-mode", "fresh", "--carry-approvals", "yes", "--reserve-ttl-ms", "default"];
+  // 하나라도 적지 않으면 바꾸지 않는다.
+  for (let i = 0; i < every.length; i += 2) {
+    const refused = go("protection", "set", ...every.slice(0, i), ...every.slice(i + 2), "--as", "human:d");
+    assert.deepEqual([refused.code, refused.out], [1, ""]);
+    assert.match(refused.err, /no rule was changed: no admin has signed[^]*approvals: 2\n[^]*owner-approval: yes\n/);
+    assert.ok(refused.err.endsWith(`name also ${every[i]}\n`), refused.err);
+  }
+  assert.match(go("protection", "set", ...every, "--as", "human:m").err, /admin/);
+  assert.deepEqual(await state(), before);
+  ok("protection", "set", ...every, "--as", "human:d");
+  assert.equal(ok("protection").err, "");
+  assert.equal((await repo.getProtection("main"))!.integration!.reserveTtlMs, undefined);
+  assert.match(ok("protection", "set", "--approvals", "1", "--as", "human:d").out, /approvals: 2 → 1[^]*owner-approval: yes/);
+  assert.match(ts(["fsck"], dir).out, /healthy/);
+  // root 키가 없는 기기는 누가 admin 인지 모른다.
+  const unknown = rust(["protection"], dir, { AVCS_CONFIG_HOME: fresh() });
+  assert.match(unknown.err, /not confirmed[^]*trusts no root key/);
+});
+
+test("redact 는 조각을 함께 쓰는 내용, 같은 파일의 남는 내용, 다른 오브젝트를 모두 보여 준다", async () => {
+  const { dir, repo, go, ok, blob, text } = await withLong(6);
+  const operation = (await repo.store.collect<Operation>("operation")).find((o) => o.body.blobOid === blob)!;
+  // 앞의 다섯 조각이 같은 내용과, 같은 파일의 다음 내용.
+  await writeFile(join(dir, "other.txt"), `${text.slice(0, 5 * 65536)}other`);
+  await writeFile(join(dir, "long.txt"), "short\n");
+  ok("commit", "-m", "more", "--author", "ai:a", "--allow-mass-delete");
+  await repo.store.put({ type: "evidence", targetOid: operation.oid, kind: "lint", result: "pass", logOid: blob, producedBy: actor, createdAt: "2026-01-01T00:00:00.000Z" } as unknown as AnyObject);
+  const ops = await repo.store.collect<Operation>("operation");
+  const other = ops.find((o) => o.body.path === "other.txt")!.body.blobOid!, short = ops.filter((o) => o.body.path === "long.txt").map((o) => o.body.blobOid!).find((o) => o !== blob && ops.some((p) => p.body.blobOid === o && p.causalDeps.length > 0))!;
+  const shown = ok("redact", blob).out;
+  assert.match(shown, new RegExp(`other object\\(s\\) name it[^]*share a part with it and cannot be read any more afterwards \\(1\\):\\n  ${other}\\n[^]*which stay[^]*long\\.txt\\n[^]*${short}`));
+  // 함께 쓰던 내용은 하나를 지운 뒤 읽을 수 없고, 따로 지울 수 있다.
+  ok("redact", blob, "--reason", "r", "--seen", seenOf(go("redact", blob)), "--as", "human:d");
+  const rest = go("redact", other);
+  assert.equal(rest.code, 1);
+  assert.match(rest.out, /5 are gone already/);
+  assert.match(ok("redact", short).out, /6 byte/);
 });

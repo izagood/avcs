@@ -13,6 +13,7 @@ mod error;
 mod file;
 mod finalize;
 mod gc;
+mod govern;
 mod head;
 mod integrate;
 mod lease;
@@ -37,6 +38,9 @@ pub use finalize::{
     finalize_until, leaving, leaving_until, proposal,
 };
 pub use gc::{Unused, remove_unused};
+pub use govern::{
+    Eviction, Finished, Rules, count_evicted, finish_redactions, pieces, rules_of, set_aside,
+};
 pub use integrate::{
     Contention, Contestant, Integrate, Integrated, Ruling, integrate, integrate_message,
     integrate_until, ticket_of,

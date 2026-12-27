@@ -6,8 +6,8 @@ use avcs_core::identity::{Signature, sign_message};
 use avcs_core::value::MAX_SAFE_INTEGER;
 use avcs_core::{Value, base64, compute_oid};
 use avcs_objects::{
-    AnyObject, Approval, Blob, Decision, Evidence, Intent, Operation, OperationKind, RoleName,
-    Session, View, ViewQuery,
+    AnyObject, Approval, Blob, Decision, Evidence, Intent, Operation, OperationKind, Protection,
+    RoleName, Session, View, ViewQuery,
 };
 use avcs_reducer::keys_of;
 use avcs_reducer::policy::default_policy;
@@ -63,6 +63,15 @@ pub enum WriteError {
     /// No commit that is left was made here, but maybe where this comes from.
     #[error("{0} has no commit of its own left to undo")]
     NothingToUndo(String),
+    /// These rules of a view are stored, but no admin signed them.
+    #[error("no admin has signed the rules that {} has now", .0.view)]
+    Unconfirmed(Box<Protection>),
+    /// The bytes of this content are gone here, so there is nothing to evict.
+    #[error("the content {0} was evicted here before")]
+    Evicted(String),
+    /// Something was stored since the person looked, so they have to look again.
+    #[error("the repository has changed since this was looked at")]
+    Changed,
     /// The repository could not be read, or not be written.
     #[error(transparent)]
     Repo(#[from] RepoError),
@@ -187,7 +196,7 @@ impl<'s> Writer<'s> {
     }
 
     /// `obj` with its oid and, if somebody signs, a signature.
-    fn sign(&self, obj: AnyObject) -> Result<(String, Value), WriteError> {
+    pub(crate) fn sign(&self, obj: AnyObject) -> Result<(String, Value), WriteError> {
         let mut value = obj.to_value()?;
         let Value::Obj(fields) = &mut value else {
             unreachable!("an object has fields")

@@ -268,12 +268,12 @@ impl Evictable {
     }
 }
 
-fn is_evicted(blob: &Value) -> bool {
+pub(crate) fn is_evicted(blob: &Value) -> bool {
     blob.get("redacted").and_then(Value::as_bool) == Some(true)
 }
 
 /// The blobs that the content `oid` consists of, if it is here and is not in one piece.
-fn parts_of(store: &ObjectStore, oid: &str) -> Result<Vec<String>, WriteError> {
+pub(crate) fn parts_of(store: &ObjectStore, oid: &str) -> Result<Vec<String>, WriteError> {
     let mut parts = HashSet::new();
     if store.has(oid)?
         && let Some(chunks) = store.get(oid)?.get("chunks")
@@ -285,7 +285,7 @@ fn parts_of(store: &ObjectStore, oid: &str) -> Result<Vec<String>, WriteError> {
 
 /// Remove what may have a copy of an evicted content: the cache of folded views, and the files of
 /// writers that were killed.
-fn scrub(store: &ObjectStore) -> Result<(), WriteError> {
+pub(crate) fn scrub(store: &ObjectStore) -> Result<(), WriteError> {
     let kept = store.root().join("snapshot");
     match fs::remove_dir_all(&kept) {
         Err(e) if e.kind() != ErrorKind::NotFound => {

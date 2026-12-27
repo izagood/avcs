@@ -424,6 +424,15 @@ fn whether_it_would_count_can_be_asked_before_it_is_written() {
         Some(Reviewer)
     );
     assert_eq!(repo.store.list_oids(None).unwrap(), before);
+    let mut redaction = serde_json::json!({ "type": "redaction", "blobOid": "b", "sha256": "0", "length": 1,
+        "reason": "r", "by": "b", "createdAt": "t" });
+    let whether = |obj: &serde_json::Value| missing_role(&repo.store, &obj.clone().into()).unwrap();
+    assert_eq!(whether(&redaction), Some(RoleName::Admin));
+    let admin = repo.member("d", "admin");
+    redaction["by"] = serde_json::json!("d");
+    let signed = repo.put(redaction, Some(&admin));
+    let signed = repo.store.get(&signed).unwrap();
+    assert_eq!(missing_role(&repo.store, &signed).unwrap(), None);
 
     // What was written is asked about in the same way, whatever it says of its own oid.
     let mut to = by(&proposer);

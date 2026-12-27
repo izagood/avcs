@@ -57,6 +57,8 @@ pub fn purge_tombstone_of(blob: &Blob) -> Option<&str> {
 pub struct Redactions {
     /// How many blobs changed.
     pub applied: usize,
+    /// How many of them still had their content.
+    pub evicted: usize,
     /// Redactions left out because the stored copy is not signed by the admin it names.
     ///
     /// `admins` tells whether anybody is an admin. If a membership or a root key is added, or the
@@ -123,6 +125,7 @@ fn apply(roster: &Roster) -> Result<Option<Redactions>, StoreError> {
     let store = roster.store;
     let mut done = Redactions {
         applied: 0,
+        evicted: 0,
         refused: Vec::new(),
         damaged: Listed::default(),
         foreign: Listed::default(),
@@ -174,6 +177,7 @@ fn apply(roster: &Roster) -> Result<Option<Redactions>, StoreError> {
         return Ok(None);
     }
     for (blob, (oid, reason)) in evictions {
+        let mut had_content = false;
         if store.has(&blob)? {
             let current = match store.get(&blob) {
                 Ok(v) => v,
@@ -181,15 +185,15 @@ fn apply(roster: &Roster) -> Result<Option<Redactions>, StoreError> {
                 Err(StoreError::Corrupt { .. }) => Value::Null,
                 Err(e) => return Err(e),
             };
-            if current.get("redacted").and_then(Value::as_bool) == Some(true)
-                && current.str_field("redactionOid") == Some(&oid)
-            {
+            had_content = current.get("redacted").and_then(Value::as_bool) != Some(true);
+            if !had_content && current.str_field("redactionOid") == Some(&oid) {
                 continue;
             }
         }
         let stub = AnyObject::from(redacted_stub(&reason, &oid)).to_value()?;
         store.overwrite_at(&blob, &stub)?;
         done.applied += 1;
+        done.evicted += usize::from(had_content);
     }
     Ok(Some(done))
 }

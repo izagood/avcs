@@ -141,6 +141,12 @@ impl Trust {
             .is_some_and(|role| role_weight(&role) >= role_weight(min))
     }
 
+    /// Whether any admin signed `rules`, the protection of a view, or nobody has to.
+    pub(crate) fn confirms(&self, rules: &Value) -> bool {
+        let members = self.members.as_ref();
+        members.is_none_or(|m| m.signed_by_any("protection", rules))
+    }
+
     /// Whether two actors are the same person; see [`Admins::same_person`].
     pub(crate) fn same_person(&self, a: &str, b: &str) -> bool {
         a == b || self.members.as_ref().is_some_and(|m| m.same_person(a, b))
@@ -151,8 +157,8 @@ impl Trust {
 /// counts as it is. It is about who may say something, not about whether that changes anything:
 /// evidence of an agent counts, for example, but does not take the place of a check.
 ///
-/// Only operations, evidence, decisions, approvals and promotions can be asked about. Others count
-/// by other rules, or need no signature, so they are an error.
+/// Only operations, evidence, decisions, approvals, promotions and redactions can be asked about.
+/// Others count by other rules, or need no signature, so they are an error.
 pub fn missing_role(store: &ObjectStore, obj: &Value) -> Result<Option<RoleName>, RepoError> {
     let invalid = |why: String| RepoError::from(StoreError::Invalid(why));
     let fields = obj.as_obj().filter(|_| obj.str_field("type").is_some());
@@ -172,6 +178,7 @@ pub fn missing_role(store: &ObjectStore, obj: &Value) -> Result<Option<RoleName>
         }
         "approval" => (RoleName::Reviewer, true),
         "promotion" => (RoleName::Reviewer, false),
+        "redaction" => (RoleName::Admin, true),
         _ => return Err(invalid(format!("whose {kind:?} counts is not told here"))),
     };
     // What it says of its oid is not to be relied on.
