@@ -9,7 +9,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use avcs_repo::{Writer, workspace_names};
-use avcs_store::{ObjectStore, is_repo};
+use avcs_store::lock::release_and_end;
+use avcs_store::{ObjectStore, StoreError, is_repo};
 
 use crate::Output;
 use crate::args::Args;
@@ -158,7 +159,32 @@ fn within<T: Send + 'static>(
 fn let_go(output: &mut Output, why: &str) -> ! {
     why.split('\n').for_each(|line| output.warn(line));
     output.flush();
+    // The work may still go on, and would leave its lock behind.
+    release_and_end(CHECKOUT);
     exit(0)
+}
+
+/// The lock on the files of the working trees.
+const CHECKOUT: &str = "checkout";
+
+/// Let git go on if `done` is that another process kept the files locked all the time: that is no
+/// fault of this commit, and what was not committed here will be with the next one.
+fn unless_locked<T>(
+    done: Result<T, CliError>,
+    phase: &str,
+    output: &mut Output,
+) -> Result<T, CliError> {
+    // The error can be inside of several others, all of which say just what it does.
+    let locked = StoreError::LockTimeout(CHECKOUT.to_owned()).to_string();
+    match done {
+        Err(e) if e.to_string() == locked => let_go(
+            output,
+            &format!(
+                "avcs: another process keeps the working files locked — git proceeds without {phase}.\n  This commit carries no AVCS checkpoint or trailer. The next commit (or `avcs git-sync -m \"<message>\"`) takes up what is missing."
+            ),
+        ),
+        done => done,
+    }
 }
 
 /// `avcs git-hook`
@@ -287,7 +313,9 @@ fn pre_commit(dir: PathBuf, at: PathBuf, ms: f64, output: &mut Output) -> Result
             Ok((store, output, Before::Synced(Box::new(done))))
         }
     };
-    let Some((store, told, done)) = within(hard_limit(ms), work)? else {
+    let Some((store, told, done)) =
+        unless_locked(within(hard_limit(ms), work), "pre-commit", output)?
+    else {
         let_go(
             output,
             &format!(
@@ -414,7 +442,8 @@ fn post_merge(dir: PathBuf, at: PathBuf, ms: f64, output: &mut Output) -> Result
             tell_contention(&store, &scope, captured, &mut output);
         }
         Ok((output, landed, scope, done))
-    })?;
+    });
+    let done = unless_locked(done, "post-merge", output)?;
     let Some((told, landed, scope, done)) = done else {
         let_go(
             output,

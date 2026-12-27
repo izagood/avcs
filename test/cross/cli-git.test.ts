@@ -3,7 +3,7 @@
 // git 은 여기서 만든 임시 저장소에서만 부른다. 훅은 만든 구현이 다시 불리므로 사본마다 따로 돌린다.
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { chmod, cp, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -235,6 +235,60 @@ test("시간이 다 되면 담은 데까지 남기고 git 을 보내 준다", as
   assert.match(r.err, /exceeded 0\.001ms/);
   assert.equal(rust(["git-hook", "pre-commit"], a).code, 0);
   assert.equal(Object.keys(files).length, (await (await Repo.open(a)).materialize()).tree.size);
+});
+
+test("작업 폴더 여럿이 동시에 커밋해도 막히지 않고, 모두 담긴다", { skip: process.platform === "win32" }, async () => {
+  const [dir] = await pair({ "a.txt": "1\n" });
+  rust(["install-hooks"], dir);
+  git(dir, "add", "-A");
+  git(dir, "commit", "-q", "-m", "one");
+  const names = ["w1", "w2", "w3"];
+  for (const name of names) {
+    git(dir, "worktree", "add", "-q", "-b", name, `${dir}-${name}`);
+    await put(`${dir}-${name}`, Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`${name}/${i}.txt`, `${name} ${i}\n`])));
+    git(`${dir}-${name}`, "add", "-A");
+  }
+  const env = { ...process.env, AVCS_CONFIG_HOME: join(scratch, "home"), AVCS_HOOK_TIMEOUT_MS: "0", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.com", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.com" };
+  await Promise.all(names.map((name) => new Promise<void>((resolve, reject) => {
+    const child = spawn("git", ["commit", "-q", "-m", name], { cwd: `${dir}-${name}`, env });
+    let err = "";
+    child.stderr.on("data", (part) => (err += part));
+    child.on("close", (code) => (code === 0 ? resolve() : reject(new Error(`${name}: ${err}`))));
+  })));
+  for (const name of names) {
+    assert.match(git(`${dir}-${name}`, "log", "-1", "--format=%B"), /AVCS-Checkpoint: /);
+    const { tree } = await (await Repo.open(dir)).materialize("main", { workspace: name });
+    assert.equal([...tree.keys()].filter((path) => path.startsWith(`${name}/`)).length, 40);
+  }
+});
+
+test("다른 프로세스가 파일을 잠그고 있으면 git 을 보내 주고, 다음 커밋이 담는다", async () => {
+  const [a] = await pair({ "a.txt": "1\n" });
+  git(a, "add", "-A");
+  const lock = join(a, ".avcs/locks/checkout.lock");
+  const owner = `1:${Date.now() + 3_600_000}:0`;
+  await put(lock, { owner });
+  const r = rust(["git-hook", "pre-commit"], a);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.err, /keeps the working files locked/);
+  assert.equal(await readFile(join(lock, "owner"), "utf8"), owner, "남의 잠금은 그대로다");
+  await rm(lock, { recursive: true });
+  assert.equal(rust(["git-hook", "pre-commit"], a).code, 0);
+  assert.deepEqual([...(await (await Repo.open(a)).materialize()).tree.keys()], ["a.txt"]);
+});
+
+test("시간이 다 되어 끝난 훅은 제 잠금을 남기지 않는다", async () => {
+  const [a] = await pair(Object.fromEntries(Array.from({ length: 300 }, (_, i) => [`f${i}.txt`, `${i}\n`])));
+  git(a, "add", "-A");
+  for (const ms of ["1", "2", "4", "8", "16", "32", "64"]) {
+    const r = rust(["git-hook", "pre-commit"], a, { AVCS_HOOK_TIMEOUT_MS: ms });
+    assert.equal(r.code, 0, r.err);
+    assert.equal(existsSync(join(a, ".avcs/locks/checkout.lock")), false, `${ms}ms`);
+  }
+  const next = rust(["git-hook", "pre-commit"], a);
+  assert.equal(next.code, 0, next.err);
+  assert.doesNotMatch(next.err, /locked/);
+  assert.equal((await (await Repo.open(a)).materialize()).tree.size, 300);
 });
 
 test("남의 훅은 --force 없이 바꾸지 않는다", async () => {

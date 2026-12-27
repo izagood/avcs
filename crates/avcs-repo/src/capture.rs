@@ -265,7 +265,9 @@ impl Writer<'_> {
         what: Capture,
     ) -> Result<Captured, CaptureError> {
         let store = self.store;
-        let _lock = store.lock("checkout", &LockOptions::default())?;
+        // Only while the files are read. Writing takes long, and others that work on the same store
+        // in directories of their own must not wait for that.
+        let lock = store.lock("checkout", &LockOptions::default())?;
         // Files are only checked out next to a store, or to what leads to one.
         let record = match dir.join(".avcs").exists() {
             true => Record::read(store)?,
@@ -315,6 +317,7 @@ impl Writer<'_> {
             changes.insert(path.clone(), Change { content, base });
         }
         (done.removed, done.kept) = gone(dir, &tree, &record, &shared, &disk.files);
+        drop(lock);
         self.find_renames(&tree, &mut changes, &mut done)?;
         let is_only_less =
             done.added.is_empty() && done.modified.is_empty() && done.renamed.is_empty();

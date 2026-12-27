@@ -10,7 +10,7 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -56,14 +56,7 @@ impl Drop for LockGuard {
             drop(stop);
             let _ = thread.join();
         }
-        // Nothing useful to do on failure, or if the stamp cannot be read and may be somebody
-        // else's: it goes stale and the lock is reclaimed.
-        if self.is_held() {
-            let _ = fs::remove_dir_all(&self.owner.dir);
-        } else {
-            // Empty, it is nobody's: whoever is about to stamp it will notice and try again.
-            let _ = fs::remove_dir(&self.owner.dir);
-        }
+        self.owner.release();
     }
 }
 
@@ -134,6 +127,20 @@ impl Owner {
 
     fn is_held(&self) -> bool {
         self.holder(&self.last()) == Holder::Us
+    }
+
+    /// Give the lock up, unless it is somebody else's.
+    fn release(&self) {
+        // Nobody else in this process may do the same meanwhile: the lock could be taken in between.
+        let last = self.last();
+        // Nothing useful to do on failure, or if the stamp cannot be read and may be somebody
+        // else's: it goes stale and the lock is reclaimed.
+        if self.holder(&last) == Holder::Us {
+            let _ = fs::remove_dir_all(&self.dir);
+        } else {
+            // Empty, it is nobody's: whoever is about to stamp it will notice and try again.
+            let _ = fs::remove_dir(&self.dir);
+        }
     }
 
     /// Stamp the lock again if it is certainly still ours, and tell whether that was done.
@@ -238,13 +245,42 @@ fn is_stale(dir: &Path, stale: Duration) -> bool {
         .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > stale))
 }
 
+/// The locks that this process holds.
+static HELD: Mutex<Vec<Weak<Owner>>> = Mutex::new(Vec::new());
+
+/// Give up the locks `name` of this process, whichever thread holds them, for a process that is
+/// about to end while others still work: a lock that it left would keep everybody waiting until it
+/// is stale. No thread of this process gets a lock from then on.
+pub fn release_and_end(name: &str) {
+    let held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+    let file = format!("{}.lock", encode_segment(name));
+    for owner in held.iter().filter_map(Weak::upgrade) {
+        if owner.dir.file_name().is_some_and(|n| n == file.as_str()) {
+            owner.release();
+        }
+    }
+    std::mem::forget(held);
+}
+
 /// Acquire the lock `name` under `locks_dir`, waiting for another holder if need be.
 pub fn acquire(locks_dir: &Path, name: &str, opts: &LockOptions) -> Result<LockGuard, StoreError> {
     let dir = locks_dir.join(format!("{}.lock", encode_segment(name)));
     let start = Instant::now();
-    let first = loop {
-        match claim(&dir, stamp) {
-            Ok(owner) => break owner,
+    let owner = loop {
+        let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        let claimed = claim(&dir, stamp);
+        if let Ok(first) = claimed {
+            let owner = Arc::new(Owner {
+                dir,
+                last: Mutex::new(first),
+            });
+            held.retain(|other| other.strong_count() > 0);
+            held.push(Arc::downgrade(&owner));
+            break owner;
+        }
+        drop(held);
+        match claimed {
+            Ok(_) => unreachable!("it was taken"),
             Err(e) if e.kind() == ErrorKind::NotFound => mkdir(locks_dir)?,
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                 if is_stale(&dir, opts.stale) {
@@ -265,10 +301,6 @@ pub fn acquire(locks_dir: &Path, name: &str, opts: &LockOptions) -> Result<LockG
         let jitter = now_ms() as u64 ^ u64::from(std::process::id());
         thread::sleep(Duration::from_millis(5 + jitter % 15));
     };
-    let owner = Arc::new(Owner {
-        dir,
-        last: Mutex::new(first),
-    });
     let heartbeat = opts.heartbeat.map(|every| {
         let (stop, stopped) = mpsc::channel();
         let owner = Arc::clone(&owner);
