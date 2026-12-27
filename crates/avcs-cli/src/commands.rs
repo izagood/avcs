@@ -76,7 +76,7 @@ avcs <command>
                               show what evicting a content is about; with --seen, evict it for good (admin)
   metrics [view]              fold a view and print how long it took
   show <oid>                  dump an object
-  mcp [--profile core]        serve the MCP tools for agents over stdio (this version only has those that read)
+  mcp [--profile core]        serve the MCP tools for agents over stdio
   mcp install [-s scope] [--repo dir]  register the server with Claude Code
   version | --version | -v    print the avcs version
   help | --help | -h          show this help

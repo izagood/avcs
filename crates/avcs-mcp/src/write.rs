@@ -1,0 +1,348 @@
+//! The tools that write to the store or to a directory, and those that run something.
+
+use std::path::Path;
+use std::time::Duration;
+
+use avcs_objects::{
+    Actor, ActorKind, Approval, Evidence, EvidenceKind, EvidenceResult, Intent, Lease, Operation,
+    OperationKind, Session,
+};
+use avcs_repo::{
+    Concern, FoldOptions, Instead, Linked, SharedMode, Trust, Writer, contention, export,
+    landed_workspaces, project, shared_paths,
+};
+use serde::de::DeserializeOwned;
+use serde_json::{Value as Json, json};
+
+use crate::Host;
+use crate::answer::{Failure, json as to_json, string, strings, told};
+use crate::query::Repo;
+use crate::run;
+
+/// The tools that write. The store has to be [opened for it](Host::open_to_write).
+pub const WRITING: [&str; 13] = [
+    "avcs.approval.record",
+    "avcs.key.provision",
+    "avcs.intent.create",
+    "avcs.session.start",
+    "avcs.operation.propose",
+    "avcs.workspace.land",
+    "avcs.line.create",
+    "avcs.operation.backport",
+    "avcs.evidence.attach",
+    "avcs.decision.record",
+    "avcs.checkpoint.create",
+    "avcs.lease.request",
+    "avcs.validate.run",
+];
+
+/// Call the tool `name`, one of [`WRITING`].
+pub fn call(host: &dyn Host, repo: &mut Repo, name: &str, i: &Json) -> Result<Json, Failure> {
+    let store = &repo.store;
+    let mut to = Writer::new(store);
+    let oid = match name {
+        "avcs.approval.record" => return approve(host, repo, i),
+        "avcs.key.provision" => {
+            let actor = actor(i)?;
+            let created = host.provision(store, &actor)?;
+            return Ok(json!({ "keyId": actor.id, "created": created }));
+        }
+        "avcs.intent.create" => to.intent(intent(i)?),
+        "avcs.session.start" => {
+            let mut session = Session::new(string(&i["intentOid"]), actor(i)?);
+            session.summary = text(&i["summary"]).unwrap_or_default();
+            to.session(session)
+        }
+        "avcs.operation.propose" => {
+            let oid = propose(&mut to, i)?;
+            to.flush().map_err(told)?;
+            if i["warnContention"] != true {
+                return Ok(json!(oid));
+            }
+            let actor = actor(i)?;
+            let concern = Concern {
+                keys: vec![format!("file:{}", string(&i["path"]))],
+                actor: Some(&actor.id),
+                line: i["line"].as_str(),
+                ..Concern::default()
+            };
+            let warnings = contention(store, &concern).map_err(told)?;
+            return Ok(json!({ "oid": oid, "contentionWarnings": to_json(&warnings)? }));
+        }
+        "avcs.workspace.land" => {
+            to.land(&string(&i["name"])).map_err(told)?;
+            let landed = landed_workspaces(store).map_err(told)?;
+            return Ok(json!({ "landed": landed }));
+        }
+        "avcs.line.create" => {
+            let from = text(&i["fromLine"]);
+            let from = from.as_deref().unwrap_or("main");
+            to.line(&string(&i["name"]), from, i["atCheckpointOid"].as_str())
+        }
+        "avcs.operation.backport" => {
+            let source = string(&i["sourceOpOid"]);
+            let by = if i["actor"].is_null() {
+                let op: Operation = store
+                    .get(&source)
+                    .and_then(|op| Ok(op.to_typed()?))
+                    .map_err(told)?;
+                op.actor
+            } else {
+                actor(i)?
+            };
+            to.port(&source, &string(&i["targetLine"]), by)
+        }
+        "avcs.evidence.attach" => {
+            let mut evidence = Evidence::new(
+                strings(&i["forOps"]),
+                typed::<EvidenceKind>(&i["kind"])?,
+                typed::<EvidenceResult>(&i["result"])?,
+                actor(i)?,
+            );
+            evidence.command = text(&i["command"]);
+            evidence.detail = text(&i["detail"]);
+            evidence.tree_hash = text(&i["treeHash"]);
+            to.evidence(evidence)
+        }
+        "avcs.decision.record" => return decide(host, repo, i),
+        "avcs.checkpoint.create" => {
+            // Before anything is written.
+            Trust::load(store).map_err(told)?;
+            let (view, summary) = (text(&i["view"]), text(&i["summary"]));
+            let summary = summary.as_deref().unwrap_or("checkpoint");
+            to.checkpoint(view.as_deref().unwrap_or("main"), summary, None)
+        }
+        "avcs.lease.request" => return lease(&mut to, i),
+        "avcs.validate.run" => return validate(repo, i),
+        _ => return Err(format!("unknown tool: {name}")),
+    }
+    .map_err(told)?;
+    to.flush().map_err(told)?;
+    Ok(json!(oid))
+}
+
+/// The text that was given, if any.
+fn text(raw: &Json) -> Option<String> {
+    (!raw.is_null()).then(|| string(raw))
+}
+
+fn typed<T: DeserializeOwned>(raw: &Json) -> Result<T, Failure> {
+    serde_json::from_value(raw.clone()).map_err(told)
+}
+
+/// Who does it, as far as that is said.
+fn actor(i: &Json) -> Result<Actor, Failure> {
+    let said = &i["actor"];
+    let kind = match &said["kind"] {
+        Json::Null => ActorKind::AiAgent,
+        kind => typed(kind)?,
+    };
+    let id = text(&said["id"]).unwrap_or_else(|| "ai:unknown".to_owned());
+    let mut actor = Actor::new(kind, id);
+    actor.model = text(&said["model"]).filter(|model| !model.is_empty());
+    Ok(actor)
+}
+
+fn intent(i: &Json) -> Result<Intent, Failure> {
+    let mut intent = Intent::new(string(&i["title"]), string(&i["owner"]));
+    if !i["kind"].is_null() {
+        intent.kind = typed(&i["kind"])?;
+    }
+    if let Some(priority) = text(&i["priority"]) {
+        intent.priority = priority;
+    }
+    intent.constraints = strings(&i["constraints"]);
+    if !i["constraintKinds"].is_null() {
+        intent.constraint_kinds = typed(&i["constraintKinds"])?;
+    }
+    intent.success_criteria = strings(&i["successCriteria"]);
+    intent.allowed_scopes = strings(&i["allowedScopes"]);
+    Ok(intent)
+}
+
+/// Write a file, or an edit of one if it is said what the content was made from.
+fn propose(to: &mut Writer, i: &Json) -> Result<String, Failure> {
+    let content = to.blob(string(&i["content"]).as_bytes()).map_err(told)?;
+    let base = match (text(&i["baseBlobOid"]), text(&i["baseText"])) {
+        (None, Some(base)) => Some(to.blob(base.as_bytes()).map_err(told)?),
+        (base, _) => base,
+    };
+    let kind = match base {
+        Some(_) => OperationKind::EditFile,
+        None => OperationKind::PutFile,
+    };
+    let (session, intent) = (string(&i["sessionOid"]), string(&i["intentOid"]));
+    let mut op = Operation::on_file(session, intent, actor(i)?, kind, string(&i["path"]));
+    op.body.blob_oid = Some(content);
+    op.body.base_blob_oid = base;
+    op.declared_purpose = string(&i["declaredPurpose"]);
+    op.causal_deps = strings(&i["causalDeps"]).into();
+    if !i["effects"].is_null() {
+        op.effects = Some(typed(&i["effects"])?);
+    }
+    op.line = text(&i["line"]);
+    op.workspace = text(&i["workspace"]);
+    to.operation(op).map_err(told)
+}
+
+fn lease(to: &mut Writer, i: &Json) -> Result<Json, Failure> {
+    let (intent, session) = (string(&i["intentOid"]), string(&i["sessionOid"]));
+    let mut lease = Lease::new(intent, session, actor(i)?, strings(&i["writeScopes"]));
+    if let Some(mode) = text(&i["mode"]) {
+        lease.mode = mode;
+    }
+    let ttl = i["ttlMs"].as_f64();
+    let ttl = ttl.map(|ms| Duration::from_millis(ms.max(0.0) as u64));
+    let asked = to.lease(lease, ttl.unwrap_or(Writer::LEASE));
+    Ok(match asked.map_err(told)? {
+        Ok(oid) => json!({ "granted": true, "leaseOid": oid }),
+        Err(conflicts) => {
+            let row = |c: &avcs_repo::LeaseConflict| json!({ "scope": c.scope, "heldBy": c.held_by, "leaseOid": c.lease_oid });
+            let conflicts: Vec<Json> = conflicts.iter().map(row).collect();
+            json!({ "granted": false, "conflicts": conflicts })
+        }
+    })
+}
+
+fn approve(host: &dyn Host, repo: &Repo, i: &Json) -> Result<Json, Failure> {
+    let by = string(&i["by"]);
+    let signer = host.signer(&repo.store, &by)?;
+    let signer = signer.ok_or_else(|| format!("no local signing key for {by}"))?;
+    let verdict = text(&i["verdict"]).unwrap_or_else(|| "approve".to_owned());
+    let mut approval = Approval::new(string(&i["checkpointOid"]), by, verdict);
+    approval.reason = i["reason"].as_str().map(str::to_owned);
+    let mut to = Writer::new(&repo.store).signed_by(signer);
+    let oid = to.approval(approval).map_err(told)?;
+    to.flush().map_err(told)?;
+    Ok(json!(oid))
+}
+
+/// A person has to confirm a decision, and there is no way to ask one here.
+fn decide(host: &dyn Host, repo: &Repo, i: &Json) -> Result<Json, Failure> {
+    let actor = actor(i)?;
+    if actor.kind != ActorKind::Human {
+        return Err(
+            "avcs.decision.record requires a human actor; agents may not resolve their own \
+             conflicts"
+                .into(),
+        );
+    }
+    if host.signer(&repo.store, &actor.id)?.is_none() {
+        return Err(format!(
+            "no local signing key for {}; provision one so decisions can be signed and trusted. \
+             Without it the trust gate drops the decision.",
+            actor.id
+        ));
+    }
+    Err(
+        "owner confirmation via MCP elicitation failed or is unsupported by this client; sign \
+         decisions via the avcs CLI, or use an elicitation-capable client"
+            .into(),
+    )
+}
+
+/// Run checks on the files of a view and write what came of them.
+fn validate(repo: &mut Repo, i: &Json) -> Result<Json, Failure> {
+    let view = text(&i["view"]).unwrap_or_else(|| "main".to_owned());
+    let options = FoldOptions {
+        workspace: text(&i["workspace"]).filter(|name| !name.is_empty()),
+        ..FoldOptions::default()
+    };
+    let reduction = repo.fold_with(&view, &options)?.reduction;
+    let given = i["dir"].as_str().filter(|dir| !dir.is_empty());
+    let dir = match given {
+        Some(dir) => dir.into(),
+        None => run::fresh_dir()?,
+    };
+    if i["project"].as_bool().unwrap_or(given.is_none()) {
+        export(&repo.store, &dir, &reduction).map_err(told)?;
+    }
+    let (ops, by) = (strings(&i["ops"]), actor(i)?);
+    let mut to = Writer::new(&repo.store);
+    let mut found = Vec::new();
+    for check in i["checks"].as_array().into_iter().flatten() {
+        let command = string(&check["command"]);
+        let (passed, detail) = run::check(&command, &dir);
+        let result = match passed {
+            true => EvidenceResult::Pass,
+            false => EvidenceResult::Fail,
+        };
+        let kind = typed(&check["kind"])?;
+        let mut evidence = Evidence::new(ops.clone(), kind, result, by.clone());
+        evidence.command = Some(command);
+        evidence.detail = Some(detail);
+        evidence.tree_hash = Some(reduction.tree_hash.clone());
+        found.push(to.evidence(evidence).map_err(told)?);
+        to.flush().map_err(told)?;
+    }
+    Ok(json!(found))
+}
+
+/// Write the files of a view to a directory. As in the reference, what is there is overwritten.
+pub fn write_out(host: &dyn Host, repo: &mut Repo, i: &Json) -> Result<Json, Failure> {
+    let out = string(&i["out"]);
+    let view = text(&i["view"]).unwrap_or_else(|| "main".to_owned());
+    let options = FoldOptions {
+        workspace: i["name"]
+            .as_str()
+            .filter(|n| !n.is_empty())
+            .map(str::to_owned),
+        ..FoldOptions::default()
+    };
+    let reduction = repo.fold_with(&view, &options)?.reduction;
+    host.ignore_caches(&repo.store)?;
+    let written = project(&repo.store, Path::new(&out), &reduction, true).map_err(told)?;
+    let mut answer = json!({
+        "dir": out, "fileCount": written.files.len(), "treeHash": reduction.tree_hash,
+    });
+    if !written.shared.is_empty() {
+        let modes = shared_paths(&repo.store).map_err(told)?;
+        let is_copy = |path: &str| {
+            let mut all = modes.iter();
+            all.any(|one| one.path == path && one.mode == SharedMode::Copy)
+        };
+        let row = |one: &Linked| linked(one, is_copy(&one.path));
+        answer["shared"] = written.shared.iter().map(row).collect();
+    }
+    if !written.in_shared.is_empty() {
+        answer["skippedInSharedPaths"] = json!(written.in_shared.len());
+    }
+    Ok(answer)
+}
+
+fn linked(one: &Linked, is_copy: bool) -> Json {
+    let mut why = Vec::new();
+    if one.unkeyed {
+        why.push("no keyFrom, so every workspace shares this one cache".to_owned());
+    }
+    if !one.missing.is_empty() {
+        why.push(format!(
+            "keyFrom absent from the view, hashed as empty: {}",
+            one.missing.join(", ")
+        ));
+    }
+    let path = &one.path;
+    match &one.instead {
+        Some(Instead::Link(to)) => why.push(format!(
+            "{path} is a symlink to {}, outside this store's cache — left alone",
+            to.display()
+        )),
+        Some(Instead::Other) => why.push(format!(
+            "{path} exists and is not a link to the cache — left alone (your data)"
+        )),
+        None => (),
+    }
+    let key = one.cache.parent().and_then(Path::file_name);
+    let mut row = json!({
+        "path": path,
+        "key": key.unwrap_or_default().to_string_lossy(),
+        "cache": one.cache.to_string_lossy(),
+        "mode": if is_copy { "copy" } else { "symlink" },
+        "linked": one.instead.is_none(),
+        "populated": one.populated,
+    });
+    if !why.is_empty() {
+        row["warning"] = json!(why.join("; "));
+    }
+    row
+}

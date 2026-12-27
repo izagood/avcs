@@ -14,6 +14,7 @@ use crate::answer::{Failure, envelope, string, text};
 use crate::query::{Metrics, Repo};
 use crate::resources::decoded;
 use crate::watch::{Watcher, resource};
+use crate::write::WRITING;
 use crate::{Host, prompts, resources, surface, tools};
 
 /// How to serve.
@@ -213,7 +214,7 @@ impl Server<'_> {
             "resources/read" => {
                 let dir = self.find(None)?;
                 let uri = string(&params["uri"]);
-                let found = self.with(&dir, |_, repo| resources::read(repo, &uri))?;
+                let found = self.with(&dir, false, |_, repo| resources::read(repo, &uri))?;
                 Ok(json!({ "contents": [{
                     "uri": uri, "mimeType": "application/json", "text": found.to_string(),
                 }] }))
@@ -223,7 +224,7 @@ impl Server<'_> {
                 let dir = self.find(None)?;
                 let name = string(&params["name"]);
                 let args = &params["arguments"];
-                let text = self.with(&dir, |_, repo| prompts::build(repo, &name, args))?;
+                let text = self.with(&dir, false, |_, repo| prompts::build(repo, &name, args))?;
                 Ok(json!({ "messages": [
                     { "role": "user", "content": { "type": "text", "text": text } },
                 ] }))
@@ -245,22 +246,34 @@ impl Server<'_> {
         let dir = self.find(args["cwd"].as_str())?;
         let is_verbose = args["verbose"] == true;
         let write = |answer: &Json| json!([{ "type": "text", "text": text(answer, is_verbose) }]);
-        Ok(
-            match self.with(&dir, |host, repo| tools::call(host, repo, &name, args)) {
-                Ok(answer) => json!({ "content": write(&answer) }),
-                Err(why) => json!({ "content": write(&envelope(&why)), "isError": true }),
-            },
-        )
+        let writes = WRITING.contains(&name.as_str());
+        let done = self.with(&dir, writes, |host, repo| {
+            tools::call(host, repo, &name, args)
+        });
+        if name == "avcs.operation.propose"
+            && let (Ok(_), Some(path)) = (&done, args["path"].as_str())
+            && let Some((_, watcher)) = self.repos.get_mut(&dir)
+        {
+            watcher.track(format!("file:{path}"));
+        }
+        Ok(match done {
+            Ok(answer) => json!({ "content": write(&answer) }),
+            Err(why) => json!({ "content": write(&envelope(&why)), "isError": true }),
+        })
     }
 
     /// Ask the repository at `dir` something.
     fn with<T>(
         &mut self,
         dir: &Path,
+        writes: bool,
         ask: impl FnOnce(&dyn Host, &mut Repo) -> Result<T, Failure>,
     ) -> Result<T, Failure> {
         // Others write to it as well, so it is opened each time.
-        let store = self.host.open(dir)?;
+        let store = match writes {
+            true => self.host.open_to_write(dir)?,
+            false => self.host.open(dir)?,
+        };
         let (metrics, _) = self.repos.entry(dir.to_owned()).or_default();
         ask(self.host, &mut Repo { store, metrics })
     }

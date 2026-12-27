@@ -3,21 +3,39 @@
 use avcs_core::base64;
 use avcs_objects::OperationStatus;
 use avcs_reducer::cmp_utf16;
-use avcs_repo::{Concern, contention, landed_workspaces, workspace_names};
+use avcs_repo::{Concern, FoldOptions, contention, landed_workspaces, workspace_names};
 use avcs_store::keystore::{Keystore, config_home};
 use serde_json::{Map, Value as Json, json};
 
 use crate::answer::{Failure, bounded, json as to_json, string, strings, told};
 use crate::context::{self, Asked};
 use crate::query::{Repo, lines};
+use crate::write::{self, WRITING};
 use crate::{Host, surface};
 
-/// The tools that this version has. All of them only read.
-pub const TOOLS: [&str; 19] = [
+/// The tools that this version has.
+pub const TOOLS: [&str; 33] = {
+    let mut all = [""; 33];
+    let (mut at, mut from) = (0, 0);
+    while from < READING.len() {
+        all[at] = READING[from];
+        (at, from) = (at + 1, from + 1);
+    }
+    from = 0;
+    while from < WRITING.len() {
+        all[at] = WRITING[from];
+        (at, from) = (at + 1, from + 1);
+    }
+    all
+};
+
+/// The tools that do not write to the store.
+const READING: [&str; 20] = [
     "avcs.guide",
     "avcs.governance.status",
     "avcs.context.build",
     "avcs.decision.recall",
+    "avcs.workspace.project",
     "avcs.key.list",
     "avcs.intent.read",
     "avcs.intent.list",
@@ -42,6 +60,8 @@ pub fn call(host: &dyn Host, repo: &mut Repo, name: &str, i: &Json) -> Result<Js
         view => string(view),
     };
     match name {
+        name if WRITING.contains(&name) => write::call(host, repo, name, i),
+        "avcs.workspace.project" => write::write_out(host, repo, i),
         "avcs.guide" => Ok(surface::guide(i["topic"].as_str())),
         "avcs.governance.status" => governance(host, repo, i, &view("view")),
         "avcs.context.build" => context::build(repo, &Asked::from(i)),
@@ -143,7 +163,11 @@ fn materialize(repo: &mut Repo, i: &Json, view: &str) -> Result<Json, Failure> {
         Json::Null => None,
         given => Some(serde_json::from_value(given.clone()).map_err(told)?),
     };
-    let r = repo.fold_with(view, include.clone())?.reduction;
+    let options = FoldOptions {
+        include_statuses: include.clone(),
+        ..FoldOptions::default()
+    };
+    let r = repo.fold_with(view, &options)?.reduction;
     let shown = include.unwrap_or_else(|| vec![OperationStatus::Accepted]);
     let dropped: Vec<Json> = r
         .statuses

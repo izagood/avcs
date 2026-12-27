@@ -650,3 +650,8 @@ MCP 서버(`avcs-mcp`): 도구의 이름·설명·입력과 답은 TS 와 같고
 | `avcs.metrics` | 접은 결과의 캐시도 셈 | 캐시가 없으므로 접은 횟수와 걸린 시간만 있다 |
 | `avcs.key.list` | 저장소에 있는 키를 이 기기로 옮긴 것을 `keystoreNotices` 로 알림 | 옮기지 않으므로 언제나 비어 있다 |
 | 설치된 판이 바뀜 | 알림 | 알리지 않는다 |
+| 쓰는 도구 | 바로 씀 | 먼저 여는 순서(위)를 거치고, 손상이 있으면 아무것도 쓰지 않고 오류로 답한다 |
+| `avcs.approval.record` | 서명 없이 적음 | `by` 의 키가 이 기기에 있고 reviewer 이상일 때만 서명해 적는다 |
+| `avcs.workspace.land` | 없는 이름도 받음 | 그 이름의 작업이 없으면 오류로 답한다 |
+| `foreign-op-hot-key` 알림 | 비공개 작업도 알림 | 비공개 작업은 알리지 않는다 |
+| `avcs.sync.*`·`avcs.integration.*`·`avcs.release.cut` | 있음 | 아직 없음 |

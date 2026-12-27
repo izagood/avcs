@@ -288,6 +288,31 @@ impl<'s> Keys<'s> {
         lines
     }
 
+    /// Make a key for `id` on this device, unless it has one, and list its public half in the store.
+    /// Returns whether it was made.
+    pub fn provision(&self, id: &str, kind: &str, output: &mut Output) -> Result<bool, CliError> {
+        let path = self.machine.path(id)?;
+        if let Some(held) = self.signer(id)? {
+            self.list_public(id, kind, &held.private_key, false, output)?;
+            return Ok(false);
+        }
+        let private_key = generate_keypair().map_err(StoreError::from)?.private_key;
+        // The key first: without the public half in the store this can be run again.
+        let made = self.machine.save_new(&KeyFile {
+            actor_id: id.to_owned(),
+            private_key: private_key.clone(),
+            actor_kind: Some(kind.to_owned()),
+        })?;
+        if made.is_none() {
+            return Err(CliError::told(format!(
+                "no key was made: {} is there, but holds no key that can be read — repair it, or move it away",
+                path.display()
+            )));
+        }
+        self.list_public(id, kind, &private_key, true, output)?;
+        Ok(true)
+    }
+
     /// List `key` in the store as that of `id`, whatever is listed so far.
     pub fn list_member(&self, id: &str, key: &PublicKey) -> Result<(), CliError> {
         self.write_public(id, &kind_of(id), &key.to_pem())
@@ -367,27 +392,12 @@ fn provision(keys: &Keys, args: &Args, output: &mut Output) -> Result<(), CliErr
         )));
     }
     let path = keys.machine.path(id)?;
-    if let Some(held) = keys.signer(id)? {
-        keys.list_public(id, &kind, &held.private_key, false, output)?;
+    if !keys.provision(id, &kind, output)? {
         output.say(format!(
             "{id} already has a local signing key (unchanged); this repo now trusts it"
         ));
         return Ok(());
     }
-    let private_key = generate_keypair().map_err(StoreError::from)?.private_key;
-    // The key first: without the public half in the store this can be run again.
-    let made = keys.machine.save_new(&KeyFile {
-        actor_id: id.to_owned(),
-        private_key: private_key.clone(),
-        actor_kind: Some(kind.clone()),
-    })?;
-    if made.is_none() {
-        return Err(CliError::told(format!(
-            "no key was made: {} is there, but holds no key that can be read — repair it, or move it away",
-            path.display()
-        )));
-    }
-    keys.list_public(id, &kind, &private_key, true, output)?;
     output.say(format!(
         "provisioned signing key for {id} in the machine keystore ({})",
         path.display()

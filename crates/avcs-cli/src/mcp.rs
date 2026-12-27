@@ -5,12 +5,16 @@ use std::path::Path;
 use std::process::Command;
 
 use avcs_mcp::{Host, Options, serve};
+use avcs_objects::Actor;
+use avcs_repo::Signer;
 use avcs_store::ObjectStore;
 
 use crate::Output;
 use crate::args::Args;
 use crate::error::CliError;
 use crate::keys::Keys;
+use crate::open::open_to_write;
+use crate::setup::ignore_caches;
 use crate::views::ready_at;
 
 struct Device;
@@ -22,6 +26,30 @@ impl Host for Device {
         // Stdout is for the protocol.
         eprint!("{}", output.err);
         store.map_err(|e| e.to_string())
+    }
+
+    fn open_to_write(&self, dir: &Path) -> Result<ObjectStore, String> {
+        let mut output = Output::default();
+        let store = open_to_write(dir, "nothing was written", &mut output);
+        eprint!("{}", output.err);
+        store.map_err(|e| e.to_string())
+    }
+
+    fn signer(&self, store: &ObjectStore, id: &str) -> Result<Option<Signer>, String> {
+        let keys = Keys::of(store).map_err(|e| e.to_string())?;
+        keys.signer(id).map_err(|e| e.to_string())
+    }
+
+    fn provision(&self, store: &ObjectStore, actor: &Actor) -> Result<bool, String> {
+        let mut output = Output::default();
+        let made = Keys::of(store)
+            .and_then(|keys| keys.provision(&actor.id, actor.kind.as_str(), &mut output));
+        eprint!("{}", output.err);
+        made.map_err(|e| e.to_string())
+    }
+
+    fn ignore_caches(&self, store: &ObjectStore) -> Result<(), String> {
+        ignore_caches(store).map_err(|e| e.to_string())
     }
 
     fn actor(&self, store: &ObjectStore) -> Result<Option<String>, String> {

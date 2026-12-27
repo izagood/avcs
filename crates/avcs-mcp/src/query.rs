@@ -45,20 +45,12 @@ pub struct Repo<'a> {
 
 impl Repo<'_> {
     pub fn fold(&mut self, view: &str) -> Result<Fold, Failure> {
-        self.fold_with(view, None)
+        self.fold_with(view, &FoldOptions::default())
     }
 
-    pub fn fold_with(
-        &mut self,
-        view: &str,
-        include_statuses: Option<Vec<OperationStatus>>,
-    ) -> Result<Fold, Failure> {
-        let options = FoldOptions {
-            include_statuses,
-            ..FoldOptions::default()
-        };
+    pub fn fold_with(&mut self, view: &str, options: &FoldOptions) -> Result<Fold, Failure> {
         let start = Instant::now();
-        let fold = fold_view(&self.store, view, &options).map_err(told)?;
+        let fold = fold_view(&self.store, view, options).map_err(told)?;
         let ms = start.elapsed().as_secs_f64() * 1000.0;
         self.metrics.calls += 1;
         self.metrics.total += ms;
