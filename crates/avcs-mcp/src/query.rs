@@ -1,13 +1,16 @@
 //! What the tools ask a repository.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::time::Instant;
 
 use avcs_core::{Value, base64};
-use avcs_objects::{Operation, OperationStatus, RoleName};
+use avcs_objects::{Actor, Operation, OperationStatus, RoleName};
 use avcs_reducer::merge3::diff_hunks;
 use avcs_reducer::{Reduction, cmp_utf16, conflict_id_for};
-use avcs_repo::{Fold, FoldOptions, Trust, file_content, fold_at, fold_view, rules_of};
+use avcs_repo::{
+    Fold, FoldOptions, Trust, blame_lines, entity_history, file_content, fold_view, rules_of,
+    text_lines,
+};
 use avcs_store::ObjectStore;
 use avcs_store::membership::{Admins, memberships, role_weight};
 use serde_json::{Map, Value as Json, json};
@@ -70,15 +73,7 @@ impl Repo<'_> {
 
     /// The operations on an entity, oldest first.
     pub fn history(&self, key: &str) -> Result<Vec<(String, Operation)>, Failure> {
-        let mut ops: Vec<(String, Operation)> = Vec::new();
-        for oid in self.store.read_entity_index(key).map_err(told)? {
-            if self.store.has(&oid).map_err(told)? {
-                let op = self.store.get(&oid).and_then(|op| Ok(op.to_typed()?));
-                ops.push((oid, op.map_err(told)?));
-            }
-        }
-        ops.sort_by(|(a, x), (b, y)| (x.lamport, a).cmp(&(y.lamport, b)));
-        Ok(ops)
+        entity_history(&self.store, key).map_err(told)
     }
 
     fn title(&self, intent: &str) -> Option<String> {
@@ -95,56 +90,31 @@ impl Repo<'_> {
             return Ok(None);
         };
         let title = self.title(&op.intent_oid);
-        origin(oid, op, title.as_deref()).map(|o| Some(Json::Object(o)))
+        origin(
+            oid,
+            &op.actor,
+            &op.declared_purpose,
+            &op.created_at,
+            title.as_deref(),
+        )
+        .map(|o| Some(Json::Object(o)))
     }
 
     /// Which operation each line of the file at `path` is from.
     pub fn blame_lines(&mut self, key: &str, path: &str, view: &str) -> Result<Json, Failure> {
         let fold = self.fold(view)?;
-        let Some(content) = self.text_at(&fold.reduction, path)? else {
-            return Ok(json!([]));
-        };
-        let mut history = self.history(key)?;
-        // An operation that another one replaced has still written the lines that are left of it.
-        history.retain(|(oid, _)| {
-            let status = fold.reduction.statuses.get(oid);
-            matches!(
-                status,
-                Some(OperationStatus::Accepted | OperationStatus::Superseded)
-            )
-        });
-        let mut before = String::new();
-        let mut owners: Vec<usize> = Vec::new();
-        for (i, (oid, _)) in history.iter().enumerate() {
-            let then = fold_at(&self.store, view, vec![oid.clone()]).map_err(told)?;
-            let after = self.text_at(&then.reduction, path)?.unwrap_or_default();
-            owners = {
-                let (old, new) = (lines(&before), lines(&after));
-                let mut next = Vec::with_capacity(new.len());
-                let mut at = 0;
-                for hunk in diff_hunks(&old, &new) {
-                    next.extend_from_slice(&owners[at..hunk.start]);
-                    next.extend(hunk.lines.iter().map(|_| i));
-                    at = hunk.end;
-                }
-                next.extend_from_slice(&owners[at..]);
-                next
-            };
-            before = after;
-        }
-        let mut titles: HashMap<&str, Option<String>> = HashMap::new();
+        let lines = blame_lines(&self.store, view, &fold.reduction, key, path).map_err(told)?;
         let mut found = Vec::new();
-        for (i, line) in lines(&content).into_iter().enumerate() {
-            let Some(owner) = owners.get(i).or(owners.last()) else {
-                continue;
-            };
-            let (oid, op) = &history[*owner];
-            let title = titles
-                .entry(&op.intent_oid)
-                .or_insert_with(|| self.title(&op.intent_oid).filter(|t| !t.is_empty()));
-            let mut row = origin(oid, op, title.as_deref())?;
-            row.insert("line".to_owned(), json!(i + 1));
-            row.insert("text".to_owned(), json!(line));
+        for l in lines {
+            let mut row = origin(
+                &l.operation,
+                &l.actor,
+                &l.purpose,
+                &l.at,
+                l.intent.as_deref(),
+            )?;
+            row.insert("line".to_owned(), json!(l.line));
+            row.insert("text".to_owned(), json!(l.text));
             found.push(Json::Object(row));
         }
         Ok(Json::Array(found))
@@ -366,12 +336,18 @@ impl Repo<'_> {
 }
 
 /// Which operation something is from.
-fn origin(oid: &str, op: &Operation, title: Option<&str>) -> Result<Map<String, Json>, Failure> {
+fn origin(
+    oid: &str,
+    actor: &Actor,
+    purpose: &str,
+    at: &str,
+    title: Option<&str>,
+) -> Result<Map<String, Json>, Failure> {
     let mut row = Map::from_iter([
         ("op".to_owned(), json!(oid)),
-        ("actor".to_owned(), to_json(&op.actor)?),
-        ("purpose".to_owned(), json!(op.declared_purpose)),
-        ("at".to_owned(), json!(op.created_at)),
+        ("actor".to_owned(), to_json(actor)?),
+        ("purpose".to_owned(), json!(purpose)),
+        ("at".to_owned(), json!(at)),
     ]);
     if let Some(title) = title {
         row.insert("intentTitle".to_owned(), json!(title));
@@ -402,18 +378,10 @@ fn cut(text: &str, max: usize) -> String {
     }
 }
 
-/// The lines of `text`. A line break at its end does not start another one.
-pub fn lines(text: &str) -> Vec<&str> {
-    match text.strip_suffix('\n').unwrap_or(text) {
-        "" if text.is_empty() => Vec::new(),
-        body => body.split('\n').collect(),
-    }
-}
-
 /// How `b` differs from `a`, with three lines around each change.
 fn patch(a: &str, b: &str) -> String {
     const AROUND: usize = 3;
-    let (a, b) = (lines(a), lines(b));
+    let (a, b) = (text_lines(a), text_lines(b));
     let hunks = diff_hunks(&a, &b);
     let near = |x: &avcs_reducer::merge3::Hunk, y: &avcs_reducer::merge3::Hunk| {
         y.start - x.end <= AROUND * 2

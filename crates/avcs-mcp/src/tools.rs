@@ -3,13 +3,13 @@
 use avcs_core::base64;
 use avcs_objects::OperationStatus;
 use avcs_reducer::cmp_utf16;
-use avcs_repo::{Concern, FoldOptions, contention, landed_workspaces, workspace_names};
+use avcs_repo::{Concern, FoldOptions, contention, landed_workspaces, text_lines, workspace_names};
 use avcs_store::keystore::{Keystore, config_home};
 use serde_json::{Map, Value as Json, json};
 
 use crate::answer::{Failure, bounded, json as to_json, string, strings, told};
 use crate::context::{self, Asked};
-use crate::query::{Repo, lines};
+use crate::query::Repo;
 use crate::write::{self, WRITING};
 use crate::{Host, surface};
 
@@ -252,7 +252,7 @@ fn show(repo: &Repo, i: &Json) -> Result<Json, Failure> {
     let place = |field: &str| i["lines"][field].as_f64().map(f64::floor);
     let (start, end) = (place("start"), place("end"));
     if start.is_some() || end.is_some() {
-        let all = lines(&text);
+        let all = text_lines(&text);
         let from = (start.unwrap_or(1.0).max(1.0) as usize - 1).min(all.len());
         // The reference counts a negative end from the back.
         let to = match end {

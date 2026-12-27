@@ -8,6 +8,7 @@
 #[cfg(test)]
 extern crate self as avcs_repo;
 
+mod blame_lines;
 mod capture;
 mod error;
 mod file;
@@ -30,6 +31,7 @@ mod worktree;
 mod write;
 
 pub use avcs_store::Listed;
+pub use blame_lines::{BlamedLine, blame_lines, entity_history, text_lines};
 pub use capture::{Capture, CaptureError, Captured, evicted};
 pub use error::{Absent, RepoError, SettledShare, Share};
 pub use file::{FileLimits, checkpoint_file, checkpoint_file_until};
