@@ -1,5 +1,7 @@
 //! Who made a file what it is, and why.
 
+use std::sync::Arc;
+
 use avcs_objects::{Actor, Operation, OperationStatus};
 use avcs_reducer::Reduction;
 use avcs_store::ObjectStore;
@@ -17,7 +19,7 @@ pub struct Blame {
     /// What they say that it is for.
     pub purpose: String,
     /// The title of its intent, if that is here.
-    pub intent: Option<String>,
+    pub intent: Option<Arc<str>>,
     /// When.
     pub at: String,
 }
@@ -49,7 +51,7 @@ pub fn blame(
         return Ok(None);
     };
     let intent = store.get(&op.intent_oid).ok();
-    let title = intent.and_then(|intent| Some(intent.str_field("title")?.to_owned()));
+    let title = intent.and_then(|intent| Some(intent.str_field("title")?.into()));
     Ok(Some(Blame {
         operation,
         actor: op.actor,
