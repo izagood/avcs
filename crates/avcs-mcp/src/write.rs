@@ -93,7 +93,8 @@ pub fn call(host: &dyn Host, repo: &mut Repo, name: &str, i: &Json) -> Result<Js
         }
         "avcs.operation.backport" => {
             let source = string(&i["sourceOpOid"]);
-            let by = if i["actor"].is_null() {
+            let is_named = !i["actor"].is_null();
+            let by = if !is_named {
                 let op: Operation = store
                     .get(&source)
                     .and_then(|op| Ok(op.to_typed()?))
@@ -109,7 +110,14 @@ pub fn call(host: &dyn Host, repo: &mut Repo, name: &str, i: &Json) -> Result<Js
             } else {
                 actor(i)?
             };
-            to = writer(store, trusted::signer(host, store, &by)?);
+            let signer = trusted::signer(host, store, &by).map_err(|why| match is_named {
+                true => why,
+                false => format!(
+                    "{why}. {} wrote {source}: to port it, name in `actor` the agent who does so",
+                    by.id
+                ),
+            })?;
+            to = writer(store, signer);
             to.port(&source, &string(&i["targetLine"]), by)
         }
         "avcs.evidence.attach" => {
