@@ -5,15 +5,19 @@ use std::env::current_dir;
 use std::path::{Path, PathBuf};
 
 use avcs_core::Value;
+use avcs_repo::{remove_unused, remove_unused_caches};
 use avcs_store::{FsckReport, Listed, ObjectStore, Unverified, is_repo};
 use serde_json::Value as Json;
 
 use crate::Output;
 use crate::args::Args;
 use crate::error::CliError;
-use crate::open::{open, settle, settle_and_tell, tell_no_root, tell_redactions, tell_unverified};
+use crate::open::{
+    LEFT_BEHIND, open, open_to_write, settle, settle_and_tell, tell_no_root, tell_redactions,
+    tell_unverified,
+};
 use crate::roots::{Root, Roots, is_inside, read_key};
-use crate::{approve, decide, keys, members, setup, views, worktree};
+use crate::{approve, decide, keys, members, setup, views, workspace, worktree};
 
 const HELP: &str = "\
 avcs <command>
@@ -34,6 +38,7 @@ avcs <command>
          | member resign [<oid>...] --root-key <file>
                               who may do what here (reader, proposer, reviewer, maintainer, admin); signed by a root key
   pack                        fold loose objects into a packfile (blobs stay loose)
+  gc [--dry-run]              remove contents that nothing here names
   compact [view]              nothing to do in this version (history is always folded whole)
   reindex                     rebuild the entity index (after a git pull of .avcs objects)
   fsck [--rebuild]            verify object integrity + op-log; --rebuild repairs the log
@@ -49,6 +54,12 @@ avcs <command>
                               record what was changed here as operations
   import <dir> [-m msg] [--author id]
                               record the files of another directory in the base view
+  undo [--last | <op-oid>…] [--line <l>] [--reason r] [--author <id>]
+                              leave operations out of a view again, before they are pushed
+  workspace project <name> [--out <dir>] [--view <v>] [--force] | land <name> | list
+                              write a workspace over its base into a directory, or let it join the base for good
+  worktree attach [--to <dir>] | detach | status
+                              use the store of another working tree here
   checkpoint <view> [-m msg]  freeze a verified state
   approve <checkpoint> [--view v] [--replaces <head>] [--as <id>] [--reason r] [--request-changes]
                               show what a checkpoint changes in the protected head; with --replaces, sign an approval
@@ -59,11 +70,10 @@ avcs <command>
 ";
 
 /// Commands of the reference that this version does not have yet.
-const MISSING: [&str; 23] = [
+const MISSING: [&str; 18] = [
     "blame",
     "bundle",
     "clone",
-    "gc",
     "git-hook",
     "git-mode",
     "git-sync",
@@ -75,14 +85,10 @@ const MISSING: [&str; 23] = [
     "release",
     "remote",
     "serve",
-    "shared",
     "submit",
     "sync",
     "unbundle",
-    "undo",
     "verify-git",
-    "workspace",
-    "worktree",
 ];
 
 /// Run the command that `args` name.
@@ -111,6 +117,11 @@ pub fn run(args: &Args, output: &mut Output) -> Result<(), CliError> {
         Some("checkout") => worktree::checkout(args, output)?,
         Some("commit") => worktree::commit(args, output)?,
         Some("import") => worktree::import(args, output)?,
+        Some("gc") => gc(args, output)?,
+        Some("shared") => workspace::shared(args, output)?,
+        Some("undo") => workspace::undo(args, output)?,
+        Some("workspace") => workspace::workspace(args, output)?,
+        Some("worktree") => workspace::worktree(args, output)?,
         Some("diff") => views::diff(args, output)?,
         Some("metrics") => views::metrics(args, output)?,
         Some("reindex") => views::reindex(output)?,
@@ -281,6 +292,34 @@ fn pack(output: &mut Output) -> Result<(), CliError> {
     output.say(format!(
         "packed {packed} loose object(s) into a packfile (blobs left loose)"
     ));
+    Ok(())
+}
+
+fn gc(args: &Args, output: &mut Output) -> Result<(), CliError> {
+    let nothing = "nothing was removed";
+    let store = open_to_write(&here()?, nothing, output)?;
+    let is_dry = args.has("--dry-run");
+    let unused = remove_unused(&store, LEFT_BEHIND, is_dry)?;
+    let verb = if is_dry { "would collect" } else { "collected" };
+    // Operations are never removed here.
+    output.say(format!(
+        "{verb} {} orphan blob(s), 0 expired quarantine op(s)",
+        unused.blobs.len()
+    ));
+    if args.has("--shared") {
+        let caches = remove_unused_caches(&store, is_dry)?;
+        let names = match caches.is_empty() {
+            true => String::new(),
+            false => format!(": {}", caches.join(", ")),
+        };
+        output.say(format!("{verb} {} shared cache(s){names}", caches.len()));
+    }
+    if unused.recent > 0 {
+        output.note(format!(
+            "{} orphan blob(s) are less than an hour old and stay, as somebody may be about to use them",
+            unused.recent
+        ));
+    }
     Ok(())
 }
 

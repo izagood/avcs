@@ -11,7 +11,7 @@ use crate::error::CliError;
 use crate::roots::Roots;
 
 /// How old a temporary file must be before it is taken for one that a killed process left.
-const LEFT_BEHIND: Duration = Duration::from_secs(60 * 60);
+pub const LEFT_BEHIND: Duration = Duration::from_secs(60 * 60);
 
 /// The store at `dir`, with the root keys that this device trusts.
 pub fn open(dir: &Path) -> Result<ObjectStore, CliError> {

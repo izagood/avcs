@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use avcs_repo::Writer;
+use avcs_repo::{Writer, shared_paths};
 use avcs_store::{ObjectStore, is_repo};
 use serde_json::{Map, Value as Json};
 
@@ -77,6 +77,31 @@ pub fn set_config(store: &ObjectStore, key: &str, value: Option<&str>) -> Result
     let json = serde_json::to_string_pretty(&config).map_err(broken)?;
     store.write_aux("config.json", format!("{json}\n").as_bytes())?;
     Ok(())
+}
+
+/// Whether git carries the store, and not only this device.
+pub fn is_committed(store: &ObjectStore) -> Result<bool, CliError> {
+    Ok(setting(store, "gitMode")?.as_deref() == Some("committed"))
+}
+
+/// Keep the caches of the shared paths out of git. A repo may be older than they are.
+pub fn ignore_caches(store: &ObjectStore) -> Result<(), CliError> {
+    const CACHES: &str = "/shared/";
+    if shared_paths(store)?.is_empty() || !is_committed(store)? {
+        return Ok(());
+    }
+    let raw = store.read_aux(".gitignore")?.unwrap_or_default();
+    let text = String::from_utf8_lossy(&raw);
+    if text.lines().any(|line| line.trim() == CACHES) {
+        return Ok(());
+    }
+    let end = if text.is_empty() || text.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    let new = [&raw[..], format!("{end}{CACHES}\n").as_bytes()].concat();
+    Ok(store.write_aux(".gitignore", &new)?)
 }
 
 /// `avcs config`

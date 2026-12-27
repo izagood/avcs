@@ -12,8 +12,8 @@ use avcs_objects::{
     Operation, OperationKind, RoleName, Session,
 };
 use avcs_repo::{
-    Concern, RepoError, Signer, WriteError, Writer, active_leases, contention, fold_view,
-    missing_role, scopes_overlap,
+    Concern, FoldOptions, RepoError, Signer, Undoing, WriteError, Writer, active_leases,
+    contention, fold_view, landed_workspaces, missing_role, scopes_overlap,
 };
 use avcs_store::ObjectStore;
 use common::Repo;
@@ -489,4 +489,266 @@ fn without_members_a_decision_counts_unless_the_policy_wants_signatures() {
     to.defaults().unwrap();
     to.flush().unwrap();
     assert_ne!(store.get_ref("policy").unwrap(), policy);
+}
+
+#[test]
+fn a_workspace_lands_once_and_only_if_something_is_in_it() {
+    let (_dir, store) = alone();
+    let mut to = Writer::new(&store);
+    let names: Vec<String> = (0..8).map(|n| format!("w{n}")).collect();
+    for name in &names {
+        let blob = to.blob(name.as_bytes()).unwrap();
+        let mut op = Operation::on_file("s", "i", human("a"), OperationKind::PutFile, name);
+        op.body.blob_oid = Some(blob);
+        op.workspace = Some(name.clone());
+        to.operation(op).unwrap();
+    }
+    to.flush().unwrap();
+    let refused = to.land("typo");
+    assert!(matches!(refused, Err(WriteError::NoWorkspace(name)) if name == "typo"));
+    assert!(landed_workspaces(&store).unwrap().is_empty());
+
+    // All at once, and none is lost.
+    std::thread::scope(|s| {
+        for name in &names {
+            s.spawn(|| assert!(Writer::new(&store).land(name).unwrap()));
+        }
+    });
+    assert!(landed_workspaces(&store).unwrap().iter().eq(&names));
+    assert!(!to.land("w0").unwrap());
+    let fold = fold_view(&store, "main", &Default::default()).unwrap();
+    assert!(fold.reduction.tree.keys().eq(&names));
+
+    // What cannot be read is not taken for none.
+    store
+        .set_ref("workspaces.landed", &to.blob(b"[").unwrap())
+        .unwrap();
+    to.flush().unwrap();
+    assert!(to.land("w0").is_err());
+}
+
+#[test]
+fn an_undo_takes_back_what_was_made_here_and_is_nowhere_else() {
+    let (_dir, store) = alone();
+    let mut to = Writer::new(&store);
+    let mut make = |session: &str, path: &str, line: Option<&str>, workspace: Option<&str>| {
+        let mut op = Operation::on_file(session, "i", human("a"), OperationKind::PutFile, path);
+        op.body.blob_oid = Some(to.blob(path.as_bytes()).unwrap());
+        op.line = line.map(str::to_owned);
+        op.workspace = workspace.map(str::to_owned);
+        let oid = to.operation(op).unwrap();
+        to.flush().unwrap();
+        oid
+    };
+    let first = make("one", "a", None, None);
+    let two = [make("two", "b", None, None), make("two", "c", None, None)];
+    let tried = make("three", "d", None, Some("w"));
+    let files = |workspace: Option<&str>| {
+        let options = FoldOptions {
+            workspace: workspace.map(str::to_owned),
+            ..Default::default()
+        };
+        let fold = fold_view(&store, "main", &options).unwrap();
+        fold.reduction.tree.into_keys().collect::<String>()
+    };
+    let mut to = Writer::new(&store);
+    let mut undo = |what| to.undo("main", what, "human:a", Some("why"));
+
+    // In the workspace only its own commit, however new those of the base are.
+    let last = |workspace| Undoing::Last { workspace };
+    assert_eq!(files(Some("w")), "abcd");
+    assert_eq!(undo(last(Some("w"))).unwrap().excluded, [tried]);
+    assert_eq!(files(Some("w")), "abc");
+    assert!(matches!(
+        undo(last(Some("w"))),
+        Err(WriteError::NothingToUndo(of)) if of == "workspace w"
+    ));
+
+    // What a hub has stays, and so does all that was named with it.
+    let ledger = |text: &str| store.write_aux("pushed-ops.json", text.as_bytes());
+    ledger(&format!("{{\"{}\":[\"http://h\"]}}", two[1])).unwrap();
+    for what in [last(None), Undoing::Operations(&two)] {
+        assert!(matches!(
+            undo(what),
+            Err(WriteError::Pushed { count: 1, .. })
+        ));
+    }
+    ledger("{").unwrap();
+    assert!(undo(last(None)).is_err());
+    assert_eq!(files(None), "abc");
+    ledger("{}").unwrap();
+
+    let done = undo(last(None)).unwrap();
+    assert_eq!(done.excluded, two);
+    assert_eq!(files(None), "a");
+    let record = store.get(&done.undo.unwrap()).unwrap();
+    assert_eq!(record.str_field("reason"), Some("why"));
+    assert_eq!(
+        record.str_field("viewOid"),
+        store.get_ref("view:main").unwrap().as_deref()
+    );
+
+    // Again, there is nothing to do and nothing to record.
+    let count = store.list_oids(None).unwrap().len();
+    let again = undo(Undoing::Operations(&two)).unwrap();
+    assert_eq!((again.undo, again.already), (None, two.to_vec()));
+    assert_eq!(store.list_oids(None).unwrap().len(), count);
+    assert!(undo(Undoing::Operations(&["operation_0".to_owned()])).is_err());
+
+    // Two at once do not lose what the other has left out.
+    let more: Vec<String> = (0..6).map(|n| make_one(&store, &n.to_string())).collect();
+    std::thread::scope(|s| {
+        for oid in &more {
+            let store = &store;
+            s.spawn(move || {
+                let what = [oid.clone()];
+                Writer::new(store)
+                    .undo("main", Undoing::Operations(&what), "human:a", None)
+                    .unwrap();
+            });
+        }
+    });
+    assert_eq!(files(None), "a");
+    let mut to = Writer::new(&store);
+    let done = to.undo("main", last(None), "human:a", None).unwrap();
+    assert_eq!(done.excluded, [first]);
+}
+
+#[test]
+fn a_purge_evicts_only_what_nothing_else_has() {
+    let (_dir, store) = alone();
+    let mut to = Writer::new(&store);
+    let large = |n: u8| {
+        (0..700_000u32)
+            .map(|i| (i / 7 % 251) as u8 ^ n)
+            .collect::<Vec<_>>()
+    };
+    let mut make = |path: &str, content: &[u8], base: Option<&str>| {
+        let mut op = Operation::on_file("s", "i", human("a"), OperationKind::PutFile, path);
+        let blob = to.blob(content).unwrap();
+        op.body.blob_oid = Some(blob.clone());
+        op.body.base_blob_oid = base.map(str::to_owned);
+        let oid = to.operation(op).unwrap();
+        to.flush().unwrap();
+        (oid, blob)
+    };
+    let one = make("a", b"secret", None);
+    let same = [make("b", b"both", None), make("c", b"both", None)];
+    let edit = make("d", b"after", Some(&one.1));
+    let whole = make("e", &large(0), None);
+    let is_stub = |blob: &str| store.get(blob).unwrap().get("undoOid").is_some();
+    let mut told = Vec::new();
+    let mut purge = |view: &str, oids: &[&str]| {
+        let oids: Vec<String> = oids.iter().map(|o| o.to_string()).collect();
+        let what = Undoing::Operations(&oids);
+        Writer::new(&store).purge(view, what, "human:a", None, &mut |oid, content| {
+            told.push((oid.to_owned(), content.to_vec()));
+        })
+    };
+
+    // Another file and a later edit still need these.
+    for (oid, blob) in [&same[0], &one] {
+        let done = purge("main", &[oid]).unwrap();
+        assert_eq!((done.purged, done.retained), (vec![], vec![blob.clone()]));
+        assert!(!is_stub(blob));
+    }
+    // Once those are undone as well, nothing does.
+    let done = purge("main", &[&one.0, &edit.0]).unwrap();
+    assert_eq!(done.already, std::slice::from_ref(&one.0));
+    assert_eq!(done.excluded, std::slice::from_ref(&edit.0));
+    assert_eq!(done.purged.len(), 2);
+    assert!(is_stub(&one.1) && is_stub(&edit.1));
+    let record = store.get(&done.undo.unwrap()).unwrap();
+    assert!(record.get("purged").is_some());
+    let count = store.list_oids(None).unwrap().len();
+    let again = purge("main", &[&one.0, &edit.0]).unwrap();
+    assert_eq!((again.undo, again.purged), (None, vec![]));
+    assert_eq!(store.list_oids(None).unwrap().len(), count);
+
+    // All parts of a large content go, before what lists them.
+    let parts: Vec<String> = match store.get(&whole.1).unwrap().get("chunks") {
+        Some(avcs_core::Value::Arr(all)) => {
+            all.iter().map(|p| p.as_str().unwrap().to_owned()).collect()
+        }
+        _ => panic!("in one piece"),
+    };
+    assert!(parts.len() > 1);
+    purge("main", &[&whole.0]).unwrap();
+    assert!(parts.iter().chain([&whole.1]).all(|blob| is_stub(blob)));
+    assert_eq!(told[0], (one.0.clone(), b"secret".to_vec()));
+    assert_eq!(told.last().unwrap().1, large(0));
+
+    // Where another view has the operation, its content has to stay.
+    let last = make_one(&store, "f");
+    let mut to = Writer::new(&store);
+    let head = to.checkpoint("main", "x", None).unwrap();
+    to.line("rel/1", "main", Some(&head)).unwrap();
+    to.flush().unwrap();
+    let purge = |view: &str| {
+        let what = [last.clone()];
+        let mut to = Writer::new(&store);
+        to.purge(
+            view,
+            Undoing::Operations(&what),
+            "human:a",
+            None,
+            &mut |_, _| {},
+        )
+    };
+    assert!(matches!(
+        purge("main"),
+        Err(WriteError::InOtherView { view, .. }) if view == "rel/1"
+    ));
+    let what = [last.clone()];
+    let mut to = Writer::new(&store);
+    to.undo("rel/1", Undoing::Operations(&what), "human:a", None)
+        .unwrap();
+    assert_eq!(purge("main").unwrap().purged.len(), 1);
+}
+
+#[test]
+fn a_purge_leaves_no_copy_and_can_be_done_again() {
+    let (_dir, store) = alone();
+    let oid = make_one(&store, "a");
+    let Some(blob) = store
+        .get(&oid)
+        .unwrap()
+        .get("body")
+        .and_then(|b| b.str_field("blobOid").map(str::to_owned))
+    else {
+        panic!("no content");
+    };
+    let what = [oid];
+    let purge = || {
+        let mut to = Writer::new(&store);
+        to.purge(
+            "main",
+            Undoing::Operations(&what),
+            "human:a",
+            Some("r"),
+            &mut |_, _| {},
+        )
+    };
+    let original = store.get(&blob).unwrap();
+    let kept = store.root().join("snapshot");
+    std::fs::create_dir_all(&kept).unwrap();
+    std::fs::write(kept.join("main.cbor"), "a").unwrap();
+    purge().unwrap();
+    assert!(!kept.exists());
+    // As if it had ended between the record and the eviction.
+    store.overwrite_at(&blob, &original).unwrap();
+    let again = purge().unwrap();
+    assert_eq!(
+        (again.purged, again.already),
+        (vec![blob.clone()], what.to_vec())
+    );
+    let stub = store.get(&blob).unwrap();
+    assert_eq!(stub.str_field("undoOid").map(str::to_owned), again.undo);
+}
+
+fn make_one(store: &ObjectStore, path: &str) -> String {
+    let mut to = Writer::new(store);
+    let oid = put(&mut to, "a", path, path, &[]);
+    to.flush().unwrap();
+    oid
 }

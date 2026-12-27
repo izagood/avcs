@@ -12,6 +12,7 @@ use avcs_store::lock::LockOptions;
 use avcs_store::{ObjectStore, StoreError};
 
 use crate::read::{Source, check_oid, if_present, read};
+use crate::shared::{SharedPath, shared_paths};
 use crate::worktree::{Id, Record, Tree, UNFINISHED, at, id, is_safe, names};
 use crate::write::oids_of_content;
 use crate::{CheckoutError, RepoError, Trust, WriteError, Writer};
@@ -106,8 +107,8 @@ pub struct Captured {
     pub left_out: Vec<String>,
     /// Files left out because their content was evicted, if that was asked for. Tell the user.
     pub evicted: Vec<String>,
-    /// Files of the view that are not in the directory because they could not be written there. They
-    /// stay in the view.
+    /// Files of the view that are not in the directory because they could not be written there, or that
+    /// are in a shared path. They stay in the view.
     pub kept: Vec<String>,
     /// The last checkout did not come to its end. What it had not written yet was not taken for a
     /// change. Tell the user to do it again.
@@ -244,7 +245,8 @@ struct Change {
 
 impl Writer<'_> {
     /// Write what makes the files of `reduction`, the state of the view that `what` is for, into
-    /// those of `dir`. What was put here before is [flushed](Self::flush) with it.
+    /// those of `dir`. What was put here before is [flushed](Self::flush) with it. What is in a shared
+    /// path is no work of anybody.
     ///
     /// A file with a content that was [evicted](evicted) is an error, unless `what` leaves it out, and
     /// so is an operation that would not count. Then nothing is written.
@@ -262,8 +264,11 @@ impl Writer<'_> {
             false => Record::default(),
         };
         let tree = Tree { store, reduction };
-        let own = own_rules(dir)?;
-        let disk = Disk::list(dir, &|path| own(path) || (what.ignored)(path))?;
+        let (own, shared) = (own_rules(dir)?, shared_paths(store)?);
+        let is_shared = |path: &str| shared.iter().any(|one| one.has(path));
+        let disk = Disk::list(dir, &|path| {
+            own(path) || is_shared(path) || (what.ignored)(path)
+        })?;
         let mut done = Captured {
             left_out: disk.left_out,
             unfinished: !record.before.is_empty(),
@@ -301,7 +306,7 @@ impl Writer<'_> {
             };
             changes.insert(path.clone(), Change { content, base });
         }
-        (done.removed, done.kept) = gone(dir, &tree, &record, &disk.files);
+        (done.removed, done.kept) = gone(dir, &tree, &record, &shared, &disk.files);
         self.find_renames(&tree, &mut changes, &mut done)?;
         let is_only_less =
             done.added.is_empty() && done.modified.is_empty() && done.renamed.is_empty();
@@ -479,7 +484,13 @@ impl Writer<'_> {
 
 /// The files of the view that somebody deleted, and those that are only not there because they
 /// could not be written. `files` are those that are there.
-fn gone(dir: &Path, tree: &Tree, record: &Record, files: &[String]) -> (Vec<String>, Vec<String>) {
+fn gone(
+    dir: &Path,
+    tree: &Tree,
+    record: &Record,
+    shared: &[SharedPath],
+    files: &[String],
+) -> (Vec<String>, Vec<String>) {
     let there: HashSet<&String> = files.iter().collect();
     let all = &tree.reduction.tree;
     let missing = all.keys().filter(|path| !there.contains(path));
@@ -503,6 +514,7 @@ fn gone(dir: &Path, tree: &Tree, record: &Record, files: &[String]) -> (Vec<Stri
     let (kept, removed) = missing.into_iter().partition::<Vec<_>, _>(|path| {
         !is_safe(path)
             || is_own(path)
+            || shared.iter().any(|one| one.has(path))
             || absent.contains(path)
             // An unfinished checkout has not come to this one yet.
             || !record.before.is_empty()
