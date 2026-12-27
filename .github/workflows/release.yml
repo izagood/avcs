@@ -1,14 +1,14 @@
 name: Release
 
 # `v1.2.3` 태그를 올리면 실행 파일을 만들어 GitHub Release 로 낸다(`v1.2.3-rc.1` 은 pre-release).
-# 태그가 아니면 묶음과 체크섬까지만 만들고 끝난다: 손으로 돌리거나(workflow_dispatch), 이 파일이나
-# 버전을 바꾸는 PR 에서 돈다. 만든 묶음은 그 실행의 artifact `release` 로 받아 볼 수 있다.
+# 태그가 아니면 묶음과 체크섬까지만 만들고 끝난다: 손으로 돌리거나(workflow_dispatch), 이 파일,
+# 고지 스크립트, 버전을 바꾸는 PR 에서 돈다. 만든 묶음은 그 실행의 artifact `release` 로 받아 볼 수 있다.
 on:
   push:
     tags: ['v[0-9]+.[0-9]+.[0-9]+', 'v[0-9]+.[0-9]+.[0-9]+-*']
   workflow_dispatch:
   pull_request:
-    paths: [.github/workflows/release.yml, Cargo.toml]
+    paths: [.github/workflows/release.yml, scripts/third-party-notices.mjs, Cargo.toml]
 
 # 쓰기는 마지막 publish 잡에만 준다.
 permissions:
@@ -87,9 +87,10 @@ jobs:
       - name: Pack
         run: |
           set -euo pipefail
-          mkdir pack
+          # 의존 라이브러리의 라이선스 고지. 받아들이지 않은 라이선스나 라이선스 글이 없는 것이 있으면 멈춘다.
+          node scripts/third-party-notices.mjs avcs-cli "$TARGET" pack
           cp "target/$TARGET/release/avcs" LICENSE NOTICE pack/
-          tar -czf "avcs-$TARGET.tar.gz" -C pack avcs LICENSE NOTICE
+          tar -czf "avcs-$TARGET.tar.gz" -C pack avcs LICENSE NOTICE THIRD-PARTY-NOTICES.txt RUST-STD-COPYRIGHT.html
       - name: Run the packed binary
         run: |
           set -euo pipefail
