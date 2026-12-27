@@ -48,17 +48,16 @@ pub fn signer(
     }
     let id = &actor.id;
     // A membership only has a name. What the caller says of its kind is not to be relied on.
-    let is_ci = id.starts_with("ci:");
     let is_person = actor.kind == ActorKind::Human || is_listed_as_person(store, id)?;
     if is_person || !is_automatic(id) {
         return Err(format!(
             "nothing was written: this repository has members, and {id} is a person or does not say \
-             otherwise. Tools only sign for an agent (ai:…) or for CI (ci:…); a person uses the avcs \
-             command line"
+             otherwise. Tools only sign for an agent (ai:… or ai_agent:…) or for CI (ci:… or \
+             ci_bot:…); a person uses the avcs command line"
         ));
     }
     // What CI says counts for more than what an agent does.
-    if actor.kind != ActorKind::AiAgent && !(is_ci && actor.kind == ActorKind::CiBot) {
+    if actor.kind != ActorKind::AiAgent && !(is_ci(id) && actor.kind == ActorKind::CiBot) {
         return Err(format!(
             "nothing was written: {id} is not the name of a {}",
             actor.kind.as_str()
@@ -97,7 +96,12 @@ pub fn signer(
 
 /// Whether `id` is a name that only agents and CI have.
 fn is_automatic(id: &str) -> bool {
-    id.starts_with("ai:") || id.starts_with("ci:")
+    id.starts_with("ai:") || id.starts_with("ai_agent:") || is_ci(id)
+}
+
+/// Whether `id` is a name that only CI has.
+fn is_ci(id: &str) -> bool {
+    id.starts_with("ci:") || id.starts_with("ci_bot:")
 }
 
 /// Whether the store lists the key of `id` as that of a person. Anybody may have written that, so it
