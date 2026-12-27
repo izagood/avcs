@@ -248,7 +248,8 @@ impl Server<'_> {
         let write = |answer: &Json| json!([{ "type": "text", "text": text(answer, is_verbose) }]);
         let writes = WRITING.contains(&name.as_str());
         let done = self.with(&dir, writes, |host, repo| {
-            tools::call(host, repo, &name, args)
+            let answer = tools::call(host, repo, &name, args)?;
+            Ok((answer, std::mem::take(&mut repo.notes)))
         });
         if name == "avcs.operation.propose"
             && let (Ok(_), Some(path)) = (&done, args["path"].as_str())
@@ -257,7 +258,15 @@ impl Server<'_> {
             watcher.track(format!("file:{path}"));
         }
         Ok(match done {
-            Ok(answer) => json!({ "content": write(&answer) }),
+            Ok((answer, notes)) => {
+                let mut content = write(&answer);
+                if let Some(content) = content.as_array_mut().filter(|_| !notes.is_empty()) {
+                    // Apart from the answer, which is the one of the reference.
+                    let notes = json!({ "warnings": notes });
+                    content.push(json!({ "type": "text", "text": text(&notes, is_verbose) }));
+                }
+                json!({ "content": content })
+            }
             Err(why) => json!({ "content": write(&envelope(&why)), "isError": true }),
         })
     }
@@ -275,7 +284,15 @@ impl Server<'_> {
             false => self.host.open(dir)?,
         };
         let (metrics, _) = self.repos.entry(dir.to_owned()).or_default();
-        ask(self.host, &mut Repo { store, metrics })
+        let notes = Vec::new();
+        ask(
+            self.host,
+            &mut Repo {
+                store,
+                metrics,
+                notes,
+            },
+        )
     }
 
     /// The repository that a call is about: that of `cwd`, of where the client works, or of where
@@ -362,6 +379,7 @@ impl Server<'_> {
             let mut repo = Repo {
                 store,
                 metrics: &mut uncounted,
+                notes: Vec::new(),
             };
             for event in watcher.poll(&mut repo) {
                 if let Some(uri) = resource(&event) {

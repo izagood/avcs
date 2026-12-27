@@ -3,13 +3,14 @@
 // JSON 은 풀어서 견준다. 객체 안의 키 순서는 다를 수 있다.
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
-import { cp, mkdir, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Repo } from "../../src/api/repo.ts";
+import { generateKeypair } from "../../src/core/identity.ts";
 import type { Actor, OperationBody } from "../../src/objects/types.ts";
 
 const RUST = process.env.AVCS_BIN ?? fileURLToPath(new URL("../../target/debug/avcs", import.meta.url));
@@ -316,4 +317,169 @@ test("쓰는 도구는 두 구현이 같은 것을 쓰고 같게 답한다", asy
   }
   await call("avcs.validate.run", (n: number) => ({ ops: [put[n]], ciActor: actor, dir: out(n), checks: [{ kind: "lint", command: "test -f a.txt" }] }));
   await call("avcs.view.materialize", { includeStatuses: ["accepted", "proposed"] });
+});
+
+/** 부르고, 답과 답에 덧붙은 알림을 준다. */
+async function told(server: Client, name: string, args: Json): Promise<{ isError: boolean; value: Json; warnings: string[] }> {
+  const answer = await server.ask("tools/call", { name, arguments: args });
+  const more = answer.result.content[1]?.text;
+  return { ...opened(answer), warnings: more ? JSON.parse(more).warnings : [] };
+}
+
+/** root 키와 멤버가 있는 저장소와, 두 구현이 그 사본에서 띄운 서버. 이 기기에는 `ai:nokey` 의 키만 없다. */
+async function governed(name: string) {
+  const at = join(scratch, name);
+  const dirs = [join(at, "rust"), join(at, "ts")] as const;
+  await mkdir(dirs[0], { recursive: true });
+  const repo = await Repo.init(dirs[0]);
+  const root = { keyId: "root", ...generateKeypair() };
+  const roles = { "ai:a": "proposer", "ai:b": "proposer", "ai:reader": "reader", "ai:nokey": "proposer", "ai:listed": "proposer", "ci:x": "proposer", "human:h": "admin", bob: "proposer", "ai:twin": "proposer" } as const;
+  const keys: Record<string, { publicKey: string; privateKey: string }> = {};
+  for (const [id, role] of Object.entries(roles)) {
+    keys[id] = id === "ai:twin" ? keys["human:h"]! : generateKeypair();
+    const actorKind = id === "human:h" || id === "ai:listed" ? "human" : id === "ci:x" ? "ci_bot" : "ai_agent";
+    await repo.registerMembership({ actorId: id, publicKey: keys[id].publicKey, role, actorKind, root });
+  }
+  keys["ai:stranger"] = generateKeypair();
+  const homes = [join(at, "home-rust"), join(at, "home-ts")] as const;
+  for (const home of homes) {
+    await mkdir(join(home, "private"), { recursive: true });
+    for (const [id, key] of Object.entries(keys)) {
+      if (id !== "ai:nokey") await writeFile(join(home, "private", `${id}.json`), JSON.stringify({ actorId: id, privateKey: key.privateKey }), { mode: 0o600 });
+    }
+  }
+  const intentOid = await repo.createIntent({ title: "일", owner: "human:h" });
+  const sessionOid = await repo.startSession({ intentOid, actor: alice });
+  /** 멤버인 `by` 가 서명했거나, 아무도 서명하지 않은 작업. */
+  const op = async (path: string, by: string, signs: boolean, more = {}): Promise<string> => repo.proposeOperation({
+    sessionOid, intentOid, actor: { kind: "ai_agent", id: by }, target: { entityKind: "file", entityId: path }, causalDeps: [], declaredPurpose: path,
+    body: { kind: "put_file", path, blobOid: await repo.putBlob(`${path}\n`) }, ...(signs ? { signWith: { keyId: by, privateKey: keys[by]!.privateKey } } : {}), ...more,
+  });
+  const oids = { base: await op("base.txt", "ai:b", true) };
+  const start2 = async (): Promise<[Client, Client]> => {
+    await cp(dirs[0], dirs[1], { recursive: true });
+    const file = join(at, "root.pub");
+    await writeFile(file, root.publicKey);
+    const added = spawnSync(RUST, ["root", "add", file], { cwd: dirs[0], env: { ...process.env, AVCS_CONFIG_HOME: homes[0] }, encoding: "utf8" });
+    assert.equal(added.status, 0, added.stderr);
+    return Promise.all([
+      start(RUST, ["mcp"], dirs[0], { AVCS_REPO: dirs[0], AVCS_CONFIG_HOME: homes[0] }),
+      start(process.execPath, ["--experimental-strip-types", TS, "mcp"], dirs[1], { AVCS_REPO: dirs[1], AVCS_CONFIG_HOME: homes[1] }),
+    ]);
+  };
+  const files = async (s: Client, view = "main"): Promise<string[]> => (await told(s, "avcs.view.materialize", { view })).value.files;
+  const count = async (): Promise<number> => (await (await Repo.open(dirs[0])).store.listOids()).length;
+  return { dirs, op, oids, start: start2, files, count, common: { sessionOid, intentOid, declaredPurpose: "까닭" } };
+}
+
+test("멤버가 있는 저장소에서 에이전트가 쓴 작업은 두 구현에서 뷰에 들어간다", async () => {
+  const g = await governed("members");
+  const servers = await g.start();
+  const seen: Json[] = [];
+  for (const s of servers) {
+    const ok = async (name: string, args: Json): Promise<Json> => {
+      const done = await told(s, name, args);
+      assert.equal(done.isError, false, `${name}: ${done.value?.error}`);
+      assert.deepEqual(done.warnings, [], name);
+      return done.value;
+    };
+    const actor = { id: "ai:a" };
+    const made = await ok("avcs.operation.propose", { ...g.common, actor, path: "new.txt", content: "새\n", causalDeps: [g.oids.base], effects: { changesBehavior: true } });
+    const own = { ...g.common, actor, causalDeps: [g.oids.base] };
+    await ok("avcs.operation.propose", { ...own, path: "w.txt", content: "w\n", workspace: "topic" });
+    const before = await g.files(s);
+    // 새 파일이 있어야 통과하는 검사다.
+    const run = { ops: [made], project: true, view: "main", checks: [{ kind: "unit_test", command: "test -f base.txt && test -f plain.txt" }] };
+    const plain = await ok("avcs.operation.propose", { ...own, path: "plain.txt", content: "p\n" });
+    const [found] = await ok("avcs.validate.run", { ...run, ops: [made, plain], ciActor: { kind: "ci_bot", id: "ci:x" } });
+    const said = (await ok("avcs.object.show", { oid: found })).object;
+    const after = await g.files(s);
+    const landed = await ok("avcs.workspace.land", { name: "topic" });
+    await ok("avcs.line.create", { name: "rel" });
+    await ok("avcs.operation.propose", { ...own, path: "late.txt", content: "l\n" });
+    const late = await ok("avcs.operation.propose", { ...own, path: "port.txt", content: "l\n" });
+    await ok("avcs.operation.backport", { sourceOpOid: late, targetLine: "rel" });
+    await ok("avcs.operation.backport", { sourceOpOid: g.oids.base, targetLine: "rel", actor });
+    await ok("avcs.evidence.attach", { forOps: [late], kind: "lint", result: "pass", actor: { kind: "ci_bot", id: "ci:x" } });
+    const point = (await ok("avcs.object.show", { oid: await ok("avcs.checkpoint.create", {}) })).object;
+    seen.push({ before, result: said.result, after, landed, main: await g.files(s), rel: await g.files(s, "rel"), tree: point.treeHash, lint: point.evidence.lint });
+  }
+  assert.deepEqual(seen[0], seen[1]);
+  assert.deepEqual(seen[0].before, ["base.txt"], "검사가 있어야 받는 작업이다");
+  assert.equal(seen[0].result, "pass");
+  assert.deepEqual(seen[0].after, ["base.txt", "new.txt", "plain.txt"]);
+  assert.deepEqual(seen[0].main, ["base.txt", "late.txt", "new.txt", "plain.txt", "port.txt", "w.txt"]);
+  assert.ok(seen[0].rel.includes("port.txt"));
+});
+
+test("효력이 없을 것과 사람 이름으로 쓰는 것은 거절하고 아무것도 쓰지 않는다", async () => {
+  const g = await governed("refused");
+  const [rust] = await g.start();
+  const before = await g.count();
+  const refused: [string, Json, RegExp][] = [
+    ["키가 없음", { id: "ai:nokey" }, /no local signing key/],
+    ["멤버가 아님", { id: "ai:stranger" }, /would not count/],
+    ["역할이 모자람", { id: "ai:reader" }, /would not count/],
+    ["이름이 없음", undefined, /no local signing key/],
+    ["사람", { kind: "human", id: "human:h" }, /is a person/],
+    ["사람의 이름을 에이전트라고 함", { kind: "ai_agent", id: "human:h" }, /is a person/],
+    ["에이전트의 이름을 사람이라고 함", { kind: "human", id: "ai:a" }, /is a person/],
+    ["에이전트의 이름을 CI 라고 함", { kind: "ci_bot", id: "ai:a" }, /not the name of a ci_bot/],
+    ["무엇인지 말하지 않는 이름", { kind: "ai_agent", id: "bob" }, /does not say otherwise/],
+    ["사람의 키로 적힌 이름", { id: "ai:listed" }, /is a person/],
+    ["사람과 같은 키", { id: "ai:twin" }, /also that of human:h/],
+  ];
+  const marker = join(scratch, "ran");
+  for (const [what, actor, why] of refused) {
+    const calls: [string, Json][] = [
+      ["avcs.operation.propose", { ...g.common, actor, path: "x.txt", content: "x\n" }],
+      ["avcs.operation.backport", { sourceOpOid: g.oids.base, targetLine: "main", actor: actor ?? {} }],
+      ["avcs.evidence.attach", { forOps: [g.oids.base], kind: "unit_test", result: "pass", actor }],
+      ["avcs.validate.run", { ops: [g.oids.base], ciActor: actor, checks: [{ kind: "lint", command: `touch '${marker}'` }] }],
+    ];
+    for (const [name, args] of calls) {
+      const done = await told(rust, name, args);
+      assert.equal(done.isError, true, `${name}: ${what}`);
+      assert.match(done.value.error, why, `${name}: ${what}`);
+    }
+  }
+  assert.equal(await g.count(), before);
+  await assert.rejects(readFile(marker), "검사도 돌리지 않는다");
+});
+
+test("멤버가 서명하지 않은 작업이 빠지면 알리고, 그 작업의 검사는 거절한다", async () => {
+  const g = await governed("held");
+  const loose = await g.op("loose.txt", "ai:a", false);
+  await g.op("mixed1.txt", "ai:b", true, { workspace: "mixed" });
+  await g.op("mixed2.txt", "ai:b", false, { workspace: "mixed" });
+  await g.op("none.txt", "ai:b", false, { workspace: "none" });
+  const [rust] = await g.start();
+  const before = await g.count();
+  const checks = [{ kind: "unit_test", command: "true" }];
+  for (const [name, args, why] of [
+    ["avcs.validate.run", { ops: [loose], ciActor: { id: "ci:x" }, checks }, /not in the files of main/],
+    ["avcs.workspace.land", { name: "none" }, /nothing was landed/],
+    // 서명이 없으면 `ai:a` 가 쓴 것인지 모른다.
+    ["avcs.operation.backport", { sourceOpOid: loose, targetLine: "main" }, /name the actor/],
+  ] as const) {
+    const done = await told(rust, name, args);
+    assert.equal(done.isError, true, name);
+    assert.match(done.value.error, why);
+  }
+  assert.equal(await g.count(), before);
+  for (const [name, args] of [
+    ["avcs.validate.run", { ops: [g.oids.base], ciActor: { id: "ci:x" }, checks }],
+    ["avcs.checkpoint.create", {}],
+    ["avcs.line.create", { name: "rel" }],
+    ["avcs.workspace.project", { out: join(scratch, "held-out") }],
+    ["avcs.workspace.land", { name: "mixed" }],
+  ] as const) {
+    const done = await told(rust, name, args);
+    assert.equal(done.isError, false, `${name}: ${done.value?.error}`);
+    assert.equal(done.warnings.length, 1, name);
+    assert.match(done.warnings[0]!, /^1 operation\(s\) of \S+ do not count/, name);
+  }
+  // 자기 작업을 자기가 검사한 것은 규칙을 채우지 않는다.
+  const own = await told(rust, "avcs.validate.run", { ops: [g.oids.base], ciActor: { id: "ai:b" }, checks });
+  assert.ok(own.warnings.some((w) => /Nobody vouches for their own work/.test(w)), own.warnings.join());
 });

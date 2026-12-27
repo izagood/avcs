@@ -8,9 +8,10 @@ use avcs_objects::{
     OperationKind, Session,
 };
 use avcs_repo::{
-    Concern, FoldOptions, Instead, Linked, SharedMode, Trust, Writer, contention, export,
+    Concern, FoldOptions, Instead, Linked, SharedMode, Signer, Writer, contention, export,
     landed_workspaces, project, shared_paths,
 };
+use avcs_store::ObjectStore;
 use serde::de::DeserializeOwned;
 use serde_json::{Value as Json, json};
 
@@ -18,6 +19,7 @@ use crate::Host;
 use crate::answer::{Failure, json as to_json, string, strings, told};
 use crate::query::Repo;
 use crate::run;
+use crate::trusted;
 
 /// The tools that write. The store has to be [opened for it](Host::open_to_write).
 pub const WRITING: [&str; 13] = [
@@ -38,6 +40,13 @@ pub const WRITING: [&str; 13] = [
 
 /// Call the tool `name`, one of [`WRITING`].
 pub fn call(host: &dyn Host, repo: &mut Repo, name: &str, i: &Json) -> Result<Json, Failure> {
+    // Those that fold a view need the repository as a whole.
+    match name {
+        "avcs.workspace.land" => return land(repo, i),
+        "avcs.line.create" | "avcs.checkpoint.create" => return settle(repo, name, i),
+        "avcs.validate.run" => return validate(host, repo, i),
+        _ => (),
+    }
     let store = &repo.store;
     let mut to = Writer::new(store);
     let oid = match name {
@@ -54,6 +63,7 @@ pub fn call(host: &dyn Host, repo: &mut Repo, name: &str, i: &Json) -> Result<Js
             to.session(session)
         }
         "avcs.operation.propose" => {
+            let mut to = writer(store, trusted::signer(host, store, &actor(i)?)?);
             let oid = propose(&mut to, i)?;
             to.flush().map_err(told)?;
             if i["warnContention"] != true {
@@ -69,16 +79,6 @@ pub fn call(host: &dyn Host, repo: &mut Repo, name: &str, i: &Json) -> Result<Js
             let warnings = contention(store, &concern).map_err(told)?;
             return Ok(json!({ "oid": oid, "contentionWarnings": to_json(&warnings)? }));
         }
-        "avcs.workspace.land" => {
-            to.land(&string(&i["name"])).map_err(told)?;
-            let landed = landed_workspaces(store).map_err(told)?;
-            return Ok(json!({ "landed": landed }));
-        }
-        "avcs.line.create" => {
-            let from = text(&i["fromLine"]);
-            let from = from.as_deref().unwrap_or("main");
-            to.line(&string(&i["name"]), from, i["atCheckpointOid"].as_str())
-        }
         "avcs.operation.backport" => {
             let source = string(&i["sourceOpOid"]);
             let by = if i["actor"].is_null() {
@@ -86,18 +86,28 @@ pub fn call(host: &dyn Host, repo: &mut Repo, name: &str, i: &Json) -> Result<Js
                     .get(&source)
                     .and_then(|op| Ok(op.to_typed()?))
                     .map_err(told)?;
+                // Whoever has the key must not sign what somebody else wrote under their name.
+                if !trusted::counts(store, &source)? {
+                    return Err(format!(
+                        "no member vouches for {source}, so who wrote it is not known, and nothing \
+                         was written: name the actor who takes it over"
+                    ));
+                }
                 op.actor
             } else {
                 actor(i)?
             };
+            to = writer(store, trusted::signer(host, store, &by)?);
             to.port(&source, &string(&i["targetLine"]), by)
         }
         "avcs.evidence.attach" => {
+            let by = actor(i)?;
+            to = writer(store, trusted::signer(host, store, &by)?);
             let mut evidence = Evidence::new(
                 strings(&i["forOps"]),
                 typed::<EvidenceKind>(&i["kind"])?,
                 typed::<EvidenceResult>(&i["result"])?,
-                actor(i)?,
+                by,
             );
             evidence.command = text(&i["command"]);
             evidence.detail = text(&i["detail"]);
@@ -105,15 +115,7 @@ pub fn call(host: &dyn Host, repo: &mut Repo, name: &str, i: &Json) -> Result<Js
             to.evidence(evidence)
         }
         "avcs.decision.record" => return decide(host, repo, i),
-        "avcs.checkpoint.create" => {
-            // Before anything is written.
-            Trust::load(store).map_err(told)?;
-            let (view, summary) = (text(&i["view"]), text(&i["summary"]));
-            let summary = summary.as_deref().unwrap_or("checkpoint");
-            to.checkpoint(view.as_deref().unwrap_or("main"), summary, None)
-        }
         "avcs.lease.request" => return lease(&mut to, i),
-        "avcs.validate.run" => return validate(repo, i),
         _ => return Err(format!("unknown tool: {name}")),
     }
     .map_err(told)?;
@@ -130,9 +132,64 @@ fn typed<T: DeserializeOwned>(raw: &Json) -> Result<T, Failure> {
     serde_json::from_value(raw.clone()).map_err(told)
 }
 
+/// A writer that signs with `signer`, if there has to be one.
+fn writer(store: &ObjectStore, signer: Option<Signer>) -> Writer<'_> {
+    let to = Writer::new(store);
+    match signer {
+        Some(signer) => to.signed_by(signer),
+        None => to,
+    }
+}
+
+/// Let the operations of a workspace join the base view.
+fn land(repo: &mut Repo, i: &Json) -> Result<Json, Failure> {
+    let name = string(&i["name"]);
+    let (held, all) = trusted::held_in_workspace(repo, &name)?;
+    let landed = landed_workspaces(&repo.store).map_err(told)?;
+    if !held.is_empty() && held.len() == all && !landed.contains(&name) {
+        return Err(format!(
+            "nothing was landed: no member vouches for any of the {all} operation(s) in {name}, so \
+             none of its files would be in the view. {}",
+            trusted::PROMOTE
+        ));
+    }
+    Writer::new(&repo.store).land(&name).map_err(told)?;
+    repo.note_held(&held, &name);
+    let landed = landed_workspaces(&repo.store).map_err(told)?;
+    Ok(json!({ "landed": landed }))
+}
+
+/// Make a checkpoint or a line of what a view is now.
+fn settle(repo: &mut Repo, name: &str, i: &Json) -> Result<Json, Failure> {
+    // Before anything is written.
+    let is_governed = trusted::is_governed(&repo.store)?;
+    let mut to = Writer::new(&repo.store);
+    let (oid, view) = if name == "avcs.line.create" {
+        let from = text(&i["fromLine"]).unwrap_or_else(|| "main".to_owned());
+        let at = i["atCheckpointOid"].as_str();
+        let oid = to.line(&string(&i["name"]), &from, at).map_err(told)?;
+        (oid, at.is_none().then_some(from))
+    } else {
+        let (view, summary) = (text(&i["view"]), text(&i["summary"]));
+        let view = view.unwrap_or_else(|| "main".to_owned());
+        let summary = summary.as_deref().unwrap_or("checkpoint");
+        let oid = to.checkpoint(&view, summary, None).map_err(told)?;
+        (oid, Some(view))
+    };
+    to.flush().map_err(told)?;
+    if let Some(view) = view.filter(|_| is_governed) {
+        let fold = repo.fold(&view)?;
+        repo.note_held(&trusted::held(&fold), &view);
+    }
+    Ok(json!(oid))
+}
+
 /// Who does it, as far as that is said.
 fn actor(i: &Json) -> Result<Actor, Failure> {
-    let said = &i["actor"];
+    who(&i["actor"])
+}
+
+fn who(said: &Json) -> Result<Actor, Failure> {
     let kind = match &said["kind"] {
         Json::Null => ActorKind::AiAgent,
         kind => typed(kind)?,
@@ -242,13 +299,35 @@ fn decide(host: &dyn Host, repo: &Repo, i: &Json) -> Result<Json, Failure> {
 }
 
 /// Run checks on the files of a view and write what came of them.
-fn validate(repo: &mut Repo, i: &Json) -> Result<Json, Failure> {
+fn validate(host: &dyn Host, repo: &mut Repo, i: &Json) -> Result<Json, Failure> {
+    let is_governed = trusted::is_governed(&repo.store)?;
+    // The reference leaves `ciActor` out of account. Where members count, somebody has to sign.
+    let by = match is_governed && !i["ciActor"].is_null() {
+        true => who(&i["ciActor"])?,
+        false => actor(i)?,
+    };
+    let signer = trusted::signer(host, &repo.store, &by)?;
+    let ops = strings(&i["ops"]);
     let view = text(&i["view"]).unwrap_or_else(|| "main".to_owned());
     let options = FoldOptions {
         workspace: text(&i["workspace"]).filter(|name| !name.is_empty()),
         ..FoldOptions::default()
     };
-    let reduction = repo.fold_with(&view, &options)?.reduction;
+    let fold = repo.fold_with(&view, &options)?;
+    if is_governed {
+        let held = trusted::held(&fold);
+        let is_absent = |op: &&String| held.contains(op) || fold.pending.contains(op);
+        if let Some(op) = ops.iter().find(is_absent) {
+            return Err(format!(
+                "nothing was run: {op} is not in the files of {view}, as no member vouches for it or \
+                 something it needs has not arrived, so this would not be about it. {}",
+                trusted::PROMOTE
+            ));
+        }
+        repo.note_held(&held, &view);
+        repo.note_own(&ops, &by)?;
+    }
+    let reduction = fold.reduction;
     let given = i["dir"].as_str().filter(|dir| !dir.is_empty());
     let dir = match given {
         Some(dir) => dir.into(),
@@ -257,8 +336,7 @@ fn validate(repo: &mut Repo, i: &Json) -> Result<Json, Failure> {
     if i["project"].as_bool().unwrap_or(given.is_none()) {
         export(&repo.store, &dir, &reduction).map_err(told)?;
     }
-    let (ops, by) = (strings(&i["ops"]), actor(i)?);
-    let mut to = Writer::new(&repo.store);
+    let mut to = writer(&repo.store, signer);
     let mut found = Vec::new();
     for check in i["checks"].as_array().into_iter().flatten() {
         let command = string(&check["command"]);
@@ -289,7 +367,11 @@ pub fn write_out(host: &dyn Host, repo: &mut Repo, i: &Json) -> Result<Json, Fai
             .map(str::to_owned),
         ..FoldOptions::default()
     };
-    let reduction = repo.fold_with(&view, &options)?.reduction;
+    let fold = repo.fold_with(&view, &options)?;
+    if fold.governed {
+        repo.note_held(&trusted::held(&fold), &view);
+    }
+    let reduction = fold.reduction;
     host.ignore_caches(&repo.store)?;
     let written = project(&repo.store, Path::new(&out), &reduction, true).map_err(told)?;
     let mut answer = json!({

@@ -12,6 +12,7 @@ mod run;
 mod server;
 mod surface;
 mod tools;
+mod trusted;
 mod watch;
 mod write;
 

@@ -44,6 +44,8 @@ impl Metrics {
 pub struct Repo<'a> {
     pub store: ObjectStore,
     pub metrics: &'a mut Metrics,
+    /// What whoever asked should know besides the answer.
+    pub notes: Vec<String>,
 }
 
 impl Repo<'_> {

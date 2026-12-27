@@ -1,0 +1,195 @@
+//! Whose word counts, in a repository with members.
+//!
+//! What no member vouches for is held back there: it is stored, but no file of a view shows it. So
+//! what a tool writes is signed, or not written at all, and where something of others is held back
+//! the answer says so. In a repository without members everything counts and nothing is signed.
+
+use std::collections::BTreeSet;
+
+use avcs_core::identity::{PublicKey, public_key_from_private};
+use avcs_objects::{Actor, ActorKind, Operation, OperationKind, OperationStatus};
+use avcs_repo::{Fold, FoldOptions, Signer, Trust, Writer, missing_role};
+use avcs_store::ObjectStore;
+use avcs_store::membership::memberships;
+use serde_json::Value as Json;
+
+use crate::Host;
+use crate::answer::{Failure, told};
+use crate::query::Repo;
+
+/// What to do about operations that are held back.
+pub const PROMOTE: &str =
+    "A reviewer can look at what does not count with `avcs promote`, and let it count.";
+
+/// How many operations are named, where there can be many.
+const NAMED: usize = 10;
+
+/// Whether only what members sign counts.
+pub fn is_governed(store: &ObjectStore) -> Result<bool, Failure> {
+    Ok(Trust::load(store).map_err(told)?.is_governed())
+}
+
+/// Whether a member signed the operation `oid`.
+pub fn counts(store: &ObjectStore, oid: &str) -> Result<bool, Failure> {
+    let op = store.get(oid).map_err(told)?;
+    Ok(missing_role(store, &op).map_err(told)?.is_none())
+}
+
+/// What `actor` has to sign operations and evidence with, or `None` if nobody has to. It is an error
+/// if that would not make them count, or if `actor` may be a person: whoever calls a tool is an
+/// agent, and must not speak for one although this device has the key.
+pub fn signer(
+    host: &dyn Host,
+    store: &ObjectStore,
+    actor: &Actor,
+) -> Result<Option<Signer>, Failure> {
+    if !is_governed(store)? {
+        return Ok(None);
+    }
+    let id = &actor.id;
+    // A membership only has a name. What the caller says of its kind is not to be relied on.
+    let is_ci = id.starts_with("ci:");
+    let is_person = actor.kind == ActorKind::Human || is_listed_as_person(store, id)?;
+    if is_person || !is_automatic(id) {
+        return Err(format!(
+            "nothing was written: this repository has members, and {id} is a person or does not say \
+             otherwise. Tools only sign for an agent (ai:…) or for CI (ci:…); a person uses the avcs \
+             command line"
+        ));
+    }
+    // What CI says counts for more than what an agent does.
+    if actor.kind != ActorKind::AiAgent && !(is_ci && actor.kind == ActorKind::CiBot) {
+        return Err(format!(
+            "nothing was written: {id} is not the name of a {}",
+            actor.kind.as_str()
+        ));
+    }
+    let signer = host.signer(store, id)?.ok_or_else(|| {
+        format!(
+            "nothing was written: this repository has members, so it would not count without a \
+             signature, and there is no local signing key for {id}"
+        )
+    })?;
+    let key = public_key_from_private(&signer.private_key).map_err(told)?;
+    let key = PublicKey::from_pem(&key).map_err(told)?;
+    let all = memberships(store).map_err(told)?;
+    let mut same = all
+        .iter()
+        .filter(|m| m.root.is_some() && m.key == Some(key));
+    if let Some(person) = same.find(|m| !is_automatic(&m.actor)) {
+        return Err(format!(
+            "nothing was written: the key of {id} is also that of {}, who may be a person",
+            person.actor
+        ));
+    }
+    let probe = Operation::on_file("", "", actor.clone(), OperationKind::DeleteFile, "a");
+    let to = Writer::new(store).signed_by(signer.clone());
+    match to.missing_role(probe).map_err(told)? {
+        None => Ok(Some(signer)),
+        Some(needs) => Err(format!(
+            "nothing was written: it would not count, as the key of {id} on this device does not go \
+             with the role of a {} or a higher one here. Whoever runs the repository can make {id} a \
+             member",
+            needs.as_str()
+        )),
+    }
+}
+
+/// Whether `id` is a name that only agents and CI have.
+fn is_automatic(id: &str) -> bool {
+    id.starts_with("ai:") || id.starts_with("ci:")
+}
+
+/// Whether the store lists the key of `id` as that of a person. Anybody may have written that, so it
+/// is only a reason not to sign.
+fn is_listed_as_person(store: &ObjectStore, id: &str) -> Result<bool, Failure> {
+    if !is_automatic(id) {
+        return Ok(true);
+    }
+    // A name that cannot be that of a file has no key either.
+    let Ok(listed) = store.read_aux(&format!("keys/{id}.json")) else {
+        return Ok(false);
+    };
+    let listed: Option<Json> = listed.and_then(|raw| serde_json::from_slice(&raw).ok());
+    Ok(listed.is_some_and(|key| key["actorKind"] == "human"))
+}
+
+/// The operations of a view that do not count.
+pub fn held(fold: &Fold) -> Vec<String> {
+    let all = fold.reduction.statuses.iter();
+    let held = all.filter(|(_, status)| **status == OperationStatus::Quarantined);
+    let mut held: Vec<String> = held.map(|(oid, _)| oid.clone()).collect();
+    held.sort_unstable();
+    held
+}
+
+/// The operations of the workspace `name` that do not count, and how many it has in all. Nothing is
+/// looked at if the repository has no members.
+pub fn held_in_workspace(repo: &mut Repo, name: &str) -> Result<(Vec<String>, usize), Failure> {
+    if !is_governed(&repo.store)? {
+        return Ok((Vec::new(), 0));
+    }
+    let (mut own, mut lines) = (BTreeSet::new(), BTreeSet::new());
+    for op in repo.store.list_oids(Some("operation")).map_err(told)? {
+        let Ok(object) = repo.store.get(&op) else {
+            continue;
+        };
+        if object.str_field("workspace") == Some(name) {
+            let line = object.str_field("line").filter(|line| !line.is_empty());
+            lines.insert(line.unwrap_or("main").to_owned());
+            own.insert(op);
+        }
+    }
+    let options = FoldOptions {
+        workspace: Some(name.to_owned()),
+        ..FoldOptions::default()
+    };
+    let mut found = Vec::new();
+    for line in lines {
+        let view = repo.store.get_ref(&format!("view:{line}")).map_err(told)?;
+        // Anybody can name a line that is not there.
+        if line == "main" || view.is_some() {
+            found.extend(held(&repo.fold_with(&line, &options)?));
+        }
+    }
+    found.retain(|op| own.contains(op));
+    Ok((found, own.len()))
+}
+
+impl Repo<'_> {
+    /// Tell that the operations `held` of `place` are not among what was asked for.
+    pub fn note_held(&mut self, held: &[String], place: &str) {
+        if held.is_empty() {
+            return;
+        }
+        let named = held[..held.len().min(NAMED)].join(", ");
+        let more = match held.len().saturating_sub(NAMED) {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        self.notes.push(format!(
+            "{} operation(s) of {place} do not count, as no member vouches for them, and are left out: \
+             {named}{more}. {PROMOTE}",
+            held.len()
+        ));
+    }
+
+    /// Tell it if `by` vouches for operations of their own among `ops`.
+    pub fn note_own(&mut self, ops: &[String], by: &Actor) -> Result<(), Failure> {
+        let trust = Trust::load(&self.store).map_err(told)?;
+        let is_own = |op: &&String| {
+            let op = self.store.get(op).ok();
+            let author = op.as_ref().and_then(|op| op.get("actor")?.str_field("id"));
+            author.is_some_and(|author| trust.same_person(author, &by.id))
+        };
+        let own = ops.iter().filter(is_own).count();
+        if own > 0 {
+            self.notes.push(format!(
+                "{own} of these operation(s) are by {} as well. Nobody vouches for their own work, so \
+                 where a rule demands a check, another member has to run it",
+                by.id
+            ));
+        }
+        Ok(())
+    }
+}
