@@ -1,15 +1,16 @@
 //! Which operation each line of a file is from.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use avcs_objects::{Actor, Operation, OperationStatus};
+use avcs_objects::{Operation, OperationStatus};
 use avcs_reducer::Reduction;
 use avcs_reducer::merge3::{diff_hunks, diff_size};
 use avcs_store::{ObjectStore, StoreError};
 
 use crate::read::Source;
 use crate::view::fold_from;
-use crate::{CheckoutError, file_content};
+use crate::{Blame, CheckoutError, file_content};
 
 /// The most bytes that comparing two versions of a file may take, by [`diff_size`]. Enough for any two
 /// that a merge compares by line: those have up to 50,000 lines.
@@ -22,16 +23,8 @@ pub struct BlamedLine {
     pub line: usize,
     /// The line, without its line break.
     pub text: String,
-    /// The operation.
-    pub operation: String,
-    /// Who did it.
-    pub actor: Actor,
-    /// What they say that it is for.
-    pub purpose: String,
-    /// The title of its intent, if that is here and has one.
-    pub intent: Option<String>,
-    /// When.
-    pub at: String,
+    /// Who wrote it, and why. The lines of one operation share this.
+    pub by: Arc<Blame>,
 }
 
 /// The lines of the file at `path` in the view `view`, whose state is `reduction`. `key` is the
@@ -105,26 +98,28 @@ pub fn blame_lines_until(
         };
         before = after;
     }
-    let mut titles: HashMap<&str, Option<String>> = HashMap::new();
+    let mut origins: HashMap<usize, Arc<Blame>> = HashMap::new();
     let mut found = Vec::new();
     for (i, line) in text_lines(&content).into_iter().enumerate() {
-        let Some(owner) = owners.get(i).or(owners.last()) else {
+        let Some(&owner) = owners.get(i).or(owners.last()) else {
             continue;
         };
-        let (oid, op) = &history[*owner];
-        let title = titles.entry(&op.intent_oid).or_insert_with(|| {
-            let intent = store.get(&op.intent_oid).ok()?;
-            let title = intent.str_field("title").filter(|t| !t.is_empty());
-            title.map(str::to_owned)
+        let by = origins.entry(owner).or_insert_with(|| {
+            let (oid, op) = &history[owner];
+            let intent = store.get(&op.intent_oid).ok();
+            let title = intent.and_then(|intent| Some(intent.str_field("title")?.to_owned()));
+            Arc::new(Blame {
+                operation: oid.clone(),
+                actor: op.actor.clone(),
+                purpose: op.declared_purpose.clone(),
+                intent: title.filter(|t| !t.is_empty()),
+                at: op.created_at.clone(),
+            })
         });
         found.push(BlamedLine {
             line: i + 1,
             text: line.to_owned(),
-            operation: oid.clone(),
-            actor: op.actor.clone(),
-            purpose: op.declared_purpose.clone(),
-            intent: title.clone(),
-            at: op.created_at.clone(),
+            by: by.clone(),
         });
     }
     Ok(found)

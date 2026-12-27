@@ -11,9 +11,12 @@ use serde_json::json;
 #[global_allocator]
 static MEMORY: PeakAlloc = PeakAlloc;
 
-/// The lines of a file that held each of `contents` in turn, and the most bytes taken at one time to
+/// The lines of a file that held each of `contents` in turn, each written for `purpose`, and the most bytes taken at one time to
 /// tell them, on top of those taken before.
-fn blamed(contents: &[String]) -> (Result<Vec<BlamedLine>, CheckoutError>, Vec<String>, usize) {
+fn blamed(
+    contents: &[String],
+    purpose: &str,
+) -> (Result<Vec<BlamedLine>, CheckoutError>, Vec<String>, usize) {
     let r = Repo::new();
     let ai = r.member("ai:a", "proposer");
     let mut ops: Vec<String> = Vec::new();
@@ -24,7 +27,7 @@ fn blamed(contents: &[String]) -> (Result<Vec<BlamedLine>, CheckoutError>, Vec<S
                 "target": { "entityKind": "file", "entityId": "f" },
                 "body": { "kind": "put_file", "path": "f", "blobOid": r.blob(content) },
                 "causalDeps": ops.last().map(|op| vec![op]).unwrap_or_default(),
-                "declaredPurpose": "p", "lamport": i + 1, "createdAt": "t" }),
+                "declaredPurpose": purpose, "lamport": i + 1, "createdAt": "t" }),
             Some(&ai),
         );
         let entry = [("file:f".into(), op.clone())];
@@ -43,17 +46,17 @@ fn numbered(name: &str, count: usize) -> String {
 }
 
 #[test]
-fn too_many_changed_lines_are_refused_before_they_are_compared() {
+fn blaming_the_lines_of_a_file_takes_a_bounded_amount_of_memory() {
     const MB: usize = 1_000_000;
     // The most lines that a merge compares, and not one of them stayed.
-    let (lines, ops, most) = blamed(&[numbered("a", 50_000), numbered("b", 50_000)]);
+    let (lines, ops, most) = blamed(&[numbered("a", 50_000), numbered("b", 50_000)], "p");
     let lines = lines.unwrap();
     assert_eq!(lines.len(), 50_000);
-    assert!(lines.iter().all(|l| l.operation == ops[1]));
+    assert!(lines.iter().all(|l| l.by.operation == ops[1]));
     // The table of a bit for each pair of lines, and little else.
     assert!((312 * MB..350 * MB).contains(&most), "{most}");
 
-    let (refused, ops, most) = blamed(&[numbered("a", 60_000), numbered("b", 60_001)]);
+    let (refused, ops, most) = blamed(&[numbered("a", 60_000), numbered("b", 60_001)], "p");
     match refused {
         Err(CheckoutError::TooManyLines {
             path,
@@ -67,9 +70,15 @@ fn too_many_changed_lines_are_refused_before_they_are_compared() {
 
     // What stays at the start is not compared, so a long file can still grow.
     let long = numbered("a", 60_000);
-    let (lines, ops, _) = blamed(&[long.clone(), long + "end\n"]);
+    let (lines, ops, _) = blamed(&[long.clone(), long + "end\n"], "p");
     let lines = lines.unwrap();
     assert_eq!(lines.len(), 60_001);
-    assert!(lines[..60_000].iter().all(|l| l.operation == ops[0]));
-    assert_eq!(lines[60_000].operation, ops[1]);
+    assert!(lines[..60_000].iter().all(|l| l.by.operation == ops[0]));
+    assert_eq!(lines[60_000].by.operation, ops[1]);
+
+    // The lines share what their operation says.
+    let purpose = "p".repeat(100_000);
+    let (lines, _, most) = blamed(&[numbered("a", 6_000)], &purpose);
+    assert!(lines.unwrap().iter().all(|l| l.by.purpose == purpose));
+    assert!(most < 10 * MB, "{most}");
 }

@@ -38,7 +38,7 @@ fn written(contents: &[&str]) -> (Repo, Reduction, Vec<String>) {
 fn owners(lines: &[BlamedLine]) -> Vec<(&str, &str)> {
     lines
         .iter()
-        .map(|l| (l.text.as_str(), l.operation.as_str()))
+        .map(|l| (l.text.as_str(), l.by.operation.as_str()))
         .collect()
 }
 
