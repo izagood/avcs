@@ -16,6 +16,7 @@ use crate::error::CliError;
 use crate::keys::Keys;
 use crate::open::{LEFT_BEHIND, open, open_to_write, settle_and_tell, tell_no_root};
 use crate::views::ready_in;
+use crate::watch::watch;
 use crate::worktree::{tell_checkout, write_view};
 
 /// The hubs by name. The reference uses the same file, and the next one.
@@ -288,9 +289,7 @@ pub fn sync(args: &Args, output: &mut Output) -> Result<(), CliError> {
     let store = open(&here()?)?;
     let remote = args.name(1).unwrap_or("origin");
     if args.has("--watch") {
-        return Err(CliError::told(
-            "`avcs sync --watch` is not in the Rust version yet",
-        ));
+        return watch(&store, remote, args.value("--as"), output);
     }
     let url = url_of(&store, remote)?;
     let (hub, _) = connect(&store, &url, args.value("--as"))?;

@@ -65,6 +65,7 @@ avcs <command>
   remote add <name> <url> [--auto-sync] [--freshness-ms n] | remote rm <name> | remote ls
                               the hubs that this repo syncs with, by name
   sync [remote] [--as <id>]   pull from a remote (default origin), then push to it
+  sync --watch [remote]       go on doing so whenever the hub has news, until Ctrl-C
   pull <hub-url | dir> [--as <id>]
                               get the objects that a hub, or another repo here, has
   push <hub-url> [--as <id>]  send a hub the objects it lacks (private operations stay)

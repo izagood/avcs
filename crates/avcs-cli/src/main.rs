@@ -20,6 +20,7 @@ mod purge;
 mod roots;
 mod setup;
 mod views;
+mod watch;
 mod workspace;
 mod worktree;
 
@@ -83,6 +84,13 @@ impl Output {
         lines.for_each(|line| self.err.push_str(&format!("{}\n", plain(line))));
     }
 
+    /// Write out what was printed so far, for a command that goes on for long.
+    fn show(&mut self) {
+        // Whoever reads the output may stop early, as `head` does. That is no failure.
+        let _ = write(&mut io::stdout().lock(), &std::mem::take(&mut self.out));
+        let _ = write(&mut io::stderr().lock(), &std::mem::take(&mut self.err));
+    }
+
     /// Print a line for the person without saying who speaks, as some answers go there as a whole.
     fn complain_as_is(&mut self, line: &str) {
         self.err.push_str(&format!("{}\n", plain(line)));
@@ -100,9 +108,7 @@ fn main() -> ExitCode {
         output.fail(&e);
         output.failed = true;
     }
-    // Whoever reads the output may stop early, as `head` does. That is no failure.
-    let _ = write(&mut io::stdout().lock(), &output.out);
-    let _ = write(&mut io::stderr().lock(), &output.err);
+    output.show();
     if output.failed {
         ExitCode::FAILURE
     } else {

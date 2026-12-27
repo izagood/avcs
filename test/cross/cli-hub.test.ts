@@ -3,7 +3,7 @@
 // 다른 곳은 crates/README.md 의 「CLI」 표에 적는다.
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -233,6 +233,138 @@ test("land 와 submit 은 두 구현이 같은 답을 내고 같은 파일을 he
     assert.equal(open.code, 1);
     assert.match(open.err, /^✗ not landed \(conflict\) after 1 attempt/);
     for (const { hub } of sides) assert.equal(await fetch(`${hub.url}/version`).then((r) => r.ok), true);
+  } finally {
+    await close();
+  }
+});
+
+/** `sync --watch` 를 띄운다. `until` 은 표준 오류의 JSON 줄에서 조건에 맞는 것이 나올 때까지 기다린다. */
+function watching(bin: string, args: string[], cwd: string, home: string) {
+  const child = spawn(bin, args, { cwd, env: { ...process.env, AVCS_CONFIG_HOME: home, NODE_NO_WARNINGS: "1" } });
+  let [out, err] = ["", ""];
+  const waiting = new Set<() => void>();
+  const wake = (): void => waiting.forEach((look) => look());
+  child.stdout.setEncoding("utf8").on("data", (s: string) => { out += s; wake(); });
+  child.stderr.setEncoding("utf8").on("data", (s: string) => { err += s; wake(); });
+  const ended = new Promise<number | null>((done) => child.on("close", (code) => { done(code); wake(); }));
+  type Event = Record<string, unknown>;
+  const events = (): Event[] => err.split("\n").slice(0, -1).filter((l) => l.startsWith("{")).map((l) => JSON.parse(l) as Event);
+  const until = (is: (e: Event) => boolean, what: string): Promise<void> => new Promise((done, fail) => {
+    const end = (e?: Error): void => { clearTimeout(timer); waiting.delete(look); e ? fail(e) : done(); };
+    const look = (): void => { if (events().some(is)) end(); else if (child.exitCode !== null) end(new Error(`${what}: 먼저 끝남\n${out}${err}`)); };
+    const timer = setTimeout(() => end(new Error(`${what}: 오지 않음\n${out}${err}`)), 60_000);
+    waiting.add(look);
+    look();
+  });
+  return { until, events, ended, out: () => out, stop: (signal: NodeJS.Signals) => child.kill(signal) };
+}
+
+test("sync --watch 는 두 구현이 같은 소식을 알리고 잠금을 풀고 끝난다", async () => {
+  const { close, sides } = await pair((await seed()).dir);
+  const [mine, bob] = [{ kind: "human", id: "human:a" }, { kind: "ai_agent", id: "ai:bob" }] as Actor[];
+  const write = async (repo: Repo, by: Actor, path: string): Promise<string> => {
+    const intentOid = await repo.createIntent({ title: "t", owner: by.id });
+    const sessionOid = await repo.startSession({ intentOid, actor: by });
+    return repo.proposeFileWrite({ sessionOid, intentOid, actor: by, path, content: `${by.id}\n`, declaredPurpose: "p" });
+  };
+  try {
+    const seen = await Promise.all(sides.map(async ({ cli, at, home, hub }, i) => {
+      const [bin, first] = i === 0 ? [RUST, []] : [process.execPath, ["--experimental-strip-types", TS]];
+      const env = { AVCS_CONFIG_HOME: home };
+      assert.equal((await cli(["remote", "add", "origin", hub.url], at, env)).code, 0);
+      const local = await write(await Repo.open(at), mine!, "shared.txt");
+      const run = watching(bin, [...first, "sync", "--watch"], at, home);
+      try {
+        await run.until((e) => e.type === "synced", "첫 동기화");
+        const second = await cli(["sync", "--watch"], at, env);
+
+        // 다른 사람의 작업이 저절로 오고, 여기서 고치는 파일이면 알린다.
+        const dir = fresh();
+        await mkdir(dir);
+        const other = await Repo.init(dir);
+        const theirs = await write(other, bob!, "shared.txt");
+        await other.pushHub(hub.url);
+        await run.until((e) => e.type === "contention", "겹침");
+        assert.ok(await (await Repo.open(at)).store.has(theirs));
+        const start = Date.now();
+        run.stop(i === 0 ? "SIGINT" : "SIGTERM");
+        const code = await run.ended;
+        assert.ok(Date.now() - start < 10_000);
+        assert.ok(!existsSync(join(at, ".avcs/locks/syncd.lock")));
+        const text = (s: string): string => s.replaceAll(hub.url, "<hub>").replaceAll(local, "<local>").replaceAll(theirs, "<theirs>").replaceAll(theirs.slice(0, 16), "<theirs>");
+        const about = run.events().map(({ ts, ...e }) => { assert.match(String(ts), /^\d{4}-.*Z$/); return e; });
+        const pick = (type: string): unknown => JSON.parse(text(JSON.stringify(about.filter((e) => e.type === type))));
+        return {
+          code, second, out: text(run.out()),
+          told: ["started", "contention", "error", "stopped"].map(pick),
+          first: about.filter((e) => e.event === "sync.completed").slice(0, 1).map((e) => JSON.parse(text(JSON.stringify(e)))),
+        };
+      } finally {
+        run.stop("SIGKILL");
+      }
+    }));
+    assert.deepEqual(seen[0], seen[1]);
+    assert.equal(seen[0]!.code, 0);
+    assert.equal(seen[0]!.second.code, 1);
+    assert.match(seen[0]!.second.err, /already running/);
+    assert.match(seen[0]!.out, /^watching origin.*\n⚠ contention @ file:shared\.txt: ai:bob's op <theirs>… arrived on a key with local work by human:a\n$/);
+  } finally {
+    await close();
+  }
+});
+
+test("sync --watch 는 head 가 옮겨지면 알린다", async () => {
+  const { close, sides } = await pair((await seed()).dir);
+  try {
+    const seen = await Promise.all(sides.map(async ({ cli, at, home, hub }, i) => {
+      const [bin, first] = i === 0 ? [RUST, []] : [process.execPath, ["--experimental-strip-types", TS]];
+      const env = { AVCS_CONFIG_HOME: home };
+      assert.equal((await cli(["remote", "add", "origin", hub.url], at, env)).code, 0);
+      const run = watching(bin, [...first, "sync", "--watch"], at, home);
+      try {
+        await run.until((e) => e.type === "synced", "첫 동기화");
+        const dir = fresh();
+        await mkdir(dir);
+        const other = await Repo.init(dir);
+        await other.pullHub(hub.url);
+        const checkpoint = await other.createCheckpoint("main", "s");
+        assert.equal((await other.integrateHub(hub.url, { view: "main", checkpoint, by: actor.id })).verdict, "advanced");
+        await run.until((e) => e.type === "head", "head");
+        run.stop("SIGTERM");
+        const head = (await (await Repo.open(at)).protectedHead("main"))!;
+        const heads = run.events().filter((e) => e.type === "head").map(({ view, checkpoint: c }) => ({ view, same: c === head }));
+        return { code: await run.ended, heads, out: run.out().replaceAll(head.slice(0, 24), "<head>") };
+      } finally {
+        run.stop("SIGKILL");
+      }
+    }));
+    assert.deepEqual(seen[0], seen[1]);
+    assert.match(seen[0]!.out, /\n↑ head:main → <head>…\n$/);
+  } finally {
+    await close();
+  }
+});
+
+test("sync --watch 는 허브에 닿지 않으면 알리고, 기다리는 동안에도 바로 끝난다", async () => {
+  const { close, sides } = await pair((await seed()).dir);
+  try {
+    const seen = await Promise.all(sides.map(async ({ cli, at, home }, i) => {
+      const [bin, first] = i === 0 ? [RUST, []] : [process.execPath, ["--experimental-strip-types", TS]];
+      assert.equal((await cli(["remote", "add", "origin", "http://127.0.0.1:9"], at, { AVCS_CONFIG_HOME: home })).code, 0);
+      const run = watching(bin, [...first, "sync", "--watch"], at, home);
+      try {
+        await run.until((e) => e.type === "error", "오류");
+        run.stop("SIGINT");
+        const code = await run.ended;
+        const told = run.events().map(({ ts, error, ...e }) => e);
+        return { code, told, out: run.out() };
+      } finally {
+        run.stop("SIGKILL");
+      }
+    }));
+    assert.deepEqual(seen[0], seen[1]);
+    assert.deepEqual(seen[0]!.told.map((e) => e.type), ["started", "error", "stopped"]);
+    assert.equal(seen[0]!.told[1]!.backoffMs, 500);
   } finally {
     await close();
   }

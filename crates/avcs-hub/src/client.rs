@@ -237,6 +237,8 @@ pub(crate) struct Abilities {
     pub batch: bool,
     /// How large a request it wants at most.
     pub batch_max_bytes: Option<u64>,
+    /// Whether it tells of news when there are some.
+    pub events: bool,
     /// Whether it has a queue for what is to become a head.
     pub integrate: bool,
 }

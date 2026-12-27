@@ -25,4 +25,5 @@ avcs-repo = { workspace = true }
 avcs-store = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+signal-hook = { workspace = true }
 thiserror = { workspace = true }

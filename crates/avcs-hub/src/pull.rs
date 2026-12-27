@@ -102,8 +102,7 @@ impl Hub {
         store.init()?;
         let base = self.address().as_str();
         let batch = self.abilities()?.batch;
-        let since = kept(store, CURSORS)?.get(base).and_then(Json::as_u64);
-        let (named, cursor) = self.named(since.unwrap_or(0))?;
+        let (named, cursor) = self.named(self.cursor(store)?)?;
 
         let mut seen = HashSet::new();
         let (mut wanted, mut held) = (Vec::new(), Vec::new());
@@ -169,6 +168,13 @@ impl Hub {
             unreadable: came.unreadable,
             redactions,
         })
+    }
+
+    /// Up to which place `store` has read this hub.
+    pub fn cursor(&self, store: &ObjectStore) -> Result<u64, HubError> {
+        let cursors = kept(store, CURSORS)?;
+        let cursor = cursors.get(self.address().as_str());
+        Ok(cursor.and_then(Json::as_u64).unwrap_or(0))
     }
 
     /// The objects that were stored on the hub after `since`, and the place to go on from. An older
