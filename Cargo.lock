@@ -8,6 +8,7 @@ version = "0.1.0"
 dependencies = [
  "avcs-core",
  "avcs-hub",
+ "avcs-mcp",
  "avcs-objects",
  "avcs-reducer",
  "avcs-repo",
@@ -61,6 +62,19 @@ dependencies = [
  "getrandom 0.4.4",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "avcs-mcp"
+version = "0.1.0"
+dependencies = [
+ "avcs-core",
+ "avcs-objects",
+ "avcs-reducer",
+ "avcs-repo",
+ "avcs-store",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

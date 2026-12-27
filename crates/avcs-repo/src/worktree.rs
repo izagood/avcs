@@ -202,6 +202,19 @@ pub fn export(
     to.write_all()
 }
 
+/// The content of the file at `path` of a view, or `None` if the view has no such file. What an undo
+/// evicted is an error, as [`export`] has it.
+pub fn file_content(
+    store: &ObjectStore,
+    reduction: &Reduction,
+    path: &str,
+) -> Result<Option<Vec<u8>>, CheckoutError> {
+    if !reduction.tree.contains_key(path) {
+        return Ok(None);
+    }
+    Tree { store, reduction }.content(path).map(Some)
+}
+
 /// See [`RECORD`].
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Record {

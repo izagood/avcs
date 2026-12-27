@@ -22,7 +22,8 @@ use crate::open::{
 };
 use crate::roots::{Root, Roots, is_inside, read_key};
 use crate::{
-    approve, bundle, decide, history, hooks, keys, members, setup, sync, views, workspace, worktree,
+    approve, bundle, decide, history, hooks, keys, mcp, members, setup, sync, views, workspace,
+    worktree,
 };
 
 const HELP: &str = "\
@@ -102,12 +103,14 @@ avcs <command>
   release [view] [-m msg]     cut a verified release with a list of its files
   metrics [view]              fold a view and print how long it took
   show <oid>                  dump an object
+  mcp [--profile core]        serve the MCP tools for agents over stdio
+  mcp install [-s scope] [--repo dir]  register the server with Claude Code
   version | --version | -v    print the avcs version
   help | --help | -h          show this help
 ";
 
 /// Commands of the reference that this version does not have yet.
-const MISSING: [&str; 2] = ["mcp", "serve"];
+const MISSING: [&str; 1] = ["serve"];
 
 /// Run the command that `args` name.
 pub fn run(args: &Args, output: &mut Output) -> Result<(), CliError> {
@@ -124,6 +127,7 @@ pub fn run(args: &Args, output: &mut Output) -> Result<(), CliError> {
         Some("protection") => govern::protection(args, output)?,
         Some("promote") => govern::promote(args, output)?,
         Some("redact") => govern::redact(args, output)?,
+        Some("mcp") => mcp::mcp(args, output)?,
         Some("pack") => pack(output)?,
         Some("compact") => compact(args, output)?,
         Some("fsck") => fsck(args, output)?,

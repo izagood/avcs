@@ -9,6 +9,7 @@
 extern crate self as avcs_repo;
 
 mod blame;
+mod blame_lines;
 mod capture;
 mod error;
 mod file;
@@ -33,6 +34,7 @@ mod write;
 
 pub use avcs_store::Listed;
 pub use blame::{Blame, blame, history_of};
+pub use blame_lines::{BlamedLine, blame_lines, entity_history, text_lines};
 pub use capture::{Capture, CaptureError, Captured, evicted};
 pub use error::{Absent, RepoError, SettledShare, Share};
 pub use file::{FileLimits, checkpoint_file, checkpoint_file_until};
@@ -60,8 +62,8 @@ pub use shared::{
 pub use trust::{Trust, missing_role};
 pub use undo::{Evicting, Undoing, Undone};
 pub use view::{
-    Fold, FoldOptions, Missing, SetAside, Unknown, Unmerged, fold_checkpoint, fold_view,
+    Fold, FoldOptions, Missing, SetAside, Unknown, Unmerged, fold_at, fold_checkpoint, fold_view,
     fold_view_until,
 };
-pub use worktree::{CheckoutError, Written, check_out, export, project};
+pub use worktree::{CheckoutError, Written, check_out, export, file_content, project};
 pub use write::{Signer, WriteError, Writer, iso, oid_of_content};

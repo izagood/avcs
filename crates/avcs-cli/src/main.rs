@@ -16,6 +16,7 @@ mod hooks;
 mod hub;
 mod keys;
 mod land;
+mod mcp;
 mod members;
 mod open;
 mod plain;

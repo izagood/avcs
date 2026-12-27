@@ -1,0 +1,1760 @@
+{
+  "core": [
+    "avcs.guide",
+    "avcs.intent.read",
+    "avcs.intent.list",
+    "avcs.session.start",
+    "avcs.context.build",
+    "avcs.lease.request",
+    "avcs.operation.propose",
+    "avcs.evidence.attach",
+    "avcs.validate.run",
+    "avcs.repair.context",
+    "avcs.view.materialize",
+    "avcs.conflict.list",
+    "avcs.sync.land"
+  ],
+  "tools": [
+    {
+      "name": "avcs.guide",
+      "description": "How to use AVCS: the canonical loop, agent rules, tool index, error recovery. Call this first.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "topic": {
+            "type": "string",
+            "enum": [
+              "workflow",
+              "tools",
+              "sync",
+              "rules",
+              "errors"
+            ],
+            "description": "omit for the canonical loop"
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Absolute path of the working directory to act on; the server resolves it upward to the owning AVCS repo (.avcs). Optional — defaults to the client's workspace root, then the server's own cwd. Ignored when the server is pinned via AVCS_REPO."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Pretty-print the response for human reading. Default false (compact, fewer tokens)."
+          }
+        }
+      }
+    },
+    {
+      "name": "avcs.governance.status",
+      "description": "Read-only review state for a view: protection rules, head, your role, and the effective approvals.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "view": {
+            "type": "string",
+            "description": "default 'main'"
+          },
+          "as": {
+            "type": "string",
+            "description": "actor id whose role to report"
+          },
+          "checkpointOid": {
+            "type": "string",
+            "description": "report approvals for this checkpoint instead of the head"
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Absolute path of the working directory to act on; the server resolves it upward to the owning AVCS repo (.avcs). Optional — defaults to the client's workspace root, then the server's own cwd. Ignored when the server is pinned via AVCS_REPO."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Pretty-print the response for human reading. Default false (compact, fewer tokens)."
+          }
+        }
+      }
+    },
+    {
+      "name": "avcs.approval.record",
+      "description": "Record a reviewer verdict on a checkpoint, signed with the reviewer's local key. Requires role >= reviewer.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "checkpointOid": {
+            "type": "string"
+          },
+          "verdict": {
+            "type": "string",
+            "enum": [
+              "approve",
+              "request_changes"
+            ]
+          },
+          "by": {
+            "type": "string",
+            "description": "reviewer actor id"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Absolute path of the working directory to act on; the server resolves it upward to the owning AVCS repo (.avcs). Optional — defaults to the client's workspace root, then the server's own cwd. Ignored when the server is pinned via AVCS_REPO."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Pretty-print the response for human reading. Default false (compact, fewer tokens)."
+          }
+        },
+        "required": [
+          "checkpointOid",
+          "by"
+        ]
+      }
+    },
+    {
+      "name": "avcs.context.build",
+      "description": "Assemble working context for a scope under a byte budget: provenance, decisions, risks, history. Deterministic truncation.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "intentOid": {
+            "type": "string",
+            "description": "scope = the intent's allowed scopes plus what its sessions actually touched"
+          },
+          "entityKeys": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "explicit keys, e.g. ['file:src/a.ts']"
+          },
+          "paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "file paths, resolved to file: keys"
+          },
+          "view": {
+            "type": "string",
+            "description": "default 'main'"
+          },
+          "maxBytes": {
+            "type": "number",
+            "description": "budget for the compact response; default 8192. Dropped sections are listed in budget.truncated."
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Absolute path of the working directory to act on; the server resolves it upward to the owning AVCS repo (.avcs). Optional — defaults to the client's workspace root, then the server's own cwd. Ignored when the server is pinned via AVCS_REPO."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Pretty-print the response for human reading. Default false (compact, fewer tokens)."
+          }
+        }
+      }
+    },
+    {
+      "name": "avcs.decision.recall",
+      "description": "Prior human decisions for a conflict key plus the policies they taught. Read precedent before re-deciding.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "conflictKey": {
+            "type": "string",
+            "description": "entity key, e.g. 'file:src/a.ts'"
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Absolute path of the working directory to act on; the server resolves it upward to the owning AVCS repo (.avcs). Optional — defaults to the client's workspace root, then the server's own cwd. Ignored when the server is pinned via AVCS_REPO."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Pretty-print the response for human reading. Default false (compact, fewer tokens)."
+          }
+        }
+      }
+    },
+    {
+      "name": "avcs.sync.pull",
+      "description": "Pull objects from the hub (conflict-free gossip). dryRun reports what would arrive without importing.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "hub": {
+            "type": "string",
+            "description": "remote name or hub URL; default the persisted 'origin'"
+          },
+          "dryRun": {
+            "type": "boolean",
+            "description": "report the would-pull count and head comparison, import nothing"
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Absolute path of the working directory to act on; the server resolves it upward to the owning AVCS repo (.avcs). Optional — defaults to the client's workspace root, then the server's own cwd. Ignored when the server is pinned via AVCS_REPO."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Pretty-print the response for human reading. Default false (compact, fewer tokens)."
+          }
+        }
+      }
+    },
+    {
+      "name": "avcs.sync.push",
+      "description": "Push local objects to the hub. Returns how many were accepted and how many the gate rejected.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "hub": {
+            "type": "string",
+            "description": "remote name or hub URL; default the persisted 'origin'"
+          },
+          "as": {
+            "type": "string",
+            "description": "actor id whose key signs the writes"
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Absolute path of the working directory to act on; the server resolves it upward to the owning AVCS repo (.avcs). Optional — defaults to the client's workspace root, then the server's own cwd. Ignored when the server is pinned via AVCS_REPO."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Pretty-print the response for human reading. Default false (compact, fewer tokens)."
+          }
+        }
+      }
+    },
+    {
+      "name": "avcs.sync.land",
+      "description": "Land work on a protected head in one call: push, merge-check, checkpoint, integrate. Result is landed or a conflict packet.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "view": {
+            "type": "string",
+            "description": "default 'main'"
+          },
+          "summary": {
+            "type": "string",
+            "description": "checkpoint summary"
+          },
+          "by": {
+            "type": "string",
+            "description": "actor id landing the work"
+          },
+          "hub": {
+            "type": "string",
+            "description": "remote name or hub URL; omit for the persisted 'origin', or a local-only repo"
+          },
+          "maxAttempts": {
+            "type": "number",
+            "description": "bounded contention retries; default 5. Conflicts are never retried."
+          },
+          "workspace": {
+            "type": "string",
+            "description": "land this workspace onto the base line first"
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Absolute path of the working directory to act on; the server resolves it upward to the owning AVCS repo (.avcs). Optional — defaults to the client's workspace root, then the server's own cwd. Ignored when the server is pinned via AVCS_REPO."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Pretty-print the response for human reading. Default false (compact, fewer tokens)."
+          }
+        },
+        "required": [
+          "by"
+        ]
+      }
+    },
+    {
+      "name": "avcs.workspace.project",
+      "description": "Write a view to a directory on disk, so build/test loops outside validate.run need no CLI.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "out": {
+            "type": "string",
+            "description": "absolute target directory"
+          },
+          "view": {
+            "type": "string",
+            "description": "default 'main'"
+          },
+          "name": {
+            "type": "string",
+            "description": "project this workspace's isolated ops too"
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Absolute path of the working directory to act on; the server resolves it upward to the owning AVCS repo (.avcs). Optional — defaults to the client's workspace root, then the server's own cwd. Ignored when the server is pinned via AVCS_REPO."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Pretty-print the response for human reading. Default false (compact, fewer tokens)."
+          }
+        },
+        "required": [
+          "out"
+        ]
+      }
+    },
+    {
+      "name": "avcs.key.provision",
+      "description": "Mint a local signing key for an actor so its decisions and hub writes can be signed. Idempotent.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "actor": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "human",
+                  "ai_agent",
+                  "ci_bot"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "model": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id"
+            ]
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Absolute path of the working directory to act on; the server resolves it upward to the owning AVCS repo (.avcs). Optional — defaults to the client's workspace root, then the server's own cwd. Ignored when the server is pinned via AVCS_REPO."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Pretty-print the response for human reading. Default false (compact, fewer tokens)."
+          }
+        },
+        "required": [
+          "actor"
+        ]
+      }
+    },
+    {
+      "name": "avcs.key.list",
+      "description": "Which actors this machine can sign as, and which public keys the repo trusts. Ids only, never key material.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cwd": {
+            "type": "string",
+            "description": "Absolute path of the working directory to act on; the server resolves it upward to the owning AVCS repo (.avcs). Optional — defaults to the client's workspace root, then the server's own cwd. Ignored when the server is pinned via AVCS_REPO."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Pretty-print the response for human reading. Default false (compact, fewer tokens)."
+          }
+        }
+      }
+    },
+    {
+      "name": "avcs.intent.create",
+      "description": "Open an intent: the goal + constraints + allowed scopes for a unit of work. Agents must work within an intent.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "owner": {
+            "type": "string",
+            "description": "actor id, usually a human"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "feature",
+              "bugfix",
+              "refactor",
+              "formatting",
+              "generated"
+            ]
+          },
+          "priority": {
+            "type": "string",
+            "enum": [
+              "low",
+              "normal",
+              "high",
+              "critical"
+            ]
+          },
+          "constraints": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "successCriteria": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "allowedScopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Absolute path of the working directory to act on; the server resolves it upward to the owning AVCS repo (.avcs). Optional — defaults to the client's workspace root, then the server's own cwd. Ignored when the server is pinned via AVCS_REPO."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Pretty-print the response for human reading. Default false (compact, fewer tokens)."
+          }
+        },
+        "required": [
+          "title",
+          "owner"
+        ]
+      }
+    },
+    {
+      "name": "avcs.intent.read",
+      "description": "Read an intent (goal, constraints, allowed scopes). An agent should read this BEFORE proposing operations so it works within the constraints.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "intentOid": {
+            "type": "string"
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Absolute path of the working directory to act on; the server resolves it upward to the owning AVCS repo (.avcs). Optional — defaults to the client's workspace root, then the server's own cwd. Ignored when the server is pinned via AVCS_REPO."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Pretty-print the response for human reading. Default false (compact, fewer tokens)."
+          }
+        },
+        "required": [
+          "intentOid"
+        ]
+      }
+    },
+    {
+      "name": "avcs.intent.list",
+      "description": "List intents in the repo. Bounded: limit (default 50).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "number",
+            "description": "max intents to return; default 50"
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Absolute path of the working directory to act on; the server resolves it upward to the owning AVCS repo (.avcs). Optional — defaults to the client's workspace root, then the server's own cwd. Ignored when the server is pinned via AVCS_REPO."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Pretty-print the response for human reading. Default false (compact, fewer tokens)."
+          }
+        }
+      }
+    },
+    {
+      "name": "avcs.session.start",
+      "description": "Begin a work session for an agent/human against an intent. Returns a session id used on every operation.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "intentOid": {
+            "type": "string"
+          },
+          "actor": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "human",
+                  "ai_agent",
+                  "ci_bot"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "model": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id"
+            ]
+          },
+          "summary": {
+            "type": "string"
+          },
+          "openedEntities": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Absolute path of the working directory to act on; the server resolves it upward to the owning AVCS repo (.avcs). Optional — defaults to the client's workspace root, then the server's own cwd. Ignored when the server is pinned via AVCS_REPO."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Pretty-print the response for human reading. Default false (compact, fewer tokens)."
+          }
+        },
+        "required": [
+          "intentOid",
+          "actor"
+        ]
+      }
+    },
+    {
+      "name": "avcs.operation.propose",
+      "description": "Propose a semantic change (MVP: file writes). Declare effects honestly — policy gates on them. baseText/baseBlobOid authors a 3-way-mergeable edit_file.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sessionOid": {
+            "type": "string"
+          },
+          "intentOid": {
+            "type": "string"
+          },
+          "actor": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "human",
+                  "ai_agent",
+                  "ci_bot"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "model": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id"
+            ]
+          },
+          "path": {
+            "type": "string"
+          },
+          "content": {
+            "type": "string",
+            "description": "the FULL new file content (used for both put_file and edit_file)"
+          },
+          "declaredPurpose": {
+            "type": "string"
+          },
+          "causalDeps": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "line": {
+            "type": "string",
+            "description": "lineage to author on; default 'main' (Phase 8)"
+          },
+          "workspace": {
+            "type": "string",
+            "description": "isolate this op to a build/verify workspace (docs/16); a base view excludes it until the workspace is landed via avcs.workspace.land"
+          },
+          "baseText": {
+            "type": "string",
+            "description": "the base content this edit was derived from; its presence routes to a 3-way-mergeable edit_file"
+          },
+          "baseBlobOid": {
+            "type": "string",
+            "description": "oid of the base blob (alternative to baseText); fetch it via avcs.object.show"
+          },
+          "warnContention": {
+            "type": "boolean",
+            "description": "also run an early conflict check on the op's keys (Phase 15.3): response becomes { oid, contentionWarnings } listing other actors' live concurrent ops + overlapping lease holders. Omit for the plain oid response."
+          },
+          "effects": {
+            "type": "object",
+            "properties": {
+              "changesBehavior": {
+                "type": "boolean"
+              },
+              "breaksPublicApi": {
+                "type": "boolean"
+              },
+              "reads": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Absolute path of the working directory to act on; the server resolves it upward to the owning AVCS repo (.avcs). Optional — defaults to the client's workspace root, then the server's own cwd. Ignored when the server is pinned via AVCS_REPO."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Pretty-print the response for human reading. Default false (compact, fewer tokens)."
+          }
+        },
+        "required": [
+          "sessionOid",
+          "intentOid",
+          "actor",
+          "path",
+          "content",
+          "declaredPurpose"
+        ]
+      }
+    },
+    {
+      "name": "avcs.contention.check",
+      "description": "Other actors' live concurrent ops and overlapping lease holders for given keys. Run while editing, so overlap surfaces before finalize.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "keys": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "entity keys to check, e.g. [\"file:src/a.ts\"]"
+          },
+          "sessionOid": {
+            "type": "string",
+            "description": "use this session's actor + authored keys as the perspective"
+          },
+          "actor": {
+            "type": "string",
+            "description": "actor id for the perspective (with no keys: every key they authored on)"
+          },
+          "line": {
+            "type": "string",
+            "description": "lineage to check on; default 'main'"
+          },
+          "acrossLines": {
+            "type": "boolean",
+            "description": "also check other lines/branches; each warning names the competing line"
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Absolute path of the working directory to act on; the server resolves it upward to the owning AVCS repo (.avcs). Optional — defaults to the client's workspace root, then the server's own cwd. Ignored when the server is pinned via AVCS_REPO."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Pretty-print the response for human reading. Default false (compact, fewer tokens)."
+          }
+        }
+      }
+    },
+    {
+      "name": "avcs.workspace.land",
+      "description": "Land a workspace onto its base line: its isolated ops join the base view and merge there. Idempotent.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Absolute path of the working directory to act on; the server resolves it upward to the owning AVCS repo (.avcs). Optional — defaults to the client's workspace root, then the server's own cwd. Ignored when the server is pinned via AVCS_REPO."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Pretty-print the response for human reading. Default false (compact, fewer tokens)."
+          }
+        },
+        "required": [
+          "name"
+        ]
+      }
+    },
+    {
+      "name": "avcs.workspace.list",
+      "description": "List this repo's workspaces: `workspaces` names them all, `landed` the subset joined onto the base view. The rest stay isolated.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cwd": {
+            "type": "string",
+            "description": "Absolute path of the working directory to act on; the server resolves it upward to the owning AVCS repo (.avcs). Optional — defaults to the client's workspace root, then the server's own cwd. Ignored when the server is pinned via AVCS_REPO."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Pretty-print the response for human reading. Default false (compact, fewer tokens)."
+          }
+        }
+      }
+    },
+    {
+      "name": "avcs.line.create",
+      "description": "Fork a long-lived line (e.g. 'v1.x') from another at its current state. It inherits history to the fork, then diverges.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "fromLine": {
+            "type": "string"
+          },
+          "atCheckpointOid": {
+            "type": "string"
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Absolute path of the working directory to act on; the server resolves it upward to the owning AVCS repo (.avcs). Optional — defaults to the client's workspace root, then the server's own cwd. Ignored when the server is pinned via AVCS_REPO."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Pretty-print the response for human reading. Default false (compact, fewer tokens)."
+          }
+        },
+        "required": [
+          "name"
+        ]
+      }
+    },
+    {
+      "name": "avcs.line.list",
+      "description": "List the lineage lines in the repo (besides the implicit 'main').",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cwd": {
+            "type": "string",
+            "description": "Absolute path of the working directory to act on; the server resolves it upward to the owning AVCS repo (.avcs). Optional — defaults to the client's workspace root, then the server's own cwd. Ignored when the server is pinned via AVCS_REPO."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Pretty-print the response for human reading. Default false (compact, fewer tokens)."
+          }
+        }
+      }
+    },
+    {
+      "name": "avcs.operation.backport",
+      "description": "Cherry-pick an operation onto another line: mints a new op carrying the change, with derivedFrom provenance. Source line untouched.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sourceOpOid": {
+            "type": "string"
+          },
+          "targetLine": {
+            "type": "string"
+          },
+          "actor": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "human",
+                  "ai_agent",
+                  "ci_bot"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "model": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id"
+            ]
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Absolute path of the working directory to act on; the server resolves it upward to the owning AVCS repo (.avcs). Optional — defaults to the client's workspace root, then the server's own cwd. Ignored when the server is pinned via AVCS_REPO."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Pretty-print the response for human reading. Default false (compact, fewer tokens)."
+          }
+        },
+        "required": [
+          "sourceOpOid",
+          "targetLine"
+        ]
+      }
+    },
+    {
+      "name": "avcs.evidence.attach",
+      "description": "Attach machine-checkable evidence (test/typecheck/lint/...) to operations. Behavior changes need a passing test to be accepted.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "forOps": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "parse",
+              "typecheck",
+              "lint",
+              "unit_test",
+              "integration_test",
+              "benchmark",
+              "security_scan",
+              "api_compat"
+            ]
+          },
+          "result": {
+            "type": "string",
+            "enum": [
+              "pass",
+              "fail",
+              "partial",
+              "not_run"
+            ]
+          },
+          "actor": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "human",
+                  "ai_agent",
+                  "ci_bot"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "model": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id"
+            ]
+          },
+          "command": {
+            "type": "string"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "treeHash": {
+            "type": "string",
+            "description": "the materialized treeHash this evidence was produced against (docs/16); binds the result to a specific tree"
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Absolute path of the working directory to act on; the server resolves it upward to the owning AVCS repo (.avcs). Optional — defaults to the client's workspace root, then the server's own cwd. Ignored when the server is pinned via AVCS_REPO."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Pretty-print the response for human reading. Default false (compact, fewer tokens)."
+          }
+        },
+        "required": [
+          "forOps",
+          "kind",
+          "result"
+        ]
+      }
+    },
+    {
+      "name": "avcs.view.materialize",
+      "description": "Reduce a view's operation graph into a tree, per-op status and open conflicts — how an agent checks that its work merges.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "view": {
+            "type": "string"
+          },
+          "includeStatuses": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "proposed",
+                "validating",
+                "accepted",
+                "rejected",
+                "superseded",
+                "needs_decision",
+                "quarantined"
+              ]
+            },
+            "description": "op statuses to project into the tree; default ['accepted']"
+          },
+          "filesLimit": {
+            "type": "number",
+            "description": "max paths to list; default 500. treeHash/status/conflicts/dropped are never bounded."
+          },
+          "pathsOnlyUnder": {
+            "type": "string",
+            "description": "list only paths under this prefix (e.g. 'src/')"
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Absolute path of the working directory to act on; the server resolves it upward to the owning AVCS repo (.avcs). Optional — defaults to the client's workspace root, then the server's own cwd. Ignored when the server is pinned via AVCS_REPO."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Pretty-print the response for human reading. Default false (compact, fewer tokens)."
+          }
+        }
+      }
+    },
+    {
+      "name": "avcs.conflict.list",
+      "description": "List the conflicts that require a human/owner decision in a view.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "view": {
+            "type": "string"
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Absolute path of the working directory to act on; the server resolves it upward to the owning AVCS repo (.avcs). Optional — defaults to the client's workspace root, then the server's own cwd. Ignored when the server is pinned via AVCS_REPO."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Pretty-print the response for human reading. Default false (compact, fewer tokens)."
+          }
+        }
+      }
+    },
+    {
+      "name": "avcs.decision.record",
+      "description": "Record a human owner's conflict resolution. Owner-confirmed and signed with their local key; an agent cannot forge it.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "conflictId": {
+            "type": "string"
+          },
+          "chosenOps": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "rejectedOps": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "reason": {
+            "type": "string"
+          },
+          "actor": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "human",
+                  "ai_agent",
+                  "ci_bot"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "model": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id"
+            ]
+          },
+          "futurePolicy": {
+            "type": "string"
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Absolute path of the working directory to act on; the server resolves it upward to the owning AVCS repo (.avcs). Optional — defaults to the client's workspace root, then the server's own cwd. Ignored when the server is pinned via AVCS_REPO."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Pretty-print the response for human reading. Default false (compact, fewer tokens)."
+          }
+        },
+        "required": [
+          "conflictId",
+          "reason"
+        ]
+      }
+    },
+    {
+      "name": "avcs.checkpoint.create",
+      "description": "Freeze a verified (ops + policy + materializer + evidence) state vector for a view.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "view": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Absolute path of the working directory to act on; the server resolves it upward to the owning AVCS repo (.avcs). Optional — defaults to the client's workspace root, then the server's own cwd. Ignored when the server is pinned via AVCS_REPO."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Pretty-print the response for human reading. Default false (compact, fewer tokens)."
+          }
+        }
+      }
+    },
+    {
+      "name": "avcs.integration.submit",
+      "description": "Submit a checkpoint to the integration queue. Verdict is advanced, conflict, needs_evidence or queued — never 'pull and redo'.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "view": {
+            "type": "string",
+            "description": "default 'main'"
+          },
+          "remote": {
+            "type": "string",
+            "description": "remote name or hub url; default 'origin'"
+          },
+          "checkpoint": {
+            "type": "string",
+            "description": "draft checkpoint oid; created from the view when omitted"
+          },
+          "message": {
+            "type": "string",
+            "description": "checkpoint summary when auto-creating"
+          },
+          "actor": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "human",
+                  "ai_agent",
+                  "ci_bot"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "model": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id"
+            ]
+          },
+          "ticketId": {
+            "type": "string",
+            "description": "resubmission: reuse the ticketId from the needs_evidence verdict"
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Absolute path of the working directory to act on; the server resolves it upward to the owning AVCS repo (.avcs). Optional — defaults to the client's workspace root, then the server's own cwd. Ignored when the server is pinned via AVCS_REPO."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Pretty-print the response for human reading. Default false (compact, fewer tokens)."
+          }
+        },
+        "required": [
+          "actor"
+        ]
+      }
+    },
+    {
+      "name": "avcs.integration.status",
+      "description": "Idempotent lookup of an integration ticket's recorded verdict on a remote hub (polling companion to avcs.integration.submit).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "ticketId": {
+            "type": "string"
+          },
+          "view": {
+            "type": "string",
+            "description": "default 'main'"
+          },
+          "remote": {
+            "type": "string",
+            "description": "remote name or hub url; default 'origin'"
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Absolute path of the working directory to act on; the server resolves it upward to the owning AVCS repo (.avcs). Optional — defaults to the client's workspace root, then the server's own cwd. Ignored when the server is pinned via AVCS_REPO."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Pretty-print the response for human reading. Default false (compact, fewer tokens)."
+          }
+        },
+        "required": [
+          "ticketId"
+        ]
+      }
+    },
+    {
+      "name": "avcs.lease.request",
+      "description": "Request a soft write-lease over entity scopes BEFORE editing, to avoid duplicating another agent's in-flight work. Returns the lease oid, or the conflicting holders.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "intentOid": {
+            "type": "string"
+          },
+          "sessionOid": {
+            "type": "string"
+          },
+          "actor": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "human",
+                  "ai_agent",
+                  "ci_bot"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "model": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id"
+            ]
+          },
+          "writeScopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "e.g. ['symbol:mod.ts#alpha','file:a.ts']"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "exclusive",
+              "shared"
+            ]
+          },
+          "ttlMs": {
+            "type": "number"
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Absolute path of the working directory to act on; the server resolves it upward to the owning AVCS repo (.avcs). Optional — defaults to the client's workspace root, then the server's own cwd. Ignored when the server is pinned via AVCS_REPO."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Pretty-print the response for human reading. Default false (compact, fewer tokens)."
+          }
+        },
+        "required": [
+          "intentOid",
+          "sessionOid",
+          "actor",
+          "writeScopes"
+        ]
+      }
+    },
+    {
+      "name": "avcs.validate.run",
+      "description": "Run validation commands against a view and attach treeHash-bound evidence. Pass dir to reuse an existing build environment.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "ops": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "view": {
+            "type": "string"
+          },
+          "workspace": {
+            "type": "string",
+            "description": "validate a workspace view (docs/16): base + that workspace's isolated ops"
+          },
+          "dir": {
+            "type": "string",
+            "description": "directory to run checks in; defaults to a fresh isolated temp dir. Pass a dir that already holds the build env (e.g. the working tree) to avoid reinstalling (issue #11)"
+          },
+          "project": {
+            "type": "boolean",
+            "description": "materialize the view into `dir` before running; defaults true for a temp dir, false when `dir` is given (run in place)"
+          },
+          "ciActor": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "human",
+                  "ai_agent",
+                  "ci_bot"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "model": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id"
+            ]
+          },
+          "checks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string"
+                },
+                "command": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "command"
+              ]
+            }
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Absolute path of the working directory to act on; the server resolves it upward to the owning AVCS repo (.avcs). Optional — defaults to the client's workspace root, then the server's own cwd. Ignored when the server is pinned via AVCS_REPO."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Pretty-print the response for human reading. Default false (compact, fewer tokens)."
+          }
+        },
+        "required": [
+          "ops",
+          "ciActor",
+          "checks"
+        ]
+      }
+    },
+    {
+      "name": "avcs.repair.context",
+      "description": "Minimal repair packet for ops whose validation failed: failing output, related decisions, a fix instruction. Cheaper than re-reading the repo.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "ops": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Absolute path of the working directory to act on; the server resolves it upward to the owning AVCS repo (.avcs). Optional — defaults to the client's workspace root, then the server's own cwd. Ignored when the server is pinned via AVCS_REPO."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Pretty-print the response for human reading. Default false (compact, fewer tokens)."
+          }
+        },
+        "required": [
+          "ops"
+        ]
+      }
+    },
+    {
+      "name": "avcs.metrics",
+      "description": "In-process metrics snapshot for this server (reduce cache hit/miss, reduce.ms timing, materialize.calls).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cwd": {
+            "type": "string",
+            "description": "Absolute path of the working directory to act on; the server resolves it upward to the owning AVCS repo (.avcs). Optional — defaults to the client's workspace root, then the server's own cwd. Ignored when the server is pinned via AVCS_REPO."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Pretty-print the response for human reading. Default false (compact, fewer tokens)."
+          }
+        }
+      }
+    },
+    {
+      "name": "avcs.blame",
+      "description": "Who currently owns an entity (file:<path> or symbol:<path>#<name>) and WHY — the accepted head op with actor, intent title, and purpose. Stronger than git blame.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "entityKey": {
+            "type": "string"
+          },
+          "line": {
+            "type": "string"
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Absolute path of the working directory to act on; the server resolves it upward to the owning AVCS repo (.avcs). Optional — defaults to the client's workspace root, then the server's own cwd. Ignored when the server is pinned via AVCS_REPO."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Pretty-print the response for human reading. Default false (compact, fewer tokens)."
+          }
+        },
+        "required": [
+          "entityKey"
+        ]
+      }
+    },
+    {
+      "name": "avcs.blame.lines",
+      "description": "Per-line provenance: the op that last wrote each line, with actor, intent and purpose. Why THIS line is here.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "entityKey": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "line": {
+            "type": "string"
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Absolute path of the working directory to act on; the server resolves it upward to the owning AVCS repo (.avcs). Optional — defaults to the client's workspace root, then the server's own cwd. Ignored when the server is pinned via AVCS_REPO."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Pretty-print the response for human reading. Default false (compact, fewer tokens)."
+          }
+        },
+        "required": [
+          "entityKey",
+          "path"
+        ]
+      }
+    },
+    {
+      "name": "avcs.history",
+      "description": "History of one entity in causal order. Paged: limit (default 20) + cursor.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "entityKey": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "number",
+            "description": "max ops to return; default 20. A full page means there may be more."
+          },
+          "cursor": {
+            "type": "string",
+            "description": "opaque: the last op oid of the previous page; returns what follows it."
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Absolute path of the working directory to act on; the server resolves it upward to the owning AVCS repo (.avcs). Optional — defaults to the client's workspace root, then the server's own cwd. Ignored when the server is pinned via AVCS_REPO."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Pretty-print the response for human reading. Default false (compact, fewer tokens)."
+          }
+        },
+        "required": [
+          "entityKey"
+        ]
+      }
+    },
+    {
+      "name": "avcs.diff",
+      "description": "Diff two views/lines. format 'paths' (default) or 'patch' (unified diff).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "viewA": {
+            "type": "string"
+          },
+          "viewB": {
+            "type": "string"
+          },
+          "format": {
+            "type": "string",
+            "enum": [
+              "paths",
+              "patch"
+            ],
+            "description": "'paths' (default, unchanged shape) or 'patch' for unified diffs"
+          },
+          "path": {
+            "type": "string",
+            "description": "restrict a patch to this single path"
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Absolute path of the working directory to act on; the server resolves it upward to the owning AVCS repo (.avcs). Optional — defaults to the client's workspace root, then the server's own cwd. Ignored when the server is pinned via AVCS_REPO."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Pretty-print the response for human reading. Default false (compact, fewer tokens)."
+          }
+        },
+        "required": [
+          "viewA",
+          "viewB"
+        ]
+      }
+    },
+    {
+      "name": "avcs.release.cut",
+      "description": "Cut a release: a conflict-free checkpoint plus evidence, SBOM and artifact references. Refuses if the view has open conflicts.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "view": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "signedBy": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "actor ids signing off"
+          },
+          "artifacts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "type": "string"
+                },
+                "ref": {
+                  "type": "string"
+                },
+                "digest": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "ref"
+              ]
+            }
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Absolute path of the working directory to act on; the server resolves it upward to the owning AVCS repo (.avcs). Optional — defaults to the client's workspace root, then the server's own cwd. Ignored when the server is pinned via AVCS_REPO."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Pretty-print the response for human reading. Default false (compact, fewer tokens)."
+          }
+        }
+      }
+    },
+    {
+      "name": "avcs.object.show",
+      "description": "Read an object by oid. Blobs return decoded content (utf8 text or base64); other types return the structured object.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "oid": {
+            "type": "string"
+          },
+          "maxBytes": {
+            "type": "number",
+            "description": "cap on returned blob content; default 65536. `bytes` always reports the FULL size."
+          },
+          "lines": {
+            "type": "object",
+            "properties": {
+              "start": {
+                "type": "number"
+              },
+              "end": {
+                "type": "number"
+              }
+            },
+            "description": "1-based inclusive line range of a text blob to return instead of the whole thing"
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Absolute path of the working directory to act on; the server resolves it upward to the owning AVCS repo (.avcs). Optional — defaults to the client's workspace root, then the server's own cwd. Ignored when the server is pinned via AVCS_REPO."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Pretty-print the response for human reading. Default false (compact, fewer tokens)."
+          }
+        },
+        "required": [
+          "oid"
+        ]
+      }
+    }
+  ],
+  "resources": [
+    {
+      "uri": "avcs://view/{view}/head",
+      "name": "view head",
+      "description": "The protected head of a view and the tree it resolves to. Subscribe to learn when it advances.",
+      "mimeType": "application/json"
+    },
+    {
+      "uri": "avcs://view/{view}/conflicts",
+      "name": "open conflicts",
+      "description": "Conflicts awaiting a human decision on a view. Subscribe to learn when one opens.",
+      "mimeType": "application/json"
+    },
+    {
+      "uri": "avcs://view/{view}/context",
+      "name": "view context",
+      "description": "A default ContextPack scoped to the keys currently in play on the view.",
+      "mimeType": "application/json"
+    },
+    {
+      "uri": "avcs://guide",
+      "name": "guide",
+      "description": "The canonical loop, agent rules, tool index and error recovery.",
+      "mimeType": "application/json"
+    }
+  ],
+  "prompts": [
+    {
+      "name": "avcs.onboard",
+      "description": "Teach the AVCS loop, rules and error recovery — the guide, inlined.",
+      "arguments": []
+    },
+    {
+      "name": "avcs.propose-change",
+      "description": "Draft a change under an intent, with that intent's constraints and scopes inlined.",
+      "arguments": [
+        {
+          "name": "intentOid",
+          "description": "the intent to work under",
+          "required": true
+        },
+        {
+          "name": "paths",
+          "description": "comma-separated paths you expect to touch"
+        }
+      ]
+    },
+    {
+      "name": "avcs.resolve-repair",
+      "description": "Repair operations whose validation failed, with the repair packet inlined.",
+      "arguments": [
+        {
+          "name": "ops",
+          "description": "comma-separated operation oids",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "avcs.review-change",
+      "description": "Review a checkpoint: changed paths, evidence and the view's protection, inlined.",
+      "arguments": [
+        {
+          "name": "view",
+          "description": "view name; default main"
+        },
+        {
+          "name": "checkpointOid",
+          "description": "the checkpoint under review"
+        }
+      ]
+    }
+  ],
+  "guide": {
+    "workflow": {
+      "v": 1,
+      "loop": [
+        {
+          "step": 1,
+          "tool": "avcs.intent.read",
+          "why": "learn the declared goal and the scopes you may touch"
+        },
+        {
+          "step": 2,
+          "tool": "avcs.session.start",
+          "why": "bind your work to that intent under your actor identity"
+        },
+        {
+          "step": 3,
+          "tool": "avcs.context.build",
+          "why": "get provenance, prior decisions and live risks for your scope in one bounded call"
+        },
+        {
+          "step": 4,
+          "tool": "avcs.lease.request",
+          "why": "claim the scopes you are about to write"
+        },
+        {
+          "step": 5,
+          "tool": "avcs.operation.propose",
+          "why": "submit the change as an operation; never write final files yourself"
+        },
+        {
+          "step": 6,
+          "tool": "avcs.validate.run",
+          "why": "produce evidence; a behaviour change is not acceptable without it"
+        },
+        {
+          "step": 7,
+          "tool": "avcs.evidence.attach",
+          "why": "bind that evidence to the ops it justifies"
+        },
+        {
+          "step": 8,
+          "tool": "avcs.view.materialize",
+          "why": "check the work actually merges, and read any open conflicts"
+        },
+        {
+          "step": 9,
+          "tool": "avcs.sync.land",
+          "why": "land it in one call — push, checkpoint and integrate are inside; you get landed or a conflict to decide"
+        }
+      ],
+      "rules": [
+        "Never write final files directly — submit avcs.operation.propose.",
+        "Declare effects (changesBehavior / breaksPublicApi) honestly.",
+        "A behaviour change cannot be accepted without passing-test evidence.",
+        "On a conflict, produce options for a human; do not silently overwrite.",
+        "Stay inside the intent's allowed scopes; widen the intent instead of exceeding it.",
+        "Read a failure's nextActions and follow them; do not improvise recovery from the message text."
+      ],
+      "topics": [
+        "workflow",
+        "tools",
+        "sync",
+        "rules",
+        "errors"
+      ]
+    },
+    "sync": {
+      "v": 1,
+      "sync": [
+        "avcs.sync.land is the way to land work: push, merge-check, checkpoint and integrate in one call.",
+        "land returns landed:true, or landed:false with a reason and nextActions. It never tells you to pull and redo.",
+        "A conflict is never retried through — it needs a human: avcs.conflict.list then avcs.decision.record, then land again.",
+        "avcs.sync.pull is safe any time (conflict-free gossip); dryRun reports what would arrive.",
+        "avcs.integration.status re-reads a ticket directly; verdicts are advanced | conflict | needs_evidence | queued."
+      ]
+    },
+    "rules": {
+      "v": 1,
+      "rules": [
+        "Never write final files directly — submit avcs.operation.propose.",
+        "Declare effects (changesBehavior / breaksPublicApi) honestly.",
+        "A behaviour change cannot be accepted without passing-test evidence.",
+        "On a conflict, produce options for a human; do not silently overwrite.",
+        "Stay inside the intent's allowed scopes; widen the intent instead of exceeding it.",
+        "Read a failure's nextActions and follow them; do not improvise recovery from the message text."
+      ]
+    },
+    "errors": {
+      "v": 1,
+      "errors": [
+        {
+          "when": "head moved|not up to date|stale (parent|head)",
+          "hint": "the view's head advanced while you worked; landing absorbs that for you",
+          "nextActions": [
+            "avcs.sync.land",
+            "avcs.integration.status"
+          ]
+        },
+        {
+          "when": "no local signing key|signing key|keystore",
+          "hint": "this action must be signed by an actor key held locally; minting one is idempotent",
+          "nextActions": [
+            "avcs.key.provision",
+            "avcs.key.list",
+            "avcs key provision <actor-id>"
+          ]
+        },
+        {
+          "when": "not an AVCS repo|no \\.avcs",
+          "hint": "the resolved directory has no .avcs/ at or above it",
+          "nextActions": [
+            "pass cwd: <repo dir> with the call",
+            "avcs init <dir>"
+          ]
+        },
+        {
+          "when": "open conflict|conflicts? remain|unresolved conflict",
+          "hint": "a human decision is required; do not retry through it",
+          "nextActions": [
+            "avcs.conflict.list",
+            "avcs.decision.record"
+          ]
+        },
+        {
+          "when": "lease|held by",
+          "hint": "another actor holds a write lease overlapping your scope",
+          "nextActions": [
+            "avcs.contention.check",
+            "avcs.lease.request"
+          ]
+        },
+        {
+          "when": "validation failed|checks? failed|evidence",
+          "hint": "the gate wants passing evidence bound to this tree",
+          "nextActions": [
+            "avcs.validate.run",
+            "avcs.evidence.attach",
+            "avcs.repair.context"
+          ]
+        }
+      ]
+    }
+  }
+}

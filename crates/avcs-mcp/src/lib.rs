@@ -1,0 +1,49 @@
+//! The MCP server of AVCS: the tools, resources and prompts that agents use, over stdio.
+//!
+//! The reference is `src/mcp/server.ts`; `test/cross/mcp.test.ts` compares the two. Not every tool
+//! of it is here yet: see [`TOOLS`].
+
+mod answer;
+mod context;
+mod prompts;
+mod query;
+mod resources;
+mod run;
+mod server;
+mod surface;
+mod tools;
+mod trusted;
+mod watch;
+mod write;
+
+use std::path::Path;
+
+use avcs_objects::Actor;
+use avcs_repo::Signer;
+use avcs_store::ObjectStore;
+
+pub use server::{Options, serve};
+pub use tools::TOOLS;
+
+/// What the server needs to know about the device it runs on.
+pub trait Host {
+    /// The store of the repository at `dir`, ready to be read, with the root keys that this device
+    /// trusts for it.
+    fn open(&self, dir: &Path) -> Result<ObjectStore, String>;
+
+    /// Like [`open`](Self::open), in the order that writing needs.
+    fn open_to_write(&self, dir: &Path) -> Result<ObjectStore, String>;
+
+    /// What to sign as `id` with, if this device has a key for them.
+    fn signer(&self, store: &ObjectStore, id: &str) -> Result<Option<Signer>, String>;
+
+    /// Make a key for `actor` on this device, unless it has one, and list its public half in the
+    /// store. Returns whether it was made.
+    fn provision(&self, store: &ObjectStore, actor: &Actor) -> Result<bool, String>;
+
+    /// Keep the caches of the shared paths out of git.
+    fn ignore_caches(&self, store: &ObjectStore) -> Result<(), String>;
+
+    /// Who works in this repository, if that is known.
+    fn actor(&self, store: &ObjectStore) -> Result<Option<String>, String>;
+}
