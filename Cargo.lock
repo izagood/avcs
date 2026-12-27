@@ -49,6 +49,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "avcs-import"
+version = "0.1.0"
+dependencies = [
+ "avcs-objects",
+ "avcs-reducer",
+ "avcs-repo",
+ "avcs-store",
+ "getrandom 0.4.4",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "avcs-objects"
 version = "0.1.0"
 dependencies = [
@@ -87,6 +100,7 @@ name = "avcs-store"
 version = "0.1.0"
 dependencies = [
  "avcs-core",
+ "avcs-import",
  "avcs-objects",
  "avcs-reducer",
  "avcs-repo",

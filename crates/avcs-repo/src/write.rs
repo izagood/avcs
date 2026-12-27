@@ -159,6 +159,16 @@ impl<'s> Writer<'s> {
         self
     }
 
+    /// The store that it writes to.
+    pub fn store(&self) -> &'s ObjectStore {
+        self.store
+    }
+
+    /// Whether a file can be put at `path`; see [`WriteError::Path`].
+    pub fn takes_path(path: &str) -> bool {
+        check_path(path).is_ok()
+    }
+
     /// Write what was put here so far. If that fails, it is given up.
     pub fn flush(&mut self) -> Result<(), WriteError> {
         let batch = std::mem::replace(&mut self.batch, self.store.batch());
