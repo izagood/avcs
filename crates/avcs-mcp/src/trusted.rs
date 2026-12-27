@@ -4,8 +4,9 @@
 //! what a tool writes is signed, or not written at all, and where something of others is held back
 //! the answer says so. In a repository without members everything counts and nothing is signed.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
+use avcs_core::Value;
 use avcs_core::identity::{PublicKey, public_key_from_private};
 use avcs_objects::{Actor, ActorKind, Operation, OperationKind, OperationStatus};
 use avcs_repo::{Fold, FoldOptions, Signer, Trust, Writer, missing_role};
@@ -154,6 +155,44 @@ pub fn held_in_workspace(repo: &mut Repo, name: &str) -> Result<(Vec<String>, us
     }
     found.retain(|op| own.contains(op));
     Ok((found, own.len()))
+}
+
+/// How many of the operations `held` are by `by`, or by nobody in particular.
+pub fn own(store: &ObjectStore, held: &[String], by: &str) -> Result<usize, Failure> {
+    /// Whom the command line names if nobody says who it is.
+    const UNNAMED: &str = "human:cli";
+    let trust = Trust::load(store).map_err(told)?;
+    let mut own = 0;
+    for oid in held {
+        let op = store.get(oid).map_err(told)?;
+        let author = op.get("actor").and_then(|a| a.str_field("id"));
+        let author = author.filter(|id| !id.is_empty() && *id != UNNAMED);
+        own += usize::from(author.is_none_or(|id| trust.same_person(id, by)));
+    }
+    Ok(own)
+}
+
+/// The operations that the checkpoint `head` consists of, as far as they are here.
+pub fn behind(store: &ObjectStore, head: &str) -> HashSet<String> {
+    let names = |oid: &str, field: &str| -> Vec<String> {
+        let Ok(object) = store.get(oid) else {
+            return Vec::new();
+        };
+        let names = match object.get(field) {
+            Some(Value::Arr(names)) => names.iter().filter_map(Value::as_str),
+            _ => return Vec::new(),
+        };
+        names.map(str::to_owned).collect()
+    };
+    let mut found = HashSet::new();
+    let mut next = names(head, "headOps");
+    while let Some(op) = next.pop() {
+        if !found.contains(&op) {
+            next.extend(names(&op, "causalDeps"));
+            found.insert(op);
+        }
+    }
+    found
 }
 
 impl Repo<'_> {

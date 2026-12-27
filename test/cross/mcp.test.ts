@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Repo } from "../../src/api/repo.ts";
 import { generateKeypair } from "../../src/core/identity.ts";
+import { startHub } from "../../src/hub/hubServer.ts";
 import type { Actor, OperationBody } from "../../src/objects/types.ts";
 
 const RUST = process.env.AVCS_BIN ?? fileURLToPath(new URL("../../target/debug/avcs", import.meta.url));
@@ -482,4 +483,169 @@ test("멤버가 서명하지 않은 작업이 빠지면 알리고, 그 작업의
   // 자기 작업을 자기가 검사한 것은 규칙을 채우지 않는다.
   const own = await told(rust, "avcs.validate.run", { ops: [g.oids.base], ciActor: { id: "ai:b" }, checks });
   assert.ok(own.warnings.some((w) => /Nobody vouches for their own work/.test(w)), own.warnings.join());
+});
+
+test("허브와 주고받는 도구와 릴리스는 두 구현이 같게 답한다", async () => {
+  const clean = join(scratch, "clean");
+  await mkdir(clean);
+  const repo = await Repo.init(clean);
+  const intentOid = await repo.createIntent({ title: "t", owner: "human:h" });
+  const sessionOid = await repo.startSession({ intentOid, actor: alice });
+  const write = (path: string, more = {}): Promise<string> => repo.proposeFileWrite({ sessionOid, intentOid, actor: alice, path, content: `${path}\n`, declaredPurpose: "p", ...more });
+  const first = await write("a.txt");
+  await write("w.txt", { workspace: "topic" });
+  const torn = join(scratch, "torn");
+  await cp(clean, torn, { recursive: true });
+  const other = await Repo.open(torn);
+  for (const actor of [alice, bob]) {
+    const blobOid = await other.putBlob(`${actor.id}\n`);
+    await other.proposeOperation({ sessionOid, intentOid, actor, target: { entityKind: "file", entityId: "c.txt" }, body: { kind: "put_file", path: "c.txt", blobOid }, declaredPurpose: "p", causalDeps: [first] });
+  }
+
+  const sides = await Promise.all([0, 1].map(async (n) => {
+    const [at, bad, hubDir, home] = ["clean", "torn", "hub", "home"].map((name) => join(scratch, `hub-${n}-${name}`)) as [string, string, string, string];
+    await cp(clean, at, { recursive: true });
+    await cp(torn, bad, { recursive: true });
+    await mkdir(hubDir);
+    await Repo.init(hubDir);
+    const hub = await startHub({ repoDir: hubDir, port: 0, gated: false });
+    const [bin, args] = n === 0 ? [RUST, ["mcp"]] : [process.execPath, ["--experimental-strip-types", TS, "mcp"]];
+    return { at, bad, hub, server: await start(bin as string, args as string[], at, { AVCS_CONFIG_HOME: home, AVCS_ACTOR: "" }) };
+  }));
+  const seen = [new Map<string, string>(), new Map<string, string>()];
+  const plain = (value: Json, n: number): Json => {
+    if (typeof value === "string") {
+      return value.replaceAll(sides[n]!.hub.url, "<hub>").replace(/\b(?:[a-z]+_[0-9a-f]{32}|[0-9a-f]{64})\b/g, (oid) => {
+        if (!seen[n]!.has(oid)) seen[n]!.set(oid, `#${seen[n]!.size}`);
+        return seen[n]!.get(oid)!;
+      });
+    }
+    if (Array.isArray(value)) return value.map((v) => plain(v, n));
+    if (value === null || typeof value !== "object") return value;
+    return Object.fromEntries(Object.keys(value).sort().filter((k) => !["createdAt", "decidedAt"].includes(k)).map((k) => [plain(k, n), plain(value[k], n)]));
+  };
+  const call = async (name: string, args: Json | ((n: number) => Json) = {}): Promise<Json> => {
+    const answers = await Promise.all(sides.map(async ({ server }, n) => opened(await server.ask("tools/call", { name, arguments: typeof args === "function" ? args(n) : args }))));
+    if (answers[1].isError) assert.deepEqual(failed(answers[0]), failed(answers[1]), `${name}: ${answers[0].value.error} / ${answers[1].value.error}`);
+    else assert.deepEqual(plain(answers[0], 0), plain(answers[1], 1), name);
+    return answers.map((a) => a.value);
+  };
+  const bad = (n: number): string => sides[n]!.bad;
+  try {
+    // 허브가 없을 때.
+    for (const name of ["avcs.sync.pull", "avcs.sync.push"]) await call(name);
+    const [here] = await call("avcs.sync.land", { by: "human:h", summary: "여기" });
+    assert.deepEqual([here.landed, here.via, here.attempts], [true, "local", 1]);
+    const [open] = await call("avcs.sync.land", (n: number) => ({ by: "human:h", cwd: bad(n) }));
+    assert.equal(open.reason, "conflict", JSON.stringify(open));
+    assert.ok(open.packet && open.conflicts.length > 0);
+
+    for (const { at, bad, hub } of sides) for (const dir of [at, bad]) await (await Repo.open(dir)).addRemote("origin", hub.url);
+    // 허브를 만들 때 생긴 것만 있다.
+    await call("avcs.sync.pull", { dryRun: true });
+    assert.ok((await call("avcs.sync.push", { as: "human:h" }))[0].pushed > 0);
+    assert.equal((await call("avcs.sync.push", (n: number) => ({ hub: sides[n]!.hub.url })))[0].pushed, 0);
+    // 허브에는 아직 head 가 없다.
+    assert.equal((await call("avcs.sync.pull"))[0].converged, false);
+    const [there] = await call("avcs.sync.land", { by: "human:h", workspace: "topic", maxAttempts: 2 });
+    assert.deepEqual([there.landed, there.via], [true, "hub"]);
+    assert.equal((await call("avcs.sync.pull"))[0].converged, true);
+
+    const given = await call("avcs.integration.submit", { actor: { kind: "human", id: "human:h" }, message: "보냄" });
+    assert.equal(given[0].verdict, "advanced");
+    // 바로 옮겨지면 답에 표의 이름이 없으니 허브의 ref 에서 찾는다.
+    const tickets = await Promise.all(sides.map(async ({ hub }) => {
+      const { refs } = await (await fetch(`${hub.url}/refs`)).json() as { refs: Record<string, string> };
+      const found = Object.keys(refs).filter((name) => name.startsWith("integration:main:")).map((name) => name.slice("integration:main:".length));
+      return Promise.all(found.map(async (ticketId) => ({ ticketId, at: (await (await fetch(`${hub.url}/integrations/${ticketId}`)).json() as Json).createdAt })));
+    }));
+    const last = tickets.map((all) => all.sort((a, b) => (a.at < b.at ? 1 : -1))[0]!.ticketId);
+    const [told] = await call("avcs.integration.status", (n: number) => ({ ticketId: last[n] }));
+    assert.equal(told.verdict, "advanced");
+    await call("avcs.integration.status", { ticketId: "없는/표 ?", view: "x y" });
+    const checkpoint = await call("avcs.checkpoint.create", {});
+    await call("avcs.integration.submit", (n: number) => ({ actor: alice, checkpoint: checkpoint[n], ticketId: last[n] }));
+
+    // 다른 저장소의 것이 허브에 오면 얼마나 올지 먼저 알 수 있다.
+    await call("avcs.sync.push", (n: number) => ({ cwd: bad(n) }));
+    const [would] = await call("avcs.sync.pull", { dryRun: true });
+    assert.ok(would.pulled > 0 && would.dryRun);
+    await call("avcs.sync.pull");
+    const [torn] = await call("avcs.sync.land", (n: number) => ({ by: "human:h", cwd: bad(n) }));
+    assert.equal(torn.reason, "conflict");
+    // 충돌이 난 저장소에서 만든 체크포인트는 허브가 판정한다.
+    await call("avcs.integration.submit", (n: number) => ({ actor: alice, cwd: bad(n) }));
+    assert.equal((await call("avcs.release.cut", (n: number) => ({ cwd: bad(n) })))[0].released, false);
+  } finally {
+    await Promise.all(sides.map(({ hub }) => hub.close()));
+  }
+});
+
+test("릴리스는 받은 서명자와 산출물을 그대로 적는다", async () => {
+  const dir = join(scratch, "release");
+  await mkdir(dir);
+  const repo = await Repo.init(dir);
+  const intentOid = await repo.createIntent({ title: "t", owner: "human:h" });
+  const sessionOid = await repo.startSession({ intentOid, actor: alice });
+  await repo.proposeFileWrite({ sessionOid, intentOid, actor: alice, path: "package.json", content: '{"dependencies":{"x":"1"}}', declaredPurpose: "p" });
+  const servers = await both(dir, { AVCS_REPO: dir });
+  const cut = async (args: Json): Promise<Json[]> => Promise.all(servers.map(async (s) => {
+    const answer = opened(await s.ask("tools/call", { name: "avcs.release.cut", arguments: args })).value;
+    assert.equal(answer.released, true, JSON.stringify(answer));
+    const { checkpointOid, createdAt, oid, ...release } = await repo.store.get(answer.releaseOid) as Json;
+    return { release, summary: (await repo.store.get(checkpointOid) as Json).summary };
+  }));
+  for (const args of [{}, { view: "main", summary: "1.0", signedBy: ["human:h"], artifacts: [{ type: "npm", ref: "x@1" }, { type: "image", ref: "y", digest: "sha256:0" }] }]) {
+    const [r, t] = await cut(args);
+    assert.deepEqual(r, t);
+  }
+});
+
+test("멤버가 서명하지 않은 작업이 head 나 릴리스에서 빠지면 성공으로만 답하지 않는다", async () => {
+  const g = await governed("landing");
+  await g.op("others.txt", "ai:b", false);
+  await g.op("none.txt", "ai:b", false, { workspace: "none" });
+  const [rust] = await g.start();
+  const by = "human:h";
+
+  // 워크스페이스의 작업이 모두 세지 않으면 아무것도 착지시키지 않는다.
+  const before = await g.count();
+  const none = await told(rust, "avcs.sync.land", { by, workspace: "none" });
+  assert.equal(none.isError, true);
+  assert.match(none.value.error, /nothing was landed/);
+  assert.equal(await g.count(), before);
+
+  // 남의 것만 빠지면 알린다.
+  const others = await told(rust, "avcs.sync.land", { by });
+  assert.deepEqual([others.isError, others.value.landed, others.value.leftOut], [false, true, { own: 0, others: 1 }], JSON.stringify(others));
+  assert.ok(others.warnings.some((w) => /^1 operation\(s\) of main do not count/.test(w)), others.warnings.join());
+
+  // 자기 것이 빠지면 착지했다고 하지 않는다. 이름을 안 준 작업도 자기 것으로 센다.
+  await g.op("own.txt", by, false);
+  await g.op("unnamed.txt", "human:cli", false);
+  const own = await told(rust, "avcs.sync.land", { by });
+  assert.deepEqual([own.isError, own.value.landed, own.value.reason, own.value.leftOut], [false, false, "left_out", { own: 2, others: 1 }], JSON.stringify(own));
+  assert.match(own.value.detail, /2 operation\(s\) of yours/);
+  assert.deepEqual(await g.files(rust), ["base.txt"]);
+
+  const release = await told(rust, "avcs.release.cut", {});
+  assert.equal(release.value.released, true);
+  assert.ok(release.warnings.some((w) => /^3 operation\(s\) of main do not count/.test(w)), release.warnings.join());
+
+  // 허브로 보낼 때도 같다.
+  const hubDir = join(scratch, "landing-hub");
+  await mkdir(hubDir);
+  await Repo.init(hubDir);
+  const hub = await startHub({ repoDir: hubDir, port: 0, gated: false });
+  try {
+    await (await Repo.open(g.dirs[0])).addRemote("origin", hub.url);
+    const there = await told(rust, "avcs.sync.land", { by });
+    assert.deepEqual([there.value.landed, there.value.reason, there.value.via, there.value.leftOut], [false, "left_out", "hub", { own: 2, others: 1 }], JSON.stringify(there));
+    const sent = await told(rust, "avcs.integration.submit", { actor: { id: "ai:b" } });
+    // `ai:b` 의 것은 others.txt 이고, 이름 없는 것도 자기 것으로 센다.
+    assert.deepEqual([sent.value.verdict, sent.value.leftOut], ["advanced", { own: 2, others: 1 }], JSON.stringify(sent));
+    assert.ok(sent.warnings.some((w) => /do not count/.test(w)), sent.warnings.join());
+  } finally {
+    await hub.close();
+  }
 });

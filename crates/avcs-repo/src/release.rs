@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use avcs_core::canonical::sha256_hex;
-use avcs_objects::{Checkpoint, Release, Sbom, SbomComponent};
+use avcs_objects::{ArtifactRef, Checkpoint, Release, Sbom, SbomComponent};
 use avcs_reducer::{Reduction, cmp_utf16};
 use avcs_store::ObjectStore;
 use serde_json::Value as Json;
@@ -109,7 +109,15 @@ fn sbom(files: &BTreeMap<String, Vec<u8>>) -> Sbom {
 impl Writer<'_> {
     /// Write a checkpoint of `view` and a release of it, unless something in it waits for a decision.
     /// What was put here before is [flushed](Self::flush) first, and so is this.
-    pub fn release(&mut self, view: &str, summary: &str) -> Result<Released, CaptureError> {
+    ///
+    /// `artifacts` and `signed_by` are written into it as they are, and nobody checks them.
+    pub fn release(
+        &mut self,
+        view: &str,
+        summary: &str,
+        artifacts: Vec<ArtifactRef>,
+        signed_by: Vec<String>,
+    ) -> Result<Released, CaptureError> {
         self.flush()?;
         let fold = fold_view(self.store, view, &FoldOptions::default())?;
         if let Some(reason) = unfit(&fold) {
@@ -121,9 +129,9 @@ impl Writer<'_> {
             checkpoint_oid,
             tree_hash: fold.reduction.tree_hash.clone(),
             sbom: sbom(&files_of(self.store, &fold.reduction)?),
-            artifacts: Vec::new(),
+            artifacts,
             evidence: made.evidence,
-            signed_by: Vec::new(),
+            signed_by,
             status: "released".into(),
             created_at: self.now(),
             oid: None,

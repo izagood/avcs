@@ -16,6 +16,8 @@ pub struct Submission<'a> {
     pub checkpoint: &'a str,
     /// Who asks for it: the actor whose key signs the requests.
     pub by: &'a str,
+    /// The ticket that an earlier answer named, to go on with it.
+    pub ticket: Option<&'a str>,
 }
 
 impl Hub {
@@ -32,12 +34,18 @@ impl Hub {
             view,
             checkpoint,
             by,
+            ticket,
         } = asked;
         let mut body = json!({ "view": view, "checkpoint": checkpoint, "by": by });
-        if let Some(signer) = &self.signer {
-            body["sig"] = signer.sig(&format!("integrate:{view}:{checkpoint}:"))?;
+        let ticket = ticket.unwrap_or_default();
+        if !ticket.is_empty() {
+            body["ticketId"] = ticket.into();
         }
-        let mut answer = self.judged("/integrate", &body)?;
+        if let Some(signer) = &self.signer {
+            body["sig"] = signer.sig(&format!("integrate:{view}:{checkpoint}:{ticket}"))?;
+        }
+        let (status, mut answer) = self.judged("/integrate", &body)?;
+        answer.entry("status").or_insert(status.into());
         if !answer.get("verdict").is_some_and(Json::is_string) {
             answer.insert("verdict".into(), "rejected".into());
         }
@@ -55,6 +63,7 @@ impl Hub {
             view,
             checkpoint,
             by,
+            ..
         } = asked;
         let mut body =
             json!({ "view": view, "newCheckpoint": checkpoint, "parentHead": parent, "by": by });
@@ -62,12 +71,30 @@ impl Hub {
             let parent = parent.unwrap_or_default();
             body["sig"] = signer.sig(&format!("finalize:{view}:{checkpoint}:{parent}"))?;
         }
-        self.judged("/finalize", &body)
+        Ok(self.judged("/finalize", &body)?.1)
+    }
+
+    /// `GET /integrations/<ticket>`: what the queue decided about `ticket`, as the hub says it. That
+    /// it does not know the ticket is an answer as well.
+    pub fn integration(&self, view: &str, ticket: &str) -> Result<Json, HubError> {
+        let path = format!("/integrations/{}", quoted(ticket));
+        let query = format!("?view={}", quoted(view));
+        let request = Request {
+            query: &query,
+            limit_failed: LISTS,
+            ..Request::get(&path, LISTS)
+        };
+        let answer = self.ask(&request)?;
+        let said = answer.text.as_deref().unwrap_or_default();
+        serde_json::from_str(said).map_err(|_| match answer.text(&request) {
+            Ok(_) => request.misread("it is not JSON"),
+            Err(e) => e,
+        })
     }
 
     /// What the hub says to `body`. A refusal has a status of its own, so that does not make it an
     /// error; one that judges nothing gets the status and what else the hub says.
-    fn judged(&self, path: &str, body: &Json) -> Result<Map<String, Json>, HubError> {
+    fn judged(&self, path: &str, body: &Json) -> Result<(u16, Map<String, Json>), HubError> {
         let body = body.to_string();
         let request = Request {
             limit_failed: LISTS,
@@ -75,7 +102,7 @@ impl Hub {
         };
         let answer = self.ask(&request)?;
         if answer.is_ok() {
-            return answer.json(&request);
+            return Ok((answer.status, answer.json(&request)?));
         }
         let said = answer.text.as_deref().unwrap_or_default();
         let mut said: Map<String, Json> = serde_json::from_str(said).unwrap_or_default();
@@ -84,8 +111,20 @@ impl Hub {
             let why = answer.failure(&request).to_string();
             said.insert("reason".into(), why.into());
         }
-        Ok(said)
+        Ok((answer.status, said))
     }
+}
+
+/// `text` as one part of an address.
+fn quoted(text: &str) -> String {
+    let mut all = String::new();
+    for b in text.bytes() {
+        match b {
+            b if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) => all.push(b.into()),
+            b => all.push_str(&format!("%{b:02X}")),
+        }
+    }
+    all
 }
 
 /// The objects that an answer of the queue names as missing here and that `store` lacks. Without them
