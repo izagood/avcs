@@ -393,7 +393,7 @@ fn blob(data: String, chunks: Option<Vec<String>>) -> Blob {
 }
 
 /// The oid of the blob that [`Writer::blob`] writes for `content`.
-pub(crate) fn oid_of_content(content: &[u8]) -> Result<String, StoreError> {
+pub fn oid_of_content(content: &[u8]) -> Result<String, StoreError> {
     Ok(oids_of_content(content)?.swap_remove(0))
 }
 

@@ -4,11 +4,16 @@
 //! nothing else: the commits that have it are the last ones of the branch, are nowhere else, and
 //! hold nothing but what was undone. Otherwise nothing changes, and the person is told what is left
 //! to do.
+//!
+//! What a version of a file in git is, its content tells: it is what was evicted, or AVCS still has
+//! it, or neither. The last is never taken away, and never passed over in silence.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use avcs_core::Value;
 use avcs_objects::{AnyObject, Operation};
+use avcs_repo::oid_of_content;
 use avcs_store::ObjectStore;
 
 use crate::Output;
@@ -21,8 +26,8 @@ pub struct Purged {
     pub operations: Vec<String>,
     /// The blobs that went, now or before.
     pub blobs: Vec<String>,
-    /// The names that git has for the contents that went now.
-    pub known: HashSet<String>,
+    /// The names that git has for the contents that went now, by operation.
+    pub known: HashMap<String, Vec<String>>,
 }
 
 /// Why the contents stay in git.
@@ -51,10 +56,12 @@ struct Written {
     files: BTreeSet<String>,
     /// All files that they are about.
     all: BTreeSet<String>,
-    /// Whether every content that git may have is among the known ones.
-    is_known: bool,
-    /// A file of `files` that another operation wrote as well.
-    shared: Option<String>,
+    /// The names that git has for the evicted contents, as far as they are known.
+    names: HashSet<String>,
+    /// The evicted blobs.
+    evicted: HashSet<String>,
+    /// Those of them that git may have under a name that is not known.
+    unnamed: HashSet<String>,
 }
 
 impl Written {
@@ -62,32 +69,366 @@ impl Written {
         let mut found = Self {
             files: BTreeSet::new(),
             all: BTreeSet::new(),
-            is_known: true,
-            shared: None,
+            names: purged.known.values().flatten().cloned().collect(),
+            evicted: purged.blobs.iter().cloned().collect(),
+            unnamed: HashSet::new(),
         };
-        let mut others = BTreeSet::new();
-        let mut contents = 0;
-        for oid in store.list_oids(Some("operation"))? {
-            let Ok(AnyObject::Operation(op)) = AnyObject::from_value(&store.get(&oid)?) else {
+        for oid in &purged.operations {
+            let Ok(AnyObject::Operation(op)) = AnyObject::from_value(&store.get(oid)?) else {
                 continue;
             };
             let Operation { body, target, .. } = *op;
             let entity = target.entity_id;
             let path = body.path.clone().unwrap_or_else(|| entity.clone());
-            if !purged.operations.contains(&oid) {
-                others.insert(path);
-                continue;
-            }
-            if body.blob_oid.is_some_and(|b| purged.blobs.contains(&b)) {
+            if let Some(blob) = body.blob_oid.filter(|b| purged.blobs.contains(b)) {
                 found.files.insert(path.clone());
-                contents += 1;
+                if purged.known.get(oid).is_none_or(Vec::is_empty) {
+                    found.unnamed.insert(blob);
+                }
             }
             found.all.extend([path, entity]);
         }
-        found.is_known = !purged.known.is_empty() && purged.known.len() >= contents;
-        found.shared = found.files.intersection(&others).next().cloned();
         Ok(found)
     }
+}
+
+/// What a content in git is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// It was evicted.
+    Evicted,
+    /// AVCS has it as well, and did not undo it.
+    Kept,
+    /// AVCS does not have it. Whether what is secret is in it as well cannot be told.
+    Other,
+    /// AVCS does not have it either, but nothing is in it, so nothing secret is.
+    Empty,
+}
+
+/// A file as a commit made it, or as it is staged.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Version {
+    /// From the top of git's working tree.
+    path: String,
+    /// The name of the content.
+    name: String,
+}
+
+/// What git still has once no commit that can be found has it, or it was taken away.
+#[derive(Default)]
+struct Left {
+    /// The names of evicted contents.
+    names: Vec<String>,
+    /// How many contents of these files AVCS does not have.
+    others: usize,
+    /// Whether git may have a content that it was not asked for.
+    is_open: bool,
+}
+
+/// The repository of git that `dir` belongs to, and what it has of the undone files.
+struct Look<'a> {
+    dir: &'a Path,
+    store: &'a ObjectStore,
+    written: Written,
+    /// Where `dir` is in it.
+    below: String,
+    /// What the contents are that were looked at.
+    kinds: HashMap<String, Kind>,
+    /// The commits that a ref leads to and that changed one of the files, and what they made of them.
+    commits: HashMap<String, Vec<Version>>,
+    /// Those that have the evicted objects of AVCS itself.
+    copies: Vec<String>,
+    /// Where to look from: every ref, `HEAD` and every stash.
+    from: Vec<String>,
+    refs: Vec<String>,
+    stashes: Vec<(String, String)>,
+    head: Option<String>,
+    has_tree: bool,
+}
+
+impl<'a> Look<'a> {
+    /// `None` if `dir` belongs to no repository of git, or nothing was evicted.
+    fn at(
+        dir: &'a Path,
+        store: &'a ObjectStore,
+        purged: &Purged,
+    ) -> Result<Option<Self>, CliError> {
+        if line(dir, &["rev-parse", "--git-dir"]).is_none() {
+            return match silent(dir) {
+                Some(why) => Err(CliError::told(why)),
+                None => Ok(None),
+            };
+        }
+        let written = Written::of(store, purged)?;
+        if written.files.is_empty() {
+            return Ok(None);
+        }
+        let below = git::below(dir)
+            .ok_or_else(|| CliError::told("git does not tell where its files are"))?;
+        let head = line(dir, &["rev-parse", "--verify", "--quiet", "HEAD"]);
+        let refs = lines(dir, &["for-each-ref", "--format=%(refname)"])?;
+        // Only the last of these has a ref.
+        let mut stashes = Vec::new();
+        if refs.iter().any(|r| r == "refs/stash") {
+            let list = ["log", "-g", "--format=%gd %H", "refs/stash", "--"];
+            let all = lines(dir, &list)?.into_iter();
+            stashes.extend(all.filter_map(|stash| {
+                let (name, commit) = stash.split_once(' ')?;
+                Some((name.to_owned(), commit.to_owned()))
+            }));
+        }
+        let mut from = vec!["--all".to_owned()];
+        from.extend(head.is_some().then(|| "HEAD".to_owned()));
+        from.extend(stashes.iter().map(|(_, commit)| commit.clone()));
+        let mut look = Self {
+            dir,
+            store,
+            written,
+            below,
+            kinds: HashMap::new(),
+            commits: HashMap::new(),
+            copies: Vec::new(),
+            from,
+            refs,
+            stashes,
+            head,
+            has_tree: line(dir, &["rev-parse", "--is-inside-work-tree"]).as_deref() == Some("true"),
+        };
+        let from: Vec<&str> = look.from.iter().map(String::as_str).collect();
+        let commits = look.versions(&from, &look.files())?;
+        let copies = look.versions(&from, &look.objects(purged))?;
+        look.sort(commits.values().flatten())?;
+        look.commits = commits;
+        look.copies = copies.into_keys().collect();
+        Ok(Some(look))
+    }
+
+    /// The undone files. Any name may be in it, so none is a pattern.
+    fn files(&self) -> Vec<String> {
+        let all = self.written.all.iter();
+        all.map(|f| format!(":(top,literal){}{f}", self.below))
+            .collect()
+    }
+
+    /// Where git has the evicted objects as well.
+    fn objects(&self, purged: &Purged) -> Vec<String> {
+        // What is a pattern here must not be one in the name of a directory.
+        let below: String = self
+            .below
+            .chars()
+            .flat_map(|c| {
+                let escaped = ['*', '?', '[', ']', '\\'].contains(&c).then_some('\\');
+                escaped.into_iter().chain([c])
+            })
+            .collect();
+        let all = purged.blobs.iter();
+        all.map(|b| format!(":(top,glob){below}.avcs/**/{b}.json"))
+            .collect()
+    }
+
+    /// The commits that `from` leads to and that changed any of `specs`, and what they made of them.
+    fn versions(
+        &self,
+        from: &[&str],
+        specs: &[String],
+    ) -> Result<HashMap<String, Vec<Version>>, CliError> {
+        let mut found: HashMap<String, Vec<Version>> = HashMap::new();
+        if specs.is_empty() {
+            return Ok(found);
+        }
+        let mut args = vec![
+            "-c",
+            "log.follow=false",
+            "-c",
+            "log.diffMerges=separate",
+            "log",
+            "--full-history",
+            "--no-show-signature",
+            "--root",
+            "-m",
+            "--raw",
+            "--no-abbrev",
+            "--no-renames",
+            "-z",
+            "--format=%x01%H",
+        ];
+        args.extend(from);
+        args.push("--");
+        args.extend(specs.iter().map(String::as_str));
+        let text = git(self.dir, &args)
+            .ok_or_else(|| CliError::told("git does not tell which commits have a file"))?;
+        let mut parts = text.split('\0');
+        let mut commit = String::new();
+        while let Some(part) = parts.next() {
+            if let Some(next) = part.strip_prefix('\u{1}') {
+                commit = next.to_owned();
+                found.entry(commit.clone()).or_default();
+            } else if let Some(change) = part.trim_start_matches('\n').strip_prefix(':') {
+                let path = parts.next().unwrap_or_default().to_owned();
+                let mut fields = change.split(' ');
+                let (mode, name) = (fields.nth(1), fields.nth(1));
+                // Neither one that is gone, nor another repository.
+                if let (Some(mode), Some(name)) = (mode, name)
+                    && !["000000", "160000"].contains(&mode)
+                {
+                    let version = Version {
+                        path,
+                        name: name.to_owned(),
+                    };
+                    found.entry(commit.clone()).or_default().push(version);
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// Find out what these contents are.
+    fn sort<'v>(&mut self, all: impl Iterator<Item = &'v Version>) -> Result<(), CliError> {
+        let mut new: BTreeSet<&str> = BTreeSet::new();
+        for Version { name, .. } in all {
+            if self.written.names.contains(name) {
+                self.kinds.insert(name.clone(), Kind::Evicted);
+            } else if !self.kinds.contains_key(name) {
+                new.insert(name);
+            }
+        }
+        let names: Vec<&str> = new.into_iter().collect();
+        let mut failed = None;
+        let (written, kinds) = (&mut self.written, &mut self.kinds);
+        git::contents(self.dir, &names, |name, content| {
+            let kind = match kind_of(self.store, written, content) {
+                Ok(kind) => kind,
+                Err(e) => {
+                    failed = Some(e);
+                    return;
+                }
+            };
+            if kind == Kind::Evicted {
+                written.names.insert(name.to_owned());
+            }
+            kinds.insert(name.to_owned(), kind);
+        })
+        .ok_or_else(|| CliError::told("git does not tell what is in its files"))?;
+        // Git does not have what a commit names, so there is nothing to read.
+        for name in names {
+            kinds.entry(name.to_owned()).or_insert(Kind::Other);
+        }
+        failed.map_or(Ok(()), Err)
+    }
+
+    fn is(&self, version: &Version, kind: Kind) -> bool {
+        self.kinds.get(&version.name) == Some(&kind)
+    }
+
+    /// Whether this is one of the files whose content was evicted.
+    fn is_evicted_file(&self, version: &Version) -> bool {
+        let path = version.path.strip_prefix(&self.below);
+        path.is_some_and(|path| self.written.files.contains(path))
+    }
+
+    /// What git still has. That is looked for in the index and in what only a reflog leads to as well,
+    /// and by name in all that git has. Commits that were taken away since `at` do not matter: they
+    /// had no version that AVCS does not have.
+    fn left(&mut self, purged: &Purged) -> Result<Left, CliError> {
+        let mut seen: Vec<Version> = self.commits.values().flatten().cloned().collect();
+        let mut old = vec!["--reflog", "--not"];
+        old.extend(self.from.iter().map(String::as_str));
+        if line(self.dir, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_none() {
+            old.retain(|from| *from != "HEAD");
+        }
+        let staged = |specs: &[String]| {
+            let mut args = vec!["ls-files", "-s", "-z", "--full-name", "--"];
+            args.extend(specs.iter().map(String::as_str));
+            let text = git(self.dir, &args)
+                .ok_or_else(|| CliError::told("git does not tell what is staged"))?;
+            let all = text.split('\0').filter_map(|entry| {
+                let (info, path) = entry.split_once('\t')?;
+                let mut fields = info.split(' ');
+                let (mode, name) = (fields.next()?, fields.next()?);
+                (mode != "160000").then(|| Version {
+                    path: path.to_owned(),
+                    name: name.to_owned(),
+                })
+            });
+            Ok::<Vec<_>, CliError>(all.collect())
+        };
+        let files = self.files();
+        seen.extend(self.versions(&old, &files)?.into_values().flatten());
+        seen.extend(staged(&files)?);
+        let objects = self.objects(purged);
+        let mut copies: Vec<Version> = Vec::new();
+        copies.extend(self.versions(&old, &objects)?.into_values().flatten());
+        copies.extend(staged(&objects)?);
+        self.sort(seen.iter())?;
+
+        // What took the place of an evicted object is fine there.
+        let copies: BTreeSet<&str> = copies.iter().map(|c| c.name.as_str()).collect();
+        let copies: Vec<&str> = copies.into_iter().collect();
+        git::contents(self.dir, &copies, |name, content| {
+            let object = match avcs_core::looks_like_cbor(content) {
+                true => avcs_core::decode_cbor(content).ok(),
+                false => serde_json::from_slice(content).ok(),
+            };
+            let is_stub = object.is_some_and(|o: Value| is_evicted(&o));
+            if !is_stub {
+                self.written.names.insert(name.to_owned());
+            }
+        })
+        .ok_or_else(|| CliError::told("git does not tell what is in its files"))?;
+
+        let mut names: Vec<&str> = self.written.names.iter().map(String::as_str).collect();
+        names.sort_unstable();
+        let others: HashSet<&str> = seen
+            .iter()
+            .filter(|v| self.is(v, Kind::Other) && self.is_evicted_file(v))
+            .map(|v| v.name.as_str())
+            .collect();
+        Ok(Left {
+            names: git::present(self.dir, &names)
+                .ok_or_else(|| CliError::told("git does not tell what it has"))?,
+            others: others.len(),
+            is_open: !self.written.unnamed.is_empty(),
+        })
+    }
+
+    /// The files whose content was evicted, for the person.
+    fn named(&self) -> String {
+        let all: Vec<&str> = self.written.files.iter().map(String::as_str).collect();
+        all.join(", ")
+    }
+}
+
+/// Whether this is what took the place of a blob.
+fn is_evicted(blob: &Value) -> bool {
+    blob.get("redacted").and_then(Value::as_bool) == Some(true)
+}
+
+/// What `content` is, which git has.
+fn kind_of(store: &ObjectStore, written: &mut Written, content: &[u8]) -> Result<Kind, CliError> {
+    // Git may have changed the ends of the lines.
+    let with_cr = (!content.contains(&b'\r')).then(|| {
+        let bytes = content.iter().copied();
+        let all = bytes.flat_map(|b| (b == b'\n').then_some(b'\r').into_iter().chain([b]));
+        all.collect::<Vec<u8>>()
+    });
+    let mut kind = match content.is_empty() {
+        true => Kind::Empty,
+        false => Kind::Other,
+    };
+    for content in [Some(content), with_cr.as_deref()].into_iter().flatten() {
+        let blob = oid_of_content(content)?;
+        if written.evicted.contains(&blob) {
+            written.unnamed.remove(&blob);
+            return Ok(Kind::Evicted);
+        }
+        if store.has(&blob)? {
+            kind = match is_evicted(&store.get(&blob)?) {
+                true => kind,
+                false => Kind::Kept,
+            };
+        }
+    }
+    Ok(kind)
 }
 
 fn short(dir: &Path, commit: &str) -> String {
@@ -127,68 +468,20 @@ fn changed(dir: &Path, commit: &str) -> Result<Vec<String>, CliError> {
     Ok(all.filter(|p| !p.is_empty()).map(str::to_owned).collect())
 }
 
-/// Look at what git has, and decide. `store` is where the objects are.
-fn plan(dir: &Path, store: &ObjectStore, purged: &Purged) -> Result<Plan, CliError> {
-    if line(dir, &["rev-parse", "--is-inside-work-tree"]).as_deref() != Some("true") {
-        return match silent(dir) {
-            Some(why) => Err(CliError::told(why)),
-            None => Ok(Plan::Nothing),
-        };
+/// Decide what to do about what git has.
+fn plan(look: &Look, purged: &Purged) -> Result<Plan, CliError> {
+    let Look { dir, written, .. } = look;
+    let mut leaking: HashSet<String> = look.copies.iter().cloned().collect();
+    for (commit, versions) in &look.commits {
+        if versions.iter().any(|v| look.is(v, Kind::Evicted)) {
+            leaking.insert(commit.clone());
+        }
     }
-    let Some(head) = line(dir, &["rev-parse", "--verify", "--quiet", "HEAD"]) else {
-        return Ok(Plan::Nothing);
-    };
-    let written = Written::of(store, purged)?;
-    if written.files.is_empty() {
-        return Ok(Plan::Nothing);
-    }
-    let retry = format!("avcs undo --purge {}", purged.operations.join(" "));
-    // Any name may be in it, so none is a pattern.
-    let files: Vec<String> = written
-        .files
-        .iter()
-        .map(|f| format!(":(literal){f}"))
-        .collect();
-    // Where git has the objects as well.
-    let copies: Vec<String> = purged
-        .blobs
-        .iter()
-        .map(|b| format!(":(glob).avcs/**/{b}.json"))
-        .collect();
-    let touching = |from: &[&str], specs: &[String]| {
-        let mut args = vec!["log", "--full-history", "--format=%H"];
-        args.extend(from);
-        args.push("--");
-        args.extend(specs.iter().map(String::as_str));
-        lines(dir, &args)
-    };
-    let has = |commit: &str| {
-        written.files.iter().any(|file| {
-            let of = line(
-                dir,
-                &[
-                    "rev-parse",
-                    "--verify",
-                    "--quiet",
-                    &format!("{commit}:./{file}"),
-                ],
-            );
-            of.is_some_and(|of| purged.known.contains(&of))
-        })
-    };
-    let everywhere: [&str; 2] = ["--all", "HEAD"];
-    let mut leaking: Vec<String> = touching(&everywhere, &files)?;
-    if written.is_known {
-        leaking.retain(|commit| has(commit));
-    }
-    if !copies.is_empty() {
-        leaking.extend(touching(&everywhere, &copies)?);
-    }
-    let leaking: HashSet<String> = leaking.into_iter().collect();
     let Some(any) = leaking.iter().min() else {
         return Ok(Plan::Nothing);
     };
-    let named = written.files.iter().cloned().collect::<Vec<_>>().join(", ");
+    let retry = format!("avcs undo --purge {}", purged.operations.join(" "));
+    let named = look.named();
     let rewrite = [
         "    git filter-repo --replace-text <a file with the secret in it>   (keeps the files)",
         "    git filter-repo --invert-paths --path <the file>                (removes the file everywhere)",
@@ -209,7 +502,7 @@ fn plan(dir: &Path, store: &ObjectStore, purged: &Purged) -> Result<Plan, CliErr
     };
 
     // First what matters most: whoever fetched it has it.
-    let refs = lines(dir, &["for-each-ref", "--format=%(refname)"])?;
+    let refs = &look.refs;
     for remote in refs.iter().filter(|r| r.starts_with("refs/remotes/")) {
         if let Some(commit) = leaking.iter().find(|c| is_in(dir, c, remote)) {
             return refuse(
@@ -229,21 +522,22 @@ fn plan(dir: &Path, store: &ObjectStore, purged: &Purged) -> Result<Plan, CliErr
             );
         }
     }
-    if !written.is_known
-        && let Some(file) = &written.shared
-    {
+    if !look.has_tree {
         return refuse(
-            "it cannot be told which commits have them".into(),
-            format!("the bytes are gone here, and other operations wrote {file} as well"),
-            [
-                vec![
-                    "  See whether git has the secret:  git log --all -S '<the secret>'".to_owned(),
-                ],
-                rewrite.to_vec(),
-            ]
-            .concat(),
+            "this repository of git has no working tree".into(),
+            format!("{} holds {named}", short(dir, any)),
+            rewrite.to_vec(),
         );
     }
+    let Some(head) = look.head.clone() else {
+        return refuse(
+            "the branch here has no commit yet".into(),
+            format!("{} holds {named}, on another branch", short(dir, any)),
+            vec![format!(
+                "  Check out the branch that holds those commits, then re-run:  {retry}"
+            )],
+        );
+    };
     let Some(branch) = line(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]) else {
         return refuse(
             "HEAD is detached".into(),
@@ -288,12 +582,7 @@ fn plan(dir: &Path, store: &ObjectStore, purged: &Purged) -> Result<Plan, CliErr
         .filter(|r| **r != own && *r != "refs/stash")
         .map(|r| (r.clone(), r.clone()))
         .collect();
-    // Only the last of these has a ref.
-    for stash in lines(dir, &["stash", "list", "--format=%gd %H"])? {
-        if let Some((name, commit)) = stash.split_once(' ') {
-            others.push((name.to_owned(), commit.to_owned()));
-        }
-    }
+    others.extend(look.stashes.iter().cloned());
     // And other working trees may have one checked out without a branch.
     let mut tree = PathBuf::new();
     for entry in lines(dir, &["worktree", "list", "--porcelain"])? {
@@ -321,9 +610,7 @@ fn plan(dir: &Path, store: &ObjectStore, purged: &Purged) -> Result<Plan, CliErr
         }
     }
 
-    // Git names files from its own top.
-    let below = git(dir, &["rev-parse", "--show-prefix"]).unwrap_or_default();
-    let below = below.trim_end_matches('\n');
+    let below = look.below.as_str();
     let is_store = |path: &str| {
         path.strip_prefix(below)
             .is_some_and(|p| p == ".avcs" || p.starts_with(".avcs/"))
@@ -339,6 +626,11 @@ fn plan(dir: &Path, store: &ObjectStore, purged: &Purged) -> Result<Plan, CliErr
         let more: Vec<String> = changed.iter().filter(|p| !is_undone(p)).cloned().collect();
         let detail = if !more.is_empty() {
             format!("it changes {}, which no undone op covers", more.join(", "))
+        } else if let Some(other) = look.commits.get(commit).and_then(|all| {
+            all.iter()
+                .find(|v| look.is(v, Kind::Other) || look.is(v, Kind::Empty))
+        }) {
+            format!("it has a version of {} that avcs does not have", other.path)
         } else if !leaking.contains(commit) && !changed.iter().all(|p| is_store(p))
             || changed.is_empty()
         {
@@ -400,6 +692,8 @@ fn remove(
     branch: &str,
     to: Option<&str>,
     commits: &[String],
+    named: &str,
+    left_by: &mut dyn FnMut() -> Result<Left, CliError>,
     output: &mut Output,
 ) -> bool {
     let names: Vec<String> = commits
@@ -446,12 +740,16 @@ fn remove(
     };
     git(dir, &["gc", "--prune=now", "--quiet"]);
 
-    let left: Vec<String> = commits
+    let still = left_by();
+    let mut left: Vec<String> = commits
         .iter()
         .filter(|c| git(dir, &["cat-file", "-e", &format!("{c}^{{commit}}")]).is_some())
         .map(|c| short(dir, c))
         .collect();
-    let pruned = match left.is_empty() {
+    if let Ok(still) = &still {
+        left.extend(still.names.iter().map(|name| short(dir, name)));
+    }
+    let pruned = match left.is_empty() && still.is_ok() {
         true => ", and pruned the objects",
         false => "",
     };
@@ -475,36 +773,174 @@ fn remove(
         output.say("  Check `git fsck --lost-found`, other worktrees, and `git reflog --all`, then re-check with `git log --all -S '<the secret>'`.");
         output.failed = true;
     }
+    match still {
+        Ok(still) => tell_unsure(&still, named, output),
+        Err(e) => {
+            output.say(format!(
+                "  WARNING: whether git still has them could not be told: {e}"
+            ));
+            output.say(LOOK);
+            output.failed = true;
+        }
+    }
     true
 }
 
-/// Take what was purged out of git too, or tell what is left there. Returns whether the person was
-/// told that the file is still on disk.
+/// How to look for it without AVCS.
+const LOOK: &str = "  Look for it yourself:  git log --all --reflog -S '<the secret>'";
+
+/// Tell what git may still have, if that is not sure.
+fn tell_unsure(left: &Left, named: &str, output: &mut Output) {
+    if left.others > 0 {
+        output.say(format!(
+            "git: {} version(s) of {named} in git are not in avcs, so whether they hold the secret as well could not be told.",
+            left.others
+        ));
+    }
+    if left.is_open {
+        output.say(format!(
+            "git: the bytes are gone here, so git was only asked about {named} — whether it has them elsewhere could not be told."
+        ));
+    }
+    if left.others > 0 || left.is_open {
+        output.say(LOOK);
+    }
+}
+
+/// The directory of the store, if that belongs to another repository of git than `dir`.
+pub fn other_git(dir: &Path, store: &ObjectStore) -> Option<PathBuf> {
+    let home = store.root().parent()?;
+    let is_same = git::common_dir(home) == git::common_dir(dir);
+    // One that does not answer may be another one.
+    let is_silent =
+        || silent(home).is_some() && home.canonicalize().ok() != dir.canonicalize().ok();
+    (!is_same || is_silent()).then(|| home.to_path_buf())
+}
+
+/// Tell what the repository of git at `home` has. Nothing is changed there.
+fn tell_elsewhere(home: &Path, store: &ObjectStore, purged: &Purged, output: &mut Output) {
+    let shown = home.display();
+    let found = Look::at(home, store, purged).and_then(|look| {
+        let Some(mut look) = look else {
+            return Ok(None);
+        };
+        let has_commit = !matches!(plan(&look, purged)?, Plan::Nothing);
+        let left = look.left(purged)?;
+        Ok(Some((has_commit, left, look.named())))
+    });
+    let (has_commit, left, named) = match found {
+        Ok(None) => return,
+        Ok(Some(found)) => found,
+        Err(e) => {
+            output.say(format!(
+                "git: the store is in {shown}, and whether git has those bytes there could not be told: {e}"
+            ));
+            output.say(LOOK);
+            return;
+        }
+    };
+    if has_commit || !left.names.is_empty() {
+        output.say(format!(
+            "git: the store is in {shown}, and git still has those bytes there. avcs did NOT remove them."
+        ));
+        output.say(format!(
+            "  Go there, then run:  avcs undo --purge {}",
+            purged.operations.join(" ")
+        ));
+    } else if left.others > 0 || left.is_open {
+        output.say(format!(
+            "git: the store is in {shown}, which has a git of its own:"
+        ));
+        tell_unsure(&left, &named, output);
+    }
+}
+
+/// Take what was purged out of git too, or tell what is left there. `elsewhere` is what
+/// [`other_git`] found. Returns whether the person was told that the file is still on disk.
 pub fn settle_git(
+    dir: &Path,
+    elsewhere: Option<&Path>,
+    store: &ObjectStore,
+    purged: &Purged,
+    is_kept: bool,
+    output: &mut Output,
+) -> bool {
+    let is_told = settle_here(dir, store, purged, is_kept, output);
+    if let Some(home) = elsewhere {
+        tell_elsewhere(home, store, purged, output);
+    }
+    is_told
+}
+
+fn settle_here(
     dir: &Path,
     store: &ObjectStore,
     purged: &Purged,
     is_kept: bool,
     output: &mut Output,
 ) -> bool {
-    let refusal = match plan(dir, store, purged) {
-        Ok(Plan::Nothing) => return false,
-        Ok(_) if is_kept => {
-            output.say("git: --no-git — git still holds its own copy of those bytes, and clearing it is on you.");
-            output.say(format!(
-                "  When you want avcs to try:  avcs undo --purge {}",
-                purged.operations.join(" ")
-            ));
+    let kept = |output: &mut Output| {
+        output.say("git: --no-git — git still holds its own copy of those bytes, and clearing it is on you.");
+        output.say(format!(
+            "  When you want avcs to try:  avcs undo --purge {}",
+            purged.operations.join(" ")
+        ));
+        false
+    };
+    let found = Look::at(dir, store, purged).and_then(|look| {
+        let Some(mut look) = look else {
+            return Ok(None);
+        };
+        let plan = plan(&look, purged)?;
+        let left = match plan {
+            Plan::Nothing => look.left(purged)?,
+            _ => Left::default(),
+        };
+        Ok(Some((look, plan, left)))
+    });
+    let refusal = match found {
+        Ok(None) => return false,
+        Ok(Some((look, Plan::Nothing, left))) => {
+            let named = look.named();
+            if !left.names.is_empty() && is_kept {
+                kept(output);
+            } else if !left.names.is_empty() {
+                let names: Vec<String> = left.names.iter().map(|name| short(dir, name)).collect();
+                output.say("git: git still has those bytes, and avcs did NOT remove them — no branch, tag or stash has them in these files.");
+                output.say(format!("  They are {}: staged, in a commit that only a reflog leads to, in another file, or not in use.", names.join(", ")));
+                output.say("  Unstage them if `git status` shows them. If you need no old commit of the reflog, let git forget those:");
+                output.say("    git reflog expire --expire-unreachable=now HEAD <the branch> && git gc --prune=now");
+                output.say(format!(
+                    "  Then confirm it worked, as this must fail:  git cat-file -e {}",
+                    left.names[0]
+                ));
+            }
+            tell_unsure(&left, &named, output);
             return false;
         }
-        Ok(Plan::Remove {
-            branch,
-            to,
-            commits,
-        }) => {
-            return remove(dir, &branch, to.as_deref(), &commits, output);
+        Ok(Some(_)) if is_kept => return kept(output),
+        Ok(Some((
+            mut look,
+            Plan::Remove {
+                branch,
+                to,
+                commits,
+            },
+            _,
+        ))) => {
+            let named = look.named();
+            let mut left = || look.left(purged);
+            return remove(
+                dir,
+                &branch,
+                to.as_deref(),
+                &commits,
+                &named,
+                &mut left,
+                output,
+            );
         }
-        Ok(Plan::Refuse(refusal)) => refusal,
+        Ok(Some((_, Plan::Refuse(refusal), _))) => refusal,
         // The rest is done, so this must not look as if it was not.
         Err(e) => Refusal {
             because: "what git has could not be told".into(),

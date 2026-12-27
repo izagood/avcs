@@ -3,9 +3,10 @@
 use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
 
 use crate::error::CliError;
 
@@ -104,19 +105,109 @@ pub fn line(dir: &Path, args: &[&str]) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-/// The name that git has for `content` as the file `path` of `dir`.
-pub fn name_of(dir: &Path, path: &str, content: &[u8]) -> Option<String> {
+/// Run `git <args>` in `dir` with `input`, and let `read` have what it prints.
+fn feed<T>(
+    dir: &Path,
+    args: &[&str],
+    input: &[u8],
+    read: impl FnOnce(&mut dyn BufRead) -> Option<T>,
+) -> Option<T> {
     let mut git = command(dir)
         .ok()?
-        .args(["hash-object", "--stdin", "--path", path])
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .ok()?;
-    let fed = git.stdin.take()?.write_all(content);
-    let done = git.wait_with_output().ok()?;
-    let is_done = fed.is_ok() && done.status.success();
-    is_done.then(|| String::from_utf8_lossy(&done.stdout).trim().to_owned())
+    let (to, from) = (git.stdin.take(), git.stdout.take());
+    // At the same time, as git may print before it has read everything.
+    let (is_fed, found) = thread::scope(|scope| {
+        let feeding = scope.spawn(move || to.is_some_and(|mut to| to.write_all(input).is_ok()));
+        let found = from.and_then(|from| read(&mut BufReader::new(from)));
+        (feeding.join().unwrap_or(false), found)
+    });
+    let is_done = git.wait().is_ok_and(|status| status.success());
+    found.filter(|_| is_fed && is_done)
+}
+
+/// The name that git has for `content` as the file `path` of `dir`.
+pub fn name_of(dir: &Path, path: &str, content: &[u8]) -> Option<String> {
+    let args = ["hash-object", "--stdin", "--path", path];
+    let mut name = String::new();
+    feed(dir, &args, content, |from| {
+        from.read_to_string(&mut name).ok()
+    })?;
+    Some(name.trim().to_owned())
+}
+
+/// Those of the objects `names` that git still has and that are not empty. Whether anything leads to
+/// them does not matter.
+pub fn present(dir: &Path, names: &[&str]) -> Option<Vec<String>> {
+    if names.is_empty() {
+        return Some(Vec::new());
+    }
+    let input = names.join("\n") + "\n";
+    let mut text = String::new();
+    feed(
+        dir,
+        &["cat-file", "--batch-check"],
+        input.as_bytes(),
+        |from| from.read_to_string(&mut text).ok(),
+    )?;
+    let there = text.lines().filter_map(|line| {
+        let (name, rest) = line.split_once(' ')?;
+        (rest != "missing" && !rest.ends_with(" 0")).then(|| name.to_owned())
+    });
+    Some(there.collect())
+}
+
+/// Give `each` the objects `names` and their contents, as far as git has them.
+pub fn contents(dir: &Path, names: &[&str], mut each: impl FnMut(&str, &[u8])) -> Option<()> {
+    if names.is_empty() {
+        return Some(());
+    }
+    let input = names.join("\n") + "\n";
+    feed(dir, &["cat-file", "--batch"], input.as_bytes(), |from| {
+        let (mut line, mut content) = (String::new(), Vec::new());
+        for name in names {
+            line.clear();
+            from.read_line(&mut line).ok()?;
+            let (_, rest) = line.trim_end().split_once(' ')?;
+            if rest == "missing" {
+                continue;
+            }
+            let size: usize = rest.rsplit(' ').next()?.parse().ok()?;
+            // And the end of the line after it.
+            content.resize(size + 1, 0);
+            from.read_exact(&mut content).ok()?;
+            each(name, &content[..size]);
+        }
+        Some(())
+    })
+}
+
+/// The directory that all working trees of the repository that `dir` belongs to have in common.
+pub fn common_dir(dir: &Path) -> Option<PathBuf> {
+    let common = line(dir, &["rev-parse", "--git-common-dir"])?;
+    fs::canonicalize(dir.join(common)).ok()
+}
+
+/// Where `dir` is in the repository that it belongs to: empty, or a path that ends in `/`.
+pub fn below(dir: &Path) -> Option<String> {
+    if line(dir, &["rev-parse", "--is-inside-work-tree"]).as_deref() == Some("true") {
+        let below = git(dir, &["rev-parse", "--show-prefix"])?;
+        return Some(below.trim_end_matches('\n').to_owned());
+    }
+    // Git does not tell without a working tree.
+    let Some(Found::At(top)) = find(dir) else {
+        return None;
+    };
+    let dir = fs::canonicalize(dir).ok()?;
+    let below = dir.strip_prefix(top).ok()?.to_str()?;
+    Some(match below.is_empty() {
+        true => String::new(),
+        false => format!("{below}/"),
+    })
 }
 
 /// The branch that is checked out.
@@ -140,9 +231,7 @@ pub fn is_in_repo(dir: &Path) -> bool {
 
 /// The main working tree of the repository that `dir` belongs to, unless it is `dir`.
 pub fn main_checkout(dir: &Path) -> Option<PathBuf> {
-    let common = line(dir, &["rev-parse", "--git-common-dir"])?;
-    let main = fs::canonicalize(dir.join(common)).ok()?;
-    let main = main.parent()?.to_path_buf();
+    let main = common_dir(dir)?.parent()?.to_path_buf();
     (fs::canonicalize(dir).ok()? != main).then_some(main)
 }
 
