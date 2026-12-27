@@ -147,8 +147,8 @@ impl Trust {
         members.is_none_or(|m| m.signed_by_any("protection", rules))
     }
 
-    /// Whether two actors are the same person; see [`Admins::same_person`].
-    pub(crate) fn same_person(&self, a: &str, b: &str) -> bool {
+    /// Whether two actors are the same person: members who share a key are.
+    pub fn same_person(&self, a: &str, b: &str) -> bool {
         a == b || self.members.as_ref().is_some_and(|m| m.same_person(a, b))
     }
 }

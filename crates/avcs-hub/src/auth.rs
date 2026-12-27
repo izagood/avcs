@@ -7,6 +7,7 @@ use avcs_core::CoreError;
 use avcs_core::identity::{public_key_from_private, sign_message};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde_json::{Value as Json, json};
 
 use crate::HubError;
 
@@ -43,6 +44,12 @@ impl Signer {
             key_id,
             private_key,
         })
+    }
+
+    /// What an object or a request has as its `sig` if this one signs `message`.
+    pub(crate) fn sig(&self, message: &str) -> Result<Json, HubError> {
+        let sig = sign_message(&self.private_key, message)?;
+        Ok(json!({ "keyId": self.key_id, "alg": "ed25519", "sig": sig }))
     }
 
     /// The value of the `Authorization` header for one request. `hash` is the SHA-256 of the body

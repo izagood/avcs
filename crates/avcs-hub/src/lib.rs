@@ -7,6 +7,8 @@
 mod auth;
 mod client;
 mod error;
+mod events;
+mod integrate;
 mod oids;
 mod pull;
 mod push;
@@ -14,5 +16,7 @@ mod push;
 pub use auth::{Signer, token_from_env};
 pub use client::{Address, Hub, Retry};
 pub use error::HubError;
+pub use events::News;
+pub use integrate::{Submission, lacking};
 pub use pull::{Copied, PullOptions, Pulled, apply_due, pull_from_store};
 pub use push::{PushOptions, Pushed, Refused};
