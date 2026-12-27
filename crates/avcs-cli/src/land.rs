@@ -5,8 +5,9 @@ use std::time::Duration;
 
 use avcs_core::identity::sign_message;
 use avcs_hub::{Hub, Submission, lacking};
+use avcs_objects::OperationStatus;
 use avcs_reducer::conflict_id_for;
-use avcs_repo::{Finalize, Refusal, Verdict, Writer, finalize, finalize_message};
+use avcs_repo::{Finalize, Fold, Refusal, Trust, Verdict, Writer, finalize, finalize_message};
 use avcs_store::ObjectStore;
 use serde_json::{Map, Value as Json, json};
 
@@ -15,7 +16,7 @@ use crate::args::Args;
 use crate::commands::here;
 use crate::error::CliError;
 use crate::hub::{connect, known_url, pull_with, push_to, sync_with, url_of};
-use crate::keys::Keys;
+use crate::keys::{Keys, UNNAMED};
 use crate::open::open_to_write;
 use crate::views::fold;
 
@@ -181,6 +182,7 @@ enum Landing {
     Landed {
         head: String,
         via: &'static str,
+        left_out: LeftOut,
     },
     /// The conflicts to decide, each with its id, key and reason.
     Conflict(Vec<[String; 3]>),
@@ -188,6 +190,52 @@ enum Landing {
     Rejected(String),
     /// Somebody else was first. That is worth another attempt.
     Again(String),
+}
+
+/// How many operations of the view are not in the head, because they do not count.
+#[derive(Default)]
+struct LeftOut {
+    /// Those by whoever lands, or by nobody in particular.
+    own: usize,
+    others: usize,
+}
+
+impl LeftOut {
+    /// What `fold` holds back, for `by` who lands it.
+    fn of(store: &ObjectStore, fold: &Fold, by: &str) -> Result<Self, CliError> {
+        let held = fold.reduction.statuses.iter();
+        let held = held.filter(|(_, status)| **status == OperationStatus::Quarantined);
+        let mut held = held.map(|(oid, _)| oid).peekable();
+        let mut found = Self::default();
+        if held.peek().is_none() {
+            return Ok(found);
+        }
+        let trust = Trust::load(store)?;
+        for oid in held {
+            let op = store.get(oid)?;
+            let actor = op.get("actor").and_then(|a| a.str_field("id"));
+            let unnamed = actor.is_none_or(|id| id.is_empty() || id == UNNAMED);
+            match unnamed || actor.is_some_and(|id| trust.same_person(id, by)) {
+                true => found.own += 1,
+                false => found.others += 1,
+            }
+        }
+        Ok(found)
+    }
+
+    fn tell(&self, output: &mut Output) {
+        let Self { own, others } = self;
+        if own + others == 0 {
+            return;
+        }
+        output.note(format!(
+            "{} operation(s) do not count and are not in the head: {own} of yours, {others} of others",
+            own + others
+        ));
+        output.note_more(
+            "look at them with `avcs promote`; once a reviewer has promoted those that are fine, land again",
+        );
+    }
 }
 
 /// `avcs land`
@@ -218,11 +266,22 @@ pub fn land(args: &Args, output: &mut Output) -> Result<(), CliError> {
             None => land_here(&store, view, summary, &by, output)?,
         };
         let (what, detail, next): (_, _, &[&str]) = match &landing {
-            Landing::Landed { head, via } => {
+            Landing::Landed {
+                head,
+                via,
+                left_out,
+            } => {
+                // Whoever reads only this line must not take it that everything is in.
+                let what = match left_out.own {
+                    0 => "✓ landed".to_owned(),
+                    own => format!("✗ landed without {own} operation(s) of yours"),
+                };
                 output.say(format!(
-                    "✓ landed — head is now {}… ({attempt} attempt(s), via {via})",
+                    "{what} — head is now {}… ({attempt} attempt(s), via {via})",
                     short(head, 24)
                 ));
+                left_out.tell(output);
+                output.failed = left_out.own > 0;
                 return Ok(());
             }
             Landing::Again(why) => {
@@ -306,15 +365,10 @@ fn recovery_for(reason: &str) -> &'static [&'static str] {
     }
 }
 
-/// The conflicts of `view`, which nobody has to make a checkpoint of before they are decided.
-fn conflicts(
-    store: &ObjectStore,
-    view: &str,
-    output: &mut Output,
-) -> Result<Vec<[String; 3]>, CliError> {
-    let fold = fold(store, view, None, output)?;
+/// The conflicts of a view, which nobody has to make a checkpoint of before they are decided.
+fn conflicts(fold: Fold) -> Vec<[String; 3]> {
     let all = fold.reduction.conflicts.into_iter();
-    Ok(all.map(|c| [c.id, c.key, c.reason]).collect())
+    all.map(|c| [c.id, c.key, c.reason]).collect()
 }
 
 fn land_here(
@@ -324,7 +378,9 @@ fn land_here(
     by: &str,
     output: &mut Output,
 ) -> Result<Landing, CliError> {
-    let open = conflicts(store, view, output)?;
+    let fold = fold(store, view, None, output)?;
+    let left_out = LeftOut::of(store, &fold, by)?;
+    let open = conflicts(fold);
     if !open.is_empty() {
         return Ok(Landing::Conflict(open));
     }
@@ -347,6 +403,7 @@ fn land_here(
         Verdict::Finalized => Landing::Landed {
             head: checkpoint,
             via: "local",
+            left_out,
         },
         Verdict::Refused(why @ Refusal::HeadMoved { .. }) => Landing::Again(why.to_string()),
         Verdict::Refused(why) => Landing::Rejected(why.to_string()),
@@ -363,7 +420,7 @@ fn land_there(
     output: &mut Output,
 ) -> Result<Landing, CliError> {
     sync_with(store, remote, hub, output)?;
-    let open = conflicts(store, view, output)?;
+    let open = conflicts(fold(store, view, None, output)?);
     if !open.is_empty() {
         return Ok(Landing::Conflict(open));
     }
@@ -382,6 +439,7 @@ fn land_there(
                 true => "local",
                 false => "hub",
             },
+            left_out: LeftOut::default(),
         },
         "conflict" => {
             let packet = &answer["packet"];

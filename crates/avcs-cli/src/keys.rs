@@ -25,6 +25,9 @@ use crate::plain::word;
 use crate::roots::Roots;
 use crate::setup::{config_of, configured_actor};
 
+/// The author of what is committed while nobody is named.
+pub const UNNAMED: &str = "human:cli";
+
 /// The keys that can be used in one store. Those of this device sign. One in the store itself may
 /// have come with the store, so it does not.
 pub struct Keys<'s> {
@@ -107,7 +110,7 @@ impl<'s> Keys<'s> {
                     }
                 }
             }
-            return Ok(actor("human:cli"));
+            return Ok(actor(UNNAMED));
         };
         let config = config_of(self.store)?;
         let set = |variable: &str, key: &str| {

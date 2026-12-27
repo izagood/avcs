@@ -238,6 +238,84 @@ test("land 와 submit 은 두 구현이 같은 답을 내고 같은 파일을 he
   }
 });
 
+test("허브 없이 land 하면 head 에 넣지 않은 작업을 알리고, 자기 작업이 빠졌으면 1 로 끝난다", async () => {
+  const root = { keyId: "root", ...generateKeypair() };
+  const dir = fresh();
+  await mkdir(dir);
+  const repo = await Repo.init(dir);
+  const env = { AVCS_CONFIG_HOME: fresh(), AVCS_ACTOR: "" };
+  const go = (...args: string[]): Promise<Ran> => rust(args, dir, env);
+  const ok = async (...args: string[]): Promise<Ran> => {
+    const ran = await go(...args);
+    assert.equal(ran.code, 0, `${args.join(" ")}: ${ran.err}`);
+    return ran;
+  };
+  const land = (): Promise<Ran> => go("land", "--as", actor.id);
+  /** head 를 이루는 작업들이 쓴 파일. */
+  const inHead = async (): Promise<string[]> => {
+    const head = (await repo.store.get((await repo.protectedHead("main"))!)) as unknown as { headOps: string[] };
+    const [todo, seen, paths] = [[...head.headOps], new Set<string>(), new Set<string>()];
+    for (let oid = todo.pop(); oid; oid = todo.pop()) {
+      if (seen.has(oid)) continue;
+      seen.add(oid);
+      const op = (await repo.store.get(oid)) as unknown as { causalDeps: string[]; body: { path: string } };
+      todo.push(...op.causalDeps);
+      paths.add(op.body.path);
+    }
+    return [...paths].sort();
+  };
+  /** 서명할 키가 없는 곳에서 커밋한다. */
+  const unsigned = async (path: string, by: string): Promise<string> => {
+    const before = new Set(await repo.store.listOids("operation"));
+    await writeFile(join(dir, path), `${path}\n`);
+    const done = await ts(["commit", "-m", path, "--author", by], dir, { AVCS_CONFIG_HOME: fresh(), AVCS_ACTOR: "" });
+    assert.equal(done.code, 0, done.err);
+    const [made, ...more] = (await repo.store.listOids("operation")).filter((oid) => !before.has(oid));
+    assert.ok(made && more.length === 0);
+    assert.equal(((await repo.store.get(made)) as unknown as { sig?: unknown }).sig, undefined);
+    return made;
+  };
+  const landed = /^✓ landed — head is now checkpoint_\w+… \(1 attempt\(s\), via local\)\n$/;
+  const without = (n: number): RegExp => new RegExp(`^✗ landed without ${n} operation\\(s\\) of yours — head is now checkpoint_\\w+… \\(1 attempt\\(s\\), via local\\)\\n$`);
+  const told = (own: number, others: number): string =>
+    `avcs: ${own + others} operation(s) do not count and are not in the head: ${own} of yours, ${others} of others\n` +
+    "  look at them with `avcs promote`; once a reviewer has promoted those that are fine, land again\n";
+  const check = async (what: string, out: RegExp, err: string, code: number, tree: string[]): Promise<void> => {
+    const ran = await land();
+    assert.match(ran.out, out, what);
+    assert.deepEqual([ran.err, ran.code], [err, code], what);
+    assert.deepEqual(await inHead(), tree, what);
+  };
+
+  await ok("key", "provision", actor.id);
+  await repo.registerMembership({ actorId: actor.id, publicKey: (await ok("key", "show", actor.id)).out, role: "admin", actorKind: "human", root });
+  await repo.registerMembership({ actorId: "human:b", publicKey: generateKeypair().publicKey, role: "proposer", actorKind: "human", root });
+  const rootFile = join(scratch, "land-root.pub");
+  await writeFile(rootFile, root.publicKey);
+  await ok("root", "add", rootFile);
+
+  await writeFile(join(dir, "a.txt"), "a.txt\n");
+  await ok("commit", "-m", "a", "--author", actor.id);
+  await check("빠진 것이 없음", landed, "", 0, ["a.txt"]);
+
+  // 남의 작업만 빠졌으면 알리기만 한다.
+  const theirs = await unsigned("c.txt", "human:b");
+  await check("남의 것", landed, told(0, 1), 0, ["a.txt"]);
+
+  const mine = await unsigned("b.txt", actor.id);
+  await check("둘 다", without(1), told(1, 1), 1, ["a.txt"]);
+  await ok("promote", theirs, "--as", actor.id, "--reason", "fine");
+  await check("자기 것", without(1), told(1, 0), 1, ["a.txt", "c.txt"]);
+  await ok("promote", mine, "--as", actor.id, "--reason", "fine");
+  await check("promote 뒤", landed, "", 0, ["a.txt", "b.txt", "c.txt"]);
+
+  // 이름 없이 커밋한 것은 남의 것이라고 할 수 없다.
+  const nobodys = await unsigned("d.txt", "human:cli");
+  await check("이름 없음", without(1), told(1, 0), 1, ["a.txt", "b.txt", "c.txt"]);
+  await ok("undo", nobodys, "--reason", "not needed");
+  await check("undo 뒤", landed, "", 0, ["a.txt", "b.txt", "c.txt"]);
+});
+
 /** `sync --watch` 를 띄운다. `until` 은 표준 오류의 JSON 줄에서 조건에 맞는 것이 나올 때까지 기다린다. */
 function watching(bin: string, args: string[], cwd: string, home: string) {
   const child = spawn(bin, args, { cwd, env: { ...process.env, AVCS_CONFIG_HOME: home, NODE_NO_WARNINGS: "1" } });
