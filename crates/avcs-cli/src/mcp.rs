@@ -15,14 +15,14 @@ use crate::error::CliError;
 use crate::keys::Keys;
 use crate::open::open_to_write;
 use crate::setup::ignore_caches;
-use crate::views::ready_at;
+use crate::views::ready_in;
 
 struct Device;
 
 impl Host for Device {
     fn open(&self, dir: &Path) -> Result<ObjectStore, String> {
         let mut output = Output::default();
-        let store = ready_at(dir, &mut output);
+        let store = ready_in(dir, &mut output);
         // Stdout is for the protocol.
         eprint!("{}", output.err);
         store.map_err(|e| e.to_string())

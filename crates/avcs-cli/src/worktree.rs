@@ -28,18 +28,44 @@ pub fn checkout(args: &Args, output: &mut Output) -> Result<(), CliError> {
     let at = args.needed_value("--at")?;
     let store = ready(output)?;
     ignore_caches(&store)?;
-    let mut view = args.name(1).unwrap_or("main").to_owned();
+    let (written, what) = write_view(
+        &store,
+        &here()?,
+        args.name(1),
+        at,
+        args.has("--force"),
+        output,
+    )?;
+    output.say(format!(
+        "checked out {} file(s) from {what}",
+        written.files.len()
+    ));
+    tell_checkout(&written, &what, output);
+    Ok(())
+}
+
+/// Write the files of `view`, or of the checkpoint `at`, into `dir`, the working directory of
+/// `store`. Also returns what they are of.
+pub fn write_view(
+    store: &ObjectStore,
+    dir: &Path,
+    named: Option<&str>,
+    at: Option<&str>,
+    force: bool,
+    output: &mut Output,
+) -> Result<(Written, String), CliError> {
+    let mut view = named.unwrap_or("main").to_owned();
     let (fold, what) = match at {
-        None => (fold(&store, &view, None, output)?, view.clone()),
+        None => (fold(store, &view, None, output)?, view.clone()),
         Some(at) => {
-            let found = fold_checkpoint(&store, at, &view)?;
+            let found = fold_checkpoint(store, at, &view)?;
             let (of, fold) = found.ok_or_else(|| {
                 CliError::told(format!(
                     "nothing was written: what is here does not give the files that {at} was made of — \
                      pull again, or something was decided otherwise since"
                 ))
             })?;
-            if args.name(1).is_some() && of != view {
+            if named.is_some() && of != view {
                 return Err(CliError::told(format!(
                     "nothing was written: {at} is a checkpoint of {of}, not of {view}"
                 )));
@@ -49,13 +75,13 @@ pub fn checkout(args: &Args, output: &mut Output) -> Result<(), CliError> {
             (fold, format!("{view} at {short}…"))
         }
     };
-    let written = check_out(&store, &here()?, &fold.reduction, args.has("--force"));
-    let written = written.map_err(explained)?;
-    output.say(format!(
-        "checked out {} file(s) from {what}",
-        written.files.len()
-    ));
-    tell(&written, output);
+    let written = check_out(store, dir, &fold.reduction, force).map_err(explained)?;
+    Ok((written, what))
+}
+
+/// Tell what a person should know about the files that were written from `view`.
+pub fn tell_checkout(written: &Written, view: &str, output: &mut Output) {
+    tell(written, output);
     for one in &written.shared {
         let (state, why) = state_of(one);
         if state != READY || !one.missing.is_empty() {
@@ -71,7 +97,6 @@ pub fn checkout(args: &Args, output: &mut Output) -> Result<(), CliError> {
             some(kept).join(", ")
         ));
     }
-    Ok(())
 }
 
 /// `avcs commit`

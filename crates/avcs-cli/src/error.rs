@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use avcs_hub::HubError;
 use avcs_repo::{CaptureError, CheckoutError, RepoError, WriteError};
 use avcs_store::StoreError;
 
@@ -32,6 +33,9 @@ pub enum CliError {
     /// What is in a directory was not committed.
     #[error(transparent)]
     Capture(#[from] CaptureError),
+    /// Something with a hub, or with the store of a peer, failed.
+    #[error(transparent)]
+    Hub(#[from] HubError),
     /// Several lines for the person, none of which is empty.
     #[error("{}", .0.join("\n"))]
     Lines(Vec<String>),

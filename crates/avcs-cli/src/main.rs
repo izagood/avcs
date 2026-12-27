@@ -10,6 +10,7 @@ mod decide;
 mod error;
 mod git;
 mod govern;
+mod hub;
 mod keys;
 mod mcp;
 mod members;
@@ -41,6 +42,13 @@ impl Output {
     /// Print a line. It stays one line of plain text, whatever a name or a description in it holds.
     fn say(&mut self, line: impl AsRef<str>) {
         self.out.push_str(&plain(line.as_ref()));
+        self.out.push('\n');
+    }
+
+    /// Print `cells` on one line, with tabs between them.
+    fn row(&mut self, cells: &[&str]) {
+        let cells: Vec<_> = cells.iter().map(|cell| plain(cell)).collect();
+        self.out.push_str(&cells.join("\t"));
         self.out.push('\n');
     }
 

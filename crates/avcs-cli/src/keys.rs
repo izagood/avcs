@@ -412,86 +412,15 @@ fn import(keys: &Keys, args: &Args, output: &mut Output) -> Result<(), CliError>
             "usage: avcs key import <repo-dir | key-file> [--as <actor-id>] [--repo] [--force]",
         )
     })?;
-    let named = args.value("--as");
-    let file = key_file(source, named)?;
-    if !file.exists() {
-        return Err(CliError::told(format!(
-            "no such key file: {}",
-            file.display()
-        )));
-    }
-    let json: Option<Json> = fs::read(&file)
-        .ok()
-        .and_then(|raw| serde_json::from_slice(&raw).ok());
-    let json = json
-        .ok_or_else(|| CliError::told(format!("key file is not valid JSON: {}", file.display())))?;
-    let says = json["actorId"].as_str().filter(|id| !id.is_empty());
-    let id = says.or(named);
-    let (Some(id), Some(private_key)) = (id, json["privateKey"].as_str()) else {
-        return Err(CliError::told(format!(
-            "not an avcs key file (expected {{ actorId, privateKey }}): {}",
-            file.display()
-        )));
-    };
-    // Whose key is replaced must be what the person sees, not only what is in the file.
-    let stem = file.file_name().and_then(|name| name.to_str());
-    let stem = stem.and_then(|name| name.strip_suffix(".json"));
-    for (called, what) in [
-        (named, "--as"),
-        (stem.filter(|_| says.is_some()), "its name"),
-    ] {
-        if let Some(called) = called.filter(|called| *called != id) {
-            return Err(CliError::Lines(vec![
-                format!(
-                    "nothing was imported: {} says that it is a key of {id}, but {what} says {called}",
-                    file.display()
-                ),
-                format!(
-                    "  if it is your key of {id}, import a copy that is called {}, with --as {} or \
-                     without --as",
-                    word(&format!("{id}.json")),
-                    word(id)
-                ),
-            ]));
-        }
-    }
-    let public = public_key_from_private(private_key)
-        .map_err(|e| CliError::told(format!("{}: {e}", file.display())))?;
-    let kind = json["actorKind"]
-        .as_str()
-        .map_or_else(|| kind_of(id), str::to_owned);
-    let to = if args.has("--repo") {
-        &keys.own
-    } else {
-        &keys.machine
-    };
-    let key = KeyFile {
-        actor_id: id.to_owned(),
-        private_key: private_key.to_owned(),
-        actor_kind: Some(kind.clone()),
-    };
-    let path = to.path(id)?;
-    // One that cannot even be read is another one.
-    let held = to.load(id).ok().flatten();
-    let held = held.and_then(|key| public_key_from_private(&key.private_key).ok());
-    if held.as_ref() != Some(&public) {
-        if args.has("--force") {
-            to.save(&key)?;
-        } else if to.save_new(&key)?.is_none() {
-            let mut lines = vec![format!(
-                "nothing was imported: {} already holds something else for {id} — keep a copy of it if it may \
-                 still be needed, and replace it with --force",
-                path.display()
-            )];
-            if !args.has("--repo") {
-                lines.push("  or keep both, and use this one in this repo only:".into());
-                lines.extend(keys.apart(id, &std::path::absolute(&file).unwrap_or(file)));
-            }
-            return Err(CliError::Lines(lines));
-        }
-    }
-    keys.list_public(id, &kind, private_key, false, output)?;
-    output.say(match args.has("--repo") {
+    let is_own = args.has("--repo");
+    let (id, path) = keys.take(
+        source,
+        args.value("--as"),
+        is_own,
+        args.has("--force"),
+        output,
+    )?;
+    output.say(match is_own {
         true => format!("imported signing key for {id} into this repo only"),
         false => format!(
             "imported signing key for {id} into the machine keystore ({})",
@@ -499,6 +428,97 @@ fn import(keys: &Keys, args: &Args, output: &mut Output) -> Result<(), CliError>
         ),
     });
     Ok(())
+}
+
+impl Keys<'_> {
+    /// Take the key that `source` stands for as one of this device, or of the store only if `is_own`.
+    /// Returns whose it is, and the file that it is in now.
+    pub fn take(
+        &self,
+        source: &str,
+        named: Option<&str>,
+        is_own: bool,
+        force: bool,
+        output: &mut Output,
+    ) -> Result<(String, PathBuf), CliError> {
+        let keys = self;
+        let file = key_file(source, named)?;
+        if !file.exists() {
+            return Err(CliError::told(format!(
+                "no such key file: {}",
+                file.display()
+            )));
+        }
+        let json: Option<Json> = fs::read(&file)
+            .ok()
+            .and_then(|raw| serde_json::from_slice(&raw).ok());
+        let json = json.ok_or_else(|| {
+            CliError::told(format!("key file is not valid JSON: {}", file.display()))
+        })?;
+        let says = json["actorId"].as_str().filter(|id| !id.is_empty());
+        let id = says.or(named);
+        let (Some(id), Some(private_key)) = (id, json["privateKey"].as_str()) else {
+            return Err(CliError::told(format!(
+                "not an avcs key file (expected {{ actorId, privateKey }}): {}",
+                file.display()
+            )));
+        };
+        // Whose key is replaced must be what the person sees, not only what is in the file.
+        let stem = file.file_name().and_then(|name| name.to_str());
+        let stem = stem.and_then(|name| name.strip_suffix(".json"));
+        for (called, what) in [
+            (named, "--as"),
+            (stem.filter(|_| says.is_some()), "its name"),
+        ] {
+            if let Some(called) = called.filter(|called| *called != id) {
+                return Err(CliError::Lines(vec![
+                    format!(
+                        "nothing was imported: {} says that it is a key of {id}, but {what} says {called}",
+                        file.display()
+                    ),
+                    format!(
+                        "  if it is your key of {id}, import a copy that is called {}, with --as {} or \
+                     without --as",
+                        word(&format!("{id}.json")),
+                        word(id)
+                    ),
+                ]));
+            }
+        }
+        let public = public_key_from_private(private_key)
+            .map_err(|e| CliError::told(format!("{}: {e}", file.display())))?;
+        let kind = json["actorKind"]
+            .as_str()
+            .map_or_else(|| kind_of(id), str::to_owned);
+        let to = if is_own { &keys.own } else { &keys.machine };
+        let key = KeyFile {
+            actor_id: id.to_owned(),
+            private_key: private_key.to_owned(),
+            actor_kind: Some(kind.clone()),
+        };
+        let path = to.path(id)?;
+        // One that cannot even be read is another one.
+        let held = to.load(id).ok().flatten();
+        let held = held.and_then(|key| public_key_from_private(&key.private_key).ok());
+        if held.as_ref() != Some(&public) {
+            if force {
+                to.save(&key)?;
+            } else if to.save_new(&key)?.is_none() {
+                let mut lines = vec![format!(
+                    "nothing was imported: {} already holds something else for {id} — keep a copy of it if it may \
+                 still be needed, and replace it with --force",
+                    path.display()
+                )];
+                if !is_own {
+                    lines.push("  or keep both, and use this one in this repo only:".into());
+                    lines.extend(keys.apart(id, &std::path::absolute(&file).unwrap_or(file)));
+                }
+                return Err(CliError::Lines(lines));
+            }
+        }
+        keys.list_public(id, &kind, private_key, false, output)?;
+        Ok((id.to_owned(), path))
+    }
 }
 
 /// The key file that `source` stands for, which may be a repository or a store that has keys.

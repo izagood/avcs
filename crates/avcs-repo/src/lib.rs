@@ -60,4 +60,4 @@ pub use view::{
     fold_view_until,
 };
 pub use worktree::{CheckoutError, Written, check_out, export, file_content, project};
-pub use write::{Signer, WriteError, Writer, oid_of_content};
+pub use write::{Signer, WriteError, Writer, iso, oid_of_content};
