@@ -12,6 +12,7 @@ use serde_json::Value as Json;
 use crate::Output;
 use crate::args::Args;
 use crate::error::CliError;
+use crate::govern;
 use crate::open::{
     LEFT_BEHIND, open, open_to_write, settle, settle_and_tell, tell_no_root, tell_redactions,
     tell_unverified,
@@ -63,6 +64,16 @@ avcs <command>
   checkpoint <view> [-m msg]  freeze a verified state
   approve <checkpoint> [--view v] [--replaces <head>] [--as <id>] [--reason r] [--request-changes]
                               show what a checkpoint changes in the protected head; with --replaces, sign an approval
+  protection [--view v]       show the rules by which the head of a view moves
+  protection set [--view v] [--approvals n] [--owner-approval yes|no] [--checks <kind>,…|none]
+      [--finalize-role maintainer|admin] [--signed-ops yes|no] [--up-to-date yes|no] [--force-push yes|no]
+      [--bound-evidence yes|no] [--evidence-mode fresh|carry-disjoint|carry-always]
+      [--carry-approvals yes|no] [--reserve-ttl-ms n|default] [--as <id>]
+                              change those rules (admin); what is not named stays as it is
+  promote [<op-oid>…] [--as <id>] [--reason r]
+                              list the operations that do not count, or let some of them count (reviewer)
+  redact <blob-oid | op-oid> [--reason r] [--seen <name>] [--as <id>]
+                              show what evicting a content is about; with --seen, evict it for good (admin)
   metrics [view]              fold a view and print how long it took
   show <oid>                  dump an object
   version | --version | -v    print the avcs version
@@ -103,6 +114,9 @@ pub fn run(args: &Args, output: &mut Output) -> Result<(), CliError> {
         Some("root") => root(args, output)?,
         Some("approve") => approve::approve(args, output)?,
         Some("member") => members::member(args, output)?,
+        Some("protection") => govern::protection(args, output)?,
+        Some("promote") => govern::promote(args, output)?,
+        Some("redact") => govern::redact(args, output)?,
         Some("pack") => pack(output)?,
         Some("compact") => compact(args, output)?,
         Some("fsck") => fsck(args, output)?,
