@@ -73,14 +73,16 @@ pub fn signer(
     let key = public_key_from_private(&signer.private_key).map_err(told)?;
     let key = PublicKey::from_pem(&key).map_err(told)?;
     let all = memberships(store).map_err(told)?;
-    let mut same = all
+    let same = all
         .iter()
         .filter(|m| m.root.is_some() && m.key == Some(key));
-    if let Some(person) = same.find(|m| !is_automatic(&m.actor)) {
-        return Err(format!(
-            "nothing was written: the key of {id} is also that of {}, who may be a person",
-            person.actor
-        ));
+    for member in same {
+        if is_listed_as_person(store, &member.actor)? {
+            return Err(format!(
+                "nothing was written: the key of {id} is also that of {}, who may be a person",
+                member.actor
+            ));
+        }
     }
     let probe = Operation::on_file("", "", actor.clone(), OperationKind::DeleteFile, "a");
     let to = Writer::new(store).signed_by(signer.clone());

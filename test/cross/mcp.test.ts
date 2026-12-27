@@ -337,10 +337,14 @@ async function governed(name: string) {
   const repo = await Repo.init(dirs[0]);
   const root = { keyId: "root", ...generateKeypair() };
   const roles = { "ai:a": "proposer", "ai:b": "proposer", "ai:reader": "reader", "ai:nokey": "proposer", "ai:listed": "proposer", "ci:x": "proposer", "human:h": "admin", bob: "proposer", "ai:twin": "proposer",
-    "ai_agent:claude": "proposer", "ci_bot:runner": "proposer", "ai_agent:listed": "proposer", "ai_agent:twin": "proposer" } as const;
+    "ai_agent:claude": "proposer", "ci_bot:runner": "proposer", "ai_agent:listed": "proposer", "ai_agent:twin": "proposer",
+    "ai:same": "proposer", "ai_agent:same": "proposer", "ai:pair": "proposer", "ai_agent:pair": "proposer" } as const;
+  /** 키가 앞의 다른 멤버와 같은 이름. */
+  const shares: Record<string, string> = {
+    "ai:twin": "human:h", "ai_agent:twin": "human:h", "ai:same": "ai:listed", "ai_agent:same": "ai_agent:listed", "ai_agent:pair": "ai:pair" };
   const keys: Record<string, { publicKey: string; privateKey: string }> = {};
   for (const [id, role] of Object.entries(roles)) {
-    keys[id] = id.endsWith(":twin") ? keys["human:h"]! : generateKeypair();
+    keys[id] = shares[id] ? keys[shares[id]]! : generateKeypair();
     const actorKind = id === "human:h" || id.endsWith(":listed") ? "human" : id.startsWith("ci") ? "ci_bot" : "ai_agent";
     await repo.registerMembership({ actorId: id, publicKey: keys[id].publicKey, role, actorKind, root });
   }
@@ -484,6 +488,8 @@ test("효력이 없을 것과 사람 이름으로 쓰는 것은 거절하고 아
     ["`ai_agent:` 이름을 CI 라고 함", { kind: "ci_bot", id: "ai_agent:claude" }, /not the name of a ci_bot/],
     ["사람의 키로 적힌 `ai_agent:` 이름", { id: "ai_agent:listed" }, /is a person/],
     ["사람과 같은 키의 `ai_agent:` 이름", { id: "ai_agent:twin" }, /also that of human:h/],
+    ["사람으로 적힌 `ai:` 이름과 같은 키", { id: "ai:same" }, /also that of ai:listed/],
+    ["사람으로 적힌 `ai_agent:` 이름과 같은 키", { id: "ai_agent:same" }, /also that of ai_agent:listed/],
   ];
   const marker = join(scratch, "ran");
   for (const [what, actor, why] of refused) {
@@ -501,6 +507,17 @@ test("효력이 없을 것과 사람 이름으로 쓰는 것은 거절하고 아
   }
   assert.equal(await g.count(), before);
   await assert.rejects(readFile(marker), "검사도 돌리지 않는다");
+});
+
+test("키를 나누는 멤버가 모두 에이전트면 서명되어 뷰에 들어간다", async () => {
+  const g = await governed("pair");
+  const [rust] = await g.start();
+  for (const [id, path] of [["ai:pair", "p1.txt"], ["ai_agent:pair", "p2.txt"]] as const) {
+    const done = await told(rust, "avcs.operation.propose", { ...g.common, actor: { id }, path, content: "p\n" });
+    assert.equal(done.isError, false, `${id}: ${done.value?.error}`);
+    assert.deepEqual(done.warnings, [], id);
+  }
+  assert.deepEqual(await g.files(rust), ["base.txt", "p1.txt", "p2.txt"]);
 });
 
 test("멤버가 서명하지 않은 작업이 빠지면 알리고, 그 작업의 검사는 거절한다", async () => {
