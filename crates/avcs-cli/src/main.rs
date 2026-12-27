@@ -15,6 +15,7 @@ mod history;
 mod hooks;
 mod hub;
 mod keys;
+mod land;
 mod mcp;
 mod members;
 mod open;
@@ -24,6 +25,7 @@ mod roots;
 mod setup;
 mod sync;
 mod views;
+mod watch;
 mod workspace;
 mod worktree;
 

@@ -116,7 +116,7 @@ impl Default for Retry {
 #[derive(Debug, Clone)]
 pub struct Hub {
     address: Address,
-    signer: Option<Signer>,
+    pub(crate) signer: Option<Signer>,
     token: Option<String>,
     retry: Retry,
     agent: Agent,
@@ -139,6 +139,8 @@ pub(crate) struct Request<'a> {
     pub body: Option<&'a str>,
     /// The most to read of the answer.
     pub limit: u64,
+    /// The most to read of it if its status is that of a failure.
+    pub limit_failed: u64,
 }
 
 impl<'a> Request<'a> {
@@ -149,6 +151,7 @@ impl<'a> Request<'a> {
             query: "",
             body: None,
             limit,
+            limit_failed: FAILURE,
         }
     }
 
@@ -159,6 +162,7 @@ impl<'a> Request<'a> {
             query: "",
             body: Some(body),
             limit,
+            limit_failed: FAILURE,
         }
     }
 
@@ -233,6 +237,10 @@ pub(crate) struct Abilities {
     pub batch: bool,
     /// How large a request it wants at most.
     pub batch_max_bytes: Option<u64>,
+    /// Whether it tells of news when there are some.
+    pub events: bool,
+    /// Whether it has a queue for what is to become a head.
+    pub integrate: bool,
 }
 
 impl Hub {
@@ -383,7 +391,7 @@ impl Hub {
         let after = after.and_then(|v| retry_after(v.to_str().ok()?, SystemTime::now()));
         let limit = match status {
             200..300 => request.limit,
-            _ => FAILURE,
+            _ => request.limit_failed,
         };
         let body = answer.body_mut().with_config().limit(limit).read_to_vec();
         let text = match body {

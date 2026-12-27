@@ -20,7 +20,8 @@ import { mulberry32, rust } from "./_xcheck.ts";
 
 const ONE = process.env.AVCS_CROSS_SEED;
 const RUNS = Math.ceil(Number(process.env.AVCS_CROSS_RUNS ?? 400) / 10);
-const SEEDS = ONE !== undefined ? [Number(ONE)] : [...Array(RUNS).keys(), ...Array.from({ length: RUNS }, () => randomInt(2 ** 32))];
+// 2355452959: 거절된 작업이 체크포인트에 든 작업 위에 있어 `sameWithoutRejected` 까지 가는 seed
+const SEEDS = ONE !== undefined ? [Number(ONE)] : [2355452959, ...Array(RUNS).keys(), ...Array.from({ length: RUNS }, () => randomInt(2 ** 32))];
 
 const scratch = await mkdtemp(join(tmpdir(), "avcs-cross-finalize-"));
 after(() => rm(scratch, { recursive: true, force: true }));
@@ -49,6 +50,54 @@ const historyOf = async (repo: Repo, checkpoint: string): Promise<Set<string>> =
 };
 
 type Answer = { finalized: boolean; code?: string; reason?: string };
+type Approval = { approval: Record<string, unknown>; by: Person };
+
+const signed = (obj: Record<string, unknown>, by: Person): Record<string, unknown> =>
+  ({ ...obj, sig: { keyId: by.actor.id, alg: "ed25519", sig: signMessage(by.key.privateKey, computeOid(obj.type as string, obj)) } });
+
+/** Rust 에게 묻는다. */
+const askRust = (dir: string, checkpoint: string, parent: string | null, by: Person, governed: boolean): Promise<Answer> => rust<Answer>("finalize", {
+  dir, view: "main", checkpoint, parent, by: by.actor.id, roots: governed ? [root.publicKey] : [],
+  signature: governed ? signMessage(by.key.privateKey, `finalize:main:${checkpoint}:${parent ?? ""}`) : undefined,
+});
+
+/** 체크포인트에 든 작업 위에 만들었지만 거절되어 체크포인트에 들지 않은 작업. */
+const rejectedOutside = async (repo: Repo, checkpoint: string): Promise<string[]> => {
+  const history = await historyOf(repo, checkpoint);
+  const found: string[] = [];
+  for (const [oid, status] of (await repo.materialize("main")).statuses) {
+    if (status !== "rejected" || history.has(oid)) continue;
+    if ((await repo.store.get<Operation>(oid)).causalDeps.some((dep) => history.has(dep))) found.push(oid);
+  }
+  return found;
+};
+
+/**
+ * `dir` 의 사본에서 `rejectedOutside` 를 빼고 TS 에게 다시 묻는다. 뺄 것이 없거나, 빼면 체크포인트의 내용이 달라지면 null.
+ * TS 는 검사 결과를 체크포인트를 만들 때 적으므로 체크포인트를 다시 만들고, 승인도 거기에 옮긴다.
+ */
+const askWithoutRejected = async (dir: string, checkpoint: string, parent: string | null, by: Person, approvals: Approval[], governed: boolean): Promise<Answer | null> => {
+  const copy = `${dir}-without`;
+  await cp(dir, copy, { recursive: true });
+  try {
+    const full = await Repo.open(copy);
+    const rejected = await rejectedOutside(full, checkpoint);
+    if (rejected.length === 0) return null;
+    const was = await full.store.get<Checkpoint>(checkpoint);
+    for (const oid of rejected) await full.store.deleteObject(oid);
+    const repo = await Repo.open(copy);
+    const again = await repo.createCheckpoint("main", "again");
+    const now = await repo.store.get<Checkpoint>(again);
+    if (now.treeHash !== was.treeHash || [...now.headOps].sort().join() !== [...was.headOps].sort().join()) return null;
+    for (const { approval, by } of approvals) {
+      const moved = { ...approval, checkpointOid: again };
+      await repo.store.put((governed ? signed(moved, by) : moved) as unknown as AnyObject);
+    }
+    return await repo.finalize({ view: "main", newCheckpoint: again, parentHead: parent, by: by.actor.id });
+  } finally {
+    await rm(copy, { recursive: true, force: true });
+  }
+};
 
 test("같은 요청에 같은 답을 한다", async () => {
   const seen: Record<string, number> = {};
@@ -70,7 +119,7 @@ test("같은 요청에 같은 답을 한다", async () => {
     let clock = 0;
     const put = async (obj: Record<string, unknown>, by: Person): Promise<string> => {
       obj = { ...obj, createdAt: at(clock++) };
-      if (governed) obj = { ...obj, sig: { keyId: by.actor.id, alg: "ed25519", sig: signMessage(by.key.privateKey, computeOid(obj.type as string, obj)) } };
+      if (governed) obj = signed(obj, by);
       return repo.store.put(obj as unknown as AnyObject);
     };
     const guarded = chance(governed ? 0.85 : 0.3);
@@ -118,10 +167,12 @@ test("같은 요청에 같은 답을 한다", async () => {
       checkpoints.push(checkpoint);
       // 승인이 어느 head 를 바꾸는 것인지 적는다. TS 는 보지 않으므로, 적지 않은 것도 섞는다.
       const replaces = await repo.protectedHead("main");
-      const unnamed: { approval: Record<string, unknown>; by: Person }[] = [];
+      const unnamed: Approval[] = [];
+      const approvals: Approval[] = [];
       for (const by of some(REVIEWERS, 0.5)) {
-        const approval = { type: "approval", checkpointOid: checkpoint, by: by.actor.id, verdict: chance(0.9) ? "approve" : "request_changes" };
+        const approval: Record<string, unknown> = { type: "approval", checkpointOid: checkpoint, by: by.actor.id, verdict: chance(0.9) ? "approve" : "request_changes" };
         const names = replaces !== null && chance(0.7);
+        approvals.push({ approval: { ...approval, createdAt: at(clock) }, by });
         await put(names ? { ...approval, replaces } : approval, by);
         if (!names) unnamed.push({ approval, by });
       }
@@ -136,12 +187,9 @@ test("같은 요청에 같은 답을 한다", async () => {
       const by = chance(0.8) ? REVIEWERS[3]! : pick(guarded ? PEOPLE.filter((p) => p.role) : REVIEWERS.slice(2));
       const head = await repo.protectedHead("main");
       const parent: string | null = chance(0.85) ? head : pick([null, previous, ...checkpoints]);
-      const message = `finalize:main:${checkpoint}:${parent ?? ""}`;
       const copy = `${dir}-copy`;
       await cp(dir, copy, { recursive: true });
-      const ask = (dir: string): Promise<Answer> => rust<Answer>("finalize", {
-        dir, view: "main", checkpoint, parent, by: by.actor.id, signature: governed ? signMessage(by.key.privateKey, message) : undefined, roots: governed ? [root.publicKey] : [],
-      });
+      const ask = (dir: string): Promise<Answer> => askRust(dir, checkpoint, parent, by, governed);
       let got = await ask(copy);
       const want: Answer = await (await Repo.open(dir)).finalize({ view: "main", newCheckpoint: checkpoint, parentHead: parent, by: by.actor.id });
       const what = `seed ${seed} · ${round} · ${JSON.stringify({ got, want })} — 다시 돌리기: AVCS_CROSS_SEED=${seed} npm run cross`;
@@ -150,19 +198,31 @@ test("같은 요청에 같은 답을 한다", async () => {
         assert.ok(head !== null && unnamed.length > 0, what);
         const copied = await Repo.open(copy);
         for (const { approval, by } of unnamed) {
-          const named: Record<string, unknown> = { ...approval, replaces: head, createdAt: at(clock) };
-          named.sig = { keyId: by.actor.id, alg: "ed25519", sig: signMessage(by.key.privateKey, computeOid("approval", named)) };
+          const named = signed({ ...approval, replaces: head, createdAt: at(clock) }, by);
           await copied.store.put(named as unknown as AnyObject);
         }
         seen.replaces = (seen.replaces ?? 0) + 1;
         got = await ask(copy);
         assert.notEqual(got.code, "replaces", what);
       }
+      // Rust 는 체크포인트에 든 작업만 보고 검사를 센다. 그 위에 만든 작업이 거절되었으면 TS 와 다를 수 있다.
+      // 그런 작업이 없는 저장소의 TS 와 답이 같을 때만 넘긴다. `from` 은 아직 확정하지 않은 저장소다.
+      const sameWithoutRejected = async (answer: Answer, from: string): Promise<boolean> => {
+        const ofChecks = answer.finalized ? /^required check /.test(want.reason ?? "") : ["check", "unbound"].includes(answer.code ?? "");
+        if (!ofChecks) return false;
+        const without = await askWithoutRejected(from, checkpoint, parent, by, approvals, governed);
+        if (without?.finalized !== answer.finalized) return false;
+        seen["거절된 작업을 빼면 같음"] = (seen["거절된 작업을 빼면 같음"] ?? 0) + 1;
+        return true;
+      };
       // 결정을 기다리거나 충돌에서 진 작업이 있던 체크포인트는, 그 뒤에 작업이 더 오면 Rust 가 다시 만들라고 한다.
       if (got.code === "tree" && late) {
         // 까닭이 그것뿐인지: 뒤에 온 작업이 없으면 답이 같고, 이력 밖에 접기에 드는 작업이 있었다.
-        const then = await ask(before);
-        assert.equal(then.finalized, want.finalized, `${what} · 뒤에 온 작업이 없을 때 ${JSON.stringify(then)}`);
+        const asked = `${before}-asked`;
+        await cp(before, asked, { recursive: true });
+        const then = await ask(asked);
+        await rm(asked, { recursive: true, force: true });
+        if (then.finalized !== want.finalized && !(await sameWithoutRejected(then, before))) assert.equal(then.finalized, want.finalized, `${what} · 뒤에 온 작업이 없을 때 ${JSON.stringify(then)}`);
         assert.notEqual(then.code, "tree", what);
         const old = await Repo.open(before);
         const history = await historyOf(old, checkpoint);
@@ -186,6 +246,11 @@ test("같은 요청에 같은 답을 한다", async () => {
         for (const d of [copy, before]) await rm(d, { recursive: true, force: true });
         break;
       }
+      // 거절한 쪽의 저장소는 head 가 그대로다. 두 저장소의 head 가 달라졌으니 이 seed 는 여기까지 본다.
+      if (got.finalized !== want.finalized && (await sameWithoutRejected(got, late ? before : got.finalized ? dir : copy))) {
+        for (const d of [copy, before]) await rm(d, { recursive: true, force: true });
+        break;
+      }
       assert.equal(got.finalized, want.finalized, what);
       assert.equal(got.code === "head_moved", /^head moved/.test(want.reason ?? ""), what);
       assert.equal(await (await Repo.open(copy)).protectedHead("main"), await repo.protectedHead("main"), what);
@@ -202,3 +267,44 @@ test("같은 요청에 같은 답을 한다", async () => {
     for (const what of ["finalized", "head_moved", "role", "check", "unbound", "approvals"])
       assert.ok((seen[what] ?? 0) >= SEEDS.length / 40, `「${what}」 이 거의 나오지 않았다: ${JSON.stringify(seen)}`);
 });
+
+// 같은 파일을 같은 내용으로 올린 두 작업이 체크포인트에 들었고, 그중 하나(`covered`) 위에 만든 작업은 거절되어 들지 않았다.
+// `covered` 는 그 위에 다른 파일을 고친 작업이 있어 체크포인트에 든다.
+for (const { name, reports, finalized } of [
+  { name: "그 작업의 통과를 센다", reports: [["covered", "pass"]], finalized: true },
+  { name: "그 작업의 실패를 센다", reports: [["other", "pass"], ["covered", "fail"]], finalized: false },
+] as const)
+  test(`체크포인트에 든 작업 위의 작업이 거절되어도 ${name}`, async () => {
+    const dir = await mkdtemp(join(scratch, "fixed-"));
+    const repo = await Repo.init(dir);
+    const [author, maintainer] = [AUTHORS[0]!, REVIEWERS[2]!];
+    for (const p of [author, CI, maintainer]) await repo.registerMembership({ actorId: p.actor.id, publicKey: p.key.publicKey, role: p.role!, actorKind: p.actor.kind, root });
+    await repo.setPolicy({ ...defaultPolicy(), requireSignedEvidence: true, requireSignedDecisions: true });
+    await repo.setProtection({
+      view: "main", requiredApprovals: 0, requireOwnerApproval: false, requiredChecks: ["unit_test"], finalizeRole: "maintainer",
+      requireSignedOps: true, requireUpToDate: true, allowForcePush: false,
+    });
+    let clock = 0;
+    const put = (obj: Record<string, unknown>, by: Person): Promise<string> => repo.store.put(signed({ ...obj, createdAt: at(clock++) }, by) as unknown as AnyObject);
+    const intentOid = await repo.store.put({ type: "intent", title: "one", owner: "human:h", kind: "feature", priority: "normal", constraints: [], successCriteria: [], allowedScopes: [], createdAt: at(0) });
+    const edit = async (path: string, text: string, causalDeps: string[], lamport: number): Promise<string> => put({
+      type: "operation", sessionOid: "session_1", intentOid, actor: author.actor, target: { entityKind: "file", entityId: path },
+      body: { kind: "put_file", path, blobOid: await repo.putBlob(text) }, causalDeps, declaredPurpose: `p${lamport}`, lamport,
+    }, author);
+    const ops = { other: await edit("a.ts", "same", [], 1), covered: await edit("a.ts", "same", [], 2) };
+    await edit("b.ts", "next", [ops.covered], 3);
+    const above = await edit("a.ts", "new", [ops.covered], 4);
+    await put({ type: "decision", conflictId: "c", chosenOps: [], rejectedOps: [above], reason: "r", decidedBy: maintainer.actor }, maintainer);
+    for (const [op, result] of reports) await put({ type: "evidence", forOps: [ops[op]], kind: "unit_test", result, producedBy: CI.actor }, CI);
+
+    const checkpoint = await (await Repo.open(dir)).createCheckpoint("main", "c");
+    const history = await historyOf(repo, checkpoint);
+    assert.ok(history.has(ops.other) && history.has(ops.covered), "두 작업이 체크포인트에 든다");
+    assert.deepEqual(await rejectedOutside(await Repo.open(dir), checkpoint), [above]);
+
+    const without = await askWithoutRejected(dir, checkpoint, null, maintainer, [], true);
+    assert.equal(without?.finalized, finalized, `거절된 작업이 없을 때의 TS ${JSON.stringify(without)}`);
+    const got = await askRust(dir, checkpoint, null, maintainer, true);
+    assert.equal(got.finalized, finalized, `Rust ${JSON.stringify(got)}`);
+    if (!finalized) assert.equal(got.code, "check");
+  });
