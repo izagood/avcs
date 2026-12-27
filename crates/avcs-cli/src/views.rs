@@ -302,6 +302,15 @@ pub fn reindex(output: &mut Output) -> Result<(), CliError> {
     tell_no_root(&store, output)?;
     // This completes the logs as well.
     settle_and_tell(&store, "the entity index was left as it was", output)?;
+    let ops = index(&store, output)?;
+    output.say(format!(
+        "reindexed {ops} operation(s) into the entity index"
+    ));
+    Ok(())
+}
+
+/// Make the entity index anew. Returns how many operations there are.
+pub fn index(store: &ObjectStore, output: &mut Output) -> Result<usize, CliError> {
     let mut entries = Vec::new();
     let (mut ops, mut unknown) = (0, 0);
     for op in store.list(Some("operation"))? {
@@ -324,10 +333,7 @@ pub fn reindex(output: &mut Output) -> Result<(), CliError> {
             "{unknown} operation(s) that this version does not know are not in the index"
         ));
     }
-    output.say(format!(
-        "reindexed {ops} operation(s) into the entity index"
-    ));
-    Ok(())
+    Ok(ops)
 }
 
 /// The word that stands for a unit variant in objects.

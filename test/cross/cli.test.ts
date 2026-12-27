@@ -248,7 +248,7 @@ test("저장소가 없거나 잘못 부르면 똑같이 거절한다", async () 
   assert.equal(rust(["nonsense"], dir).code, ts(["nonsense"], dir).code);
   assert.equal(rust(["pack", "--help"], dir).code, 0);
   assert.equal(rust([], dir).code, ts([], dir).code);
-  const later = rust(["blame", "a.txt"], dir);
+  const later = rust(["serve"], dir);
   assert.equal(later.code, 1);
   assert.match(later.err, /not in the Rust version yet/);
 });
@@ -391,7 +391,7 @@ test("init 은 같은 저장소를 만든다", async () => {
   const two = await pair(inGit);
   const made = two.same(["init", "--no-hooks"]);
   assert.match(made.out, /detected trunk: develop[^]*2 file\(s\)/);
-  assert.match(rust(["init"], await copyOf(inGit)).err, /no git hooks were installed/);
+  assert.match(rust(["init"], await copyOf(inGit)).out, /installed git hooks \(pre-commit, /);
   // 연결된 작업 폴더에는 따로 만들지 않는다.
   const linked = fresh();
   git(two.rust, "worktree", "add", "-q", linked);

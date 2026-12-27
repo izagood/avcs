@@ -86,6 +86,9 @@ pub struct Capture<'a> {
     pub without_evicted: bool,
     /// Whether to leave out a file, or a directory with all that is in it.
     pub ignored: &'a dyn Fn(&str) -> bool,
+    /// Whether to go on without the other changes, which are left for another time. It is asked before
+    /// each of them. Those that were taken by then are committed.
+    pub stop: &'a dyn Fn() -> bool,
 }
 
 /// What was committed, and what was not.
@@ -95,6 +98,11 @@ pub struct Captured {
     pub operations: Vec<String>,
     /// The session of the operations.
     pub session: Option<String>,
+    /// The intent of the operations.
+    pub intent: Option<String>,
+    /// How many changes were not committed because this had to [stop](Capture::stop). They are in none
+    /// of the lists.
+    pub remaining: usize,
     /// New files.
     pub added: Vec<String>,
     /// Files with another content.
@@ -429,10 +437,11 @@ impl Writer<'_> {
             None => self.intent(Intent::new(what.message, &what.actor.id))?,
         };
         let session = self.session(Session::new(&intent, what.actor.clone()))?;
+        let (mut operations, mut remaining) = (Vec::new(), 0);
         let mut put = |to: &mut Self, mut op: Operation| -> Result<String, CaptureError> {
             (op.session_oid, op.intent_oid) = (session.clone(), intent.clone());
             let oid = to.operation(op)?;
-            done.operations.push(oid.clone());
+            operations.push(oid.clone());
             Ok(oid)
         };
         let write = |to: &mut Self, path: &str| -> Result<Operation, CaptureError> {
@@ -453,7 +462,13 @@ impl Writer<'_> {
             op.body.base_blob_oid = base.map(|base| to.blob(base)).transpose()?;
             Ok(op)
         };
+        let (mut renamed, mut skipped) = (Vec::new(), HashSet::new());
         for (from, path) in &done.renamed {
+            if (what.stop)() {
+                remaining += 1;
+                continue;
+            }
+            renamed.push((from.clone(), path.clone()));
             let purpose = format!("move {from} → {path}");
             let mut op = new(OperationKind::RenameFile, path, purpose);
             op.target.entity_id = from.clone();
@@ -470,14 +485,29 @@ impl Writer<'_> {
         let mut written: Vec<&String> = done.added.iter().chain(&done.modified).collect();
         written.sort_by(|a, b| cmp_utf16(a, b));
         for path in written {
+            if (what.stop)() {
+                skipped.insert(path.clone());
+                continue;
+            }
             let op = write(self, path)?;
             put(self, op)?;
         }
         for path in &done.removed {
+            if (what.stop)() {
+                skipped.insert(path.clone());
+                continue;
+            }
             let purpose = format!("delete {path}");
             put(self, new(OperationKind::DeleteFile, path, purpose))?;
         }
+        done.operations = operations;
+        done.renamed = renamed;
+        done.remaining = remaining + skipped.len();
+        for paths in [&mut done.added, &mut done.modified, &mut done.removed] {
+            paths.retain(|path| !skipped.contains(path));
+        }
         done.session = Some(session);
+        done.intent = Some(intent);
         Ok(())
     }
 }

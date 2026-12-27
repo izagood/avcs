@@ -11,6 +11,7 @@ use crate::args::Args;
 use crate::commands::{here, trunk_of};
 use crate::error::CliError;
 use crate::git;
+use crate::hooks;
 use crate::open::{open, open_to_write};
 
 /// `.avcs/.gitignore` where the history stays on this device.
@@ -82,6 +83,17 @@ pub fn set_config(store: &ObjectStore, key: &str, value: Option<&str>) -> Result
 /// Whether git carries the store, and not only this device.
 pub fn is_committed(store: &ObjectStore) -> Result<bool, CliError> {
     Ok(setting(store, "gitMode")?.as_deref() == Some("committed"))
+}
+
+/// Write what git ignores in the store, if it carries it or not.
+pub fn write_ignore(store: &ObjectStore, is_committed: bool) -> Result<(), CliError> {
+    if is_committed {
+        store.write_aux(".gitignore", IGNORE_COMMITTED.as_bytes())?;
+        store.write_aux(".gitattributes", ATTRIBUTES.as_bytes())?;
+    } else {
+        store.write_aux(".gitignore", IGNORE_SIDECAR.as_bytes())?;
+    }
+    Ok(())
 }
 
 /// Keep the caches of the shared paths out of git. A repo may be older than they are.
@@ -166,12 +178,7 @@ pub fn init(args: &Args, output: &mut Output) -> Result<(), CliError> {
     let is_committed = args.value("--mode") == Some("committed");
     let mode = if is_committed { "committed" } else { "sidecar" };
     set_config(&store, "gitMode", Some(mode))?;
-    if is_committed {
-        store.write_aux(".gitignore", IGNORE_COMMITTED.as_bytes())?;
-        store.write_aux(".gitattributes", ATTRIBUTES.as_bytes())?;
-    } else {
-        store.write_aux(".gitignore", IGNORE_SIDECAR.as_bytes())?;
-    }
+    write_ignore(&store, is_committed)?;
     output.say(format!(
         "initialized AVCS repo at {}/.avcs  [git mode: {mode}]",
         dir.display()
@@ -188,10 +195,8 @@ pub fn init(args: &Args, output: &mut Output) -> Result<(), CliError> {
             "  detected trunk: {trunk} (origin's default branch) — `avcs trunk <branch>` to change"
         ));
     }
-    if !args.has("--no-hooks") && git::is_in_repo(&dir) {
-        output.note(
-            "no git hooks were installed: they are not in the Rust version yet (--no-hooks to skip)",
-        );
+    if !args.has("--no-hooks") {
+        hooks::install_for(&dir, output)?;
     }
     let count = git::count_files(&dir)?;
     if count > 0 {
