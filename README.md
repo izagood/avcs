@@ -244,9 +244,9 @@ override per invocation.
 
 ### Work against a server
 
-A repo stays useful with no server at all. Once there is one — [`avcs serve`](#build-your-own-server),
-[avcs-server](https://github.com/izagood/avcs-server), or any conforming implementation — the
-whole exchange is a handful of commands:
+A repo stays useful with no server at all. Once there is one —
+[avcs-server](#run-a-server-avcs-server), or any conforming implementation — the whole exchange
+is a handful of commands:
 
 ```bash
 avcs clone https://your.server/acme/web .      # fetch the graph AND project a working tree
@@ -274,6 +274,105 @@ The token is read-only by construction: the write path takes no token parameter 
 a leaked variable can clone but can never push, finalize, or rewrite policy. A held signing
 key always wins over the token, so a signed reader is never silently downgraded. The token's
 format, lifetime and scope belong to the server — see [docs/26](docs/26-hub-protocol.md).
+
+### Run a server (avcs-server)
+
+[avcs-server](https://github.com/izagood/avcs-server) hosts many repos, each at `/<org>/<repo>`. Its
+Rust version always needs a **root key**: a repo's members are those the root key signed, and
+only members may write. **Reading is open by default**: whoever reaches the server can read every repo on
+it, without a login. For private repos, start it with `AVCS_SERVER_READ=members` (step 3).
+
+**1. Build the server and the Rust CLI.** There are no executables to download yet, so this takes
+Rust 1.89 or newer:
+
+```bash
+cargo install --locked --git https://github.com/izagood/avcs-server avcs-server
+cargo install --locked --git https://github.com/izagood/avcs avcs-cli
+```
+
+Both go to `~/.cargo/bin`. The second one is also called `avcs`, so see to it that your shell finds
+it before the one from `install.sh`. You need it here: the one from `install.sh` has no `root` and
+`member` commands, and this server does not take what it commits.
+
+**2. Make a repo, the root key and the first member**, in the directory of your project:
+
+```bash
+avcs init .
+avcs root new ../root.pem                  # the private key; ../root.pem.pub is the public one
+avcs root add ../root.pem.pub              # trust it for this repo, on this machine
+avcs key provision human:you
+avcs config actor human:you
+avcs member add human:you --role admin --root-key ../root.pem
+```
+
+Keep `root.pem` out of the repo and off the server, and have a copy: without it nobody can be made
+a member or revoked. The server takes only operations that a member signed, so start with a new repo
+and not with one that has unsigned history.
+
+**3. Start the server** with the *public* key, in another terminal:
+
+```bash
+AVCS_SERVER_ROOT_KEYS=../root.pem.pub AVCS_SERVER_DATA=../avcs-data avcs-server
+# avcs-server listening at http://127.0.0.1:8420  (data: ../avcs-data)
+```
+
+Unless you set `HOST`, it listens on this machine only. For others to reach it, put a reverse proxy in
+front. Everybody who reaches it can then read your repos, so if they are private, start the server like
+this **before** you add the proxy:
+
+```bash
+AVCS_SERVER_READ=members AVCS_SERVER_ROOT_KEYS=../root.pem.pub AVCS_SERVER_DATA=../avcs-data avcs-server
+```
+
+Its [README](https://github.com/izagood/avcs-server/blob/main/crates/avcs-server/README.md) has the proxy
+and all other settings.
+
+**4. Send the membership as the root.** The first write to a new repo has to be signed with the root
+key. `avcs key import` reads JSON, so this needs [`jq`](https://jqlang.org). The key goes to a
+directory of its own, which you delete afterwards:
+
+```bash
+(umask 077; mkdir ../root-home; jq -Rs '{privateKey: .}' ../root.pem > ../root-home/key.json)
+AVCS_CONFIG_HOME=../root-home avcs key import ../root-home/key.json --as human:root
+AVCS_CONFIG_HOME=../root-home avcs push http://127.0.0.1:8420/acme/web --as human:root
+rm -r ../root-home
+```
+
+Delete `../root-home` even if the push fails: the private key is in it. Then do the step again.
+
+**5. Work with it** under your own name:
+
+```bash
+avcs remote add origin http://127.0.0.1:8420/acme/web
+avcs commit -m "first"
+avcs land -m "first"
+```
+
+**To add somebody**, have them clone the repo, run `avcs key provision human:them` and send you what
+`avcs key show human:them` prints. Then:
+
+```bash
+avcs member add human:them --role maintainer --root-key ../root.pem --public-key them.pub
+```
+
+This prints the fingerprint of the key. Before you send it to the server, compare it with them some other
+way than the one the key came by, such as on the phone: if somebody swapped the key, that person would
+become the maintainer. They see theirs with:
+
+```bash
+avcs key show human:them | openssl pkey -pubin -outform DER | shasum -a 256
+```
+
+If it is the same, run `avcs sync`. If not, run `avcs member revoke human:them --root-key ../root.pem`
+first, and ask for the key again.
+
+They need `root.pem.pub` from you: `clone` writes no files until they have run
+`avcs root add root.pem.pub` and `avcs checkout` in the clone. `root add` prints a fingerprint too, which
+they compare with the one that `avcs root new` showed you (`avcs root ls` shows it again).
+
+With `AVCS_SERVER_READ=members` they cannot clone before they are a member (401). They then make the key
+in a new directory, with `avcs init .` and `avcs key provision human:them`, and clone into another
+directory once you have run `avcs sync`.
 
 ### Connect agents (MCP)
 
@@ -394,10 +493,11 @@ Three implementations to start from:
   point the conformance suite at it.
 
 - **[avcs-server](https://github.com/izagood/avcs-server)** — a standalone, self-hostable,
-  multi-repo server built on this library. Conformance-verified at `core`; run it, read it,
-  or fork it as the starting point for your own deployment.
+  multi-repo server: one in Node on this library, and one in Rust on the crates of this
+  repository. Conformance-verified at `core`; [run it](#run-a-server-avcs-server), read it, or
+  fork it as the starting point for your own deployment.
 - **`startHub` in this repository** — the reference: single-repo, no multi-tenancy, but it
-  serves the whole protocol. Read it as the spec's executable form, or run it with `avcs serve`.
+  serves the whole protocol. Read it as the spec's executable form.
 
 ## Running from a checkout
 
