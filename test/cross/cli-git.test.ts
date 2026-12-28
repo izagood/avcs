@@ -9,11 +9,11 @@ import { chmod, cp, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } fr
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Repo } from "../../src/api/repo.ts";
-import type { Actor, Release } from "../../src/objects/types.ts";
+import { Repo } from "../../reference/src/api/repo.ts";
+import type { Actor, Release } from "../../reference/src/objects/types.ts";
 
 const RUST = process.env.AVCS_BIN ?? fileURLToPath(new URL("../../target/debug/avcs", import.meta.url));
-const TS = fileURLToPath(new URL("../../src/cli.ts", import.meta.url));
+const TS = fileURLToPath(new URL("../../reference/src/cli.ts", import.meta.url));
 
 const scratch = await realpath(await mkdtemp(join(tmpdir(), "avcs-cross-git-")));
 after(() => rm(scratch, { recursive: true, force: true }));

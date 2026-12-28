@@ -4,8 +4,7 @@
 
 [![CI](https://github.com/izagood/avcs/actions/workflows/ci.yml/badge.svg)](https://github.com/izagood/avcs/actions/workflows/ci.yml)
 ![status](https://img.shields.io/badge/status-experimental-orange)
-![node](https://img.shields.io/badge/node-%E2%89%A522.6-brightgreen)
-![runtime deps](https://img.shields.io/badge/runtime%20deps-0-blue)
+![rust](https://img.shields.io/badge/rust-%E2%89%A51.88-brightgreen)
 ![license](https://img.shields.io/badge/license-Apache--2.0-green)
 
 **An agent should not spend its context on version control.** That is the whole design
@@ -131,7 +130,7 @@ The reducer and policy engine are the foundation; the higher phases build distri
 
 - **Storage core** — append-only, content-addressed object store (`.avcs/objects`)
 - **Deterministic reducer + policy engine** — the L0–L4 conflict grading above, with a priority ladder, bounded reliability nudges, and auditable auto-decisions
-- **Language-neutral text merge** (Phase 2) — a deterministic N-way line-level 3-way merge (`src/merge/merge3.ts`), so edits to disjoint regions of one file auto-merge regardless of language; overlapping edits become a policy-resolved conflict region. No language parsing in the core
+- **Language-neutral text merge** (Phase 2) — a deterministic N-way line-level 3-way merge (`crates/avcs-reducer`), so edits to disjoint regions of one file auto-merge regardless of language; overlapping edits become a policy-resolved conflict region. No language parsing in the core
 - **Cryptographic trust** (Phase 3) — ed25519-signed evidence/decision; forged signatures fail the trust gate. Real validation runner, `WorkLease`, `RepairContext`
 - **Decision memory** (Phase 4) — recallable prior human decisions (`recallDecisions`) and distilled "learned policies" that bias future auto-resolution
 - **Policy depth** (Phase 5) — code-owner routing and bounded reliability learning
@@ -413,25 +412,18 @@ avcs.sync.land       { by }                 # push + checkpoint + integrate → 
 claude mcp add avcs -- avcs mcp --profile core
 ```
 
-## Use as a library (`@izagood/avcs`)
+## Use as a library
 
-A hosting server (e.g. avcshub) can depend on the AVCS core as a package. Development and tests run the raw `.ts` via type stripping; a consumer imports the `tsc`-compiled `dist/` (JS + type declarations via `tsconfig.build.json`), so build the checkout first and depend on it by path:
+The crates in [`crates/`](crates/README.md) are what the `avcs` executable is made of. They are not on
+crates.io, so depend on a commit of this repository, as
+[avcs-server](https://github.com/izagood/avcs-server) does:
 
-```bash
-(cd /path/to/avcs && npm ci && npm run build)
-npm install /path/to/avcs
+```toml
+avcs-repo = { git = "https://github.com/izagood/avcs", rev = "<commit>" }
 ```
 
-```ts
-import { startHub, type HubHandle } from "@izagood/avcs/hub";   // the hub server
-import { ObjectStore, CorruptObjectError } from "@izagood/avcs/store";
-import { verifyMessage, generateKeypair } from "@izagood/avcs/identity";
-import { Repo } from "@izagood/avcs";                            // root: primary public API
-
-const hub = await startHub({ repoDir: "./data", port: 8080, gated: true });
-```
-
-Entry points: `.` (root barrel) · `./hub` · `./hub/client` · `./store` · `./identity` · `./types`.
+The TypeScript library `@izagood/avcs` is not developed any more. Its last commit in this repository is
+[`5bb716d9`](https://github.com/izagood/avcs/tree/5bb716d90e62aea5aa381d99956a40252ac8940a).
 
 ## Build your own server
 
@@ -464,9 +456,11 @@ Two documents are the contract:
 Validate your canonicalizer against [`spec/canonical-vectors.json`](spec/canonical-vectors.json)
 (10 accepted, 4 rejected, each with the expected canonical bytes and oid) before anything else.
 
-Then point the conformance suite at your server:
+Then point the conformance suite at your server. It runs from a checkout of this repository, needs Node
+22.6 or newer, and fetches the reference implementation once:
 
 ```bash
+npm run reference
 AVCS_CONFORMANCE_URL=https://your.hub/acme/web npm run conformance
 ```
 
@@ -497,60 +491,34 @@ Three implementations to start from:
   point the conformance suite at it.
 
 - **[avcs-server](https://github.com/izagood/avcs-server)** — a standalone, self-hostable,
-  multi-repo server: one in Node on this library, and one in Rust on the crates of this
-  repository. Conformance-verified at `core`; [run it](#run-a-server-avcs-server), read it, or
-  fork it as the starting point for your own deployment.
-- **`startHub` in this repository** — the reference: single-repo, no multi-tenancy, but it
-  serves the whole protocol. Read it as the spec's executable form.
+  multi-repo server on the crates of this repository. Conformance-verified at every level;
+  [run it](#run-a-server-avcs-server), read it, or fork it as the starting point for your own deployment.
+- **[`startHub`](https://github.com/izagood/avcs/blob/5bb716d90e62aea5aa381d99956a40252ac8940a/src/hub/hubServer.ts)** —
+  the TypeScript reference: single-repo, no multi-tenancy, but it serves the whole protocol. It is no
+  longer developed. Read it as the spec's executable form.
 
 ## Running from a checkout
 
-Hacking on AVCS itself? Every command runs straight from the checkout with `node`:
-
 ```bash
-# Walk all four merge scenarios end to end
-node --experimental-strip-types src/demo.ts
+cargo build --locked -p avcs-cli    # the executable is target/debug/avcs
+cargo test --workspace --locked
 
-# Run the behavior-contract test suite
-node --experimental-strip-types --test test/*.test.ts      # or: npm test
-
-# Human-facing CLI (or just `avcs <command>` once installed)
-node --experimental-strip-types src/cli.ts init .
-node --experimental-strip-types src/cli.ts status
-node --experimental-strip-types src/cli.ts conflicts
-node --experimental-strip-types src/cli.ts log
-
-# Agent-facing MCP server (`avcs mcp` once installed; needs the MCP SDK, which npm ci installs)
-npm ci
-AVCS_REPO=$(pwd) npm run mcp      # = node --experimental-strip-types src/mcp/server.ts
+npm run reference     # fetches the TypeScript reference implementation into reference/, once
+npm run cross         # compares the Rust one with it
+npm run conformance   # the conformance suite, on the reference server
+npm test              # install.sh and the protocol document
 ```
 
-> Type checking (`tsc --noEmit`) needs `npm ci`; the CLI itself has no dependencies.
+The `npm` commands need Node 22.6 or newer, and only the tests use it.
 
 ## Code map
 
-| Path | Role |
-|------|------|
-| `src/objects/types.ts` | Object model definitions (single source of truth) |
-| `src/store/objectStore.ts` | Append-only, content-addressed store |
-| `src/core/canonical.ts` | Canonical serialization + content addressing (oid) |
-| `src/core/identity.ts` | ed25519 sign/verify + Keyring (Phase 3) |
-| `src/reducer/reducer.ts` | Operation graph → code tree reduction + conflict grading |
-| `src/reducer/policy.ts` | Policy engine (priority ladder, reliability nudge) |
-| `src/reducer/incremental.ts` | Incremental re-reduce (reuse clean groups) |
-| `src/merge/merge3.ts` | Language-neutral N-way line-level 3-way text merge (Phase 2) |
-| `src/policy/owners.ts`, `reliability.ts` | Code-owner routing · reliability learning (Phase 5) |
-| `src/validation/runner.ts`, `repair.ts` | Validation runner · RepairContext (Phase 3) |
-| `src/concurrency/lease.ts` | WorkLease (Phase 3) |
-| `src/release/sbom.ts` | SBOM generation (Phase 6) |
-| `src/hub/hubServer.ts`, `hubClient.ts` | Multi-machine sync server (Phase 7; API names keep the legacy “hub” term) |
-| `src/api/repo.ts` | High-level facade (shared by CLI, demo, MCP) |
-| `src/api/keystore.ts` | Machine-level private keystore (`~/.avcs/private`) |
-| `src/mcp/server.ts` | Agent-facing MCP interface (39 tools; `--profile core` advertises 13) |
-| `src/cli.ts` | Human-facing inspection/release CLI |
-| `src/demo.ts` | End-to-end scenario |
+What each crate does is in [`crates/README.md`](crates/README.md).
 
 ## Design docs
+
+They were written while AVCS was in TypeScript. Paths such as `src/…`, `bench/…` and `test/….test.ts` in them
+mean the files of [its last commit](https://github.com/izagood/avcs/tree/5bb716d90e62aea5aa381d99956a40252ac8940a).
 
 - [00 — Overview & principles](docs/00-overview.md)
 - [01 — Architecture](docs/01-architecture.md)
@@ -582,7 +550,7 @@ AVCS_REPO=$(pwd) npm run mcp      # = node --experimental-strip-types src/mcp/se
 
 ## Contributing
 
-This is an early-stage research prototype and the design is still moving. Issues and discussion are welcome — if you're proposing a change, the design docs above are the best starting point for the rationale behind the current model. Please run `npm test` and `npm run typecheck` before opening a pull request.
+This is an early-stage research prototype and the design is still moving. Issues and discussion are welcome — if you're proposing a change, the design docs above are the best starting point for the rationale behind the current model. Please run `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo test --workspace --locked` before opening a pull request.
 
 ### Filing an issue
 
@@ -593,7 +561,7 @@ Hit something you'd like changed while using AVCS? Please open an issue rather t
 
 > 🌐 **Any language is welcome.** File your issue in whatever language you're most comfortable with — English, 한국어, 日本語, etc. Maintainers will translate as needed; don't let language be a barrier to reporting.
 
-Every push and pull request to `main` runs CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)): `npm ci` → `npm run typecheck` → `npm test` on Node 22.x and 24.x. PRs are merged only when CI is green.
+Every pull request to `main` runs CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)): the Rust checks and tests, the comparison with the reference implementation, and the conformance suite. PRs are merged only when CI is green.
 
 ## License
 

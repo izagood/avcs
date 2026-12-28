@@ -9,10 +9,10 @@ import { createServer, type Server } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { computeOid } from "../../src/core/canonical.ts";
-import { startHub } from "../../src/hub/hubServer.ts";
-import { Repo } from "../../src/api/repo.ts";
-import type { Actor } from "../../src/objects/types.ts";
+import { computeOid } from "../../reference/src/core/canonical.ts";
+import { startHub } from "../../reference/src/hub/hubServer.ts";
+import { Repo } from "../../reference/src/api/repo.ts";
+import type { Actor } from "../../reference/src/objects/types.ts";
 
 /** 지정한 방식으로 어긋나는 최소 서버. */
 async function brokenHub(kind:

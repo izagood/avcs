@@ -14,126 +14,44 @@ permissions:
 
 jobs:
   test:
-    name: typecheck + test (Node ${{ matrix.node-version }})
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        # Project requires Node >= 22.6 (uses --experimental-strip-types).
-        node-version: ['22.x', '24.x']
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node ${{ matrix.node-version }}
-        uses: actions/setup-node@v4
-        with:
-          node-version: ${{ matrix.node-version }}
-          cache: npm
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Typecheck
-        run: npm run typecheck
-
-      - name: Test
-        run: npm test
-
-  # Phase 13.3: incremental reduce is the DEFAULT — this job re-runs the whole suite with
-  # every incremental result cross-checked against a full reduce (throws on divergence).
-  # Kept as a dedicated job so the determinism net stays wide without slowing the hot path.
-  verify-incremental:
-    name: test (AVCS_VERIFY_INCREMENTAL=1)
+    # install.sh, 명세(docs/26), 그리고 남은 시험의 타입. 견줄 TS 구현은 저장소에 없으므로
+    # 고정한 커밋에서 받는다(test/reference.sh).
+    name: typecheck + test
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: '22.x'
-          cache: npm
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Test (incremental self-verify)
+      - name: Fetch the reference implementation
+        run: npm run reference
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Test
         run: npm test
-        env:
-          AVCS_VERIFY_INCREMENTAL: '1'
 
   conformance:
     # 적합성 스위트를 참조 구현에 대고 돌린다. 이것이 초록이어야 스위트가 스스로 검증된다 —
     # 제3자가 자기 서버에 대고 돌리는 것과 **같은 명령**이고, 다른 것은 URL 하나뿐이다:
     #   AVCS_CONFORMANCE_URL=https://your.hub/acme/web npm run conformance
     #
-    # 별도 잡인 이유: node 의 테스트 러너 안에서 러너를 다시 부를 수 없다
-    # (`run() is being called recursively within a test file. skipping running files.`).
-    # 테스트로 흉내내면 초록이 나되 아무 파일도 돌지 않는다.
+    # 두 번째는 같은 스위트를 "외부 실행 파일" 대상으로 돌려, 스위트의 띄우기·기다리기·끄기 경로를 지킨다.
     name: conformance (reference server)
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: '22.x'
-          cache: npm
-
-      - name: Install dependencies
-        run: npm ci
-
+      - name: Fetch the reference implementation
+        run: npm run reference
       - name: Conformance suite
         run: npm run conformance
-
-  conformance-binary:
-    # 같은 적합성 스위트를 "외부 실행 파일" 대상으로 돌린다(R0). 다른 언어 구현(예: Rust
-    # 바이너리)은 AVCS_CONFORMANCE_BIN 만 바꿔 이 잡과 같은 명령으로 잰다. 여기서는 TS 참조 CLI 를
-    # 실행 파일로 띄워, 스위트의 띄우기·기다리기·끄기 경로 자체가 초록인지 지킨다.
-    name: conformance (reference CLI as binary)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22.x'
-          cache: npm
-
-      - name: Install dependencies
-        run: npm ci
-
       - name: Conformance suite (binary target)
         run: npm run conformance
         env:
-          AVCS_CONFORMANCE_BIN: node --experimental-strip-types src/cli.ts
+          AVCS_CONFORMANCE_BIN: node --experimental-strip-types reference/src/cli.ts
           AVCS_CONFORMANCE_BIN_ARGS: serve {dir} --port {port} --quiet
-
-  build:
-    name: build (tsc → dist)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: npm
-
-      - name: Install dependencies
-        run: npm ci
-
-      # typecheck + test run the raw .ts; this is the only job that emits dist/.
-      - name: Build
-        run: npm run build
 
   conformance-python-example:
     # examples/server.py 가 살아 있는 적합 구현으로 남는지 지킨다: 벡터 자기검증 →
@@ -145,25 +63,26 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: "22.x"
-          cache: npm
-      - run: npm ci
+          node-version: '22.x'
+      - name: Fetch the reference implementation
+        run: npm run reference
       - name: Vector selftest
         run: python3 examples/server.py --selftest
       - name: Conformance against the example server
         run: |
           python3 examples/server.py --data /tmp/pydata --port 8431 &
           sleep 1
+          avcs=(node --experimental-strip-types "$GITHUB_WORKSPACE/reference/src/cli.ts")
           mkdir /tmp/seed && cd /tmp/seed
-          node --experimental-strip-types $GITHUB_WORKSPACE/src/cli.ts init .
+          "${avcs[@]}" init .
           echo seed > a.txt
-          node --experimental-strip-types $GITHUB_WORKSPACE/src/cli.ts commit -m seed
-          node --experimental-strip-types $GITHUB_WORKSPACE/src/cli.ts push http://127.0.0.1:8431
-          cd $GITHUB_WORKSPACE
+          "${avcs[@]}" commit -m seed
+          "${avcs[@]}" push http://127.0.0.1:8431
+          cd "$GITHUB_WORKSPACE"
           AVCS_CONFORMANCE_URL=http://127.0.0.1:8431 npm run conformance
 
   rust:
-    # Rust 코어(crates/). TS 와 같은 `.avcs` 를 읽고 쓰는지는 마지막 단계가 잰다 — 한쪽이 쓴
+    # Rust 코어(crates/). TS 참조 구현과 같은 `.avcs` 를 읽고 쓰는지는 Cross 단계가 잰다 — 한쪽이 쓴
     # 저장소를 다른 쪽이 읽고, 같은 입력의 파일이 바이트까지 같은지 본다(test/cross).
     # 도구 버전은 고정한다: 새 clippy 가 코드와 무관한 PR 을 빨갛게 만들지 않게.
     name: rust (fmt, clippy, test, cross round-trip)
@@ -188,8 +107,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22.x'
-          cache: npm
-      - run: npm ci
+      - name: Fetch the reference implementation
+        run: npm run reference
       - name: Cross round-trip (TS ↔ Rust)
         run: npm run cross
       # 의존 라이브러리를 바꾸는 PR 에서 드러나게: 릴리스에 넣을 수 없는 라이선스나 고지가 없는 것.

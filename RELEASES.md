@@ -15,14 +15,13 @@ particular every change to the **reduce/merge algorithm** or the **operation for
   released on merge. Set the version in `Cargo.toml`, merge that, and push `v<version>` on the
   merged commit: `.github/workflows/release.yml` builds the executables and makes the GitHub
   Release, or stops if the tag and `Cargo.toml` differ. Every archive has the licenses of the crates in
-  it (`scripts/third-party-notices.mjs`). `package.json#version` stays at the last
-  version of the TypeScript package. A
+  it (`scripts/third-party-notices.mjs`). A
   determinism-affecting change MUST still carry `!` in its commit subject
   (`fix(merge)!: …`) and an entry under *Unreleased* below, so the next release can pick
   its level from the record. Learned the hard way: v0.48.1 shipped a `treeHash`-changing
   fix as a patch because its subject was `fix(merge):` — see the v0.49.0 entry.
-- The merge algorithm carries its own identity: `MERGE3_VERSION` (in `src/merge/merge3.ts`)
-  flows into `MATERIALIZER_VERSION` (in `src/reducer/policy.ts`), which is stamped into
+- The merge algorithm carries its own identity: `MERGE3_VERSION`
+  flows into `MATERIALIZER_VERSION` (both in `crates/avcs-reducer`), which is stamped into
   every materialize result (`materializerVersion`) and surfaced by the hub `/` endpoint.
   **Any change to the merge substrate MUST bump `MERGE3_VERSION`** so the stamp changes
   with it. Consumers can pin or branch on `MATERIALIZER_VERSION` to detect a boundary.

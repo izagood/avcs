@@ -1,6 +1,6 @@
 # 02 — 객체 모델
 
-단일 진실 공급원: [`src/objects/types.ts`](../src/objects/types.ts). 모든 객체는 content-addressed, append-only.
+단일 진실 공급원: [`src/objects/types.ts`](https://github.com/izagood/avcs/blob/5bb716d90e62aea5aa381d99956a40252ac8940a/src/objects/types.ts). 모든 객체는 content-addressed, append-only.
 
 ## 공통
 

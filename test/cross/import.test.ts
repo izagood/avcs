@@ -8,10 +8,10 @@ import { randomInt } from "node:crypto";
 import { chmod, cp, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { Repo } from "../../src/api/repo.ts";
-import { defaultPolicy } from "../../src/reducer/policy.ts";
-import { importGitHistory } from "../../src/importer/gitHistory.ts";
-import type { Actor } from "../../src/objects/types.ts";
+import { Repo } from "../../reference/src/api/repo.ts";
+import { defaultPolicy } from "../../reference/src/reducer/policy.ts";
+import { importGitHistory } from "../../reference/src/importer/gitHistory.ts";
+import type { Actor } from "../../reference/src/objects/types.ts";
 import { mulberry32, rust } from "./_xcheck.ts";
 
 type Answer = { result: unknown; leftOut: string[]; seen: [number, string][] };
