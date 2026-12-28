@@ -1,107 +1,14 @@
 {
-  "name": "@izagood/avcs",
-  "version": "0.51.0",
   "private": true,
   "type": "module",
-  "description": "Agentic Version Control System — an AI-native VCS where intent, session, operation, evidence and decision are first-class objects and code is a materialized projection of an operation graph.",
-  "license": "Apache-2.0",
-  "author": "jaebin lee",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/izagood/avcs.git"
-  },
-  "homepage": "https://github.com/izagood/avcs#readme",
-  "bugs": {
-    "url": "https://github.com/izagood/avcs/issues"
-  },
-  "keywords": [
-    "version-control",
-    "vcs",
-    "content-addressed",
-    "operation-graph",
-    "ai-native",
-    "deterministic",
-    "agentic",
-    "mcp",
-    "mcp-server",
-    "model-context-protocol",
-    "ai-agent",
-    "agents"
-  ],
-  "mcpName": "io.github.izagood/avcs",
-  "bin": {
-    "avcs": "dist/cli.js"
-  },
-  "exports": {
-    ".": {
-      "types": "./dist/index.d.ts",
-      "default": "./dist/index.js"
-    },
-    "./hub": {
-      "types": "./dist/hub/hubServer.d.ts",
-      "default": "./dist/hub/hubServer.js"
-    },
-    "./hub/client": {
-      "types": "./dist/hub/hubClient.d.ts",
-      "default": "./dist/hub/hubClient.js"
-    },
-    "./importer": {
-      "types": "./dist/importer/gitHistory.d.ts",
-      "default": "./dist/importer/gitHistory.js"
-    },
-    "./store": {
-      "types": "./dist/store/objectStore.d.ts",
-      "default": "./dist/store/objectStore.js"
-    },
-    "./identity": {
-      "types": "./dist/core/identity.d.ts",
-      "default": "./dist/core/identity.js"
-    },
-    "./canonical": {
-      "types": "./dist/core/canonical.d.ts",
-      "default": "./dist/core/canonical.js"
-    },
-    "./reducer": {
-      "types": "./dist/reducer/reducer.d.ts",
-      "default": "./dist/reducer/reducer.js"
-    },
-    "./policy": {
-      "types": "./dist/reducer/policy.d.ts",
-      "default": "./dist/reducer/policy.js"
-    },
-    "./types": {
-      "types": "./dist/objects/types.d.ts",
-      "default": "./dist/objects/types.js"
-    },
-    "./package.json": "./package.json"
-  },
-  "files": [
-    "dist",
-    "README.md",
-    "LICENSE"
-  ],
   "scripts": {
-    "avcs": "node --experimental-strip-types src/cli.ts",
-    "demo": "node --experimental-strip-types src/demo.ts",
+    "reference": "test/reference.sh",
+    "typecheck": "reference/node_modules/.bin/tsc -p .",
     "test": "node --experimental-strip-types --import ./test/_isolate-keystore.ts --test test/*.test.ts",
-    "mcp": "node --experimental-strip-types src/mcp/server.ts",
-    "typecheck": "tsc --noEmit",
-    "build": "rm -rf dist && tsc -p tsconfig.build.json && node scripts/postbuild.mjs",
-    "bench": "node --experimental-strip-types bench/materialize-bench.ts",
-    "bench:incremental": "node --experimental-strip-types bench/incremental-bench.ts",
     "conformance": "node --experimental-strip-types --import ./test/_isolate-keystore.ts --test test/conformance/*.test.ts",
     "cross": "cargo build --locked -q -p avcs-store --example xcheck && cargo build --locked -q -p avcs-cli && node --experimental-strip-types --import ./test/_isolate-keystore.ts --test test/cross/*.test.ts"
   },
   "engines": {
     "node": ">=22.6"
-  },
-  "dependencies": {},
-  "optionalDependencies": {
-    "@modelcontextprotocol/sdk": "^1.0.0"
-  },
-  "devDependencies": {
-    "@modelcontextprotocol/sdk": "^1.0.0",
-    "@types/node": "^22.0.0",
-    "typescript": "^5.7.0"
   }
 }

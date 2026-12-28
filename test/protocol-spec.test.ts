@@ -13,8 +13,8 @@ import { fileURLToPath } from "node:url";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startHub, HUB_PROTOCOL_VERSION } from "../src/hub/hubServer.ts";
-import { Repo } from "../src/api/repo.ts";
+import { startHub, HUB_PROTOCOL_VERSION } from "../reference/src/hub/hubServer.ts";
+import { Repo } from "../reference/src/api/repo.ts";
 
 const SPEC = fileURLToPath(new URL("../docs/26-hub-protocol.md", import.meta.url));
 const spec = await readFile(SPEC, "utf8");
@@ -77,7 +77,7 @@ test("명세의 판정→상태코드 표가 구현과 일치한다", async () =
   const fromSpec = Object.fromEntries(rows.map((m) => [m[1], Number(m[2])]));
 
   // 구현의 매핑을 소스에서 읽는다 — 하드코딩하면 둘이 같은 실수를 공유한다.
-  const impl = await readFile(fileURLToPath(new URL("../src/hub/hubServer.ts", import.meta.url)), "utf8");
+  const impl = await readFile(fileURLToPath(new URL("../reference/src/hub/hubServer.ts", import.meta.url)), "utf8");
   const mapBlock = /const status = result\.verdict === "advanced" \? (\d+)[\s\S]*?: (\d+);/.exec(impl);
   assert.ok(mapBlock, "구현의 매핑 블록을 찾지 못했다 — 정규식을 고쳐야 한다");
   const pairs = [...(mapBlock[0]).matchAll(/verdict === "(\w+)" \? (\d+)/g)].map((m) => [m[1], Number(m[2])]);
@@ -121,7 +121,7 @@ test("명세가 적은 능력 플래그가 실제 /version 에 있다", async ()
 
 test("명세가 언급한 선택 엔드포인트가 참조 구현에 다 있다", async () => {
   // 참조 구현은 프로토콜 전량을 서빙해야 한다 — 그것이 "참조" 의 뜻이다.
-  const impl = await readFile(fileURLToPath(new URL("../src/hub/hubServer.ts", import.meta.url)), "utf8");
+  const impl = await readFile(fileURLToPath(new URL("../reference/src/hub/hubServer.ts", import.meta.url)), "utf8");
   const served = new Set([...impl.matchAll(/path === "(\/[a-z/]*)"|path\.startsWith\("(\/[a-z]+\/)/g)]
     .map((m) => m[1] ?? m[2]).filter(Boolean) as string[]);
 

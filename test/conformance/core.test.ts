@@ -18,9 +18,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openTarget, writeHeaders } from "./target.ts";
-import { Repo } from "../../src/api/repo.ts";
-import { computeOid } from "../../src/core/canonical.ts";
-import type { Actor } from "../../src/objects/types.ts";
+import { Repo } from "../../reference/src/api/repo.ts";
+import { computeOid } from "../../reference/src/core/canonical.ts";
+import type { Actor } from "../../reference/src/objects/types.ts";
 
 const human: Actor = { kind: "human", id: "human:h" };
 

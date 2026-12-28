@@ -1,7 +1,7 @@
 # 26 — 서버 프로토콜
 
 avcs 클라이언트가 서버와 말하는 규약. (공식 어휘는 **서버**다 — 이 역할을 가리키던 옛
-용어 "hub" 는 npm API 이름(`@izagood/avcs/hub`, `startHub`)에만 남아 있고, 그 별칭 정리는
+용어 "hub" 는 옛 TypeScript API 이름(`@izagood/avcs/hub`, `startHub`)에만 남아 있고, 그 별칭 정리는
 메이저 버전으로 미뤄 둔다. 파일명이 `26-hub-protocol.md` 인 것도 링크 안정성 때문이다.) **발명이 아니라 기록이다** — 참조 구현(`startHub`)과
 독립 구현 하나가 이미 합의한 것을 적었다.
 
@@ -392,6 +392,7 @@ ours."
 명세는 읽고 오해할 수 있다. 오해를 **실패로 바꿔 주는 것**이 적합성 스위트다.
 
 ```bash
+npm run reference   # 참조 구현(TypeScript)을 고정한 커밋에서 reference/ 로 받는다. 한 번만
 AVCS_CONFORMANCE_URL=https://your.hub/acme/web npm run conformance
 ```
 

@@ -10,10 +10,10 @@ import { randomInt } from "node:crypto";
 import { cp, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { generateKeypair, signMessage } from "../../src/core/identity.ts";
-import { Repo } from "../../src/api/repo.ts";
-import { defaultPolicy } from "../../src/reducer/policy.ts";
-import type { Actor, OperationBody, RoleName, ScopeRef } from "../../src/objects/types.ts";
+import { generateKeypair, signMessage } from "../../reference/src/core/identity.ts";
+import { Repo } from "../../reference/src/api/repo.ts";
+import { defaultPolicy } from "../../reference/src/reducer/policy.ts";
+import type { Actor, OperationBody, RoleName, ScopeRef } from "../../reference/src/objects/types.ts";
 import { mulberry32, rust } from "./_xcheck.ts";
 
 type Json = Record<string, unknown>;

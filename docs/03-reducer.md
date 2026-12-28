@@ -1,6 +1,6 @@
 # 03 — Reducer와 충돌 등급
 
-구현: [`src/reducer/reducer.ts`](../src/reducer/reducer.ts). AVCS에는 **merge가 없다.** 대신:
+구현: [`src/reducer/reducer.ts`](https://github.com/izagood/avcs/blob/5bb716d90e62aea5aa381d99956a40252ac8940a/src/reducer/reducer.ts). AVCS에는 **merge가 없다.** 대신:
 
 ```
 ReductionResult = reduce({ ops, evidence, decisions, intents, policy })

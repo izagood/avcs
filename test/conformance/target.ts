@@ -15,10 +15,10 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createServer } from "node:net";
-import { buildAuthHeader } from "../../src/hub/transportAuth.ts";
+import { buildAuthHeader } from "../../reference/src/hub/transportAuth.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startHub, type HubHandle } from "../../src/hub/hubServer.ts";
+import { startHub, type HubHandle } from "../../reference/src/hub/hubServer.ts";
 
 /**
  * 적합성 레벨. **누적**이다 — 상위가 하위를 포함한다. 누적이 아니면 "queue 통과" 가

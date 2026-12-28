@@ -4,8 +4,8 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Repo } from "../../src/api/repo.ts";
-import type { Actor } from "../../src/objects/types.ts";
+import { Repo } from "../../reference/src/api/repo.ts";
+import type { Actor } from "../../reference/src/objects/types.ts";
 import { rust } from "./_xcheck.ts";
 
 const scratch = await mkdtemp(join(tmpdir(), "avcs-cross-file-"));
