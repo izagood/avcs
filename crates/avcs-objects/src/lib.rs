@@ -10,6 +10,7 @@
 #![allow(missing_docs)] // see above: one description per field, not two that can drift
 
 mod new;
+pub mod tree;
 
 use std::borrow::Borrow;
 use std::collections::BTreeMap;

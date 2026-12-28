@@ -187,10 +187,15 @@ pub fn sha256_hex(data: impl AsRef<[u8]>) -> String {
 /// `oid` and `sig` are left out of the hash: the first is the result itself, and the second
 /// signs the result. The type is an argument, not read from the payload.
 pub fn compute_oid(object_type: &str, payload: &Map) -> Result<String, CoreError> {
+    let digest = compute_digest(object_type, payload)?;
+    Ok(format!("{object_type}_{}", &digest[..32]))
+}
+
+/// The whole hash that [`compute_oid`] takes the first half of: 64 hex digits.
+pub fn compute_digest(object_type: &str, payload: &Map) -> Result<String, CoreError> {
     let mut material = format!("{object_type} ");
     encode_fields(&mut material, payload, &["oid", "sig"])?;
-    let digest = sha256_hex(material);
-    Ok(format!("{object_type}_{}", &digest[..32]))
+    Ok(sha256_hex(material))
 }
 
 #[cfg(test)]
@@ -239,6 +244,10 @@ mod tests {
             compute_oid("note", bare.as_obj().unwrap()),
             compute_oid("note", full.as_obj().unwrap())
         );
+        let digest = compute_digest("note", full.as_obj().unwrap()).unwrap();
+        assert_eq!(digest, sha256_hex(r#"note {"a":1}"#));
+        let oid = compute_oid("note", full.as_obj().unwrap()).unwrap();
+        assert_eq!(oid, format!("note_{}", &digest[..32]));
     }
 
     #[test]
