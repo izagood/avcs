@@ -674,7 +674,7 @@ fn is_known_value(shape: &Shape, value: &str) -> bool {
     }
 }
 
-/// Look at `must` before anything else is made of the record than its oid.
+/// Look at `must` before anything else is made of the record.
 fn check_must(map: &Map, is_known: impl Fn(&str) -> bool) -> Checked {
     let names = match map.get("must") {
         None => return Ok(()),
