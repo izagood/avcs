@@ -4,7 +4,7 @@
 
 Git branch는 commit 포인터이고, 합치려면 복사·merge가 필요하다. 에이전트 100개가 동시에 붙으면 branch가 폭발한다.
 
-AVCS의 **view는 연산 그래프에 대한 쿼리**다(실제 fork 아님). 구현: `Repo.materialize` ([`src/api/repo.ts`](../src/api/repo.ts)).
+AVCS의 **view는 연산 그래프에 대한 쿼리**다(실제 fork 아님). 구현: `Repo.materialize` ([`src/api/repo.ts`](https://github.com/izagood/avcs/blob/5bb716d90e62aea5aa381d99956a40252ac8940a/src/api/repo.ts)).
 
 ```ts
 View.query = { includeStatuses[], intentOids?, sessionOids?, excludeOps? }

@@ -9,14 +9,14 @@ import { chmod, cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symli
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { computeOid } from "../../src/core/canonical.ts";
-import { generateKeypair, signMessage, verifyMessage } from "../../src/core/identity.ts";
-import { Repo } from "../../src/api/repo.ts";
-import { redactedStub } from "../../src/store/applyRedactions.ts";
-import type { Actor, AnyObject, Intent, Operation } from "../../src/objects/types.ts";
+import { computeOid } from "../../reference/src/core/canonical.ts";
+import { generateKeypair, signMessage, verifyMessage } from "../../reference/src/core/identity.ts";
+import { Repo } from "../../reference/src/api/repo.ts";
+import { redactedStub } from "../../reference/src/store/applyRedactions.ts";
+import type { Actor, AnyObject, Intent, Operation } from "../../reference/src/objects/types.ts";
 
 const RUST = process.env.AVCS_BIN ?? fileURLToPath(new URL("../../target/debug/avcs", import.meta.url));
-const TS = fileURLToPath(new URL("../../src/cli.ts", import.meta.url));
+const TS = fileURLToPath(new URL("../../reference/src/cli.ts", import.meta.url));
 
 // 시스템의 임시 폴더는 심볼릭 링크일 수 있다.
 const scratch = await realpath(await mkdtemp(join(tmpdir(), "avcs-cross-cli-")));

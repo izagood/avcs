@@ -9,9 +9,9 @@ import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { createPrivateKey, createPublicKey } from "node:crypto";
 import { Buffer } from "node:buffer";
-import { canonicalize, computeOid, assertInteropSafe } from "../src/core/canonical.ts";
-import { signMessage, verifyMessage, publicKeyFromPrivate } from "../src/core/identity.ts";
-import { buildAuthHeader, canonicalRequest } from "../src/hub/transportAuth.ts";
+import { canonicalize, computeOid, assertInteropSafe } from "../reference/src/core/canonical.ts";
+import { signMessage, verifyMessage, publicKeyFromPrivate } from "../reference/src/core/identity.ts";
+import { buildAuthHeader, canonicalRequest } from "../reference/src/hub/transportAuth.ts";
 
 const VECTORS = fileURLToPath(new URL("../spec/canonical-vectors.json", import.meta.url));
 

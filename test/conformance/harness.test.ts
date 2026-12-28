@@ -38,7 +38,7 @@ async function openWithoutEnv(opts?: Parameters<typeof openTarget>[0]): ReturnTy
 /** TS 참조 CLI 를 "외부 실행 파일" 로 본다 — 다른 언어 구현이 꽂힐 자리와 같은 경로로 띄운다. */
 const TS_CLI: string[] = [
   process.execPath, "--experimental-strip-types",
-  fileURLToPath(new URL("../../src/cli.ts", import.meta.url)),
+  fileURLToPath(new URL("../../reference/src/cli.ts", import.meta.url)),
 ];
 
 test("URL 을 주면 그 서버를 잰다 — 참조 구현을 띄우지 않는다", async () => {
@@ -107,12 +107,12 @@ test("능력을 광고하지 않는 서버는 상위 레벨이 적용 대상에�
 test("게이트된 서버: 자격 env 가 있으면 쓰기 검사가 실제로 잰다 — 없으면 401 조기 반환 경로", async () => {
   // 참조 구현을 gated 로 띄우고 멤버 키를 등록한 뒤, writeHeaders 로 서명해 밀어 본다.
   // 이것이 초록이어야 "스위트가 게이트된 상용 배포도 잴 수 있다" 가 성립한다.
-  const { generateKeypair } = await import("../../src/core/identity.ts");
-  const { ObjectStore } = await import("../../src/store/objectStore.ts");
+  const { generateKeypair } = await import("../../reference/src/core/identity.ts");
+  const { ObjectStore } = await import("../../reference/src/store/objectStore.ts");
   const { mkdtemp, rm } = await import("node:fs/promises");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
-  const { startHub } = await import("../../src/hub/hubServer.ts");
+  const { startHub } = await import("../../reference/src/hub/hubServer.ts");
   const { writeHeaders } = await import("./target.ts");
 
   const dir = await mkdtemp(join(tmpdir(), "avcs-conf-gated-"));

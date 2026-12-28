@@ -1,5 +1,8 @@
 # 00 — 개요와 원칙
 
+> 설계 문서는 AVCS 가 TypeScript 였을 때 쓰였다. 문서에 나오는 `src/…`, `bench/…`, `test/….test.ts` 는
+> [그 마지막 커밋](https://github.com/izagood/avcs/tree/5bb716d90e62aea5aa381d99956a40252ac8940a)의 파일이다. 지금 구현은 [`crates/`](../crates/README.md)에 있다.
+
 ## 문제
 
 Git은 본질적으로 **파일 스냅샷의 DAG**다. commit은 특정 시점의 top-level tree를 가리키고, merge는 줄 단위 텍스트 충돌을 사람이 직접 봉합하는 모델이다. 이 모델은 사람 몇 명이 가끔 합치는 환경에는 잘 맞았다.

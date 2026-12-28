@@ -10,12 +10,12 @@ import { randomInt } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { computeOid } from "../../src/core/canonical.ts";
-import { generateKeypair, signMessage } from "../../src/core/identity.ts";
-import { Repo } from "../../src/api/repo.ts";
-import { defaultPolicy } from "../../src/reducer/policy.ts";
-import type { ReductionResult } from "../../src/reducer/reducer.ts";
-import type { Actor, AnyObject, OperationBody, OperationStatus, RoleName, ViewQuery } from "../../src/objects/types.ts";
+import { computeOid } from "../../reference/src/core/canonical.ts";
+import { generateKeypair, signMessage } from "../../reference/src/core/identity.ts";
+import { Repo } from "../../reference/src/api/repo.ts";
+import { defaultPolicy } from "../../reference/src/reducer/policy.ts";
+import type { ReductionResult } from "../../reference/src/reducer/reducer.ts";
+import type { Actor, AnyObject, OperationBody, OperationStatus, RoleName, ViewQuery } from "../../reference/src/objects/types.ts";
 import { mulberry32, rust } from "./_xcheck.ts";
 
 type Json = Record<string, unknown>;

@@ -1,6 +1,6 @@
 # 06 — MCP / Skill 인터페이스
 
-AVCS에서 **1급 인터페이스는 CLI가 아니라 MCP 서버**다. 에이전트는 git status/diff/commit을 이해할 필요 없이, MCP tool과 skill로 사용법을 즉시 주입받는다. 구현: [`src/mcp/server.ts`](../src/mcp/server.ts).
+AVCS에서 **1급 인터페이스는 CLI가 아니라 MCP 서버**다. 에이전트는 git status/diff/commit을 이해할 필요 없이, MCP tool과 skill로 사용법을 즉시 주입받는다. 구현: [`crates/avcs-mcp`](../crates/avcs-mcp/README.md).
 
 > MCP는 AI 앱이 외부 데이터·도구·워크플로우에 연결되는 표준이다. 서버는 `resources`(읽기 맥락)·`prompts`(작업 템플릿)·`tools`(행위)를 제공한다. **Phase 16(M1–M5)에서 셋 다 구현 완료** — tools 36종 + 구독 가능한 resources 4종 + prompts 4종 + 변경 알림. 설계 근거는 **[18 — MCP 일급 커넥션](18-mcp-first-class.md)**.
 
@@ -147,12 +147,8 @@ intent.read → context.build → lease.request → operation.propose
 
 실행 — `avcs mcp`가 stdio MCP 서버를 띄운다(이것이 에이전트가 spawn하는 1급 진입점):
 ```bash
-# 전역 설치본 / 소스 체크아웃 어디서든
 avcs mcp                          # 대상 저장소를 호출마다 자동 발견 (아래 우선순위)
 AVCS_REPO=/path/to/repo avcs mcp  # 특정 저장소에 고정 (자동 발견 비활성)
-
-# 소스 체크아웃에서 직접 실행할 때
-npm run mcp                       # = node --experimental-strip-types src/mcp/server.ts
 ```
 
 ### 대상 저장소 해석 (repo discovery)
@@ -173,8 +169,6 @@ avcs mcp install -s local --repo /path/to/repo   # 스코프/대상 저장소 �
 claude mcp list                   # "avcs" 가 Connected 인지 확인
 ```
 `claude` CLI가 PATH에 없으면 `avcs mcp install`이 그대로 실행할 수 있는 수동 등록 명령을 출력한다.
-
-`install.sh`로 설치한 실행 파일은 `npm ci` 없이 바로 `avcs mcp`를 실행한다. `npm ci`는 TypeScript checkout에서 실행할 때만 필요하다: `@modelcontextprotocol/sdk`가 optionalDependency라서 그 checkout에서 `npm ci`를 돌려야 설치된다. 누락됐다면 서버는 그 안내를 찍고 종료한다(tool 표면 정의는 코드에 그대로 존재).
 
 ## 에이전트 워크플로우
 

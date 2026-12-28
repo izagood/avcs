@@ -1,8 +1,8 @@
 # Rust 구현
 
-AVCS의 Rust 구현이다. TypeScript 구현(`src/`)과 **형식으로만** 맞물린다 — 같은 `.avcs` 디렉터리를
+AVCS의 Rust 구현이다. 전에 이 저장소에 있던 [TypeScript 구현](https://github.com/izagood/avcs/tree/5bb716d90e62aea5aa381d99956a40252ac8940a)(아래의 TS)과 **형식으로만** 맞물린다 — 같은 `.avcs` 디렉터리를
 서로 읽고 쓰고, 같은 이력을 같은 트리로 접는다. `Repo` 계층은 쓰기, 뷰를 골라 접는 것,
-finalize·integrate 판정까지 있다. MCP 서버의 도구는 모두 있고, CLI 는 일부만 있다. 허브는 아직 TypeScript 에만 있고, npm 패키지에도 Rust 코드는 들어가지 않는다.
+finalize·integrate 판정까지 있다. MCP 서버의 도구와 CLI 의 명령은 `serve` 말고 모두 있다. 서버는 [avcs-server](https://github.com/izagood/avcs-server) 에 있다.
 
 | crate | 맡은 것 | 대응하는 TS |
 |---|---|---|
@@ -17,6 +17,7 @@ finalize·integrate 판정까지 있다. MCP 서버의 도구는 모두 있고, 
 
 ```sh
 cargo test --workspace   # 단위 시험 + spec/canonical-vectors.json
+npm run reference        # 견줄 TS 를 그 마지막 커밋에서 reference/ 로 받는다. 한 번만
 npm run cross            # TS ↔ Rust 교차 왕복·상태 접기 차분 (test/cross)
 AVCS_CROSS_SEED=<seed> npm run cross   # 차분 시험이 어긋났을 때 그 seed 만 다시
 ```

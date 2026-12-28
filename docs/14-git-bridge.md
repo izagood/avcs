@@ -231,11 +231,12 @@ avcs worktree detach            # 포인터 제거 (실제 스토어는 절대 �
 | `avcs worktree attach [--to <dir>]` | linked working tree를 메인 체크아웃의 스토어에 연결 |
 | `avcs worktree detach \| status` | 포인터 제거 / 스토어 위치 확인 |
 
-## History import (programmatic) — `@izagood/avcs/importer`
+## History import (programmatic)
 
 `avcs import <dir>` ingests a working tree; it does not replay history, and it is
 CLI-only. Servers and embedders that want "import this git repository, history
-included" use the importer module (issue #63):
+included" use the crate [`avcs-import`](../crates/avcs-import/README.md) (issue #63). The example is the
+TypeScript module `@izagood/avcs/importer`, which it was ported from:
 
 ```ts
 import { Repo } from "@izagood/avcs";

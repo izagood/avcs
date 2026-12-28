@@ -11,13 +11,13 @@ import { join } from "node:path";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { Repo } from "../../src/api/repo.ts";
-import { generateKeypair } from "../../src/core/identity.ts";
-import { startHub } from "../../src/hub/hubServer.ts";
-import type { Actor, OperationBody } from "../../src/objects/types.ts";
+import { Repo } from "../../reference/src/api/repo.ts";
+import { generateKeypair } from "../../reference/src/core/identity.ts";
+import { startHub } from "../../reference/src/hub/hubServer.ts";
+import type { Actor, OperationBody } from "../../reference/src/objects/types.ts";
 
 const RUST = process.env.AVCS_BIN ?? fileURLToPath(new URL("../../target/debug/avcs", import.meta.url));
-const TS = fileURLToPath(new URL("../../src/cli.ts", import.meta.url));
+const TS = fileURLToPath(new URL("../../reference/src/cli.ts", import.meta.url));
 const scratch = await realpath(await mkdtemp(join(tmpdir(), "avcs-cross-mcp-")));
 const children: ChildProcess[] = [];
 after(async () => {
