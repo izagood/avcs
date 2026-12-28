@@ -11,18 +11,21 @@ use serde_json::json;
 #[global_allocator]
 static MEMORY: PeakAlloc = PeakAlloc;
 
-/// The lines of a file that held each of `contents` in turn, each written for `purpose`, and the most bytes taken at one time to
-/// tell them, on top of those taken before.
+/// The lines of a file that held each of `contents` in turn, each written for `purpose` and
+/// an intent called `title`, and the most bytes taken at one time to tell them, on top of those
+/// taken before.
 fn blamed(
     contents: &[String],
     purpose: &str,
+    title: &str,
 ) -> (Result<Vec<BlamedLine>, CheckoutError>, Vec<String>, usize) {
     let r = Repo::new();
     let ai = r.member("ai:a", "proposer");
+    let intent = r.intent_with(json!(title));
     let mut ops: Vec<String> = Vec::new();
     for (i, content) in contents.iter().enumerate() {
         let op = r.put(
-            json!({ "type": "operation", "sessionOid": "s", "intentOid": r.intent(),
+            json!({ "type": "operation", "sessionOid": "s", "intentOid": intent,
                 "actor": { "kind": "ai_agent", "id": "ai:a" },
                 "target": { "entityKind": "file", "entityId": "f" },
                 "body": { "kind": "put_file", "path": "f", "blobOid": r.blob(content) },
@@ -49,14 +52,14 @@ fn numbered(name: &str, count: usize) -> String {
 fn blaming_the_lines_of_a_file_takes_a_bounded_amount_of_memory() {
     const MB: usize = 1_000_000;
     // The most lines that a merge compares, and not one of them stayed.
-    let (lines, ops, most) = blamed(&[numbered("a", 50_000), numbered("b", 50_000)], "p");
+    let (lines, ops, most) = blamed(&[numbered("a", 50_000), numbered("b", 50_000)], "p", "t");
     let lines = lines.unwrap();
     assert_eq!(lines.len(), 50_000);
     assert!(lines.iter().all(|l| l.by.operation == ops[1]));
     // The table of a bit for each pair of lines, and little else.
     assert!((312 * MB..350 * MB).contains(&most), "{most}");
 
-    let (refused, ops, most) = blamed(&[numbered("a", 60_000), numbered("b", 60_001)], "p");
+    let (refused, ops, most) = blamed(&[numbered("a", 60_000), numbered("b", 60_001)], "p", "t");
     match refused {
         Err(CheckoutError::TooManyLines {
             path,
@@ -70,7 +73,7 @@ fn blaming_the_lines_of_a_file_takes_a_bounded_amount_of_memory() {
 
     // What stays at the start is not compared, so a long file can still grow.
     let long = numbered("a", 60_000);
-    let (lines, ops, _) = blamed(&[long.clone(), long + "end\n"], "p");
+    let (lines, ops, _) = blamed(&[long.clone(), long + "end\n"], "p", "t");
     let lines = lines.unwrap();
     assert_eq!(lines.len(), 60_001);
     assert!(lines[..60_000].iter().all(|l| l.by.operation == ops[0]));
@@ -78,7 +81,20 @@ fn blaming_the_lines_of_a_file_takes_a_bounded_amount_of_memory() {
 
     // The lines share what their operation says.
     let purpose = "p".repeat(100_000);
-    let (lines, _, most) = blamed(&[numbered("a", 6_000)], &purpose);
+    let (lines, _, most) = blamed(&[numbered("a", 6_000)], &purpose, "t");
     assert!(lines.unwrap().iter().all(|l| l.by.purpose == purpose));
+    assert!(most < 10 * MB, "{most}");
+
+    // The operations share what their intent says.
+    let title = "t".repeat(MB);
+    let growing: Vec<String> = (1..=40).map(|count| numbered("a", count)).collect();
+    let (lines, ops, most) = blamed(&growing, "p", &title);
+    let lines = lines.unwrap();
+    assert!(lines.iter().map(|l| &l.by.operation).eq(&ops));
+    assert!(
+        lines
+            .iter()
+            .all(|l| l.by.intent.as_deref() == Some(&*title))
+    );
     assert!(most < 10 * MB, "{most}");
 }
