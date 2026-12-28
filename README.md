@@ -288,17 +288,15 @@ Rust version always needs a **root key**: a repo's members are those the root ke
 only members may write. **Reading is open by default**: whoever reaches the server can read every repo on
 it, without a login. For private repos, start it with `AVCS_SERVER_READ=members` (step 3).
 
-**1. Build the server and the Rust CLI.** There are no executables to download yet, so this takes
-Rust 1.89 or newer:
+**1. Install `avcs` and build the server.** Install `avcs` 0.52.0 or newer with
+[`install.sh`](#install); older versions have no `root` and `member` commands, and this server does not
+take what they commit. `avcs version` shows yours. Building the server takes Rust 1.89 or newer:
 
 ```bash
 cargo install --locked --git https://github.com/izagood/avcs-server avcs-server
-cargo install --locked --git https://github.com/izagood/avcs avcs-cli
 ```
 
-Both go to `~/.cargo/bin`. The second one is also called `avcs`, so see to it that your shell finds
-it before the one from `install.sh`. You need it here: the one from `install.sh` has no `root` and
-`member` commands, and this server does not take what it commits.
+It goes to `~/.cargo/bin`.
 
 **2. Make a repo, the root key and the first member**, in the directory of your project:
 
@@ -363,10 +361,10 @@ avcs member add human:them --role maintainer --root-key ../root.pem --public-key
 
 This prints the fingerprint of the key. Before you send it to the server, compare it with them some other
 way than the one the key came by, such as on the phone: if somebody swapped the key, that person would
-become the maintainer. They see theirs with:
+become the maintainer. They see theirs, after the `=`, with:
 
 ```bash
-avcs key show human:them | openssl pkey -pubin -outform DER | shasum -a 256
+avcs key show human:them | openssl pkey -pubin -outform DER | openssl dgst -sha256
 ```
 
 If it is the same, run `avcs sync`. If not, run `avcs member revoke human:them --root-key ../root.pem`
