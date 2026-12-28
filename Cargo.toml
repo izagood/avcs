@@ -23,8 +23,8 @@ base64 = "0.23"
 ed25519-dalek = "3"
 getrandom = "0.4"
 httpdate = "1"
-# 패스키의 공개 키는 P-256 이다.
-p256 = { version = "0.14", default-features = false, features = ["arithmetic"] }
+# 패스키의 공개 키와 서명은 P-256 이다.
+p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 # 두 파일을 한 번에 맞바꾸는 호출이 표준 라이브러리에 없다.
 rustix = { version = "1", default-features = false, features = ["fs", "std"] }
 # ring: 다른 암호 구현(aws-lc)은 빌드에 도구가 더 필요하다.

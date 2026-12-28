@@ -11,6 +11,7 @@
 
 mod new;
 pub mod record;
+pub mod signature;
 pub mod tree;
 
 use std::borrow::Borrow;

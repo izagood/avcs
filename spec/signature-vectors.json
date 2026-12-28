@@ -1,0 +1,380 @@
+{
+  "note": "Made apart from the code that reads it. An inner text has the hash of the record without the inner signatures of its kind.",
+  "signatures": [
+    {
+      "name": "Ed25519",
+      "publicKey": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAiojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w=\n-----END PUBLIC KEY-----\n",
+      "message": "avcs/2:change:12ea12eace7d655f471ce55e34f89b1b77a3d9d05a445ca82877dd2235beaa51",
+      "signature": "EAMx9WxGw6onrOhnaHuUqNhDaNloE/hNFJJDvMTOwcQjaStEunQ7TixaATZ0AEL1AgRme2skYuc0ZMnzvOS5Aw==",
+      "isRight": true
+    },
+    {
+      "name": "Ed25519, s and the order",
+      "publicKey": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAiojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w=\n-----END PUBLIC KEY-----\n",
+      "message": "avcs/2:change:12ea12eace7d655f471ce55e34f89b1b77a3d9d05a445ca82877dd2235beaa51",
+      "signature": "EAMx9WxGw6onrOhnaHuUqNhDaNloE/hNFJJDvMTOwcQQPSGh1NdNpgL3+NhS+iAKAwRme2skYuc0ZMnzvOS5Ew==",
+      "isRight": false
+    },
+    {
+      "name": "Ed25519, another message",
+      "publicKey": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAiojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w=\n-----END PUBLIC KEY-----\n",
+      "message": "avcs/2:change:12ea12eace7d655f471ce55e34f89b1b77a3d9d05a445ca82877dd2235beaa51",
+      "signature": "Wu7VihmTKq0KPjiBUcbbzLmeJR14DAnxq153aEVVfUa13BvPLBLxJXtAOIWRiw07GQ5R9a3dwhIefV1WPCuKDA==",
+      "isRight": false
+    },
+    {
+      "name": "Ed25519, a weak R",
+      "publicKey": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAiojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w=\n-----END PUBLIC KEY-----\n",
+      "message": "avcs/2:change:12ea12eace7d655f471ce55e34f89b1b77a3d9d05a445ca82877dd2235beaa51",
+      "signature": "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA2h9yLXOTfkxYyBufQ8Xxw2NONtoPVmyYjE9oTekEmCA==",
+      "isRight": false
+    },
+    {
+      "name": "Ed25519, a weak key",
+      "publicKey": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n-----END PUBLIC KEY-----\n",
+      "message": "avcs/2:change:12ea12eace7d655f471ce55e34f89b1b77a3d9d05a445ca82877dd2235beaa51",
+      "signature": "iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1zK8KvN16fgGztieA82Dr0vrhoXA1KGUbabwXbAiL7zDg==",
+      "isRight": false
+    },
+    {
+      "name": "P-256",
+      "publicKey": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcTX6T9k6Cdzpi79oG0v89Q58DWNU\n5ir7C/8qNClheGXtTB8C3bkCPuVqVX5RXWqdxmwR8iCWDeWUM031iHdnJA==\n-----END PUBLIC KEY-----\n",
+      "message": "avcs/2:change:12ea12eace7d655f471ce55e34f89b1b77a3d9d05a445ca82877dd2235beaa51",
+      "signature": "2VTAGju20UqhISwcw1VCsWYwmzghiMUFJ9CM9NbujktxS02R5RSjTqA5vYf7Prai8M8R/GRsIshejRJmwi2pEA==",
+      "isRight": true
+    },
+    {
+      "name": "P-256, a high s",
+      "publicKey": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcTX6T9k6Cdzpi79oG0v89Q58DWNU\n5ir7C/8qNClheGXtTB8C3bkCPuVqVX5RXWqdxmwR8iCWDeWUM031iHdnJA==\n-----END PUBLIC KEY-----\n",
+      "message": "avcs/2:change:12ea12eace7d655f471ce55e34f89b1b77a3d9d05a445ca82877dd2235beaa51",
+      "signature": "2VTAGju20UqhISwcw1VCsWYwmzghiMUFJ9CM9NbujkuOtLJtGutcsl/GQngEwUlczBfosUKre7yVLLhcOjV8QQ==",
+      "isRight": false
+    },
+    {
+      "name": "P-256, DER",
+      "publicKey": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcTX6T9k6Cdzpi79oG0v89Q58DWNU\n5ir7C/8qNClheGXtTB8C3bkCPuVqVX5RXWqdxmwR8iCWDeWUM031iHdnJA==\n-----END PUBLIC KEY-----\n",
+      "message": "avcs/2:change:12ea12eace7d655f471ce55e34f89b1b77a3d9d05a445ca82877dd2235beaa51",
+      "signature": "MEUCIQDZVMAaO7bRSqEhLBzDVUKxZjCbOCGIxQUn0Iz01u6OSwIgcUtNkeUUo06gOb2H+z62ovDPEfxkbCLIXo0SZsItqRA=",
+      "isRight": false
+    },
+    {
+      "name": "P-256, 63 bytes",
+      "publicKey": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcTX6T9k6Cdzpi79oG0v89Q58DWNU\n5ir7C/8qNClheGXtTB8C3bkCPuVqVX5RXWqdxmwR8iCWDeWUM031iHdnJA==\n-----END PUBLIC KEY-----\n",
+      "message": "avcs/2:change:12ea12eace7d655f471ce55e34f89b1b77a3d9d05a445ca82877dd2235beaa51",
+      "signature": "2VTAGju20UqhISwcw1VCsWYwmzghiMUFJ9CM9NbujktxS02R5RSjTqA5vYf7Prai8M8R/GRsIshejRJmwi2p",
+      "isRight": false
+    },
+    {
+      "name": "P-256, r is 0",
+      "publicKey": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcTX6T9k6Cdzpi79oG0v89Q58DWNU\n5ir7C/8qNClheGXtTB8C3bkCPuVqVX5RXWqdxmwR8iCWDeWUM031iHdnJA==\n-----END PUBLIC KEY-----\n",
+      "message": "avcs/2:change:12ea12eace7d655f471ce55e34f89b1b77a3d9d05a445ca82877dd2235beaa51",
+      "signature": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABxS02R5RSjTqA5vYf7Prai8M8R/GRsIshejRJmwi2pEA==",
+      "isRight": false
+    },
+    {
+      "name": "P-256, s is 0",
+      "publicKey": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcTX6T9k6Cdzpi79oG0v89Q58DWNU\n5ir7C/8qNClheGXtTB8C3bkCPuVqVX5RXWqdxmwR8iCWDeWUM031iHdnJA==\n-----END PUBLIC KEY-----\n",
+      "message": "avcs/2:change:12ea12eace7d655f471ce55e34f89b1b77a3d9d05a445ca82877dd2235beaa51",
+      "signature": "2VTAGju20UqhISwcw1VCsWYwmzghiMUFJ9CM9NbujksAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+      "isRight": false
+    },
+    {
+      "name": "P-256, r is the order",
+      "publicKey": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcTX6T9k6Cdzpi79oG0v89Q58DWNU\n5ir7C/8qNClheGXtTB8C3bkCPuVqVX5RXWqdxmwR8iCWDeWUM031iHdnJA==\n-----END PUBLIC KEY-----\n",
+      "message": "avcs/2:change:12ea12eace7d655f471ce55e34f89b1b77a3d9d05a445ca82877dd2235beaa51",
+      "signature": "/////wAAAAD//////////7zm+q2nF56E87nKwvxjJVFxS02R5RSjTqA5vYf7Prai8M8R/GRsIshejRJmwi2pEA==",
+      "isRight": false
+    },
+    {
+      "name": "P-256, s is the order",
+      "publicKey": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcTX6T9k6Cdzpi79oG0v89Q58DWNU\n5ir7C/8qNClheGXtTB8C3bkCPuVqVX5RXWqdxmwR8iCWDeWUM031iHdnJA==\n-----END PUBLIC KEY-----\n",
+      "message": "avcs/2:change:12ea12eace7d655f471ce55e34f89b1b77a3d9d05a445ca82877dd2235beaa51",
+      "signature": "2VTAGju20UqhISwcw1VCsWYwmzghiMUFJ9CM9Nbujkv/////AAAAAP//////////vOb6racXnoTzucrC/GMlUQ==",
+      "isRight": false
+    },
+    {
+      "name": "P-256, r is all ones",
+      "publicKey": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcTX6T9k6Cdzpi79oG0v89Q58DWNU\n5ir7C/8qNClheGXtTB8C3bkCPuVqVX5RXWqdxmwR8iCWDeWUM031iHdnJA==\n-----END PUBLIC KEY-----\n",
+      "message": "avcs/2:change:12ea12eace7d655f471ce55e34f89b1b77a3d9d05a445ca82877dd2235beaa51",
+      "signature": "//////////////////////////////////////////9xS02R5RSjTqA5vYf7Prai8M8R/GRsIshejRJmwi2pEA==",
+      "isRight": false
+    },
+    {
+      "name": "P-256, another message",
+      "publicKey": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcTX6T9k6Cdzpi79oG0v89Q58DWNU\n5ir7C/8qNClheGXtTB8C3bkCPuVqVX5RXWqdxmwR8iCWDeWUM031iHdnJA==\n-----END PUBLIC KEY-----\n",
+      "message": "avcs/2:change:12ea12eace7d655f471ce55e34f89b1b77a3d9d05a445ca82877dd2235beaa51",
+      "signature": "TqLG3XXTD4oPHVUqImrwB1WUtuDjh6Jek/xmLZTcNwI7mwq6KdYl4ubuYB0TzVmGYUcfKX8N1V/j5Jl89dANpQ==",
+      "isRight": false
+    },
+    {
+      "name": "Ed25519, a key written in a second way",
+      "publicKey": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA8P///////////////////////////////////////38=\n-----END PUBLIC KEY-----\n",
+      "message": "avcs/2:change:12ea12eace7d655f471ce55e34f89b1b77a3d9d05a445ca82877dd2235beaa51",
+      "signature": "EAMx9WxGw6onrOhnaHuUqNhDaNloE/hNFJJDvMTOwcQjaStEunQ7TixaATZ0AEL1AgRme2skYuc0ZMnzvOS5Aw==",
+      "isRight": false
+    }
+  ],
+  "records": [
+    {
+      "name": "signed by a computer",
+      "record": {
+        "type": "server_member",
+        "serverId": "043a718774c572bd8a25adbeb1bfcd5c",
+        "step": "add",
+        "key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAbnoc3Smwt4/ROvTFWY/v9O8qlxZuPKby5Pv8zYBQW/E=\n-----END PUBLIC KEY-----\n",
+        "by": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAiojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w=\n-----END PUBLIC KEY-----\n",
+        "parent": null,
+        "nonce": "1b16b1df538ba12dc3f97edbb85caa70",
+        "createdAt": "2026-12-29T00:00:00.000Z",
+        "oid": "server_member_2f402a4697d75b4a139f6195c182f2ad",
+        "sig": "htq+wZCJ26UmfHc2zE9SpGdc0UtcToY1mnDjzrtTKzAp/HwDeyQymfQkK/X6B4rK8dILZFzElG6SPglDY9YBCw=="
+      },
+      "signer": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAiojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w=\n-----END PUBLIC KEY-----\n",
+      "text": "avcs/2:server_member:2f402a4697d75b4a139f6195c182f2ad7e7be8b383d4006d9ece5af7510c634f",
+      "inner": []
+    },
+    {
+      "name": "a new key of a server",
+      "record": {
+        "type": "server_key",
+        "step": "announce",
+        "seq": 1,
+        "prev": "server_key_42398fd5e1ae417c6a9abb8e33949bc7",
+        "publicKey": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAbnoc3Smwt4/ROvTFWY/v9O8qlxZuPKby5Pv8zYBQW/E=\n-----END PUBLIC KEY-----\n",
+        "serverKeyOid": "server_key_42398fd5e1ae417c6a9abb8e33949bc7",
+        "by": null,
+        "refs": {
+          "server_key_42398fd5e1ae417c6a9abb8e33949bc7": "42398fd5e1ae417c6a9abb8e33949bc7e073707cae210d30eeea87e3097f1d08"
+        },
+        "repoId": "454349e422f05297191ead13e21d3db5",
+        "createdAt": "2026-12-29T00:00:00.000Z",
+        "newKeySig": "S3evLcTsyM/KgM2oTtTgHLr014Vqsyh4m1ZaHDHLgd4f4mYpdf9qW8kHBicB/s8OfMUsLpoEUslTU2pUsfDOAA==",
+        "oid": "server_key_7180914ff83fdf2f28af6e2e0f5451b4",
+        "sig": "PiZuNhbodh63+n0w7mHlk1RjmbGIVPT9lROI6iUFDSKRiBBYacxmwPz+VfnmrobtFxkUzH3lXxOZMoU8QIlLAw=="
+      },
+      "signer": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAgTl3Dqh9F19Wo1Rmw0x+zMuNipG07jeiXfYPW4/Js5Q=\n-----END PUBLIC KEY-----\n",
+      "text": "avcs/2:server_key:7180914ff83fdf2f28af6e2e0f5451b42549f799c8de5b56df269ac00fa1d04f",
+      "inner": [
+        {
+          "which": "newKeySig",
+          "text": "avcs/2:server_key.newKey:0484b41fdc3a4f55480ae1612a7a4ed9fa418a995fb9ebe8e05cc477af80951f"
+        }
+      ]
+    },
+    {
+      "name": "the first key of a server, with an older root",
+      "record": {
+        "type": "server_key",
+        "step": "first",
+        "seq": 0,
+        "prev": null,
+        "publicKey": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAgTl3Dqh9F19Wo1Rmw0x+zMuNipG07jeiXfYPW4/Js5Q=\n-----END PUBLIC KEY-----\n",
+        "serverKeyOid": null,
+        "by": null,
+        "repoId": "454349e422f05297191ead13e21d3db5",
+        "createdAt": "2026-12-29T00:00:00.000Z",
+        "legacyRootSig": {
+          "key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAypOsFwUYcHHWe4PH/w7+gQjo7EUwV113JoeTM9vavnw=\n-----END PUBLIC KEY-----\n",
+          "sig": "4vDHtLTKQLicl1h9riIhJa4jJzpI0b0lc0Gvui2ijqpeDGCkn2HoWZKS89AeIj558b0HNlDjNdn2vyoeYUPfDw=="
+        },
+        "oid": "server_key_9b075bf5f33981ff085e3511a8b133d3",
+        "sig": "uea6Z6fcFG8UJ67Dbr5sMQXaHqxz0o2WOmU1r4nPvJs52o4M5pcNKjNrzbdhqHtwnIdeVPp7dHaLYHGhXytyCg=="
+      },
+      "signer": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAgTl3Dqh9F19Wo1Rmw0x+zMuNipG07jeiXfYPW4/Js5Q=\n-----END PUBLIC KEY-----\n",
+      "text": "avcs/2:server_key:9b075bf5f33981ff085e3511a8b133d3c11bf64605f31c4ce2c57319dd1e9678",
+      "inner": [
+        {
+          "which": "legacyRootSig",
+          "text": "avcs/2:server_key.legacyRoot:b53e5074342be64f8097980ae0f406d0e0210c24dd090d8f2f8fe88f4c79042d"
+        }
+      ]
+    },
+    {
+      "name": "the first commit",
+      "record": {
+        "type": "commit",
+        "view": "main",
+        "seq": 0,
+        "prev": null,
+        "treeOid": "tree_dc9c5edb8b2d479e697b4b0b8ab874f3",
+        "treeDigest": "dc9c5edb8b2d479e697b4b0b8ab874f32b325138598ce9e7b759eb8292110622",
+        "changes": [],
+        "verifications": [],
+        "testRun": null,
+        "testChanges": [],
+        "auth": [
+          {
+            "oid": "server_key_42398fd5e1ae417c6a9abb8e33949bc7",
+            "kind": "server_key"
+          },
+          {
+            "oid": "grant_3492ad65d05a973fef8c825521eeb41a",
+            "kind": "grant"
+          }
+        ],
+        "root": {
+          "founder": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAiojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w=\n-----END PUBLIC KEY-----\n",
+          "founderAccount": null,
+          "serverKeyOid": "server_key_42398fd5e1ae417c6a9abb8e33949bc7",
+          "legacyRoots": [],
+          "founderSig": "g6V/qPKYl2wmOqAtElrYJUsd61LS0cP2TRP3kGSMlhRaiBtapjp3SZgQsuUbXcjN6IxKoqL1V6c4b2ZIv2MnCQ=="
+        },
+        "merged": [],
+        "moves": [],
+        "deletes": [],
+        "mergeVersion": "1",
+        "origin": {
+          "kind": "empty",
+          "ref": null,
+          "legacyTreeHash": null
+        },
+        "must": [
+          "auth"
+        ],
+        "refs": {
+          "server_key_42398fd5e1ae417c6a9abb8e33949bc7": "42398fd5e1ae417c6a9abb8e33949bc7e073707cae210d30eeea87e3097f1d08",
+          "grant_3492ad65d05a973fef8c825521eeb41a": "3492ad65d05a973fef8c825521eeb41ae64625a672a8aeeeabc696e16d62a020"
+        },
+        "serverKeyOid": "server_key_42398fd5e1ae417c6a9abb8e33949bc7",
+        "by": null,
+        "repoId": "454349e422f05297191ead13e21d3db5",
+        "createdAt": "2026-12-29T00:00:00.000Z",
+        "oid": "commit_5c566279124cf1cb7fd3b48e9df586ef",
+        "sig": "88wLhdSt645yZJkY/jPYHKsOkAAZAkTJy/rdnz5VZ9Z/vm4JmXd2gqOe9qkhZRMgabC7eTA2zlmdzwQKdwFyBA=="
+      },
+      "signer": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAgTl3Dqh9F19Wo1Rmw0x+zMuNipG07jeiXfYPW4/Js5Q=\n-----END PUBLIC KEY-----\n",
+      "text": "avcs/2:commit:5c566279124cf1cb7fd3b48e9df586efe578948a8707e79dc208372448e3b59a",
+      "inner": [
+        {
+          "which": "founderSig",
+          "text": "avcs/2:commit.founder:d73f5569cd2f038b3d9d695553c4bebe45ec3ce37e89e1c7ab7ec2b226af36aa"
+        }
+      ]
+    },
+    {
+      "name": "a test run",
+      "record": {
+        "type": "test_run",
+        "baseCommit": "commit_9505cacb7c710ed17125fcc6cb3669e8",
+        "changes": [
+          "change_12ea12eace7d655f471ce55e34f89b1b"
+        ],
+        "treeOid": "tree_dc9c5edb8b2d479e697b4b0b8ab874f3",
+        "treeDigest": "dc9c5edb8b2d479e697b4b0b8ab874f32b325138598ce9e7b759eb8292110622",
+        "purpose": "land",
+        "scope": "all",
+        "result": "pass",
+        "jobs": [
+          {
+            "name": "j",
+            "runner": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA7UkoxijRwsbq6QM4kFmVYSlZJzpcY/k2NsFGFKyHN9E=\n-----END PUBLIC KEY-----\n",
+            "runnerOwner": "server",
+            "inputsDigest": null,
+            "reusedFrom": null,
+            "runsOn": "linux",
+            "image": null,
+            "needs": [],
+            "configOid": "blob_fa2c8cc4f28176bbeed4b736df569a34",
+            "place": "runner",
+            "isolation": "machine",
+            "result": "pass",
+            "steps": [
+              {
+                "name": null,
+                "command": 1,
+                "exitCode": 0,
+                "ms": 5
+              }
+            ],
+            "logOid": null,
+            "runnerSig": "aQzaiBjATsmKBELOZMYHnmL+yNXsbvwnrrs3Vr2rrT3zfvOK6ufMedRGSSArixq/rdcAAVYeY88TUuWKYyEuCQ=="
+          }
+        ],
+        "configs": [
+          {
+            "oid": "blob_fa2c8cc4f28176bbeed4b736df569a34",
+            "from": "commit"
+          }
+        ],
+        "place": "runner",
+        "isolation": "machine",
+        "ticket": "e3b98a4da31a127d4bde6e43033f66ba",
+        "attempt": 1,
+        "startedAt": "2026-12-29T00:00:00.000Z",
+        "finishedAt": "2026-12-29T00:00:01.000Z",
+        "repoId": "454349e422f05297191ead13e21d3db5",
+        "serverKeyOid": "server_key_42398fd5e1ae417c6a9abb8e33949bc7",
+        "by": null,
+        "refs": {
+          "commit_9505cacb7c710ed17125fcc6cb3669e8": "9505cacb7c710ed17125fcc6cb3669e8ddca6c8cd8af6a31f6b3cd64604c3098",
+          "change_12ea12eace7d655f471ce55e34f89b1b": "12ea12eace7d655f471ce55e34f89b1b77a3d9d05a445ca82877dd2235beaa51",
+          "server_key_42398fd5e1ae417c6a9abb8e33949bc7": "42398fd5e1ae417c6a9abb8e33949bc7e073707cae210d30eeea87e3097f1d08"
+        },
+        "oid": "test_run_d5e188d415a54cd69eb5939770d25e5d",
+        "sig": "nhQvtea25aECso9+QoIKBmBkXFOWR6k9RZFlg2+D/8TH0bc8i/yudM3zq0mo/rpWHnojEBSNZAHAvZMUTBUfCQ=="
+      },
+      "signer": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAgTl3Dqh9F19Wo1Rmw0x+zMuNipG07jeiXfYPW4/Js5Q=\n-----END PUBLIC KEY-----\n",
+      "text": "avcs/2:test_run:d5e188d415a54cd69eb5939770d25e5d500e28266917ffb79a300166cabbd990",
+      "inner": [
+        {
+          "which": "runnerSig",
+          "job": 0,
+          "text": "avcs/2:runner_result:afabf5bd36c0eba65ef42b7e2e93710536ca6924884e71e8cf99d3ae78ad3aac"
+        }
+      ]
+    }
+  ],
+  "keys": [
+    {
+      "id": "c6e358af70249d456d4f29f524d8014b79297f486420b05d2dfcd257f7591f1a",
+      "kind": "backup",
+      "alg": "Ed25519",
+      "publicKey": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAiodf/x6zhFFXes1a/uQFRWVo3XyJ4JCGOgVXvHr0nxc=\n-----END PUBLIC KEY-----\n"
+    },
+    {
+      "id": "YSBjcmVkZW50aWFs",
+      "kind": "passkey",
+      "alg": "ES256",
+      "publicKey": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcTX6T9k6Cdzpi79oG0v89Q58DWNU\n5ir7C/8qNClheGXtTB8C3bkCPuVqVX5RXWqdxmwR8iCWDeWUM031iHdnJA==\n-----END PUBLIC KEY-----\n",
+      "rpId": "approve.example.com",
+      "synced": true
+    }
+  ],
+  "approvals": [
+    {
+      "name": "with a passkey",
+      "approval": {
+        "type": "owner_approval",
+        "requestOid": "owner_request_b900d45c0771c3db4bcf219afbe4757d",
+        "requestDigest": "b900d45c0771c3db4bcf219afbe4757d690c7c3c0be56e53f7c29dbc87716c01",
+        "keyId": "YSBjcmVkZW50aWFs",
+        "alg": "ES256",
+        "refs": {
+          "owner_request_b900d45c0771c3db4bcf219afbe4757d": "b900d45c0771c3db4bcf219afbe4757d690c7c3c0be56e53f7c29dbc87716c01"
+        },
+        "authenticatorData": "/pgLuHQFPJeFs+A+H3xCq/RfY87Hw7a3L3x4Lr7rEKkdAAAAAA==",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoidVFEVVhBZHh3OXRMenlHYS0tUjFmV2tNZkR3TDVXNVQ5OEtkdklkeGJBRSIsIm9yaWdpbiI6Imh0dHBzOi8vYXBwcm92ZS5leGFtcGxlLmNvbSIsImNyb3NzT3JpZ2luIjpmYWxzZX0=",
+        "signature": "48MI4TdUGMMHL9CSWEahagAf3YjFrHXJmgqtQqXVXzFp3vVcVQopHy4Q3jGYA6TvNCbEavB0SQHTbg4VLEU2Xw==",
+        "oid": "owner_approval_c4b4880844865a0c0d737adaaabfec72"
+      },
+      "origin": "https://approve.example.com"
+    },
+    {
+      "name": "with a backup key",
+      "approval": {
+        "type": "owner_approval",
+        "requestOid": "owner_request_b900d45c0771c3db4bcf219afbe4757d",
+        "requestDigest": "b900d45c0771c3db4bcf219afbe4757d690c7c3c0be56e53f7c29dbc87716c01",
+        "keyId": "c6e358af70249d456d4f29f524d8014b79297f486420b05d2dfcd257f7591f1a",
+        "alg": "Ed25519",
+        "refs": {
+          "owner_request_b900d45c0771c3db4bcf219afbe4757d": "b900d45c0771c3db4bcf219afbe4757d690c7c3c0be56e53f7c29dbc87716c01"
+        },
+        "origin": "https://hub.example.com",
+        "signature": "k9JuB702ylPOKhoeLJhuMivU6JSQgZq8cnDEDZKTTcIoqBm/pX9YH1YQ2J2as5NbhN6qbY5XPmJtE+wot+FwCg==",
+        "oid": "owner_approval_ef19532addaa8604ab9e3a5ca065db3b"
+      },
+      "origin": "https://hub.example.com"
+    }
+  ]
+}

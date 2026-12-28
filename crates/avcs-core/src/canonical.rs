@@ -172,10 +172,15 @@ pub(crate) fn write_number(out: &mut String, n: f64) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// The 32 bytes of a sha256.
+pub fn sha256(data: impl AsRef<[u8]>) -> [u8; 32] {
+    Sha256::digest(data.as_ref()).into()
+}
+
 /// Lowercase hex sha256.
 pub fn sha256_hex(data: impl AsRef<[u8]>) -> String {
     let mut out = String::with_capacity(64);
-    for b in Sha256::digest(data.as_ref()) {
+    for b in sha256(data) {
         let _ = write!(out, "{b:02x}");
     }
     out
