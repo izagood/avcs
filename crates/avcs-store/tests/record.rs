@@ -603,13 +603,14 @@ fn what_is_wrong_is_looked_at_once() {
     // The first one of the row is not here.
     let keys = |n: usize| row_of_keys(n).split_off(1);
     let lists = |n: usize| row_of_lists(n).split_off(1);
-    let kinds: [(&str, &dyn Fn(usize) -> Vec<Value>); 3] =
-        [("copies", &copies), ("keys", &keys), ("lists", &lists)];
-    for (name, make) in kinds {
-        let [few, many] = [40, 240].map(|n| {
-            let values = make(n);
-            (0..3).map(|_| time_to_refuse(&values)).min().unwrap()
-        });
+    let few_and_many = |make: &dyn Fn(usize) -> Vec<Value>| [40, 240].map(make);
+    let kinds = [
+        ("copies", few_and_many(&copies)),
+        ("keys", few_and_many(&keys)),
+        ("lists", few_and_many(&lists)),
+    ];
+    for (name, both) in kinds {
+        let [few, many] = both.map(|values| (0..3).map(|_| time_to_refuse(&values)).min().unwrap());
         // Six times as many. It would be 36 times as long if each looked at all the others.
         assert!(many < few * 18, "{name}: {few:?} {many:?}");
     }
