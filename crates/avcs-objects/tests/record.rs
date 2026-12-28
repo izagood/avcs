@@ -1,0 +1,637 @@
+//! Records, rule by rule. Each case changes one thing in a record that is right.
+
+use avcs_core::value::Map;
+use avcs_core::{Value, sha256_hex};
+use avcs_objects::record::*;
+
+const KEY: &str = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=\n-----END PUBLIC KEY-----\n";
+
+fn digest(name: &str) -> String {
+    sha256_hex(name)
+}
+
+fn oid(kind: &str) -> String {
+    format!("{kind}_{}", &digest(kind)[..32])
+}
+
+/// Read `text` with `<kind>` for an oid, `#x` for a hash and `KEY` for a key, and name in `refs`
+/// what has to be there.
+fn record(text: &str) -> Value {
+    let mut text = text.replace("KEY", &KEY.replace('\n', "\\n"));
+    let mut refs = Vec::new();
+    for kind in [
+        "blob",
+        "tree",
+        "operation",
+        "intent",
+        "session",
+        "change",
+        "commit",
+        "proposal",
+        "test_run",
+        "test_change",
+        "verification",
+        "returned",
+        "server_key",
+        "grant",
+        "git_import",
+    ] {
+        let short = format!("<{kind}>");
+        if text.contains(&short)
+            && !["blob", "tree", "operation", "intent", "session"].contains(&kind)
+        {
+            refs.push((oid(kind), digest(kind).into()));
+        }
+        text = text.replace(&short, &oid(kind));
+    }
+    text = text
+        .replace("#x", &digest("x"))
+        .replace("$32", &digest("x")[..32]);
+    let mut value = Value::from_json(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
+    set(&mut value, "refs", Value::Obj(refs.into_iter().collect()));
+    value
+}
+
+fn map(value: &mut Value) -> &mut Map {
+    match value {
+        Value::Obj(map) => map,
+        _ => panic!("not an object"),
+    }
+}
+
+fn set(value: &mut Value, name: &str, to: Value) {
+    map(value).insert(name.to_owned(), to);
+}
+
+const END: &str = r#""repoId":"r","createdAt":"2026-12-29T00:00:00.000Z""#;
+
+fn change() -> String {
+    format!(
+        r##"{{"type":"change","view":"main","baseCommit":"<commit>","ops":["<operation>"],"opsDigest":"#x",
+        "resultTree":"<tree>","resultDigest":"#x","intentOid":"<intent>","intentDigest":"#x",
+        "sessionOid":"<session>","sessionDigest":"#x","moves":[{{"from":"a","to":"b/c"}}],
+        "deletes":["a","b"],"by":"KEY",{END}}}"##
+    )
+}
+
+fn verification() -> String {
+    format!(
+        r#"{{"type":"verification","changeOid":"<change>","verdict":"ok","note":"n","salt":"$32",
+        "conversation":{{"id":"c","tool":"t","source":"call"}},"testReasons":{{"tests/a.rs":"why"}},"by":"KEY",{END}}}"#
+    )
+}
+
+const RUN_JOB: &str = r#"{"name":"j","runner":"KEY","runnerOwner":"server","inputsDigest":null,"reusedFrom":null,
+    "runsOn":"linux","image":null,"needs":[],"configOid":"<blob>","place":"runner","isolation":"machine",
+    "result":"pass","steps":[{"name":null,"command":1,"exitCode":0,"ms":5}],"logOid":"<blob>","runnerSig":"s"}"#;
+
+fn test_run(jobs: &str) -> String {
+    format!(
+        r##"{{"type":"test_run","baseCommit":"<commit>","changes":["<change>"],"treeOid":"<tree>","treeDigest":"#x",
+        "purpose":"land","scope":"all","result":"pass","jobs":[{jobs}],"configs":[{{"oid":"<blob>","from":"commit"}}],
+        "place":"runner","isolation":"machine","ticket":"$32","attempt":1,"startedAt":"2026-12-29T00:00:00.000Z",
+        "finishedAt":"2026-12-29T00:00:01.000Z","repoId":"r","serverKeyOid":"<server_key>","by":null}}"##
+    )
+}
+
+fn test_change() -> String {
+    format!(
+        r#"{{"type":"test_change","changeOid":"<change>","items":[{{"path":"t","kind":"deleted","before":"<blob>","after":null}}],
+        "matchedBy":["tests/"],"serverKeyOid":"<server_key>","by":null,{END}}}"#
+    )
+}
+
+fn first_commit() -> String {
+    format!(
+        r##"{{"type":"commit","view":"main","seq":0,"prev":null,"treeOid":"<tree>","treeDigest":"#x","changes":[],
+        "verifications":[],"testRun":null,"testChanges":[],"auth":[{{"oid":"<grant>","kind":"grant"}}],
+        "root":{{"founder":"KEY","founderAccount":null,"founderSig":"s","serverKeyOid":"<server_key>","legacyRoots":[]}},
+        "merged":[],"moves":[],"deletes":[],"mergeVersion":"change3/1",
+        "origin":{{"kind":"empty","ref":null,"legacyTreeHash":null}},"serverKeyOid":"<server_key>","by":null,{END}}}"##
+    )
+}
+
+fn local_commit() -> String {
+    first_commit()
+        .replace(r#""<server_key>""#, "null")
+        .replace(r#""founderSig":"s""#, r#""founderSig":null"#)
+        .replace(r#"{"oid":"<grant>","kind":"grant"}"#, "")
+        .replace(r#""by":null"#, r#""by":"KEY""#)
+}
+
+fn commit() -> String {
+    format!(
+        r##"{{"type":"commit","view":"main","seq":1,"prev":"<commit>","treeOid":"<tree>","treeDigest":"#x",
+        "changes":["<change>"],"verifications":["<verification>"],"testRun":"<test_run>","testChanges":["<test_change>"],
+        "auth":[],"merged":[],"moves":[],"deletes":["a"],"mergeVersion":"change3/1","serverKeyOid":"<server_key>","by":null,{END}}}"##
+    )
+}
+
+fn returned(reason: &str, conflicts: &str) -> String {
+    format!(
+        r#"{{"type":"returned","changeOid":"<change>","headCommit":"<commit>","reason":"{reason}",
+        "conflicts":[{conflicts}],"testRun":null,"serverKeyOid":"<server_key>","by":null,{END}}}"#
+    )
+}
+
+fn lines(regions: &str) -> String {
+    let conflict = format!(r#"{{"path":"a","kind":"lines","regions":[{regions}]}}"#);
+    returned("conflict", &conflict)
+}
+
+fn region(base: &str, head: &str, change: &str) -> String {
+    format!(r#"{{"base":{base},"head":{head},"change":{change}}}"#)
+}
+
+fn proposal() -> String {
+    format!(
+        r##"{{"type":"proposal","view":"main","baseCommit":"<commit>","ops":["<operation>"],"opsDigest":"#x",
+        "resultTree":"<tree>","resultDigest":"#x","moves":[],"deletes":[],"title":"t","words":"w","replaces":null,
+        "salt":"$32","by":"KEY",{END}}}"##
+    )
+}
+
+fn git_import() -> String {
+    format!(
+        r#"{{"type":"git_import","headCommit":"0123456789012345678901234567890123456789","prev":null,"listOids":["<blob>"],
+        "counts":{{"commits":1,"prCommits":0,"tags":0,"masked":0,"missing":0}},"nonce":"$32","by":"KEY",{END}}}"#
+    )
+}
+
+/// One of each kind, and what else there is of some.
+fn all() -> Vec<String> {
+    vec![
+        change(),
+        verification(),
+        test_run(RUN_JOB),
+        test_change(),
+        commit(),
+        first_commit(),
+        local_commit(),
+        returned("test_failed", ""),
+        lines(&region("[0,1]", "[0,2]", "[3,3]")),
+        proposal(),
+        git_import(),
+    ]
+}
+
+#[track_caller]
+fn right(text: &str) {
+    let found = check_record(&record(text));
+    assert!(found.is_ok(), "{found:?}: {text}");
+}
+
+#[track_caller]
+fn wrong(text: &str) {
+    let found = check_record(&record(text));
+    assert!(
+        matches!(found, Err(RecordError::Invalid(_))),
+        "{found:?}: {text}"
+    );
+}
+
+#[track_caller]
+fn newer(text: &str, names: &[&str]) {
+    let found = check_record(&record(text));
+    let names = names.iter().map(|name| (*name).to_owned()).collect();
+    assert_eq!(found, Err(RecordError::Newer(names)), "{text}");
+}
+
+/// `text` with `from` as `to`. It has to be there.
+#[track_caller]
+fn with(text: &str, from: &str, to: &str) -> String {
+    assert!(text.contains(from), "no {from} in {text}");
+    text.replacen(from, to, 1)
+}
+
+#[track_caller]
+fn plus(text: &str, field: &str) -> String {
+    with(text, "{", &format!("{{{field},"))
+}
+
+#[test]
+fn what_follows_the_rules_is_right() {
+    let all = all();
+    all.iter().for_each(|text| right(text));
+    let kinds = all
+        .iter()
+        .map(|text| record(text).str_field("type").unwrap().to_owned());
+    let kinds: std::collections::BTreeSet<String> = kinds.collect();
+    assert!(known_kinds().all(|kind| kinds.contains(kind)));
+}
+
+#[test]
+fn must_is_looked_at_first() {
+    for text in all() {
+        // Known names only.
+        right(&plus(&text, r#""must":["repoId"]"#));
+        for name in ["x", "jobs[].x", "scope=x", "rule:x/1"] {
+            // Whatever else is wrong with it.
+            let broken = with(&text, r#""repoId":"r""#, r#""x":1,"repoId":5"#);
+            newer(&plus(&broken, &format!(r#""must":["{name}"]"#)), &[name]);
+        }
+        for must in [
+            r#"[]"#,
+            r#"null"#,
+            r#""x""#,
+            r#"["b","a"]"#,
+            r#"["a","a"]"#,
+            "[1]",
+            r#"[""]"#,
+        ] {
+            wrong(&plus(&text, &format!(r#""must":{must}"#)));
+        }
+    }
+    let run = test_run(RUN_JOB);
+    right(&plus(
+        &run,
+        r#""must":["jobs[].place","jobs[].place=unknown","scope=all"]"#,
+    ));
+    let run = with(&run, r#""scope":"all""#, r#""scope":"x""#);
+    newer(&plus(&run, r#""must":["scope=x"]"#), &["scope=x"]);
+    wrong(&run);
+}
+
+#[test]
+fn what_is_not_known_is_kept_and_only_a_returned_is_closed() {
+    for text in all() {
+        let outside = plus(&text, r#""x":{"y":1}"#);
+        if text.contains(r#""type":"returned""#) {
+            wrong(&outside);
+            newer(&plus(&outside, r#""must":["x"]"#), &["x"]);
+        } else {
+            right(&outside);
+        }
+    }
+    right(&test_run(&plus(RUN_JOB, r#""x":1"#)));
+    let regions = region("[0,1]", "[0,1]", "[0,1]");
+    wrong(&with(&lines(&regions), r#""path""#, r#""text":"a","path""#));
+    wrong(&lines(&plus(&regions, r#""options":[]"#)));
+}
+
+#[test]
+fn a_value_that_is_not_known_is_refused() {
+    for (text, from, to) in [
+        (verification(), r#""ok""#, r#""maybe""#),
+        (verification(), r#""call""#, r#""guess""#),
+        (test_run(RUN_JOB), r#""land""#, r#""x""#),
+        (test_run(RUN_JOB), r#""scope":"all""#, r#""scope":"zone:""#),
+        (test_run(RUN_JOB), r#""from":"commit""#, r#""from":"x""#),
+        (
+            test_run(RUN_JOB),
+            r#""runnerOwner":"server""#,
+            r#""runnerOwner":"x""#,
+        ),
+        (test_change(), r#""deleted""#, r#""gone""#),
+        (first_commit(), r#""kind":"empty""#, r#""kind":"x""#),
+        (returned("test_failed", ""), "test_failed", "x"),
+        (
+            lines(&region("[0,1]", "[0,1]", "[0,1]")),
+            r#""lines""#,
+            r#""x""#,
+        ),
+        (change(), r#""type":"change""#, r#""type":"x""#),
+    ] {
+        right(&text);
+        wrong(&with(&text, from, to));
+    }
+}
+
+#[test]
+fn every_record_names_its_repository_signer_and_refs() {
+    for text in all() {
+        wrong(&with(&text, r#""repoId":"r""#, r#""x":1"#));
+        // Both, or none.
+        let is_server = record(&text).str_field("serverKeyOid").is_some();
+        if is_server {
+            wrong(&with(&text, r#""by":null"#, r#""by":"KEY""#));
+            let at = text.rfind(r#""serverKeyOid":"<server_key>""#).unwrap();
+            wrong(&format!(
+                "{}{}",
+                &text[..at],
+                text[at..].replacen(r#""<server_key>""#, "null", 1)
+            ));
+        } else {
+            let at = text.rfind(r#""by":"KEY""#).unwrap();
+            wrong(&format!(
+                "{}{}",
+                &text[..at],
+                text[at..].replacen(r#""KEY""#, "null", 1)
+            ));
+        }
+        // What it refers to, with another hash or none.
+        let whole = record(&text);
+        let refs = whole.get("refs").unwrap().as_obj().unwrap();
+        for oid in refs.keys() {
+            for digest in [None, Some(digest("x"))] {
+                let mut less = refs.clone();
+                match digest {
+                    None => _ = less.remove(oid),
+                    Some(digest) => _ = less.insert(oid.clone(), digest.into()),
+                }
+                let mut value = whole.clone();
+                set(&mut value, "refs", Value::Obj(less));
+                assert!(check_record(&value).is_err(), "{oid}: {text}");
+            }
+        }
+        let mut more = refs.clone();
+        more.insert(oid("tree"), digest("tree").into());
+        let mut value = whole.clone();
+        set(&mut value, "refs", Value::Obj(more));
+        assert!(check_record(&value).is_err());
+        // The oid that is written in it.
+        let own = avcs_core::compute_oid(whole.str_field("type").unwrap(), whole.as_obj().unwrap());
+        let mut value = whole.clone();
+        set(&mut value, "oid", own.unwrap().into());
+        assert!(check_record(&value).is_ok());
+        set(&mut value, "oid", oid("change").into());
+        assert!(check_record(&value).is_err());
+    }
+}
+
+#[test]
+fn a_key_is_written_in_one_way() {
+    for key in [
+        KEY.replace('\n', "\r\n"),
+        KEY.trim_end().to_owned(),
+        KEY.replace("MCow", "MC\now"),
+        KEY.replace("PUBLIC", "PRIVATE"),
+        // The point that is its own double.
+        KEY.replace(
+            "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=",
+            &format!("AQ{}=", "A".repeat(41)),
+        ),
+        "ai:x".to_owned(),
+    ] {
+        let mut value = record(&change());
+        set(&mut value, "by", key.into());
+        assert!(check_record(&value).is_err());
+    }
+}
+
+#[test]
+fn a_change_has_operations_and_paths() {
+    let text = change();
+    wrong(&with(&text, r#""ops":["<operation>"]"#, r#""ops":[]"#));
+    let ops = |n| format!(r#""ops":[{}]"#, vec![r#""<operation>""#; n].join(","));
+    right(&with(&text, r#""ops":["<operation>"]"#, &ops(5000)));
+    wrong(&with(&text, r#""ops":["<operation>"]"#, &ops(5001)));
+    for deletes in [
+        r#"["b","a"]"#,
+        r#"["a","a"]"#,
+        r#"["/a"]"#,
+        r#"["a/../b"]"#,
+        r#"[".git/config"]"#,
+        r#"[""]"#,
+    ] {
+        wrong(&with(&text, r#"["a","b"]"#, deletes));
+    }
+    wrong(&with(&text, "00:00:00.000Z", "00:00:00Z"));
+    wrong(&with(&text, "12-29", "02-29"));
+    right(&with(&text, "2026-12-29", "2028-02-29"));
+    wrong(&with(&verification(), r#""salt":"$32","#, ""));
+    wrong(&with(&proposal(), r#""salt":"$32","#, ""));
+    let long = |n| format!(r#""note":"{}""#, "한".repeat(n));
+    right(&with(&verification(), r#""note":"n""#, &long(2000)));
+    wrong(&with(&verification(), r#""note":"n""#, &long(2001)));
+}
+
+#[test]
+fn a_step_tells_which_command_not_what_it_was() {
+    let run = |command: &str| {
+        test_run(&with(
+            RUN_JOB,
+            r#""command":1"#,
+            &format!(r#""command":{command}"#),
+        ))
+    };
+    right(&run("7"));
+    right(&run(r#""avcs:notes/1""#));
+    for command in ["0", "1.5", r#""npm test""#, r#""avcs:x/1""#, "null"] {
+        wrong(&run(command));
+    }
+}
+
+#[test]
+fn the_jobs_of_a_test_run_fit_together() {
+    let other = with(
+        RUN_JOB,
+        r#""configOid":"<blob>""#,
+        r#""configOid":"blob_00000000000000000000000000000000""#,
+    );
+    right(&test_run(&format!("{RUN_JOB},{other}")));
+    wrong(&test_run(&format!("{RUN_JOB},{RUN_JOB}")));
+    wrong(&test_run(""));
+    // The weakest place counts.
+    let unknown = with(&other, r#""place":"runner""#, r#""place":"unknown""#);
+    let both = test_run(&format!("{RUN_JOB},{unknown}"));
+    wrong(&both);
+    let at = both.rfind(r#""place":"runner""#).unwrap();
+    right(&format!(
+        "{}{}",
+        &both[..at],
+        both[at..].replacen("runner", "unknown", 1)
+    ));
+    // It passes if all of it did.
+    wrong(&test_run(&with(
+        RUN_JOB,
+        r#""result":"pass""#,
+        r#""result":"fail""#,
+    )));
+    wrong(&test_run(&with(
+        RUN_JOB,
+        r#""exitCode":0"#,
+        r#""exitCode":1"#,
+    )));
+    wrong(&test_run(&with(
+        RUN_JOB,
+        r#""runnerSig":"s""#,
+        r#""runnerSig":null"#,
+    )));
+    newer(
+        &test_run(&with(
+            RUN_JOB,
+            r#""runnerOwner":"server""#,
+            r#""runnerOwner":"repo""#,
+        )),
+        &["jobs[].runnerOwner=repo"],
+    );
+}
+
+#[test]
+fn a_result_that_is_used_again_says_where_it_is_from() {
+    let from = r##""reusedFrom":{"oid":"<test_run>","digest":"#x","configOid":"<blob>"}"##;
+    let job = with(RUN_JOB, r#""reusedFrom":null"#, from);
+    let job = with(
+        &job,
+        r#"[{"name":null,"command":1,"exitCode":0,"ms":5}]"#,
+        "[]",
+    );
+    let job = with(&job, r#""logOid":"<blob>""#, r#""logOid":null"#);
+    wrong(&test_run(&job));
+    let unsigned = with(&job, r#""runnerSig":"s""#, r#""runnerSig":null"#);
+    // Right, but not for this version.
+    newer(&test_run(&unsigned), &["jobs[].reusedFrom"]);
+    wrong(&test_run(&with(
+        &unsigned,
+        r#","configOid":"<blob>"}"#,
+        "}",
+    )));
+    let recheck = |job: &str| {
+        let run = with(&test_run(job), r#""land""#, r#""recheck""#);
+        with(&run, r#""changes":["<change>"]"#, r#""changes":[]"#)
+    };
+    wrong(&recheck(&unsigned));
+    newer(&recheck(RUN_JOB), &["purpose=recheck"]);
+}
+
+#[test]
+fn without_a_server_there_are_no_runners() {
+    let job = with(RUN_JOB, r#""runner":"KEY""#, r#""runner":null"#);
+    let job = with(&job, r#""runnerOwner":"server""#, r#""runnerOwner":null"#);
+    let job = with(&job, r#""runnerSig":"s""#, r#""runnerSig":null"#);
+    let job = with(&job, r#""place":"runner""#, r#""place":"same_computer""#);
+    let local = |job: &str| {
+        let run = with(&test_run(job), r#""<server_key>""#, "null");
+        let run = with(&run, r#""by":null"#, r#""by":"KEY""#);
+        let at = run.rfind(r#""place":"runner""#).unwrap();
+        format!(
+            "{}{}",
+            &run[..at],
+            run[at..].replacen("runner", "same_computer", 1)
+        )
+    };
+    wrong(&local(&job));
+    let run = with(&local(&job), r#""ticket":"$32""#, r#""ticket":null"#);
+    right(&run);
+    wrong(&with(&run, r#""runner":null"#, r#""runner":"KEY""#));
+}
+
+#[test]
+fn the_first_commit_is_unlike_the_others() {
+    let (first, local, next) = (first_commit(), local_commit(), commit());
+    wrong(&with(&next, r#""seq":1"#, r#""seq":0"#));
+    wrong(&with(&first, r#""seq":0"#, r#""seq":1"#));
+    wrong(&with(&next, r#""prev":"<commit>""#, r#""prev":null"#));
+    wrong(&with(
+        &next,
+        r#""testRun":"<test_run>""#,
+        r#""testRun":null"#,
+    ));
+    wrong(&with(&next, r#"["<verification>"]"#, "[]"));
+    wrong(&with(&first, r#""founderSig":"s""#, r#""founderSig":null"#));
+    wrong(&with(&local, r#""founderSig":null"#, r#""founderSig":"s""#));
+    wrong(&with(
+        &local,
+        r#""founderAccount":null"#,
+        r#""founderAccount":"a""#,
+    ));
+    wrong(&with(
+        &first,
+        r#""serverKeyOid":"<server_key>""#,
+        r#""serverKeyOid":null"#,
+    ));
+    let grant = r#"{"oid":"<grant>","kind":"grant"}"#;
+    wrong(&with(&first, grant, &format!("{grant},{grant}")));
+    wrong(&with(&first, grant, r#"{"oid":"<grant>","kind":"revoke"}"#));
+    wrong(&with(
+        &local,
+        r#""auth":[]"#,
+        &format!(r#""auth":[{grant}]"#),
+    ));
+}
+
+#[test]
+fn a_returned_change_tells_where_lines_overlap() {
+    let first = region("[0,1]", "[0,2]", "[4,4]");
+    let next = |b: &str, h: &str, c: &str| lines(&format!("{first},{}", region(b, h, c)));
+    right(&next("[1,1]", "[2,5]", "[4,6]"));
+    // Before the one before it, in one of the files only.
+    wrong(&next("[0,1]", "[2,5]", "[4,6]"));
+    wrong(&next("[1,1]", "[1,5]", "[4,6]"));
+    wrong(&next("[1,1]", "[2,5]", "[3,6]"));
+    for wrong_one in ["[2,1]", "[-1,1]", "[0.5,1]", "[0]", "[0,1,2]", "null"] {
+        wrong(&lines(&region(wrong_one, "[0,1]", "[0,1]")));
+    }
+    wrong(&lines(""));
+    wrong(&returned("conflict", ""));
+    let binary = r#"{"path":"a","kind":"binary","regions":[]}"#;
+    right(&returned("conflict", binary));
+    wrong(&returned("test_failed", binary));
+    wrong(&returned(
+        "conflict",
+        &with(binary, "[]", &format!("[{first}]")),
+    ));
+    let link = with(binary, "binary", "link");
+    right(&returned("conflict", &format!("{binary},{link}")));
+    wrong(&returned("conflict", &format!("{link},{binary}")));
+    wrong(&returned("conflict", &format!("{binary},{binary}")));
+    let later = with(binary, r#""a""#, r#""b""#);
+    wrong(&returned("conflict", &format!("{later},{binary}")));
+}
+
+#[test]
+fn a_runner_signs_all_that_its_result_says() {
+    let run = record(&test_run(RUN_JOB));
+    let of = |run: &Value| runner_result_text(run.as_obj().unwrap(), 0).unwrap();
+    let text = of(&run);
+    assert_eq!(text.len(), "avcs/2:runner_result:".len() + 64);
+    let mut other = run.clone();
+    for name in [
+        "repoId",
+        "ticket",
+        "attempt",
+        "scope",
+        "purpose",
+        "baseCommit",
+        "changes",
+        "treeOid",
+        "treeDigest",
+    ] {
+        let mut other = run.clone();
+        set(&mut other, name, "x".into());
+        assert_ne!(of(&other), text, "{name}");
+    }
+    let set_job = |run: &mut Value, name: &str| match map(run).get_mut("jobs") {
+        Some(Value::Arr(jobs)) => set(&mut jobs[0], name, "x".into()),
+        _ => panic!("no jobs"),
+    };
+    for name in [
+        "name",
+        "runner",
+        "runnerOwner",
+        "inputsDigest",
+        "runsOn",
+        "image",
+        "needs",
+        "configOid",
+        "place",
+        "isolation",
+        "result",
+        "steps",
+        "logOid",
+    ] {
+        let mut other = run.clone();
+        set_job(&mut other, name);
+        assert_ne!(of(&other), text, "{name}");
+    }
+    // What the server adds is not the runner's.
+    for name in ["reusedFrom", "runnerSig"] {
+        set_job(&mut other, name);
+    }
+    set(&mut other, "finishedAt", "x".into());
+    assert_eq!(of(&other), text);
+    assert!(runner_result_text(run.as_obj().unwrap(), 1).is_err());
+}
+
+#[test]
+fn what_is_signed_names_the_kind_and_the_whole_hash() {
+    let value = record(&change());
+    let whole = avcs_core::compute_digest("change", value.as_obj().unwrap()).unwrap();
+    let text = signed_text("change", value.as_obj().unwrap()).unwrap();
+    assert_eq!(text, format!("avcs/2:change:{whole}"));
+    let (a, b) = (digest("a"), digest("b"));
+    let both = ops_digest([a.as_str(), b.as_str()]);
+    assert_eq!(both, sha256_hex(format!("avcs/2:ops:{a}\n{b}\n")));
+    assert_ne!(both, ops_digest([b.as_str(), a.as_str()]));
+}
