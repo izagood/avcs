@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "avcs-cli"
-version = "0.52.0-rc.1"
+version = "0.52.0"
 dependencies = [
  "avcs-core",
  "avcs-hub",
@@ -21,7 +21,7 @@ dependencies = [
 
 [[package]]
 name = "avcs-core"
-version = "0.52.0-rc.1"
+version = "0.52.0"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -35,7 +35,7 @@ dependencies = [
 
 [[package]]
 name = "avcs-hub"
-version = "0.52.0-rc.1"
+version = "0.52.0"
 dependencies = [
  "avcs-core",
  "avcs-objects",
@@ -53,7 +53,7 @@ dependencies = [
 
 [[package]]
 name = "avcs-import"
-version = "0.52.0-rc.1"
+version = "0.52.0"
 dependencies = [
  "avcs-objects",
  "avcs-reducer",
@@ -66,7 +66,7 @@ dependencies = [
 
 [[package]]
 name = "avcs-mcp"
-version = "0.52.0-rc.1"
+version = "0.52.0"
 dependencies = [
  "avcs-core",
  "avcs-objects",
@@ -79,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "avcs-objects"
-version = "0.52.0-rc.1"
+version = "0.52.0"
 dependencies = [
  "avcs-core",
  "serde",
@@ -88,7 +88,7 @@ dependencies = [
 
 [[package]]
 name = "avcs-reducer"
-version = "0.52.0-rc.1"
+version = "0.52.0"
 dependencies = [
  "avcs-core",
  "avcs-objects",
@@ -99,7 +99,7 @@ dependencies = [
 
 [[package]]
 name = "avcs-repo"
-version = "0.52.0-rc.1"
+version = "0.52.0"
 dependencies = [
  "avcs-core",
  "avcs-objects",
@@ -113,7 +113,7 @@ dependencies = [
 
 [[package]]
 name = "avcs-store"
-version = "0.52.0-rc.1"
+version = "0.52.0"
 dependencies = [
  "avcs-core",
  "avcs-import",

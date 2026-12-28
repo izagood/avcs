@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.52.0-rc.1"
+version = "0.52.0"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -11,14 +11,14 @@ repository = "https://github.com/izagood/avcs"
 homepage = "https://github.com/izagood/avcs#readme"
 
 [workspace.dependencies]
-avcs-core = { path = "crates/avcs-core", version = "0.52.0-rc.1" }
-avcs-hub = { path = "crates/avcs-hub", version = "0.52.0-rc.1" }
-avcs-import = { path = "crates/avcs-import", version = "0.52.0-rc.1" }
-avcs-mcp = { path = "crates/avcs-mcp", version = "0.52.0-rc.1" }
-avcs-objects = { path = "crates/avcs-objects", version = "0.52.0-rc.1" }
-avcs-reducer = { path = "crates/avcs-reducer", version = "0.52.0-rc.1" }
-avcs-repo = { path = "crates/avcs-repo", version = "0.52.0-rc.1" }
-avcs-store = { path = "crates/avcs-store", version = "0.52.0-rc.1" }
+avcs-core = { path = "crates/avcs-core", version = "0.52.0" }
+avcs-hub = { path = "crates/avcs-hub", version = "0.52.0" }
+avcs-import = { path = "crates/avcs-import", version = "0.52.0" }
+avcs-mcp = { path = "crates/avcs-mcp", version = "0.52.0" }
+avcs-objects = { path = "crates/avcs-objects", version = "0.52.0" }
+avcs-reducer = { path = "crates/avcs-reducer", version = "0.52.0" }
+avcs-repo = { path = "crates/avcs-repo", version = "0.52.0" }
+avcs-store = { path = "crates/avcs-store", version = "0.52.0" }
 base64 = "0.23"
 ed25519-dalek = "3"
 getrandom = "0.4"
