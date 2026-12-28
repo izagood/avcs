@@ -6,7 +6,7 @@ const LIST: Shape = Oid(&["owner_list"]);
 const RECOVERY: Shape = Oid(&["owner_recovery"]);
 const ALGS: &[&str] = &["ES256", "Ed25519"];
 
-const KEYS: Shape = Set(
+pub(super) const KEYS: Shape = Set(
     &Obj(&[
         Field("id", Text(LONG), REQUIRED),
         Field("kind", One(&["passkey", "backup"]), REQUIRED),
@@ -17,11 +17,18 @@ const KEYS: Shape = Set(
     ]),
     &["publicKey"],
 );
-const PLACE: Shape = One(&["separate", "same_computer", "unknown"]);
+pub(super) const PLACE: Shape = One(&["separate", "same_computer", "unknown"]);
 const ACCOUNT: Shape = Obj(&[
     Field("serverId", Hex32, REQUIRED),
     // A server without accounts has none.
     Field("account", Hex32, OPTIONAL),
+]);
+
+/// The key of the service that recovers a list.
+pub(super) const RECOVERY_KEY: Shape = Obj(&[
+    Field("publicKey", AnyKey, REQUIRED),
+    Field("alg", One(ALGS), REQUIRED),
+    Field("enrollment", Digest, REQUIRED),
 ]);
 
 pub(super) const KEYS_FIELDS: &[Field] = &[
@@ -42,15 +49,7 @@ pub(super) const LIST_FIELDS: &[Field] = &[
     Field("place", PLACE, REQUIRED),
     Field("approvals", APPROVALS, REQUIRED),
     Field("replacesList", LIST, OPTIONAL),
-    Field(
-        "recovery",
-        Obj(&[
-            Field("publicKey", AnyKey, REQUIRED),
-            Field("alg", One(ALGS), REQUIRED),
-            Field("enrollment", Digest, REQUIRED),
-        ]),
-        OPTIONAL,
-    ),
+    Field("recovery", RECOVERY_KEY, OPTIONAL),
     Field("recoveryOid", RECOVERY, OPTIONAL),
 ];
 const REQUEST: Shape = Oid(&["owner_request"]);
@@ -81,7 +80,10 @@ pub(super) const RECOVERY_FIELDS: &[Field] = &[
 
 /// Whether the kind is about an account of a server, or about what a request says.
 pub(super) fn has_no_repo(kind: &str) -> bool {
-    matches!(kind, "owner_list" | "owner_approval" | "owner_recovery")
+    matches!(
+        kind,
+        "owner_list" | "owner_approval" | "owner_recovery" | "owner_request"
+    )
 }
 
 /// Whether the kind has no `sig`: other records vouch for it, or it has the signature in it.
@@ -106,14 +108,14 @@ pub(super) fn check_used(kind: &str, map: &Map) -> Checked {
 }
 
 /// `publicKey` is a key for `alg`.
-fn check_alg(key: &Map) -> Checked {
+pub(super) fn check_alg(key: &Map) -> Checked {
     match RecordKey::from_pem(text(key, "publicKey")) {
         Some(public) if public.alg() == text(key, "alg") => Ok(()),
         _ => invalid("a publicKey is not one for its alg"),
     }
 }
 
-fn check_keys(map: &Map) -> Checked {
+pub(super) fn check_keys(map: &Map) -> Checked {
     let keys = list(map, "keys");
     if keys.len() < 2 {
         return invalid("fewer than two keys");

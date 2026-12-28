@@ -54,6 +54,8 @@ fn record(text: &str) -> Value {
         "owner_request",
         "owner_recovery",
         "moved",
+        "hide",
+        "erase",
     ] {
         let short = format!("<{kind}>");
         if text.contains(&short)
@@ -68,9 +70,15 @@ fn record(text: &str) -> Value {
         .replace("#other", &sha256_hex(other_key()))
         .replace("#request", &digest("owner_request"))
         .replace("#run", &digest("test_run"))
+        .replace("#commit", &digest("commit"))
+        .replace("#operation", &digest("operation"))
         .replace("#x", &digest("x"))
         .replace("$32", &digest("x")[..32]);
     let mut value = Value::from_json(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
+    let zeros = format!("owner_approval_{}", "0".repeat(32));
+    if text.contains(&zeros) {
+        refs.push((zeros, "0".repeat(64).into()));
+    }
     if !refs.is_empty() {
         set(&mut value, "refs", Value::Obj(refs.into_iter().collect()));
     }
@@ -249,6 +257,151 @@ fn owner_recovery(step: &str, prev: &str) -> String {
     )
 }
 
+const PAIR: &str = r##"{"oid":"<commit>","digest":"#commit"}"##;
+
+fn server_key(step: &str) -> String {
+    let (fields, signer) = match step {
+        "first" => (
+            r#""prev":null,"publicKey":"KEY","uses":["commit","test"]"#.to_owned(),
+            r#""serverKeyOid":null,"by":null"#,
+        ),
+        "announce" => (
+            r#""prev":"<server_key>","publicKey":"OTHER","uses":["commit"],"wait":86400,"newKeySig":"SIG""#
+                .to_owned(),
+            r#""serverKeyOid":"<server_key>","by":null"#,
+        ),
+        "withdraw" => (
+            r#""prev":"<server_key>""#.to_owned(),
+            r#""serverKeyOid":"<server_key>","by":null"#,
+        ),
+        "switch" => (
+            format!(r#""prev":"<server_key>","publicKey":"KEY","uses":["test"],"throughCommit":{PAIR}"#),
+            r#""serverKeyOid":"<server_key>","by":null"#,
+        ),
+        "cut" => (
+            format!(
+                r#""prev":"<server_key>","publicKey":"KEY","uses":["commit"],"wait":86400,"throughCommit":{PAIR},
+                "moveOid":null,"approvals":["<owner_approval>"]"#
+            ),
+            r#""serverKeyOid":null,"by":null"#,
+        ),
+        _ => (
+            format!(
+                r#""prev":"<server_key>","publicKey":"KEY","uses":["commit"],"throughCommit":{PAIR},"moveOid":"<moved>""#
+            ),
+            r#""serverKeyOid":"<server_key>","by":null"#,
+        ),
+    };
+    format!(r#"{{"type":"server_key","step":"{step}",{fields},"nonce":"$32",{signer},{END}}}"#)
+}
+
+fn moved(step: &str) -> String {
+    let fields = match step {
+        "move" => {
+            r#""switchOid":"<server_key>","approvals":["<owner_approval>"],
+            "toServer":{"serverId":"$32","address":"https://avcs.example:8443"}"#
+        }
+        _ => r#""releases":"<moved>","returnOid":"<server_key>","carries":["<hide>"]"#,
+    };
+    format!(
+        r#"{{"type":"moved","step":"{step}","lastCommit":{PAIR},{fields},"nonce":"$32",
+        "serverKeyOid":"<server_key>",{END}}}"#
+    )
+}
+
+const BY_COMPUTER: &str = r#""serverKeyOid":null,"by":"KEY""#;
+const BY_SERVER: &str = r#""serverKeyOid":"<server_key>","by":null"#;
+
+/// A step by a computer, except the one that a server takes.
+fn hide(step: &str) -> String {
+    let prev = match step {
+        "hide" => "null",
+        _ => r#""<hide>""#,
+    };
+    let more = match step {
+        "cancel_erase" | "cancel_unhide" => r#""via":"key","#,
+        _ => "",
+    };
+    let signer = match step {
+        "unhide" => BY_SERVER,
+        _ => BY_COMPUTER,
+    };
+    format!(
+        r#"{{"type":"hide","targets":["<blob>","<operation>"],"why":"secret","step":"{step}","prev":{prev},
+        {more}"nonce":"$32",{signer},{END}}}"#
+    )
+}
+
+fn erase() -> String {
+    format!(
+        r##"{{"type":"erase","hideOid":"<hide>","askOid":"<hide>","targets":[
+        {{"oid":"<blob>","kind":"blob","digest":null}},{{"oid":"<operation>","kind":"operation","digest":"#operation"}}],
+        "firstSentAt":"2026-12-29T00:00:00.000Z","erasedAt":"2027-01-05T00:00:00.000Z","headCommit":"<commit>",
+        "remains":["backup","clones"],"serverKeyOid":"<server_key>",{END}}}"##
+    )
+}
+
+const OF_REPO: &str = r#"{"repoId":"$32"}"#;
+const OF_ACCOUNT: &str = r#"{"serverId":"$32","account":"$32"}"#;
+
+/// The kinds of requests, with the least that each has.
+fn asked() -> Vec<(&'static str, &'static str, String)> {
+    let keys = format!(r#""keys":[{BACKUP},{PASSKEY}]"#);
+    let commit = format!(r#""commit":{PAIR}"#);
+    vec![
+        ("register", OF_ACCOUNT, format!(r#"{keys},"place":"separate""#)),
+        (
+            "accept",
+            OF_REPO,
+            format!(r#"{commit},"serverKeyOid":"<server_key>","computers":["KEY"]"#),
+        ),
+        ("owner_keys", OF_ACCOUNT, keys.clone()),
+        (
+            "recover",
+            OF_ACCOUNT,
+            format!(r#"{keys},"place":"separate",{RECOVERY}"#),
+        ),
+        ("delete", OF_REPO, commit.clone()),
+        ("restore", OF_REPO, r#""deleteRequest":"<owner_request>""#.to_owned()),
+        (
+            "transfer",
+            OF_REPO,
+            r#""repos":["$32"],"receiveOid":"<owner_request>","receiveApprovals":["owner_approval_00000000000000000000000000000000","<owner_approval>"]"#
+                .to_owned(),
+        ),
+        ("receive", OF_ACCOUNT, r#""repos":["$32"],"computers":["KEY"]"#.to_owned()),
+        ("alerts", OF_ACCOUNT, r##""destinations":["#x"]"##.to_owned()),
+        ("publish", OF_REPO, format!(r#"{commit},"target":"repo""#)),
+        ("cancel", OF_REPO, r#""target":"<owner_request>""#.to_owned()),
+        (
+            "server_key",
+            OF_REPO,
+            format!(r#""prev":"<server_key>","publicKey":"KEY","throughCommit":{PAIR}"#),
+        ),
+        ("add_computer", OF_REPO, r#""publicKey":"KEY","can":["read"]"#.to_owned()),
+        ("unhide", OF_REPO, r#""hideOid":"<hide>""#.to_owned()),
+        ("limit", OF_REPO, r#""publicKey":"KEY","limit":null"#.to_owned()),
+    ]
+}
+
+fn request(kind: &str) -> String {
+    let asked = asked();
+    let found = asked.iter().find(|(name, ..)| *name == kind);
+    let (_, scope, params) = found.unwrap_or_else(|| panic!("no {kind}"));
+    let list = match kind {
+        "register" => "null",
+        _ => r#""<owner_list>""#,
+    };
+    let signer = match kind {
+        "recover" => r#""by":null"#,
+        _ => r#""by":"KEY","sig":"SIG""#,
+    };
+    format!(
+        r#"{{"type":"owner_request","scope":{scope},"kind":"{kind}","params":{{{params}}},"listOid":{list},
+        "nonce":"$32","createdAt":"2026-12-29T00:00:00.000Z",{signer}}}"#
+    )
+}
+
 /// One of each kind that this version uses, and what else there is of some.
 fn all() -> Vec<String> {
     vec![
@@ -269,6 +422,20 @@ fn all() -> Vec<String> {
         owner_keys(),
         owner_list(),
         owner_approval(),
+        server_key("first"),
+        server_key("announce"),
+        server_key("withdraw"),
+        server_key("switch"),
+        server_key("return"),
+        moved("move"),
+        moved("release"),
+        hide("hide"),
+        hide("cancel_erase"),
+        hide("unhide"),
+        erase(),
+        request("register"),
+        request("delete"),
+        request("limit"),
     ]
 }
 
@@ -409,6 +576,14 @@ fn every_record_names_its_repository_signer_and_refs() {
             matches!(check_record(&value), Err(RecordError::Invalid(_)))
         };
         let has_none = [r#""type":"owner_list""#, r#""type":"owner_approval""#];
+        let names = match text.contains(r#""type":"owner_request""#) {
+            true => &["sig"][..],
+            false => &["repoId", "sig"],
+        };
+        let names = match text.contains(r#""type":"server_member""#) {
+            true => &["serverId", "sig"][..],
+            false => names,
+        };
         let of = match text.contains(r#""type":"server_member""#) {
             true => "serverId",
             false => "repoId",
@@ -419,7 +594,7 @@ fn every_record_names_its_repository_signer_and_refs() {
                 assert!(put(name, Some(Value::Null)), "{name}: {text}");
             }
         } else {
-            for name in [of, "sig"] {
+            for name in names {
                 assert!(put(name, None), "{name}: {text}");
                 assert!(put(name, Some(Value::Null)), "{name}: {text}");
                 assert!(put(name, Some("".into())), "{name}: {text}");
@@ -1302,5 +1477,467 @@ fn a_signature_is_one_text() {
             let from = format!(r#""{name}":"SIG""#);
             wrong(&with(&text, &from, &format!(r#""{name}":{to}"#)));
         }
+    }
+}
+
+/// `text` without the field `name`, and with it as null.
+fn less(text: &str, name: &str) -> [Value; 2] {
+    let mut value = record(text);
+    let mut null = value.clone();
+    assert!(map(&mut value).remove(name).is_some(), "no {name}: {text}");
+    set(&mut null, name, Value::Null);
+    [value, null]
+}
+
+#[track_caller]
+fn wrong_value(value: &Value) {
+    let found = check_unused_parts(value);
+    assert!(
+        matches!(found, Err(RecordError::Invalid(_))),
+        "{found:?}: {value:?}"
+    );
+}
+
+#[test]
+fn a_step_of_a_server_key_has_its_own_fields() {
+    let steps = ["first", "announce", "withdraw", "switch", "cut", "return"];
+    let some = [
+        (r#""publicKey":"KEY""#, "publicKey", &steps[..]),
+        (
+            r#""uses":["commit"]"#,
+            "uses",
+            &["first", "announce", "switch", "cut", "return"],
+        ),
+        (r#""wait":86400"#, "wait", &["announce", "cut"]),
+        (r#""newKeySig":"SIG""#, "newKeySig", &["announce"]),
+        (r#""moveOid":"<moved>""#, "moveOid", &["cut", "return"]),
+        (r#""approvals":["<owner_approval>"]"#, "approvals", &["cut"]),
+        (
+            r##""throughCommit":{"oid":"<commit>","digest":"#commit"}"##,
+            "throughCommit",
+            &["switch", "cut", "return"],
+        ),
+    ];
+    for step in steps {
+        let text = server_key(step);
+        assert_eq!(check_unused_parts(&record(&text)), Ok(()), "{step}");
+        for (field, name, with_it) in some {
+            let has = with_it.contains(&step) && (name, step) != ("publicKey", "withdraw");
+            if has {
+                let [without, null] = less(&text, name);
+                wrong_value(&without);
+                if (name, step) != ("moveOid", "cut") {
+                    wrong_value(&null);
+                }
+            } else {
+                wrong_value(&record(&plus(&text, field)));
+                wrong_value(&record(&plus(&text, &format!(r#""{name}":null"#))));
+            }
+        }
+        less(&text, "prev").iter().take(1).for_each(wrong_value);
+        // Who signs.
+        for signer in [BY_COMPUTER, BY_SERVER, r#""serverKeyOid":null,"by":null"#] {
+            let from = text.rfind(r#""serverKeyOid""#).unwrap();
+            let to = from + text[from..].find(r#","repoId""#).unwrap();
+            let other = format!("{}{signer}{}", &text[..from], &text[to..]);
+            let is_right = match step {
+                "first" | "cut" => !signer.contains("KEY") && !signer.contains("<"),
+                "withdraw" => signer != r#""serverKeyOid":null,"by":null"#,
+                _ => signer == BY_SERVER,
+            };
+            let found = check_unused_parts(&record(&other));
+            assert_eq!(found.is_ok(), is_right, "{found:?}: {other}");
+        }
+    }
+}
+
+#[test]
+fn the_first_key_of_a_server_may_have_the_word_of_an_older_root() {
+    let root = r#""legacyRootSig":{"key":"KEY","sig":"SIG"}"#;
+    right(&plus(&server_key("first"), root));
+    for step in ["announce", "withdraw", "switch", "return"] {
+        wrong(&plus(&server_key(step), root));
+    }
+    wrong(&with(
+        &server_key("first"),
+        r#""prev":null"#,
+        r#""prev":"<server_key>""#,
+    ));
+    let announce = server_key("announce");
+    wrong(&with(
+        &announce,
+        r#""prev":"<server_key>""#,
+        r#""prev":null"#,
+    ));
+    for wait in ["0", "86399", "-1", "null"] {
+        wrong(&with(&announce, "86400", wait));
+    }
+    right(&with(&announce, "86400", "86401"));
+    let first = server_key("first");
+    for uses in [
+        "[]",
+        r#"["test","commit"]"#,
+        r#"["test","test"]"#,
+        r#"["x"]"#,
+    ] {
+        wrong(&with(&first, r#"["commit","test"]"#, uses));
+    }
+    wrong(&with(&first, "KEY", "P256"));
+    let switch = server_key("switch");
+    wrong(&with(&switch, "#commit", "#x"));
+    wrong(&with(&switch, "#commit", "x"));
+}
+
+#[test]
+fn a_cut_waits_for_a_newer_version() {
+    let cut = server_key("cut");
+    unused(&cut, &["step=cut"], true);
+    let moved = with(&cut, r#""moveOid":null"#, r#""moveOid":"<moved>""#);
+    unused(&moved, &["step=cut"], true);
+    // What is wrong with it is said by this version.
+    wrong(&with(&cut, r#"["<owner_approval>"]"#, "[]"));
+    wrong(&with(
+        &cut,
+        r#"["<owner_approval>"]"#,
+        r#"["<owner_approval>","<owner_approval>"]"#,
+    ));
+    wrong(&with(&cut, "86400", "0"));
+}
+
+#[test]
+fn a_repository_moves_and_is_released() {
+    let (there, back) = (moved("move"), moved("release"));
+    for name in ["switchOid", "toServer", "approvals", "lastCommit", "nonce"] {
+        less(&there, name).iter().for_each(wrong_value);
+    }
+    for name in ["releases", "returnOid", "lastCommit"] {
+        less(&back, name).iter().for_each(wrong_value);
+    }
+    let none = with(&back, r#","carries":["<hide>"]"#, "");
+    right(&none);
+    wrong(&plus(&none, r#""carries":[]"#));
+    wrong(&plus(&none, r#""carries":["<commit>"]"#));
+    for field in [
+        r#""releases":"<moved>""#,
+        r#""returnOid":"<server_key>""#,
+        r#""carries":["<hide>"]"#,
+    ] {
+        wrong(&plus(&there, field));
+    }
+    for field in [
+        r#""switchOid":"<server_key>""#,
+        r#""approvals":["<owner_approval>"]"#,
+        r#""toServer":{"serverId":"$32","address":"https://a.example"}"#,
+    ] {
+        wrong(&plus(&back, field));
+    }
+    for text in [there, back] {
+        right(&plus(&text, r#""resigns":"<moved>""#));
+        wrong(&plus(&text, r#""resigns":null"#));
+        wrong(&with(&text, "#commit", "#x"));
+    }
+    let text = moved("move");
+    for address in [
+        "http://avcs.example",
+        "https://avcs.example/",
+        "https://127.1",
+    ] {
+        wrong(&with(&text, "https://avcs.example:8443", address));
+    }
+}
+
+#[test]
+fn a_step_of_hiding_is_signed_by_a_computer_or_by_the_server() {
+    let steps = [
+        "hide",
+        "ask_erase",
+        "cancel_erase",
+        "ask_unhide",
+        "cancel_unhide",
+        "unhide",
+    ];
+    for step in steps {
+        let text = hide(step);
+        right(&text);
+        match step {
+            "unhide" => wrong(&with(&text, BY_SERVER, BY_COMPUTER)),
+            _ => wrong(&with(&text, BY_COMPUTER, BY_SERVER)),
+        }
+        let approved = plus(&text, r#""approvals":["<owner_approval>"]"#);
+        match step {
+            "unhide" => right(&approved),
+            _ => wrong(&approved),
+        }
+        let link = r#""via":"link""#;
+        match step.starts_with("cancel") {
+            true => {
+                let linked = with(&text, r#""via":"key""#, link);
+                wrong(&linked);
+                right(&with(&linked, BY_COMPUTER, BY_SERVER));
+                wrong(&with(&text, r#""via":"key","#, ""));
+            }
+            false => wrong(&plus(&text, link)),
+        }
+        let from = plus(&text, r#""from":{"repoId":"$32","hideOid":"<hide>"}"#);
+        wrong(&from);
+        if step == "hide" {
+            right(&with(&from, BY_COMPUTER, BY_SERVER));
+            right(&with(&text, r#""prev":null"#, r#""prev":"<hide>""#));
+        } else {
+            wrong(&with(&text, r#""prev":"<hide>""#, r#""prev":null"#));
+        }
+        right(&plus(&text, r#""masked":"<blob>""#));
+        wrong(&plus(&text, r#""masked":null"#));
+    }
+}
+
+#[test]
+fn what_is_hidden_need_not_be_here_or_of_a_kind_that_can_be() {
+    let targets = r#"["<blob>","<operation>"]"#;
+    let of = |oids: &[String]| {
+        let mut oids: Vec<_> = oids.iter().map(|oid| format!("{oid:?}")).collect();
+        oids.sort();
+        with(&hide("hide"), targets, &format!("[{}]", oids.join(",")))
+    };
+    // Not in refs, and with another hash there.
+    let id = "0".repeat(32);
+    let ours = [
+        "blob",
+        "intent",
+        "operation",
+        "proposal",
+        "session",
+        "verification",
+    ];
+    let ours = ours.map(|kind| format!("{kind}_{id}"));
+    let others = ["commit", "revoke", "tree", "new-kind"].map(|kind| format!("{kind}_{id}"));
+    let text = of(&[&ours[..], &others[..]].concat());
+    right(&text);
+    let mut value = record(&text);
+    assert_eq!(hidden(&value), ours);
+    let refs = [(ours[3].clone(), format!("{id}{}", "1".repeat(32)).into())];
+    set(&mut value, "refs", Value::Obj(refs.into_iter().collect()));
+    assert_eq!(check_record(&value), Ok(()));
+    for odd in [
+        "blob_1",
+        "blob",
+        "",
+        "한글_00000000000000000000000000000000",
+    ] {
+        wrong(&of(&[ours[0].clone(), odd.to_owned()]));
+    }
+    wrong(&of(&[ours[0].clone(), ours[0].clone()]));
+    wrong(&with(&hide("hide"), targets, r#"["<operation>","<blob>"]"#));
+    // Other fields are in refs as in any record.
+    let mut value = record(&hide("ask_erase"));
+    map(&mut value).remove("refs");
+    wrong_value(&value);
+}
+
+#[test]
+fn an_erase_says_what_is_gone_and_when() {
+    let text = erase();
+    for (from, to) in [
+        (r#""kind":"blob""#, r#""kind":"intent""#),
+        (
+            r#"{"oid":"<blob>","kind":"blob","digest":null}"#,
+            r##"{"oid":"<commit>","kind":"commit","digest":null}"##,
+        ),
+        (
+            r#""kind":"blob","digest":null"#,
+            r##""kind":"blob","digest":"#x""##,
+        ),
+        (r#""kind":"blob","digest":null"#, r#""kind":"blob""#),
+        ("#operation", "#x"),
+        ("2027-01-05T00:00:00.000Z", "2027-01-04T23:59:59.999Z"),
+        ("2027-01-05T00:00:00.000Z", "2026-12-28T00:00:00.000Z"),
+        (r#"["backup","clones"]"#, r#"["clones","backup"]"#),
+        (r#"["backup","clones"]"#, r#"["x"]"#),
+        (r#""remains""#, r#""x""#),
+        (r#""headCommit":"<commit>","#, ""),
+        (r#""askOid":"<hide>","#, ""),
+    ] {
+        wrong(&with(&text, from, to));
+    }
+    right(&with(&text, r#"["backup","clones"]"#, "[]"));
+    // An operation without a salt has no hash here.
+    right(&with(&text, r##""#operation""##, "null"));
+    right(&plus(&text, r#""resigns":"<erase>""#));
+    let last = r##"{"oid":"<operation>","kind":"operation","digest":"#operation"}"##;
+    wrong(&with(&text, last, &format!("{last},{last}")));
+    right(&with(&text, r#""askOid""#, r#""x":null,"askOid""#));
+}
+
+#[test]
+fn a_request_has_what_its_kind_has_and_nothing_else() {
+    for (kind, scope, _) in asked() {
+        let text = request(kind);
+        right(&text);
+        let other = match scope {
+            OF_REPO => OF_ACCOUNT,
+            _ => OF_REPO,
+        };
+        let moved = with(&text, scope, other);
+        match kind {
+            "cancel" => right(&moved),
+            _ => wrong(&moved),
+        }
+        wrong(&with(&text, scope, "{}"));
+        wrong(&with(&text, scope, r#"{"repoId":"$32","serverId":"$32"}"#));
+        wrong(&with(&text, scope, r#"{"account":"$32"}"#));
+        if scope == OF_ACCOUNT {
+            right(&with(&text, scope, r#"{"serverId":"$32"}"#));
+        }
+        for x in ["1", "null"] {
+            let more = with(&text, r#""params":{"#, &format!(r#""params":{{"x":{x},"#));
+            wrong(&more);
+            newer(&plus(&more, r#""must":["params.x"]"#), &["params.x"]);
+        }
+        // Each of them, with the parameters of the others.
+        for (other, _, params) in asked() {
+            let (_, _, own) = asked()
+                .into_iter()
+                .find(|(name, ..)| *name == kind)
+                .unwrap();
+            if own != params && !(own.contains(&params) || params.contains(&own)) {
+                let text = with(&text, &format!("{{{own}}}"), &format!("{{{params}}}"));
+                let found = check_record(&record(&text));
+                assert!(found.is_err(), "{kind} with what is for {other}");
+            }
+        }
+        let params = record(&text)
+            .get("params")
+            .unwrap()
+            .as_obj()
+            .unwrap()
+            .clone();
+        for name in params.keys() {
+            let mut value = record(&text);
+            let mut fewer = params.clone();
+            fewer.remove(name);
+            set(&mut value, "params", Value::Obj(fewer.clone()));
+            wrong_value(&value);
+            if (kind, name.as_str()) != ("limit", "limit") {
+                fewer.insert(name.clone(), Value::Null);
+                set(&mut value, "params", Value::Obj(fewer));
+                wrong_value(&value);
+            }
+        }
+        let list = match kind {
+            "register" => (r#""listOid":null"#, r#""listOid":"<owner_list>""#),
+            _ => (r#""listOid":"<owner_list>""#, r#""listOid":null"#),
+        };
+        wrong(&with(&text, list.0, list.1));
+        right(&plus(&text, r#""saidOid":"<blob>""#));
+        wrong(&plus(&text, r#""saidOid":null"#));
+        wrong(&plus(&text, r#""repoId":"$32""#));
+    }
+    let text = with(
+        &request("unhide"),
+        r#""kind":"unhide""#,
+        r#""kind":"runners""#,
+    );
+    wrong(&text);
+    newer(
+        &plus(&text, r#""must":["kind=runners"]"#),
+        &["kind=runners"],
+    );
+}
+
+#[test]
+fn who_asks_in_the_window_of_the_owner_does_not_sign() {
+    let (signed, unsigned) = (r#""by":"KEY","sig":"SIG""#, r#""by":null"#);
+    for (kind, ..) in asked() {
+        let text = request(kind);
+        if kind == "recover" {
+            wrong(&with(&text, unsigned, signed));
+            wrong(&with(&text, unsigned, r#""by":null,"sig":"SIG""#));
+            continue;
+        }
+        right(&with(&text, signed, unsigned));
+        wrong(&with(&text, signed, r#""by":"KEY""#));
+        wrong(&with(&text, signed, r#""by":null,"sig":"SIG""#));
+        wrong(&with(&text, signed, r#""by":null,"sig":null"#));
+        wrong(&with(&text, signed, r#""sig":"SIG""#));
+    }
+}
+
+#[test]
+fn what_is_left_out_of_a_request_asks_for_nothing_more() {
+    let param = |kind: &str, field: &str| {
+        with(
+            &request(kind),
+            r#""params":{"#,
+            &format!(r#""params":{{{field},"#),
+        )
+    };
+    let limit = |to: &str| {
+        with(
+            &request("limit"),
+            r#""limit":null"#,
+            &format!(r#""limit":{to}"#),
+        )
+    };
+    right(&limit(r#"["read"]"#));
+    for to in [
+        "[]",
+        r#"["write","read"]"#,
+        r#"["read","read"]"#,
+        r#"["own"]"#,
+    ] {
+        wrong(&limit(to));
+    }
+    right(&param("add_computer", r#""endOthers":true"#));
+    wrong(&param("add_computer", r#""endOthers":false"#));
+    right(&param("accept", r#""replacesRepo":"$32""#));
+    right(&param("server_key", r#""moveOid":"<moved>""#));
+    wrong(&param("server_key", r#""moveOid":null"#));
+    wrong(&with(
+        &request("receive"),
+        r#""computers":["KEY"]"#,
+        r#""computers":[]"#,
+    ));
+    wrong(&with(&request("alerts"), "#x", "someone@example.com"));
+    let transfer = request("transfer");
+    wrong(&with(&transfer, r#","<owner_approval>""#, ""));
+
+    for kind in ["register", "owner_keys"] {
+        right(&param(kind, RECOVERY));
+        let both = format!("{BACKUP},{PASSKEY}");
+        wrong(&with(&request(kind), &both, BACKUP));
+        wrong(&with(&request(kind), &both, &format!("{PASSKEY},{BACKUP}")));
+        let hidden = plus(BACKUP, r#""x":1"#);
+        wrong(&with(&request(kind), BACKUP, &hidden));
+    }
+    let to = r#""moveTo":{"serverId":"$32","address":"https://a.example","publicKey":"KEY",
+        "listOid":"<owner_list>","repos":["$32"]}"#;
+    right(&param("owner_keys", to));
+    wrong(&param(
+        "owner_keys",
+        &with(to, "https://a.example", "https://a.example/"),
+    ));
+    wrong(&param(
+        "owner_keys",
+        &with(to, r#""repos""#, r#""x":1,"repos""#),
+    ));
+    wrong(&param("register", to));
+
+    let publish = |to: &str| {
+        let to = format!(r#""target":"{to}""#);
+        with(&request("publish"), r#""target":"repo""#, &to)
+    };
+    right(&publish("https://github.com/a-b/c.d_e-f"));
+    for to in [
+        "",
+        "Repo",
+        "https://github.com/a",
+        "https://github.com/a/",
+        "https://github.com/a/..",
+        "https://github.com/a/b/c",
+        "https://github.com/a/b?c",
+        "https://github.com.example.com/a/b",
+        "http://github.com/a/b",
+    ] {
+        wrong(&publish(to));
     }
 }
