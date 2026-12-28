@@ -97,6 +97,9 @@ pub(super) fn check_used(kind: &str, map: &Map) -> Checked {
         "owner_keys" => &["confirmOid"],
         "owner_list" => &["recovery", "recoveryOid"],
         "owner_recovery" => return Err(RecordError::Newer(vec![kind.to_owned()])),
+        "owner_request" if text(map, "kind") == "recover" => {
+            return Err(RecordError::Newer(vec!["kind=recover".to_owned()]));
+        }
         _ => &[],
     };
     let there = names.iter().filter(|name| !is_null(map, name));

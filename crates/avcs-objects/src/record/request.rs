@@ -211,7 +211,8 @@ pub(super) fn rules(map: &Map) -> Checked {
         return invalid("scope is not one repository, or one account of a server");
     }
     let wants_repo = match kind {
-        "register" | "owner_keys" | "recover" | "receive" | "alerts" => Some(false),
+        // Who gives repositories away does it once for all of them.
+        "register" | "owner_keys" | "recover" | "transfer" | "receive" | "alerts" => Some(false),
         // As what it cancels.
         "cancel" => None,
         _ => Some(true),
@@ -234,6 +235,12 @@ pub(super) fn rules(map: &Map) -> Checked {
             if let Some(recovery) = params.get("recovery").and_then(Value::as_obj) {
                 check_alg(recovery)?;
             }
+        }
+        "transfer" | "receive" if list(params, "repos").is_empty() => {
+            return invalid("no repository is named");
+        }
+        "alerts" if list(params, "destinations").is_empty() => {
+            return invalid("alerts would go nowhere");
         }
         "receive" if list(params, "computers").is_empty() => {
             return invalid("nobody could use what is received");

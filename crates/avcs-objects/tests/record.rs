@@ -365,7 +365,7 @@ fn asked() -> Vec<(&'static str, &'static str, String)> {
         ("restore", OF_REPO, r#""deleteRequest":"<owner_request>""#.to_owned()),
         (
             "transfer",
-            OF_REPO,
+            OF_ACCOUNT,
             r#""repos":["$32"],"receiveOid":"<owner_request>","receiveApprovals":["owner_approval_00000000000000000000000000000000","<owner_approval>"]"#
                 .to_owned(),
         ),
@@ -1760,6 +1760,10 @@ fn an_erase_says_what_is_gone_and_when() {
     ] {
         wrong(&with(&text, from, to));
     }
+    // Even the right hash of a blob: what was erased could be guessed with it.
+    let hash = format!(r#""kind":"blob","digest":"{}""#, digest("blob"));
+    let blob = with(&text, r#""kind":"blob","digest":null"#, &hash);
+    wrong(&blob);
     right(&with(&text, r#"["backup","clones"]"#, "[]"));
     // An operation without a salt has no hash here.
     right(&with(&text, r##""#operation""##, "null"));
@@ -1773,6 +1777,10 @@ fn an_erase_says_what_is_gone_and_when() {
 fn a_request_has_what_its_kind_has_and_nothing_else() {
     for (kind, scope, _) in asked() {
         let text = request(kind);
+        if kind == "recover" {
+            // Its own test looks at it.
+            continue;
+        }
         right(&text);
         let other = match scope {
             OF_REPO => OF_ACCOUNT,
@@ -1846,13 +1854,29 @@ fn a_request_has_what_its_kind_has_and_nothing_else() {
 }
 
 #[test]
+fn a_request_to_recover_waits_for_a_newer_version() {
+    let names = &["kind=recover"];
+    let text = request("recover");
+    unused(&text, names, true);
+    unused(&with(&text, RECOVERY, r#""x":1"#), names, false);
+    unused(
+        &with(&text, "Ed25519\",\"enr", "ES256\",\"enr"),
+        names,
+        false,
+    );
+    unused(&with(&text, OF_ACCOUNT, OF_REPO), names, false);
+}
+
+#[test]
 fn who_asks_in_the_window_of_the_owner_does_not_sign() {
     let (signed, unsigned) = (r#""by":"KEY","sig":"SIG""#, r#""by":null"#);
     for (kind, ..) in asked() {
         let text = request(kind);
         if kind == "recover" {
-            wrong(&with(&text, unsigned, signed));
-            wrong(&with(&text, unsigned, r#""by":null,"sig":"SIG""#));
+            let names = &["kind=recover"];
+            unused(&with(&text, unsigned, signed), names, false);
+            let odd = with(&text, unsigned, r#""by":null,"sig":"SIG""#);
+            unused(&odd, names, false);
             continue;
         }
         right(&with(&text, signed, unsigned));
@@ -1899,11 +1923,19 @@ fn what_is_left_out_of_a_request_asks_for_nothing_more() {
         r#""computers":[]"#,
     ));
     wrong(&with(&request("alerts"), "#x", "someone@example.com"));
+    // Nowhere to go, and nothing to give or to take.
+    wrong(&with(&request("alerts"), r##"["#x"]"##, "[]"));
+    for kind in ["transfer", "receive"] {
+        let repos = r#""repos":["$32"]"#;
+        wrong(&with(&request(kind), repos, r#""repos":[]"#));
+    }
     let transfer = request("transfer");
     wrong(&with(&transfer, r#","<owner_approval>""#, ""));
 
     for kind in ["register", "owner_keys"] {
         right(&param(kind, RECOVERY));
+        let other = with(RECOVERY, "Ed25519", "ES256");
+        wrong(&param(kind, &other));
         let both = format!("{BACKUP},{PASSKEY}");
         wrong(&with(&request(kind), &both, BACKUP));
         wrong(&with(&request(kind), &both, &format!("{PASSKEY},{BACKUP}")));
