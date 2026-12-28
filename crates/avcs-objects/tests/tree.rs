@@ -332,6 +332,9 @@ fn names_that_some_system_takes_for_others_are_refused() {
         "Makefile",
         "makefile",
         "git~2",
+        // Next to those that are not shown.
+        ".g\u{1bc9f}it",
+        ".g\u{1d17b}it",
         &longest,
     ] {
         check_name(name).unwrap_or_else(|e| panic!("{e}"));
@@ -356,6 +359,10 @@ fn names_that_some_system_takes_for_others_are_refused() {
         ".g\u{200c}it",
         "\u{feff}.git",
         ".git\u{200d}.",
+        ".g\u{1bca0}it",
+        ".git\u{1bca3}",
+        "\u{1d173}.git",
+        ".av\u{1d17a}cs",
         ".gıt",
         ".avc\u{17f}",
         ".git::$INDEX_ALLOCATION",
