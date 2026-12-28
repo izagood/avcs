@@ -174,7 +174,7 @@ claude mcp list                   # "avcs" 가 Connected 인지 확인
 ```
 `claude` CLI가 PATH에 없으면 `avcs mcp install`이 그대로 실행할 수 있는 수동 등록 명령을 출력한다.
 
-`@modelcontextprotocol/sdk`는 optionalDependency이고, `avcs`가 실행되는 checkout에서 `npm ci`를 돌리면 설치된다. 누락됐다면 서버는 그 안내를 찍고 종료한다(tool 표면 정의는 코드에 그대로 존재).
+`install.sh`로 설치한 실행 파일은 `npm ci` 없이 바로 `avcs mcp`를 실행한다. `npm ci`는 TypeScript checkout에서 실행할 때만 필요하다: `@modelcontextprotocol/sdk`가 optionalDependency라서 그 checkout에서 `npm ci`를 돌려야 설치된다. 누락됐다면 서버는 그 안내를 찍고 종료한다(tool 표면 정의는 코드에 그대로 존재).
 
 ## 에이전트 워크플로우
 
