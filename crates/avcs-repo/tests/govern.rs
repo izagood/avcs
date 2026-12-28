@@ -240,6 +240,26 @@ fn a_redaction_evicts_what_was_looked_at() {
     ));
 }
 
+#[test]
+fn the_hash_of_a_text_with_a_salt_does_not_stay() {
+    let repo = Repo::new();
+    let admin = repo.member("d", "admin");
+    for (salt, is_there) in [(None, true), (Some("0".repeat(32)), false)] {
+        let mut blob = json!({ "type": "blob", "data": "c2VjcmV0", "encoding": "base64" });
+        if let Some(salt) = salt {
+            blob["salt"] = salt.into();
+        }
+        let blob = repo.put(blob, None);
+        let what = Eviction::of(&repo.store, &blob).unwrap();
+        let made = by(&repo.store, &admin).redact(&what, "d", "r").unwrap();
+        let redaction = repo.store.get(&made[0]).unwrap();
+        assert_eq!(redaction.get("sha256").is_some(), is_there);
+        // It counts all the same.
+        let blob = repo.store.get(&blob).unwrap();
+        assert_eq!(blob.get("redacted"), Some(&Value::Bool(true)));
+    }
+}
+
 /// A redaction of `blob` that says it is by `by`.
 fn redaction(repo: &Repo, blob: &str, by: &str, key: Option<&Keypair>) -> String {
     repo.put(

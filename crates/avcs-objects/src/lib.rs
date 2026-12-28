@@ -11,6 +11,7 @@
 
 mod new;
 pub mod record;
+pub mod relations;
 pub mod signature;
 pub mod tree;
 pub mod verify;
@@ -313,8 +314,9 @@ objects! {
     }
     Promotion = "promotion" { ops: Vec<String>, by: String, created_at: String; reason: String }
     Redaction = "redaction" {
-        blob_oid: String, sha256: String, length: i64, reason: String, by: String,
-        created_at: String;
+        blob_oid: String, length: i64, reason: String, by: String, created_at: String;
+        // Not there if the blob had a `salt`.
+        sha256: String
     }
     Undo = "undo" {
         view: String, ops: Vec<String>, view_oid: String, by: String, created_at: String;

@@ -1085,6 +1085,7 @@ fn a_record_that_nobody_vouches_for_stops_nothing() {
     }
     for kind in ["change", "grant", "returned", "proposal"] {
         assert_eq!(halt(kind, false, true), Halt::Record, "{kind}");
+        assert_eq!(halt(kind, true, false), Halt::Commits, "{kind}");
         assert_eq!(halt(kind, true, true), Halt::Commits, "{kind}");
     }
 }
@@ -1939,5 +1940,83 @@ fn what_is_left_out_of_a_request_asks_for_nothing_more() {
         "http://github.com/a/b",
     ] {
         wrong(&publish(to));
+    }
+}
+
+#[test]
+fn two_keys_of_an_owner_do_not_share_an_id() {
+    let second = PASSKEY.replace("ES256", "Ed25519").replace("P256", "OTHER");
+    let two = |id: &str| {
+        let mut keys = [PASSKEY.to_owned(), second.replace("AQID", id)];
+        keys.sort_by_key(|key| record(key).str_field("publicKey").map(str::to_owned));
+        keys.join(",")
+    };
+    for text in [owner_keys(), owner_list()] {
+        let keys = |id: &str| with(&text, &format!("{BACKUP},{PASSKEY}"), &two(id));
+        right(&keys("AQIE"));
+        wrong(&keys("AQID"));
+    }
+}
+
+#[test]
+fn only_the_first_keys_have_the_number_0_and_follow_none() {
+    let first = owner_keys();
+    right(&first);
+    wrong(&with(&first, r#""seq":0"#, r#""seq":5"#));
+    wrong(&with(&first, r#""prev":null"#, r#""prev":"<owner_keys>""#));
+    let next = owner_list();
+    right(&next);
+    wrong(&with(&next, r#""prev":"<owner_list>""#, r#""prev":null"#));
+    wrong(&with(&next, r#""seq":1"#, r#""seq":0"#));
+}
+
+#[test]
+fn a_recovery_with_another_oid_is_wrong_and_not_newer() {
+    let text = owner_recovery("start", "null");
+    newer(&text, &["owner_recovery"]);
+    let mut value = record(&text);
+    let other = format!("owner_recovery_{}", &digest("another")[..32]);
+    set(&mut value, "oid", other.into());
+    let found = check_record(&value);
+    assert!(matches!(found, Err(RecordError::Invalid(_))), "{found:?}");
+}
+
+#[test]
+fn nothing_is_twice_among_the_roots_and_the_changes_of_tests() {
+    let roots = |of: &str| {
+        let field = format!(r#""legacyRoots":[{of}]"#);
+        with(&first_commit(), r#""legacyRoots":[]"#, &field)
+    };
+    right(&roots(r#""KEY""#));
+    wrong(&roots(r#""KEY","KEY""#));
+    let one = r#"["<test_change>"]"#;
+    wrong(&with(
+        &commit(),
+        one,
+        r#"["<test_change>","<test_change>"]"#,
+    ));
+
+    let items = |of: [&str; 2]| {
+        let item = |path| {
+            format!(r#"{{"path":"{path}","kind":"deleted","before":"<blob>","after":null}}"#)
+        };
+        let both = of.map(item).join(",");
+        with(&test_change(), &item("t"), &both)
+    };
+    right(&items(["a", "b"]));
+    wrong(&items(["b", "a"]));
+    wrong(&items(["a", "a"]));
+}
+
+#[test]
+fn the_name_of_a_file_of_tests_stays_as_it_is() {
+    // The second has a letter and its accent apart, as another form of the third.
+    for name in ["tests/\u{1f600}.rs", "tests/e\u{301}.rs", "tests/\u{e9}.rs"] {
+        let text = with(&verification(), "tests/a.rs", name);
+        right(&text);
+        let Some(Value::Arr(reasons)) = record(&text).get("testReasons").cloned() else {
+            panic!("no reasons");
+        };
+        assert_eq!(reasons[0].str_field("path"), Some(name));
     }
 }

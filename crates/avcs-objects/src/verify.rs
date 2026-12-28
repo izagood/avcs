@@ -17,23 +17,20 @@ fn invalid<T>(reason: impl Into<String>) -> Result<T, RecordError> {
 /// Gives the record with an oid, if it is here. It has to have been verified itself.
 pub type Find<'f> = &'f dyn Fn(&str) -> Option<Value>;
 
-fn text<'m>(map: &'m Map, name: &str) -> Option<&'m str> {
+pub(crate) fn text<'m>(map: &'m Map, name: &str) -> Option<&'m str> {
     map.get(name).and_then(Value::as_str)
 }
 
-fn fields(value: &Value) -> Result<&Map, RecordError> {
+pub(crate) fn fields(value: &Value) -> Result<&Map, RecordError> {
     match value.as_obj() {
         Some(map) => Ok(map),
         None => invalid("not an object"),
     }
 }
 
-/// The record of the kind `kind` that the field `name` of `map` has the oid of. It is the one with
-/// the hash that `refs` has.
-fn referred(map: &Map, name: &str, kind: &str, find: Find) -> Result<Value, RecordError> {
-    let Some(oid) = text(map, name).filter(|oid| kind_of(oid) == Some(kind)) else {
-        return invalid(format!("{name} is not the oid of a {kind}"));
-    };
+/// The record of the kind `kind` with the oid `oid`, which `map` refers to. It is the one with the
+/// hash that `refs` has. What it needs of a newer version is not looked at.
+pub(crate) fn look_up(map: &Map, oid: &str, kind: &str, find: Find) -> Result<Value, RecordError> {
     let refs = map.get("refs").and_then(Value::as_obj);
     let Some(digest) = refs.and_then(|refs| text(refs, oid)) else {
         return invalid(format!("refs does not have {oid}"));
@@ -41,9 +38,23 @@ fn referred(map: &Map, name: &str, kind: &str, find: Find) -> Result<Value, Reco
     let Some(found) = find(oid) else {
         return Err(RecordError::Missing(oid.to_owned()));
     };
-    if compute_digest(kind, fields(&found)?)? != digest {
-        return invalid(format!("refs has another hash of {oid}"));
+    match compute_digest(kind, fields(&found)?)? == digest {
+        true => Ok(found),
+        false => invalid(format!("refs has another hash of {oid}")),
     }
+}
+
+/// The oid of the kind `kind` in the field `name` of `map`.
+pub(crate) fn oid_in<'m>(map: &'m Map, name: &str, kind: &str) -> Result<&'m str, RecordError> {
+    match text(map, name).filter(|oid| kind_of(oid) == Some(kind)) {
+        Some(oid) => Ok(oid),
+        None => invalid(format!("{name} is not the oid of a {kind}")),
+    }
+}
+
+/// The record of the kind `kind` that the field `name` of `map` has the oid of.
+fn referred(map: &Map, name: &str, kind: &str, find: Find) -> Result<Value, RecordError> {
+    let found = look_up(map, oid_in(map, name, kind)?, kind, find)?;
     // What it needs of a newer version is needed here, too.
     check_record(&found)?;
     Ok(found)
