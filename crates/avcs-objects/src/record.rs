@@ -7,6 +7,7 @@
 //! not known here is refused. What a later version adds and an earlier one must not pass over is
 //! named in the field `must`, and then the record is [newer](RecordError::Newer), not wrong.
 
+mod older;
 mod owner;
 
 use std::collections::BTreeSet;
@@ -16,6 +17,8 @@ use avcs_core::value::Map;
 use avcs_core::{CoreError, Value, base64, canonicalize, compute_digest, sha256_hex};
 
 use crate::tree::check_name;
+
+pub use older::{check_for_change, check_masked, check_salt};
 
 /// Why a record is not used.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -56,6 +59,8 @@ enum Shape {
     /// The PEM of a public key of Ed25519 or P-256, written in the one way there is.
     AnyKey,
     Bool,
+    /// Anything.
+    Any,
     /// Bytes in base64, written in the one way there is.
     Base64,
     /// 64 bytes in base64: a signature.
@@ -642,6 +647,7 @@ impl Walk {
             GitCommit => is_text(|s| is_hex(s, 40) || is_hex(s, 64)),
             Key => is_text(is_key),
             AnyKey => is_text(|s| is_key(s) || is_p256_pem(s)),
+            Any => true,
             Bool => matches!(value, Value::Bool(_)),
             Base64 => is_text(|s| bytes(s).is_some_and(|bytes| !bytes.is_empty())),
             Sig64 => is_text(|s| bytes(s).is_some_and(|bytes| bytes.len() == 64)),
@@ -750,7 +756,21 @@ fn is_known_value(shape: &Shape, value: &str) -> bool {
 }
 
 /// Look at `must` before anything else is made of the record.
-fn check_must(map: &Map, is_known: impl Fn(&str) -> bool) -> Checked {
+fn check_must<'f, I>(map: &Map, known: impl Fn() -> I) -> Checked
+where
+    I: Iterator<Item = &'f Field>,
+{
+    let is_known = |name: &str| {
+        if name.starts_with("rule:") {
+            return false;
+        }
+        match name.split_once('=') {
+            Some((path, value)) => {
+                shape_at(known(), path).is_some_and(|shape| is_known_value(shape, value))
+            }
+            None => shape_at(known(), name).is_some(),
+        }
+    };
     let names = match map.get("must") {
         None => return Ok(()),
         Some(Value::Arr(names)) if !names.is_empty() => names,
@@ -804,17 +824,7 @@ fn check(record: &Value, only_used: bool) -> Checked {
     };
     let known = [COMMON, kind.signer, kind.fields];
     let known = || known.into_iter().flatten().filter(is_own);
-    check_must(map, |name| {
-        if name.starts_with("rule:") {
-            return false;
-        }
-        match name.split_once('=') {
-            Some((path, value)) => {
-                shape_at(known(), path).is_some_and(|shape| is_known_value(shape, value))
-            }
-            None => shape_at(known(), name).is_some(),
-        }
-    })?;
+    check_must(map, known)?;
     if only_used {
         owner::check_used(name, map)?;
     }

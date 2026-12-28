@@ -1,0 +1,219 @@
+{
+  "note": "What is hashed is the kind, a space and the canonical text. The oid has the first 32 digits of the digest.",
+  "records": [
+    {
+      "name": "the first list of the keys of an owner",
+      "record": {
+        "type": "owner_list",
+        "scope": {
+          "serverId": "d3fd13316748edf3137245fbb98f1b37",
+          "account": "a"
+        },
+        "seq": 0,
+        "prev": null,
+        "place": "separate",
+        "keys": [
+          {
+            "id": "7f2d9ed0b71b8e5a6c5cf30e647d6e20b5bca6dac8071f11abe3fef8014db610",
+            "kind": "backup",
+            "alg": "Ed25519",
+            "publicKey": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=\n-----END PUBLIC KEY-----\n"
+          },
+          {
+            "id": "AQID",
+            "kind": "passkey",
+            "alg": "ES256",
+            "publicKey": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEaxfR8uEsQkf4vOblY6RA8ncDfYEt\n6zOg9KE5RdiYwpZP40Li/hp/m47n60p8D54WK84zV2sxXs7LtkBoN79R9Q==\n-----END PUBLIC KEY-----\n",
+            "rpId": "example.com",
+            "synced": true
+          }
+        ],
+        "approvals": [
+          "owner_approval_3e23e8160039594a33894f6564e1b134",
+          "owner_approval_ca978112ca1bbdcafac231b39a23dc4d"
+        ],
+        "refs": {
+          "owner_approval_ca978112ca1bbdcafac231b39a23dc4d": "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb",
+          "owner_approval_3e23e8160039594a33894f6564e1b134": "3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009d"
+        }
+      },
+      "canonical": "{\"approvals\":[\"owner_approval_3e23e8160039594a33894f6564e1b134\",\"owner_approval_ca978112ca1bbdcafac231b39a23dc4d\"],\"keys\":[{\"alg\":\"Ed25519\",\"id\":\"7f2d9ed0b71b8e5a6c5cf30e647d6e20b5bca6dac8071f11abe3fef8014db610\",\"kind\":\"backup\",\"publicKey\":\"-----BEGIN PUBLIC KEY-----\\nMCowBQYDK2VwAyEA11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=\\n-----END PUBLIC KEY-----\\n\"},{\"alg\":\"ES256\",\"id\":\"AQID\",\"kind\":\"passkey\",\"publicKey\":\"-----BEGIN PUBLIC KEY-----\\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEaxfR8uEsQkf4vOblY6RA8ncDfYEt\\n6zOg9KE5RdiYwpZP40Li/hp/m47n60p8D54WK84zV2sxXs7LtkBoN79R9Q==\\n-----END PUBLIC KEY-----\\n\",\"rpId\":\"example.com\",\"synced\":true}],\"place\":\"separate\",\"prev\":null,\"refs\":{\"owner_approval_3e23e8160039594a33894f6564e1b134\":\"3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009d\",\"owner_approval_ca978112ca1bbdcafac231b39a23dc4d\":\"ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb\"},\"scope\":{\"account\":\"a\",\"serverId\":\"d3fd13316748edf3137245fbb98f1b37\"},\"seq\":0,\"type\":\"owner_list\"}",
+      "oid": "owner_list_d875cf282057ede6a31fa0851e10eb90",
+      "digest": "d875cf282057ede6a31fa0851e10eb90fa3814071b8738165e0db0f8e559549e"
+    },
+    {
+      "name": "words with a salt",
+      "record": {
+        "type": "blob",
+        "data": "고쳐 줘: \"a\"\n",
+        "encoding": "utf8",
+        "salt": "09f030f9b6be1a7939037e2c5c79afdf"
+      },
+      "canonical": "{\"data\":\"고쳐 줘: \\\"a\\\"\\n\",\"encoding\":\"utf8\",\"salt\":\"09f030f9b6be1a7939037e2c5c79afdf\",\"type\":\"blob\"}",
+      "oid": "blob_830fc1d5ed835cb80d7a706fd5555110",
+      "digest": "830fc1d5ed835cb80d7a706fd55551102f9485a700121c7b18ba97f152301d5b"
+    },
+    {
+      "name": "the same words with another salt",
+      "record": {
+        "type": "blob",
+        "data": "고쳐 줘: \"a\"\n",
+        "encoding": "utf8",
+        "salt": "a8cb8a923761fbeffedbec20993fae17"
+      },
+      "canonical": "{\"data\":\"고쳐 줘: \\\"a\\\"\\n\",\"encoding\":\"utf8\",\"salt\":\"a8cb8a923761fbeffedbec20993fae17\",\"type\":\"blob\"}",
+      "oid": "blob_b943e34c24fd705eac5fa0a82194c3c7",
+      "digest": "b943e34c24fd705eac5fa0a82194c3c7b8d297c8ed8003dc52c003c9bf3e2cc3"
+    },
+    {
+      "name": "an intent",
+      "record": {
+        "type": "intent",
+        "title": "제목",
+        "owner": "human:h",
+        "kind": "feature",
+        "priority": "normal",
+        "constraints": [],
+        "successCriteria": [],
+        "allowedScopes": [
+          "file:a/*"
+        ],
+        "createdAt": "2026-12-29T00:00:00.000Z",
+        "by": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=\n-----END PUBLIC KEY-----\n",
+        "wordsOid": "blob_830fc1d5ed835cb80d7a706fd5555110",
+        "maskedWordsOid": "blob_b943e34c24fd705eac5fa0a82194c3c7",
+        "salt": "987e0c87c3f59edbe6380572f76a0d15",
+        "must": [
+          "maskedWordsOid",
+          "salt"
+        ]
+      },
+      "canonical": "{\"allowedScopes\":[\"file:a/*\"],\"by\":\"-----BEGIN PUBLIC KEY-----\\nMCowBQYDK2VwAyEA11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=\\n-----END PUBLIC KEY-----\\n\",\"constraints\":[],\"createdAt\":\"2026-12-29T00:00:00.000Z\",\"kind\":\"feature\",\"maskedWordsOid\":\"blob_b943e34c24fd705eac5fa0a82194c3c7\",\"must\":[\"maskedWordsOid\",\"salt\"],\"owner\":\"human:h\",\"priority\":\"normal\",\"salt\":\"987e0c87c3f59edbe6380572f76a0d15\",\"successCriteria\":[],\"title\":\"제목\",\"type\":\"intent\",\"wordsOid\":\"blob_830fc1d5ed835cb80d7a706fd5555110\"}",
+      "oid": "intent_fbb820c5ef39177afb639f81b43f0c32",
+      "digest": "fbb820c5ef39177afb639f81b43f0c32444860d20021d674e8110e6f2d7d215a"
+    },
+    {
+      "name": "a session",
+      "record": {
+        "type": "session",
+        "intentOid": "intent_fbb820c5ef39177afb639f81b43f0c32",
+        "actor": {
+          "kind": "ai_agent",
+          "id": "ai:a",
+          "model": "m"
+        },
+        "baseViewOid": null,
+        "summary": "",
+        "openedEntities": [],
+        "toolCalls": [],
+        "startedAt": "2026-12-29T00:00:00.000Z",
+        "conversation": {
+          "id": "c",
+          "tool": "t",
+          "source": "call"
+        },
+        "salt": "6421a9f8694c94666f0a478bb08e6926"
+      },
+      "canonical": "{\"actor\":{\"id\":\"ai:a\",\"kind\":\"ai_agent\",\"model\":\"m\"},\"baseViewOid\":null,\"conversation\":{\"id\":\"c\",\"source\":\"call\",\"tool\":\"t\"},\"intentOid\":\"intent_fbb820c5ef39177afb639f81b43f0c32\",\"openedEntities\":[],\"salt\":\"6421a9f8694c94666f0a478bb08e6926\",\"startedAt\":\"2026-12-29T00:00:00.000Z\",\"summary\":\"\",\"toolCalls\":[],\"type\":\"session\"}",
+      "oid": "session_098bd39df2bc651b9ade9bc6775f2b72",
+      "digest": "098bd39df2bc651b9ade9bc6775f2b72430d1880ecf234f0364c99f502e91b1d"
+    },
+    {
+      "name": "an operation that adds a program",
+      "record": {
+        "type": "operation",
+        "sessionOid": "session_098bd39df2bc651b9ade9bc6775f2b72",
+        "intentOid": "intent_fbb820c5ef39177afb639f81b43f0c32",
+        "actor": {
+          "kind": "ai_agent",
+          "id": "ai:a",
+          "model": "m"
+        },
+        "target": {
+          "entityKind": "file",
+          "entityId": "a/run.sh"
+        },
+        "body": {
+          "kind": "put_file",
+          "path": "a/run.sh",
+          "blobOid": "blob_2d711642b726b04401627ca9fbac32f5",
+          "mode": "exec",
+          "entryKind": "file"
+        },
+        "causalDeps": [],
+        "declaredPurpose": "p",
+        "lamport": 1,
+        "createdAt": "2026-12-29T00:00:00.000Z",
+        "salt": "9329bbad45c82a650913b53bb32f76b0"
+      },
+      "canonical": "{\"actor\":{\"id\":\"ai:a\",\"kind\":\"ai_agent\",\"model\":\"m\"},\"body\":{\"blobOid\":\"blob_2d711642b726b04401627ca9fbac32f5\",\"entryKind\":\"file\",\"kind\":\"put_file\",\"mode\":\"exec\",\"path\":\"a/run.sh\"},\"causalDeps\":[],\"createdAt\":\"2026-12-29T00:00:00.000Z\",\"declaredPurpose\":\"p\",\"intentOid\":\"intent_fbb820c5ef39177afb639f81b43f0c32\",\"lamport\":1,\"salt\":\"9329bbad45c82a650913b53bb32f76b0\",\"sessionOid\":\"session_098bd39df2bc651b9ade9bc6775f2b72\",\"target\":{\"entityId\":\"a/run.sh\",\"entityKind\":\"file\"},\"type\":\"operation\"}",
+      "oid": "operation_d2e6319cb6bff5a4d2daa75f021f78e8",
+      "digest": "d2e6319cb6bff5a4d2daa75f021f78e8bbdb3724e6936aa58381b9c5eae0477b"
+    },
+    {
+      "name": "an operation that adds a link",
+      "record": {
+        "type": "operation",
+        "sessionOid": "session_098bd39df2bc651b9ade9bc6775f2b72",
+        "intentOid": "intent_fbb820c5ef39177afb639f81b43f0c32",
+        "actor": {
+          "kind": "ai_agent",
+          "id": "ai:a",
+          "model": "m"
+        },
+        "target": {
+          "entityKind": "file",
+          "entityId": "a/latest"
+        },
+        "body": {
+          "kind": "put_file",
+          "path": "a/latest",
+          "blobOid": "blob_2d711642b726b04401627ca9fbac32f5",
+          "mode": "normal",
+          "entryKind": "link"
+        },
+        "causalDeps": [],
+        "declaredPurpose": "p",
+        "lamport": 1,
+        "createdAt": "2026-12-29T00:00:00.000Z",
+        "salt": "197424c7605b8c60a40e0a228b5c1350"
+      },
+      "canonical": "{\"actor\":{\"id\":\"ai:a\",\"kind\":\"ai_agent\",\"model\":\"m\"},\"body\":{\"blobOid\":\"blob_2d711642b726b04401627ca9fbac32f5\",\"entryKind\":\"link\",\"kind\":\"put_file\",\"mode\":\"normal\",\"path\":\"a/latest\"},\"causalDeps\":[],\"createdAt\":\"2026-12-29T00:00:00.000Z\",\"declaredPurpose\":\"p\",\"intentOid\":\"intent_fbb820c5ef39177afb639f81b43f0c32\",\"lamport\":1,\"salt\":\"197424c7605b8c60a40e0a228b5c1350\",\"sessionOid\":\"session_098bd39df2bc651b9ade9bc6775f2b72\",\"target\":{\"entityId\":\"a/latest\",\"entityKind\":\"file\"},\"type\":\"operation\"}",
+      "oid": "operation_5490d065f49b212cfc0acea693bf925d",
+      "digest": "5490d065f49b212cfc0acea693bf925d0a284959d88a5f603274d5356eb90f7a"
+    },
+    {
+      "name": "an operation that moves a file",
+      "record": {
+        "type": "operation",
+        "sessionOid": "session_098bd39df2bc651b9ade9bc6775f2b72",
+        "intentOid": "intent_fbb820c5ef39177afb639f81b43f0c32",
+        "actor": {
+          "kind": "ai_agent",
+          "id": "ai:a",
+          "model": "m"
+        },
+        "target": {
+          "entityKind": "file",
+          "entityId": "b/run.sh"
+        },
+        "body": {
+          "kind": "rename_file",
+          "path": "b/run.sh",
+          "fromPath": "a/run.sh"
+        },
+        "causalDeps": [
+          "operation_d2e6319cb6bff5a4d2daa75f021f78e8"
+        ],
+        "declaredPurpose": "p",
+        "lamport": 2,
+        "createdAt": "2026-12-29T00:00:00.000Z",
+        "salt": "1200404167836a058493d12611f1b1e4",
+        "confidence": 0.5
+      },
+      "canonical": "{\"actor\":{\"id\":\"ai:a\",\"kind\":\"ai_agent\",\"model\":\"m\"},\"body\":{\"fromPath\":\"a/run.sh\",\"kind\":\"rename_file\",\"path\":\"b/run.sh\"},\"causalDeps\":[\"operation_d2e6319cb6bff5a4d2daa75f021f78e8\"],\"confidence\":0.5,\"createdAt\":\"2026-12-29T00:00:00.000Z\",\"declaredPurpose\":\"p\",\"intentOid\":\"intent_fbb820c5ef39177afb639f81b43f0c32\",\"lamport\":2,\"salt\":\"1200404167836a058493d12611f1b1e4\",\"sessionOid\":\"session_098bd39df2bc651b9ade9bc6775f2b72\",\"target\":{\"entityId\":\"b/run.sh\",\"entityKind\":\"file\"},\"type\":\"operation\"}",
+      "oid": "operation_cdfa42c81734f5ee2b1f38acab5f232a",
+      "digest": "cdfa42c81734f5ee2b1f38acab5f232abdea412e2af9eb38434dd041a4a8bfb4"
+    }
+  ]
+}
