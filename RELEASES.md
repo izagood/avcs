@@ -11,8 +11,12 @@ particular every change to the **reduce/merge algorithm** or the **operation for
   that **adds/removes/renames an `OperationKind`** or object field, is **breaking** for
   consumers that persist materialized state. It MUST be at least a **minor** bump
   (pre-1.0) — never a patch — and MUST appear here with a migration note.
-- **Releases are not automated.** Nothing is published to npm, tagged, or cut as a GitHub
-  Release on merge, and `package.json#version` stays at the last released version. A
+- **A release is cut by hand, by pushing a tag.** Nothing is published to npm, tagged, or
+  released on merge. Set the version in `Cargo.toml`, merge that, and push `v<version>` on the
+  merged commit: `.github/workflows/release.yml` builds the executables and makes the GitHub
+  Release, or stops if the tag and `Cargo.toml` differ. Every archive has the licenses of the crates in
+  it (`scripts/third-party-notices.mjs`). `package.json#version` stays at the last
+  version of the TypeScript package. A
   determinism-affecting change MUST still carry `!` in its commit subject
   (`fix(merge)!: …`) and an entry under *Unreleased* below, so the next release can pick
   its level from the record. Learned the hard way: v0.48.1 shipped a `treeHash`-changing

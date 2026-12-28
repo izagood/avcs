@@ -147,7 +147,8 @@ each a signed object in the history.
 
 `sync.land` pushes to a hub. Working alone, without a remote, stop after step 8 —
 operations are already in the base view, and the human re-projects the tree with
-`avcs checkout`. When a hub appears later (`avcs serve` on any machine, then
+`avcs checkout`. When a hub appears later
+([avcs-server](../README.md#run-a-server-avcs-server), then
 `avcs remote add origin <url>`), the same loop gains steps 9's push/integrate with no
 change to the agent's code.
 

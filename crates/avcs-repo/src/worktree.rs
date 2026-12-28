@@ -63,9 +63,30 @@ pub enum CheckoutError {
         /// Why.
         source: io::Error,
     },
+    /// Two versions of this file differ in too many lines to tell where each line is from.
+    #[error(
+        "cannot tell where each line of {path} is from: {operation} changed too much of it at once ({before} lines before, {after} after)"
+    )]
+    TooManyLines {
+        /// The file.
+        path: String,
+        /// The operation that made the later version.
+        operation: String,
+        /// How many lines the earlier version has.
+        before: usize,
+        /// How many lines the later version has.
+        after: usize,
+    },
     /// The repository could not be read.
     #[error(transparent)]
     Repo(#[from] RepoError),
+}
+
+impl CheckoutError {
+    /// Whether [`blame_lines_until`](crate::blame_lines_until) was told to stop.
+    pub fn is_stopped(&self) -> bool {
+        matches!(self, Self::Repo(e) if e.is_stopped())
+    }
 }
 
 impl From<StoreError> for CheckoutError {
@@ -200,6 +221,19 @@ pub fn export(
     fs::write(&marker, text).map_err(at(&marker))?;
     to.todo = reduction.tree.keys().map(String::as_str).collect();
     to.write_all()
+}
+
+/// The content of the file at `path` of a view, or `None` if the view has no such file. What an undo
+/// evicted is an error, as [`export`] has it.
+pub fn file_content(
+    store: &ObjectStore,
+    reduction: &Reduction,
+    path: &str,
+) -> Result<Option<Vec<u8>>, CheckoutError> {
+    if !reduction.tree.contains_key(path) {
+        return Ok(None);
+    }
+    Tree { store, reduction }.content(path).map(Some)
 }
 
 /// See [`RECORD`].

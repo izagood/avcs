@@ -466,6 +466,35 @@ mod tests {
     }
 
     #[test]
+    fn a_store_waits_for_the_disk_unless_it_or_the_environment_says_not_to() {
+        // Run this test in another process for each environment: this one's may be either.
+        const ASKED: &str = "AVCS_TEST_TELL_FSYNC";
+        if std::env::var_os(ASKED).is_some() {
+            let without = crate::ObjectStore::new("unused").without_fsync();
+            // Made afterwards, for the same directory.
+            let usual = crate::ObjectStore::new("unused");
+            println!("fsync={},{}", usual.disk.fsync, without.disk.fsync);
+            return;
+        }
+        for (variable, expected) in [
+            (None, "fsync=true,false"),
+            (Some("0"), "fsync=true,false"),
+            (Some("1"), "fsync=false,false"),
+        ] {
+            let mut test = std::process::Command::new(std::env::current_exe().unwrap());
+            test.args(["--exact", "--nocapture"])
+                .arg("fsio::tests::a_store_waits_for_the_disk_unless_it_or_the_environment_says_not_to")
+                .env(ASKED, "1")
+                .env_remove("AVCS_NO_FSYNC");
+            if let Some(value) = variable {
+                test.env("AVCS_NO_FSYNC", value);
+            }
+            let told = String::from_utf8(test.output().unwrap().stdout).unwrap();
+            assert!(told.contains(expected), "{variable:?}: {told}");
+        }
+    }
+
+    #[test]
     fn two_files_change_places_or_stay() {
         let dir = std::env::temp_dir().join(format!("avcs-rs-swap-{}", std::process::id()));
         mkdir(&dir).unwrap();

@@ -192,6 +192,13 @@ jobs:
       - run: npm ci
       - name: Cross round-trip (TS ↔ Rust)
         run: npm run cross
+      # 의존 라이브러리를 바꾸는 PR 에서 드러나게: 릴리스에 넣을 수 없는 라이선스나 고지가 없는 것.
+      - name: Third-party notices
+        run: |
+          set -euo pipefail
+          for target in aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+            node scripts/third-party-notices.mjs avcs-cli "$target" "$RUNNER_TEMP/notices/$target"
+          done
       # Cargo.toml 이 선언한 최소 버전(rust-version)에서도 컴파일되는지.
       - name: Minimum supported Rust version
         run: |

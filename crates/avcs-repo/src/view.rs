@@ -279,6 +279,26 @@ pub fn fold_checkpoint(
     Ok(None)
 }
 
+/// The state of the view `name` when nothing had been made but `heads` and what they were built on.
+pub fn fold_at(store: &ObjectStore, name: &str, heads: Vec<String>) -> Result<Fold, RepoError> {
+    fold_from(Source::new(store), name, heads)
+}
+
+/// [`fold_at`] of what `source` reads.
+pub(crate) fn fold_from(source: Source, name: &str, heads: Vec<String>) -> Result<Fold, RepoError> {
+    source.go_on()?;
+    let trust = Trust::load(&source)?;
+    let within = closure(source, heads, false, &HashSet::new())?;
+    let scope = Scope {
+        within: Some(&within),
+        gaps: true,
+        lenient: true,
+        filter: FILTER,
+        ..Scope::default()
+    };
+    fold(source, &trust, name, &FoldOptions::default(), scope)
+}
+
 /// Whether edits are set aside where one file has too many, see [`Scope::filter`]. Whatever folds a
 /// view has to do the same.
 pub(crate) const FILTER: bool = true;

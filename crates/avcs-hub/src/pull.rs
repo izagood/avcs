@@ -198,6 +198,23 @@ impl Hub {
         Ok((news.oids.0, Some(news.cursor)))
     }
 
+    /// How many objects the hub has that `store` lacks.
+    pub fn count_new(&self, store: &ObjectStore) -> Result<usize, HubError> {
+        let mut new = 0;
+        for oid in self.have()? {
+            new += usize::from(!store.has(&oid)?);
+        }
+        Ok(new)
+    }
+
+    /// The head of `view` on the hub, if it has one.
+    pub fn head(&self, view: &str) -> Result<Option<String>, HubError> {
+        let request = Request::get("/refs", SMALL);
+        let said: Json = self.ask(&request)?.json(&request)?;
+        let head = said["refs"][format!("head:{view}")].as_str();
+        Ok(head.map(str::to_owned))
+    }
+
     /// Take over the refs that say how the repository is governed. The others are local.
     fn adopt_refs(&self, store: &ObjectStore) -> Result<(), HubError> {
         #[derive(Deserialize)]

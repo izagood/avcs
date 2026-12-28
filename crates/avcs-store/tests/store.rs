@@ -73,6 +73,28 @@ fn put_is_idempotent_and_ignores_a_forged_oid() {
 }
 
 #[test]
+fn a_store_that_does_not_wait_for_the_disk_stores_the_same() {
+    let written = [false, true].map(|without| {
+        let t = Scratch::new();
+        let s = match without {
+            true => t.store().without_fsync(),
+            false => t.store(),
+        };
+        let many: Vec<Value> = (0..200).map(op).collect();
+        s.put_many(&many).unwrap();
+        let oid = s.put(&op(200)).unwrap();
+        s.set_ref("main", &oid).unwrap();
+        // Read as anybody else would.
+        let s = ObjectStore::new(&t.0);
+        let log = s.read_obj_log().unwrap();
+        let objects: Vec<Value> = log.iter().map(|oid| s.get(oid).unwrap()).collect();
+        assert_eq!(objects.len(), 201);
+        (log, objects, s.get_ref("main").unwrap())
+    });
+    assert_eq!(written[0], written[1]);
+}
+
+#[test]
 fn the_gate_leaves_nothing_behind() {
     let t = Scratch::new();
     let s = t.store();
@@ -3532,7 +3554,14 @@ fn a_damaged_file_is_told_whatever_letters_its_name_has() {
 #[test]
 fn a_copy_that_was_moved_aside_is_put_back_from_any_directory() {
     let g = Governed::new();
-    let key = keypair();
+    // Its directory is to go with it, so the blob must not be there too.
+    let key = loop {
+        let key = keypair();
+        let oid = oid_of(&obj(&membership("human:a", &key.public_key, REVOKED)));
+        if object_file(&g.store, &oid).parent() != object_file(&g.store, &g.blob).parent() {
+            break key;
+        }
+    };
     let oid = g.member("human:a", &key, REVOKED, Some(&g.root));
     let file = object_file(&g.store, &oid);
     let elsewhere = g.store.root().join("objects/ZZ");

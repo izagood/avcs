@@ -2,7 +2,7 @@
 
 AVCS의 Rust 구현이다. TypeScript 구현(`src/`)과 **형식으로만** 맞물린다 — 같은 `.avcs` 디렉터리를
 서로 읽고 쓰고, 같은 이력을 같은 트리로 접는다. `Repo` 계층은 쓰기, 뷰를 골라 접는 것,
-finalize·integrate 판정까지 있다. CLI 는 명령 일부만 있다. 허브와 MCP 는 아직 TypeScript 에만 있고, npm 패키지에도 Rust 코드는 들어가지 않는다.
+finalize·integrate 판정까지 있다. MCP 서버의 도구는 모두 있고, CLI 는 일부만 있다. 허브는 아직 TypeScript 에만 있고, npm 패키지에도 Rust 코드는 들어가지 않는다.
 
 | crate | 맡은 것 | 대응하는 TS |
 |---|---|---|
@@ -13,6 +13,7 @@ finalize·integrate 판정까지 있다. CLI 는 명령 일부만 있다. 허브
 | `avcs-repo` | 쓰기·뷰의 작업 고르기·서명 관문·격리·finalize·integrate 판정 | `src/api/repo.ts` 의 일부 |
 | `avcs-import` | git 이력을 작업으로 옮겨 쓰기 | `src/importer` |
 | `avcs-cli` | 명령줄 도구 `avcs` | `src/cli.ts` 의 일부 |
+| `avcs-mcp` | 에이전트가 쓰는 MCP 서버(`avcs mcp`) | `src/mcp` |
 
 ```sh
 cargo test --workspace   # 단위 시험 + spec/canonical-vectors.json
@@ -191,7 +192,7 @@ AVCS_CROSS_SEED=<seed> npm run cross   # 차분 시험이 어긋났을 때 그 s
   작업을 알린다. 도착하지 않았거나 앞 작업을 기다려 상태를 알 수 없는 작업이 빠져도 같다. 지금 뷰로 체크포인트를 다시 만들면 된다.
   결정을 기다리거나, 충돌에서 졌거나, 결정으로 거절된 작업은 그 이력에 들지 않으면 빠져도 된다. 일부러 옛 체크포인트로 되돌리려면
   보호 설정의 `allowForcePush` 를 켜야 한다. 보호 설정이 없는 뷰는 꺼진 것으로 본다.
-- 필수 검사의 결과는 체크포인트의 이력에 든 작업만 보고 센다. 이력에 들지 않은 작업은 그 결과를 바꾸지 못한다.
+- 필수 검사의 결과는 체크포인트의 이력에 든 작업만 보고 센다.
 - 되돌리기를 막으려면 승인이 1개 이상 필요하다(`requiredApprovals`). 혼자 쓰는 저장소는 승인을 0 으로 하고
   `requireOwnerApproval` 도 끈다. 거기서 필수 검사를 쓰면 자기와 다른 키의 CI 가 `pass` 를 내야 한다.
   - 승인이 0 이고 `requireOwnerApproval` 도 꺼진 뷰는 maintainer 혼자 확정할 수 있다. 두 사람이 필요하면 승인을 1개 이상으로 둔다.
@@ -658,3 +659,30 @@ CLI(`avcs-cli`): 명령 이름·옵션·출력·종료 코드는 TS 와 같고, 
 - 라인은 같은 이름의 뷰가 있으면 만들지 않는다. 라인을 보여 주지 않는 뷰의 이름을 `commit --line` 에 주어도 거절한다.
 - 나중에 등록한 것이 앞선다. 등록하거나 빼면 여는 순서를 다시 거치고, 확인되지 않는 멤버십이 남으면 허브에서 다시 받으라고 알린다.
 - 어떤 폐기를 확인해 주는 root 가 그것뿐이면 `root rm` 은 거절한다. 다른 root 로 다시 서명한 뒤에 빼거나 `--force` 를 준다.
+
+MCP 서버(`avcs-mcp`): 도구의 이름·설명·입력과 답은 TS 와 같고, `test/cross/mcp.test.ts` 가 같은 저장소에서 두 답을
+견준다. 도구·자료·프롬프트의 글은 `crates/avcs-mcp/src/surface.json` 에 있고, 시험이 TS 와 같은지 본다.
+다른 곳은 이렇다.
+
+| 곳 | TS | Rust |
+|---|---|---|
+| 답의 JSON | 적은 순서 | 키 순서와 상태의 순서가 다를 수 있다. 값은 같다 |
+| 저장소를 여는 때 | 한 번 열어 둠 | 부를 때마다 연다. 멤버십이나 root 키가 있으면 먼저 여는 순서(위)를 거친다. 손상이 있으면 오류로 답한다 |
+| `avcs.metrics` | 접은 결과의 캐시도 셈 | 캐시가 없으므로 접은 횟수와 걸린 시간만 있다 |
+| `avcs.key.list` | 저장소에 있는 키를 이 기기로 옮긴 것을 `keystoreNotices` 로 알림 | 옮기지 않으므로 언제나 비어 있다 |
+| 설치된 판이 바뀜 | 알림 | 알리지 않는다 |
+| 쓰는 도구 | 바로 씀 | 먼저 여는 순서(위)를 거치고, 손상이 있으면 아무것도 쓰지 않고 오류로 답한다 |
+| `avcs.approval.record` | 서명 없이 적음 | `by` 의 키가 이 기기에 있고 reviewer 이상일 때만 서명해 적는다 |
+| `avcs.workspace.land` | 없는 이름도 받음 | 그 이름의 작업이 없으면 오류로 답한다 |
+| 멤버가 있는 저장소에서 `avcs.operation.propose`·`avcs.operation.backport`·`avcs.evidence.attach`·`avcs.validate.run` | 서명 없이 적고, 그 작업도 뷰에 들어감 | 적힌 이름의 키로 서명해 적는다. 이 기기에 키가 없거나 그 키가 proposer 이상의 멤버가 아니면 아무것도 쓰지 않고 오류로 답한다. 검사도 돌리지 않는다 |
+| 멤버가 있는 저장소에서 그 도구에 적는 이름 | 가리지 않음 | `ai:`·`ai_agent:`·`ci:`·`ci_bot:` 으로 시작하는 이름만 받는다. 이름이나 `kind` 가 사람이거나, 저장소의 `keys/` 가 사람의 키라고 적었거나, 그 키가 다른 이름의 멤버와 같고 그 이름이 이렇게 시작하지 않거나 `keys/` 에 사람으로 적혀 있으면 키가 있어도 서명하지 않는다. `kind` 가 `ci_bot` 이면 `ci:` 나 `ci_bot:` 으로 시작하는 이름만 쓸 수 있다 |
+| 멤버가 있는 저장소에서 `avcs.validate.run` 의 `ciActor` | 쓰지 않고 `ai:unknown` 으로 적음 | `ciActor` 의 이름으로 서명해 적는다. 자기 작업을 자기 이름으로 검사하면 검사를 요구하는 규칙을 채우지 못하고, 그렇다고 알린다. `ops` 가운데 뷰에 없는(세지 않거나 덜 온) 작업이 있으면 돌리지 않고 오류로 답한다 |
+| 멤버가 있는 저장소에서 `avcs.operation.backport` 에 `actor` 가 없고, 사람이 쓴 작업을 옮김 | 그 사람의 이름으로 적음 | 오류로 답하고, `actor` 에 옮기는 에이전트를 적으라고 알린다 |
+| `avcs.operation.backport` 에 `actor` 가 없고, 옮길 작업에 멤버의 서명이 없음 | 그 작업에 적힌 이름으로 적음 | 멤버가 있으면 오류로 답한다. `actor` 를 적으면 그 이름으로 서명한다 |
+| 멤버가 서명하지 않은 작업이 빠졌을 때 | 빠지지 않음 | `avcs.validate.run`·`avcs.checkpoint.create`·`avcs.line.create`·`avcs.workspace.land`·`avcs.workspace.project` 가 답 뒤에 `{"warnings": […]}` 를 하나 더 붙인다. 워크스페이스의 작업이 모두 그러면 `land` 는 착지시키지 않고 오류로 답한다 |
+| `foreign-op-hot-key` 알림 | 비공개 작업도 알림 | 비공개 작업은 알리지 않는다 |
+| `avcs.sync.*`·`avcs.integration.*` 가 읽는 요청 | 서명하지 않는 것이 있음 | 서명하거나 토큰을 보낸다 |
+| 멤버가 서명하지 않은 작업이 `avcs.sync.land`·`avcs.integration.submit` 로 만든 head 에 없을 때 | 빠지지 않음 | 답의 `leftOut` 에 자기 것(`own`)과 남의 것(`others`)의 수를 적고 `warnings` 로도 알린다. 이름 없이 쓴 작업은 자기 것으로 센다. 자기 것이 있으면 `avcs.sync.land` 는 head 를 옮겼어도 `landed: false`, `reason: "left_out"` 으로 답한다. `avcs.integration.submit` 의 `verdict` 는 허브가 말한 그대로다. 허브가 새로 만든 head 가 이 기기에 없으면 받아 와서 센다. 다 받지 못하면 `leftOut` 에 `unknown` 으로 그 수만 적고, 자기 것이 있으면 `avcs.sync.land` 는 `landed: false`, `reason: "unknown"` 으로 답한다 |
+| `avcs.sync.land` 의 `workspace` 에 있는 작업이 모두 그럴 때 | 착지시킴 | 아무것도 착지시키지 않고 오류로 답한다 |
+| 멤버가 서명하지 않은 작업이 있는 뷰의 `avcs.release.cut` | 빠지지 않음 | 빼고 릴리스하고 `warnings` 로 알린다 |
+| `avcs.sync.*`·`avcs.integration.*` 를 부르다 알게 된 것(덜 온 작업, 허브가 거절한 까닭 등) | 알리지 않음 | `warnings` 로 알린다 |

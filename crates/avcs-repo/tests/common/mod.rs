@@ -132,8 +132,13 @@ impl Repo {
 
     /// The intent of every operation here.
     pub fn intent(&self) -> String {
+        self.intent_with(json!("t"))
+    }
+
+    /// An intent with this title.
+    pub fn intent_with(&self, title: Json) -> String {
         self.put(
-            json!({ "type": "intent", "title": "t", "owner": "o", "kind": "feature",
+            json!({ "type": "intent", "title": title, "owner": "o", "kind": "feature",
                 "priority": "normal", "constraints": [], "successCriteria": [],
                 "allowedScopes": [], "createdAt": "t" }),
             None,
