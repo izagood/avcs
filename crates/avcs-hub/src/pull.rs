@@ -622,6 +622,12 @@ impl<'a> Fetch<'a> {
         let puts = self.store.put_many(&good)?;
         let mut index = Vec::new();
         for (obj, put) in good.iter().zip(&puts) {
+            // Not what its name says, as far as can be told here.
+            if put.refused.is_some() {
+                self.lacking.insert(put.oid.clone());
+                self.came.is_unusable.insert(put.oid.clone());
+                continue;
+            }
             if put.unreadable {
                 self.came.unreadable.push(put.oid.clone());
                 continue;

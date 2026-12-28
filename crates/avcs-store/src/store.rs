@@ -11,6 +11,7 @@ use avcs_core::value::Map;
 use avcs_core::{CoreError, MAX_WEIGHT, Value, assert_interop_safe, compute_oid, encode_cbor};
 
 use crate::StoreError;
+use crate::believed::{Believed, has_keys, is_checked};
 use crate::condition::{Condition, condition, decode, object_in};
 use crate::error::AtPath;
 use crate::fsio::{Durability, Swaps, is_taken, is_temporary, mkdir, names, read_opt};
@@ -35,6 +36,7 @@ pub struct ObjectStore {
     pub(crate) roots: Vec<PublicKey>,
     pub(crate) copies: LockOptions,
     pub(crate) swaps: Swaps,
+    pub(crate) believed: Mutex<Believed>,
 }
 
 /// The outcome of storing one object.
@@ -66,6 +68,10 @@ pub struct Put {
     /// [`apply_redactions`]: crate::redaction::apply_redactions
     /// [`delete_object`]: ObjectStore::delete_object
     pub unreadable: bool,
+    /// Why this copy was not stored, if it is a record that is not right, is not signed by the key
+    /// that it names, or names one that is not here. In the last case it can be stored after the
+    /// record with that key. What was stored before stays.
+    pub refused: Option<String>,
 }
 
 /// An object checked, addressed and encoded, ready to write.
@@ -160,14 +166,17 @@ pub(crate) fn evictions<'v>(objects: impl IntoIterator<Item = &'v Value>) -> Has
 /// comes after it: a redaction must not get in when a revocation did not, and which copy of it to
 /// keep depends on who is an admin.
 ///
+/// The records with the keys of others come first, so that none of those is there without.
+///
 /// The other signed objects keep their place, for the logs to have what an object refers to
 /// before it. Those with a signature come once more after the memberships, to be compared again.
 fn write_order<'v>(objects: impl Iterator<Item = &'v Value>) -> Vec<Vec<usize>> {
-    let [mut others, mut members, mut redactions, mut again] = [const { Vec::new() }; 4];
+    let [mut keys, mut others, mut members, mut redactions, mut again] = [const { Vec::new() }; 5];
     for (at, object) in objects.enumerate() {
         match object.str_field("type") {
             Some("membership") => members.push(at),
             Some("redaction") => redactions.push(at),
+            Some(kind) if has_keys(kind) => keys.push(at),
             kind => {
                 others.push(at);
                 if kind.is_some_and(is_signed) && object.get("sig").is_some() {
@@ -179,7 +188,7 @@ fn write_order<'v>(objects: impl Iterator<Item = &'v Value>) -> Vec<Vec<usize>> 
     if members.is_empty() {
         again.clear();
     }
-    [others, members, redactions, again]
+    [keys, others, members, redactions, again]
         .iter()
         .flat_map(|part| part.chunks(CHUNK).map(<[usize]>::to_vec))
         .collect()
@@ -353,6 +362,7 @@ impl ObjectStore {
             disk: Durability::from_env(),
             packs: Mutex::new(None),
             swaps: Swaps::default(),
+            believed: Mutex::default(),
             roots: Vec::new(),
             copies: COPIES,
         }
@@ -430,7 +440,7 @@ impl ObjectStore {
     /// Where earlier versions put `oid`, if that is another place than [`path_for`](Self::path_for):
     /// they took what follows the first `_`, which for a type that contains one is not the hash.
     /// Objects are still read from there, but nothing is written there any more.
-    fn former_path_for(&self, oid: &str) -> Option<PathBuf> {
+    pub(crate) fn former_path_for(&self, oid: &str) -> Option<PathBuf> {
         let (_, hex) = oid.split_once('_').filter(|_| is_oid(oid))?;
         let former = self.in_shard(hex, oid);
         (self.path_for(oid).ok()? != former).then_some(former)
@@ -484,9 +494,18 @@ impl ObjectStore {
     /// then.
     pub fn put(&self, obj: &Value) -> Result<String, StoreError> {
         let put = self.put_one(obj)?;
-        match put.unreadable {
-            true => Err(StoreError::Unreadable(put.oid)),
-            false => Ok(put.oid),
+        match put {
+            Put {
+                refused: Some(reason),
+                oid,
+                ..
+            } => Err(StoreError::Refused { oid, reason }),
+            Put {
+                unreadable: true,
+                oid,
+                ..
+            } => Err(StoreError::Unreadable(oid)),
+            put => Ok(put.oid),
         }
     }
 
@@ -494,8 +513,22 @@ impl ObjectStore {
     /// error here, so check [`Put::unreadable`].
     pub fn put_one(&self, obj: &Value) -> Result<Put, StoreError> {
         let p = Self::prepare(obj)?;
+        if let Some(reason) = self.refused([(0, &p)].into_iter())?.remove(&0) {
+            return self.refusal(&p.oid, reason);
+        }
         let mut puts = self.write_chunk(&[&p], &HashSet::new(), &mut |_| ())?;
         Ok(puts.remove(0))
+    }
+
+    /// The outcome for an object that is not stored because of `reason`.
+    fn refusal(&self, oid: &str, reason: String) -> Result<Put, StoreError> {
+        Ok(Put {
+            oid: oid.to_owned(),
+            existed: self.has(oid)?,
+            replaced: false,
+            unreadable: false,
+            refused: Some(reason),
+        })
     }
 
     /// Store many objects, sharing the cost of making them durable. One that stays unreadable
@@ -512,7 +545,20 @@ impl ObjectStore {
     pub fn put_many(&self, objects: &[Value]) -> Result<Vec<Put>, StoreError> {
         let mut results = Vec::with_capacity(objects.len());
         let evicted = evictions(objects);
-        for chunk in write_order(objects.iter()) {
+        // Only the records are looked at, and all at once: one can have the key of another.
+        let records: Vec<(usize, Prepared)> = (objects.iter().enumerate())
+            .filter(|(_, object)| object.str_field("type").is_some_and(is_checked))
+            .map(|(at, object)| Ok((at, Self::prepare(object)?)))
+            .collect::<Result<_, StoreError>>()?;
+        let refused = self.refused(records.iter().map(|(at, p)| (*at, p)))?;
+        for (at, p) in &records {
+            if let Some(reason) = refused.get(at) {
+                results.push((*at, self.refusal(&p.oid, reason.clone())?));
+            }
+        }
+        drop(records);
+        for mut chunk in write_order(objects.iter()) {
+            chunk.retain(|at| !refused.contains_key(at));
             let prepared = chunk
                 .iter()
                 .map(|&at| Self::prepare(&objects[at]))
@@ -532,7 +578,12 @@ impl ObjectStore {
     ) -> Result<Vec<Put>, StoreError> {
         let mut results = Vec::with_capacity(objects.len());
         let evicted = evictions(objects.iter().map(|p| &p.value));
-        for chunk in write_order(objects.iter().map(|p| &p.value)) {
+        let refused = self.refused(objects.iter().enumerate())?;
+        for (&at, reason) in &refused {
+            results.push((at, self.refusal(&objects[at].oid, reason.clone())?));
+        }
+        for mut chunk in write_order(objects.iter().map(|p| &p.value)) {
+            chunk.retain(|at| !refused.contains_key(at));
             let prepared: Vec<_> = chunk.iter().map(|&at| &objects[at]).collect();
             let puts = self.write_chunk(&prepared, &evicted, &mut at)?;
             results.extend(chunk.into_iter().zip(puts));
@@ -551,6 +602,13 @@ impl ObjectStore {
         let wanted_if = |wanted, otherwise| if wanted { Standing::Wanted } else { otherwise };
         if !self.has(&p.oid)? {
             return Ok(Standing::Wanted);
+        }
+        // This copy is right, and one right copy is as good as another.
+        match self.get_checked(&p.oid) {
+            Ok(None) => {}
+            Ok(Some(_)) => return Ok(Standing::Settled),
+            Err(StoreError::Corrupt { .. }) => return Ok(Standing::Wanted),
+            Err(e) => return Err(e),
         }
         let old = self
             .read_raw(&p.oid)
@@ -656,6 +714,7 @@ impl ObjectStore {
                     existed,
                     replaced: false,
                     unreadable,
+                    refused: None,
                 },
             ));
             if !existed {
@@ -945,7 +1004,13 @@ impl ObjectStore {
     }
 
     /// Read an object. A loose copy shadows a packed one.
+    ///
+    /// A record that counts only if it is signed by the key that it names is read from any place
+    /// that has a right copy. If there are only others, that is an error as for a damaged object.
     pub fn get(&self, oid: &str) -> Result<Value, StoreError> {
+        if let Some(record) = self.get_checked(oid)? {
+            return Ok(record);
+        }
         decode_object(&self.read_raw(oid)?, oid)
     }
 

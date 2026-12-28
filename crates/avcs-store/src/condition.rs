@@ -317,28 +317,37 @@ pub(crate) fn object_in(raw: &[u8]) -> Option<String> {
     is_copy(&oid, raw).then_some(oid)
 }
 
-/// The signature in `raw`, whether or not the rest can be decoded.
+/// The signature in `raw`, whether or not the rest can be decoded. That of a record is a text, and
+/// that of any other object is inside one.
 pub(crate) fn signature_in(raw: &[u8]) -> Option<String> {
     #[derive(Deserialize)]
     struct Signed {
         sig: Sig,
     }
     #[derive(Deserialize)]
-    struct Sig {
-        sig: String,
+    #[serde(untagged)]
+    enum Sig {
+        Text(String),
+        Inside { sig: String },
     }
     if looks_like_cbor(raw) {
         let mut signature = None;
         cbor_each_field(raw, |key, value| {
             if key == "sig" {
-                signature = cbor_text(value, "sig");
+                let text = || decode_cbor(value).ok()?.as_str().map(str::to_owned);
+                signature = match cbor_text(value, "sig") {
+                    Some(sig) => Some(sig.to_owned()),
+                    None => text(),
+                };
             }
             Some(())
         })?;
-        return signature.map(str::to_owned);
+        return signature;
     }
     let signed: Signed = serde_json::from_slice(raw).ok()?;
-    Some(signed.sig.sig)
+    Some(match signed.sig {
+        Sig::Text(sig) | Sig::Inside { sig } => sig,
+    })
 }
 
 impl ObjectStore {
@@ -429,6 +438,22 @@ mod tests {
         assert_eq!(sig, Some(Value::from_json(r#"{"sig":"s"}"#).unwrap()));
         assert_eq!(signature_in(&deep).as_deref(), Some("s"));
         assert!(decode(&deep[..deep.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn the_signature_of_a_record_is_a_text() {
+        for (json, sig) in [
+            (r#"{"type":"new_kind","sig":"s"}"#, Some("s")),
+            (
+                r#"{"type":"operation","sig":{"sig":"s","keyId":"k"}}"#,
+                Some("s"),
+            ),
+            (r#"{"type":"new_kind","sig":5}"#, None),
+            (r#"{"type":"new_kind"}"#, None),
+        ] {
+            assert_eq!(signature_in(json.as_bytes()).as_deref(), sig, "{json}");
+            assert_eq!(signature_in(&stored(json).1).as_deref(), sig, "{json}");
+        }
     }
 
     /// `value` as it is stored in either form, with `levels` arrays, one in the other, in the place

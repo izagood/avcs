@@ -13,6 +13,7 @@ use avcs_core::{cbor_len, cbor_text, compute_oid, looks_like_cbor};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 
+use crate::believed::is_record;
 use crate::condition::{Condition, condition, is_copy};
 use crate::error::AtPath;
 use crate::fsio::{mkdir, names, random, read_opt, read_text};
@@ -476,7 +477,7 @@ impl ObjectStore {
         for name in &files {
             let (locs, unsound) = self.read_index(name)?;
             for (oid, loc) in locs {
-                let signed = needs_roots(&oid);
+                let signed = needs_roots(&oid) || is_record(&oid);
                 match index.locs.entry(oid) {
                     Entry::Vacant(entry) => _ = entry.insert(loc),
                     Entry::Occupied(mut entry) => {
@@ -802,6 +803,10 @@ impl ObjectStore {
             let raw = self.read_raw(oid)?;
             // Where it is, it can be replaced; a pack does not change any more.
             if matches!(condition(oid, &raw), Condition::Damaged(_)) {
+                continue;
+            }
+            // So can a record that is not right. It would hide a right copy in an earlier pack.
+            if is_record(oid) && !self.is_right(oid, &raw)? {
                 continue;
             }
             // The next pack begins with this one.
