@@ -370,7 +370,7 @@ impl ObjectStore {
         // Whoever stored them may not have got to this either.
         let shards: HashSet<PathBuf> = oids
             .iter()
-            .filter_map(|oid| Some(self.path_for(oid).ok()?.parent()?.to_owned()))
+            .filter_map(|oid| Some(self.loose_path(oid).ok()?.parent()?.to_owned()))
             .collect();
         for shard in shards {
             self.disk.sync_dir(&shard)?;

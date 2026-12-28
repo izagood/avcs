@@ -4,7 +4,7 @@
 //! share the object encoding, the append-only logs, the lock protocol and the packfiles.
 //!
 //! ```text
-//! objects/<aa>/<oid>.json   immutable objects, canonical CBOR (older ones: JSON)
+//! objects/<aa>/<oid>.json   immutable objects, canonical CBOR (older ones: JSON); <aa> begins the hash
 //! packs/pack-<n>.{pack,idx} non-blob objects folded together
 //! oplog, objlog             oids in arrival order
 //! refs/<name>, HEAD         mutable pointers
