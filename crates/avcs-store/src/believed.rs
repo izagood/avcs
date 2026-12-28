@@ -13,7 +13,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use avcs_core::{Value, sha256};
+use avcs_core::{Value, compute_oid, sha256};
 use avcs_objects::record::{RecordError, known_kinds};
 use avcs_objects::relations::check_relations;
 use avcs_objects::verify::{Find, check_signed, verify_record};
@@ -37,8 +37,24 @@ pub(crate) fn is_record(oid: &str) -> bool {
 pub(crate) fn is_used_to_check(kind: &str) -> bool {
     matches!(
         kind,
-        "server_key" | "owner_list" | "owner_request" | "owner_approval"
+        "server_key" | "owner_list" | "owner_request" | "owner_approval" | "owner_recovery"
     )
+}
+
+/// Whether `copy` is the record `oid`. A file can have another one in it, which may be right itself.
+fn is_of(copy: &Value, oid: &str) -> bool {
+    let kind = copy.str_field("type").unwrap_or_default();
+    let found = copy.as_obj().map(|map| compute_oid(kind, map));
+    matches!(found, Some(Ok(found)) if found == oid)
+}
+
+/// The records in the `refs` of `copy` that it may be checked with.
+fn needs_of(copy: &Value) -> Vec<String> {
+    let refs = copy.get("refs").and_then(Value::as_obj);
+    let oids = refs.into_iter().flat_map(|refs| refs.keys());
+    oids.filter(|oid| type_of(oid).is_some_and(is_used_to_check))
+        .cloned()
+        .collect()
 }
 
 /// Check `copy` with the records that `find` gives, which were checked themselves.
@@ -70,6 +86,8 @@ const MOST: usize = 100_000;
 struct Open {
     oid: String,
     copies: VecDeque<Value>,
+    /// Those that are to be settled before the first of the copies is looked at again.
+    needs: Vec<String>,
     /// The first one that only a newer version can check, and what for.
     unsure: Option<(Value, Vec<String>)>,
     /// What is wrong with the last one that was looked at.
@@ -78,6 +96,28 @@ struct Open {
 
 /// The records in one call that others in it may need, by oid.
 type Batch<'b> = HashMap<&'b str, Vec<&'b Value>>;
+
+/// What is known of a copy that is not [`Believed`].
+#[derive(Clone)]
+enum Verdict {
+    /// It needs a newer version, and is signed right.
+    Right,
+    Unsure(Vec<String>),
+    Wrong(String),
+}
+
+/// What was found out in one call. A record can be needed by many others, and there can be many
+/// wrong copies of it, so nothing is looked at twice.
+#[derive(Default)]
+struct Known {
+    /// The right copies of the records that others needed, with none if there is none.
+    settled: HashMap<String, Option<Value>>,
+    /// Those of them that only a newer version can check, and what for. So it is with all that
+    /// needs them.
+    unsure: HashMap<String, Vec<String>>,
+    /// The copies that were looked at, by the hash of all of it.
+    copies: HashMap<[u8; 32], Verdict>,
+}
 
 fn hash_of(copy: &Value) -> Result<[u8; 32], StoreError> {
     Ok(sha256(&avcs_core::encode_cbor(copy)?))
@@ -122,81 +162,123 @@ impl ObjectStore {
         oid: &str,
         copies: VecDeque<Value>,
         batch: &Batch,
+        known: &mut Known,
     ) -> Result<Found, StoreError> {
         let open = |oid: &str, copies| Open {
             oid: oid.to_owned(),
             copies,
+            needs: Vec::new(),
             unsure: None,
             reason: "no copy of it can be read".to_owned(),
         };
-        // Those with keys that were settled, with none if there is no right copy.
-        let mut settled: HashMap<String, Option<Value>> = HashMap::new();
-        // Those that only a newer version can check, and what for. So it is with all that needs them.
-        let mut unsure: HashMap<String, Vec<String>> = HashMap::new();
+        // Those in the stack.
         let mut waiting = HashSet::from([oid.to_owned()]);
         let mut stack = vec![open(oid, copies)];
         while let Some(top) = stack.last_mut() {
-            let found = if let Some(copy) = top.copies.front() {
-                let hash = hash_of(copy)?;
-                let find = |oid: &str| settled.get(oid).cloned().flatten();
-                let verdict = match self.is_believed(&hash) {
-                    true => Ok(()),
-                    false => check(copy, &find),
-                };
-                if let Err(RecordError::Missing(key)) = &verdict
-                    && !settled.contains_key(key)
-                    && waiting.insert(key.clone())
-                {
+            if let Some(key) = top.needs.pop() {
+                if !known.settled.contains_key(&key) && waiting.insert(key.clone()) {
                     let given = batch.get(key.as_str()).into_iter().flatten();
                     let mut copies: VecDeque<Value> = given.map(|copy| (*copy).clone()).collect();
-                    copies.extend(self.copies_of(key)?);
-                    stack.push(open(key, copies));
-                    continue;
+                    copies.extend(self.copies_of(&key)?);
+                    stack.push(open(&key, copies));
                 }
-                let names = match &verdict {
-                    Err(RecordError::Newer(names)) => Some(names.clone()),
-                    Err(RecordError::Missing(key)) => unsure.get(key).cloned(),
-                    _ => None,
+                continue;
+            }
+            let found = if let Some(copy) = top.copies.front() {
+                let verdict = match self.look_at(copy, &top.oid, known)? {
+                    Ok(verdict) => verdict,
+                    Err(key) if !waiting.contains(&key) => {
+                        // All at once, so that it is not looked at again for each of them.
+                        top.needs = needs_of(copy);
+                        top.needs.push(key);
+                        continue;
+                    }
+                    Err(key) => Verdict::Wrong(format!("it needs {key}, which needs it")),
                 };
-                // One that is signed right is kept for the version that knows the rest of it.
-                let is_right = verdict.is_ok()
-                    || (names.is_some() && matches!(check_signed(copy, &find), Ok(true)));
                 let Some(copy) = top.copies.pop_front() else {
                     break;
                 };
-                match (verdict, names) {
-                    (Ok(()), _) => self.believe(hash),
-                    _ if is_right => {}
-                    (_, Some(names)) => {
+                match verdict {
+                    Verdict::Right => Found::Right(copy),
+                    Verdict::Unsure(names) => {
                         top.unsure.get_or_insert((copy, names));
                         continue;
                     }
-                    (Err(e), None) => {
-                        top.reason = e.to_string();
+                    Verdict::Wrong(reason) => {
+                        top.reason = reason;
                         continue;
                     }
                 }
-                Found::Right(copy)
             } else if let Some((copy, names)) = top.unsure.take() {
                 Found::Unsure(copy, names)
             } else {
                 Found::Wrong(std::mem::take(&mut top.reason))
             };
             let Some(done) = stack.pop() else { break };
+            waiting.remove(&done.oid);
             if stack.is_empty() {
+                // Of the first one not every copy was given, so only a right one tells something.
+                if let Found::Right(copy) = &found
+                    && type_of(oid).is_some_and(is_used_to_check)
+                {
+                    known.settled.insert(done.oid, Some(copy.clone()));
+                }
                 return Ok(found);
             }
             let copy = match found {
                 Found::Right(copy) => Some(copy),
                 Found::Unsure(_, names) => {
-                    unsure.insert(done.oid.clone(), names);
+                    known.unsure.insert(done.oid.clone(), names);
                     None
                 }
                 Found::Wrong(_) => None,
             };
-            settled.insert(done.oid, copy);
+            known.settled.insert(done.oid, copy);
         }
         Ok(Found::Wrong("it was not looked at".to_owned()))
+    }
+
+    /// What is to be said of `copy`, which is to be the record `oid`, or the oid of a record that
+    /// has to be settled before.
+    fn look_at(
+        &self,
+        copy: &Value,
+        oid: &str,
+        known: &mut Known,
+    ) -> Result<Result<Verdict, String>, StoreError> {
+        if !is_of(copy, oid) {
+            return Ok(Ok(Verdict::Wrong("it is another object".to_owned())));
+        }
+        let hash = hash_of(copy)?;
+        if self.is_believed(&hash) {
+            return Ok(Ok(Verdict::Right));
+        }
+        if let Some(verdict) = known.copies.get(&hash) {
+            return Ok(Ok(verdict.clone()));
+        }
+        let find = |oid: &str| known.settled.get(oid).cloned().flatten();
+        let checked = check(copy, &find);
+        let names = match &checked {
+            Ok(()) => {
+                self.believe(hash);
+                return Ok(Ok(Verdict::Right));
+            }
+            Err(RecordError::Missing(key)) if !known.settled.contains_key(key) => {
+                return Ok(Err(key.clone()));
+            }
+            Err(RecordError::Missing(key)) => known.unsure.get(key).cloned(),
+            Err(RecordError::Newer(names)) => Some(names.clone()),
+            Err(_) => None,
+        };
+        let verdict = match (names, checked) {
+            // One that is signed right is kept for the version that knows the rest of it.
+            (Some(_), _) if matches!(check_signed(copy, &find), Ok(true)) => Verdict::Right,
+            (Some(names), _) => Verdict::Unsure(names),
+            (None, Err(e)) => Verdict::Wrong(e.to_string()),
+            (None, Ok(())) => Verdict::Right,
+        };
+        known.copies.insert(hash, verdict.clone());
+        Ok(Ok(verdict))
     }
 
     /// What is wrong with those of `objects` that are records and must not be stored, by their
@@ -213,10 +295,11 @@ impl ObjectStore {
                 batch.entry(&p.oid).or_default().push(&p.value);
             }
         }
+        let mut known = Known::default();
         let mut refused = HashMap::new();
         for (at, p) in records {
             let copy = VecDeque::from([p.value.clone()]);
-            let reason = match self.first_right(&p.oid, copy, &batch)? {
+            let reason = match self.first_right(&p.oid, copy, &batch, &mut known)? {
                 Found::Right(_) => continue,
                 Found::Unsure(_, names) => RecordError::Newer(names).to_string(),
                 Found::Wrong(reason) => reason,
@@ -232,7 +315,12 @@ impl ObjectStore {
         let Ok(copy) = decode_object(raw, oid) else {
             return Ok(false);
         };
-        let found = self.first_right(oid, VecDeque::from([copy]), &Batch::new())?;
+        let found = self.first_right(
+            oid,
+            VecDeque::from([copy]),
+            &Batch::new(),
+            &mut Known::default(),
+        )?;
         Ok(matches!(found, Found::Right(_)))
     }
 
@@ -248,7 +336,7 @@ impl ObjectStore {
             // Not there, or damaged: whoever reads it says which.
             return Ok(None);
         }
-        match self.first_right(oid, copies, &Batch::new())? {
+        match self.first_right(oid, copies, &Batch::new(), &mut Known::default())? {
             Found::Right(copy) | Found::Unsure(copy, _) => Ok(Some(copy)),
             Found::Wrong(reason) => Err(StoreError::Corrupt {
                 oid: oid.to_owned(),

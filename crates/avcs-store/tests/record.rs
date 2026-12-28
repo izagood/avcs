@@ -483,6 +483,201 @@ fn a_list_of_owners_is_stored_only_if_they_approved_it() {
 }
 
 #[test]
+fn a_list_brings_new_keys_that_approved_it() {
+    let dir = Scratch::new();
+    let store = dir.store();
+    let asked = request(None, &OWNERS);
+    let of_first = OWNERS.map(|by| approval(&asked, by));
+    let first = list(None, &OWNERS, &of_first.each_ref());
+    // One key stays, and one is new.
+    let of = [OWNERS[0], 7];
+    let change = request(Some(&first), &of);
+    let [old, new] = of.map(|by| approval(&change, by));
+    let right = list(Some(&first), &of, &[&old, &new]);
+    let by_old = list(Some(&first), &of, &[&old]);
+    let by_new = list(Some(&first), &of, &[&new]);
+    let [a, b, c] = &of_first;
+    let all = [
+        &by_new, &by_old, &right, &first, &new, &old, a, b, c, &change, &asked,
+    ];
+    let found = refused(&store, &all);
+    assert_eq!(found[..2], [true; 2]);
+    assert_eq!(found[2..], [false; 9]);
+    assert!(dir.store().get(&oid_of(&right)).is_ok());
+
+    // What approved them was written before the lists, and the first list before the next.
+    let log = store.read_obj_log().unwrap();
+    let place = |value: &Value| log.iter().position(|oid| *oid == oid_of(value)).unwrap();
+    assert!(place(&first) < place(&right));
+    for before in [&new, &old, a, b, c, &change, &asked] {
+        assert!(place(before) < place(&first));
+    }
+}
+
+#[test]
+fn a_file_with_another_record_in_it_is_repaired() {
+    let (right, other) = (member(1), member(2));
+    let oid = oid_of(&right);
+    for is_packed in [false, true] {
+        let dir = Scratch::new();
+        let path = dir.objects().join(&oid.rsplit_once('_').unwrap().1[..2]);
+        fs::create_dir_all(&path).unwrap();
+        // It does not say its own oid.
+        fs::write(
+            path.join(format!("{oid}.json")),
+            encode_cbor(&other).unwrap(),
+        )
+        .unwrap();
+        let store = dir.store();
+        // That it is right itself does not matter.
+        store.put(&other).unwrap();
+        if is_packed {
+            store.pack().unwrap();
+        }
+        let found = store.get(&oid);
+        assert!(
+            matches!(found, Err(StoreError::Corrupt { .. })),
+            "{found:?}"
+        );
+        let put = store.put_one(&right).unwrap();
+        assert!(put.refused.is_none() && put.replaced);
+        for store in [store, dir.store()] {
+            assert_eq!(sig(&store.get(&oid).unwrap()), sig(&right));
+        }
+    }
+}
+
+/// How long it takes to look at `values`, all of which are refused.
+fn time_to_refuse(values: &[Value]) -> std::time::Duration {
+    let dir = Scratch::new();
+    let store = dir.store().without_fsync();
+    let start = std::time::Instant::now();
+    let puts = store.put_many(values).unwrap();
+    let took = start.elapsed();
+    // Nothing vouches for a request, so that one is stored.
+    let is_right =
+        |put: &avcs_store::Put| put.refused.is_none() == put.oid.starts_with("owner_request_");
+    assert!(puts.iter().all(is_right));
+    took
+}
+
+fn row_of_keys(n: usize) -> Vec<Value> {
+    let mut keys = vec![server_key()];
+    while keys.len() <= n {
+        keys.push(switch(keys.last().unwrap()));
+    }
+    keys
+}
+
+/// Lists of owners, one after the other, with what approved each.
+fn row_of_lists(n: usize) -> Vec<Value> {
+    let two = [OWNERS[0], OWNERS[1]];
+    let asked = request(None, &two);
+    let of_first = two.map(|by| approval(&asked, by));
+    let mut last = list(None, &two, &of_first.each_ref());
+    let mut all = vec![last.clone()];
+    for _ in 0..n {
+        let asked = request(Some(&last), &two);
+        let by = approval(&asked, two[0]);
+        last = list(Some(&last), &two, &[&by]);
+        all.extend([asked, by, last.clone()]);
+    }
+    all
+}
+
+#[test]
+fn what_is_wrong_is_looked_at_once() {
+    // Copies of one key that differ in the signature, and what is signed with that key.
+    let key = server_key();
+    let copies = |n: usize| {
+        let wrong = (0..n).map(|n| {
+            let sig = sign_message(&private(3), &n.to_string()).unwrap();
+            with(&key, "sig", sig.into())
+        });
+        let next = (0..n).map(|n| {
+            let nonce = sha256_hex(n.to_string())[..32].to_owned();
+            sign(&with(&withdraw(&key), "nonce", nonce.into()), 2)
+        });
+        wrong.chain(next).collect::<Vec<_>>()
+    };
+    // The first one of the row is not here.
+    let keys = |n: usize| row_of_keys(n).split_off(1);
+    let lists = |n: usize| row_of_lists(n).split_off(1);
+    let kinds: [(&str, &dyn Fn(usize) -> Vec<Value>); 3] =
+        [("copies", &copies), ("keys", &keys), ("lists", &lists)];
+    for (name, make) in kinds {
+        let [few, many] = [40, 240].map(|n| {
+            let values = make(n);
+            (0..3).map(|_| time_to_refuse(&values)).min().unwrap()
+        });
+        // Six times as many. It would be 36 times as long if each looked at all the others.
+        assert!(many < few * 18, "{name}: {few:?} {many:?}");
+    }
+}
+
+/// How long it takes to refuse a list that one key approved `n` times, and that another one did not.
+fn time_of_approvals(n: usize) -> std::time::Duration {
+    let two = [OWNERS[0], OWNERS[1]];
+    let asked = request(None, &two);
+    let one = approval(&asked, two[0]);
+    let many: Vec<Value> = (0..n)
+        .map(|n| with(&one, "createdAt", n.to_string().into()))
+        .collect();
+    let list = list(None, &two, &many.iter().collect::<Vec<_>>());
+    let dir = Scratch::new();
+    let mut all = many;
+    all.push(asked);
+    let puts = dir.store().without_fsync().put_many(&all).unwrap();
+    assert!(puts.iter().all(|put| put.refused.is_none()));
+    let took = (0..3).map(|_| {
+        let store = dir.store();
+        let start = std::time::Instant::now();
+        let reason = store.put_one(&list).unwrap().refused.unwrap();
+        assert!(reason.contains("not every key"), "{reason}");
+        start.elapsed()
+    });
+    took.min().unwrap()
+}
+
+#[test]
+fn a_list_with_many_approvals_is_looked_at_once() {
+    let [few, many] = [40, 240].map(time_of_approvals);
+    assert!(many < few * 18, "{few:?} {many:?}");
+}
+
+/// Not a test: tells how long it takes.
+#[test]
+#[ignore = "only measures"]
+fn time_of_long_rows() {
+    for n in [400, 800, 1600] {
+        let keys = row_of_keys(n);
+        let lists = row_of_lists(n);
+        let key = server_key();
+        let copies: Vec<Value> = (0..n)
+            .map(|n| {
+                let sig = sign_message(&private(3), &n.to_string()).unwrap();
+                with(&key, "sig", sig.into())
+            })
+            .chain(keys[1..].iter().cloned())
+            .collect();
+        println!(
+            "{n}: keys {:?}, lists {:?}, copies {:?}",
+            time_to_refuse(&keys[1..]),
+            time_to_refuse(&lists[1..]),
+            time_to_refuse(&copies)
+        );
+        println!("{n}: approvals of one list {:?}", time_of_approvals(n));
+        for (name, all) in [("keys", keys), ("lists", lists)] {
+            let dir = Scratch::new();
+            let store = dir.store().without_fsync();
+            let start = std::time::Instant::now();
+            store.put_many(&all).unwrap();
+            println!("{n}: {name}, stored: {:?}", start.elapsed());
+        }
+    }
+}
+
+#[test]
 fn the_first_list_needs_every_key_of_it() {
     let dir = Scratch::new();
     let store = dir.store();

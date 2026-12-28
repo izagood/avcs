@@ -135,6 +135,8 @@ fn params(request: &Map) -> Result<&Map, RecordError> {
     }
 }
 
+const NOT_ONE: &str = "the approvals are not all for one request";
+
 /// What the `approvals` of `map` approve. Those of the same request are together, and two by the
 /// same public key are one.
 fn asked(map: &Map, find: Find) -> Result<Vec<Asked>, RecordError> {
@@ -148,6 +150,8 @@ fn asked(map: &Map, find: Find) -> Result<Vec<Asked>, RecordError> {
             })?;
         let at = match all.iter().position(|asked| asked.oid == oid) {
             Some(at) => at,
+            // Nothing comes of three. Whoever made the record says how many there are.
+            None if all.len() == 2 => return invalid(NOT_ONE),
             None => {
                 all.push(Asked {
                     oid: oid.to_owned(),
@@ -174,7 +178,7 @@ fn only_one(mut all: Vec<Asked>, find: Find) -> Result<Asked, RecordError> {
             request_fits(asked.map()?, find)?;
             Ok(asked)
         }
-        _ => invalid("the approvals are not all for one request"),
+        _ => invalid(NOT_ONE),
     }
 }
 

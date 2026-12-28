@@ -167,16 +167,19 @@ pub(crate) fn evictions<'v>(objects: impl IntoIterator<Item = &'v Value>) -> Has
 /// comes after it: a redaction must not get in when a revocation did not, and which copy of it to
 /// keep depends on who is an admin.
 ///
-/// The records that others are checked with come first, so that none of those is there without.
+/// The records that others are checked with come first, so that none of those is there without. A
+/// list of owners comes after them, as it is as good as damaged without what approved it.
 ///
 /// The other signed objects keep their place, for the logs to have what an object refers to
 /// before it. Those with a signature come once more after the memberships, to be compared again.
 fn write_order<'v>(objects: impl Iterator<Item = &'v Value>) -> Vec<Vec<usize>> {
     let [mut keys, mut others, mut members, mut redactions, mut again] = [const { Vec::new() }; 5];
+    let mut lists = Vec::new();
     for (at, object) in objects.enumerate() {
         match object.str_field("type") {
             Some("membership") => members.push(at),
             Some("redaction") => redactions.push(at),
+            Some("owner_list") => lists.push((object.get("seq").and_then(Value::as_int), at)),
             Some(kind) if is_used_to_check(kind) => keys.push(at),
             kind => {
                 others.push(at);
@@ -189,7 +192,10 @@ fn write_order<'v>(objects: impl Iterator<Item = &'v Value>) -> Vec<Vec<usize>> 
     if members.is_empty() {
         again.clear();
     }
-    [keys, others, members, redactions, again]
+    // Each after the one before it.
+    lists.sort_unstable();
+    let lists = lists.into_iter().map(|(_, at)| at).collect();
+    [keys, lists, others, members, redactions, again]
         .iter()
         .flat_map(|part| part.chunks(CHUNK).map(<[usize]>::to_vec))
         .collect()
