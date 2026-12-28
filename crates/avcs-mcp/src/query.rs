@@ -109,11 +109,11 @@ impl Repo<'_> {
         let mut found = Vec::new();
         for l in lines {
             let mut row = origin(
-                &l.operation,
-                &l.actor,
-                &l.purpose,
-                &l.at,
-                l.intent.as_deref(),
+                &l.by.operation,
+                &l.by.actor,
+                &l.by.purpose,
+                &l.by.at,
+                l.by.intent.as_deref(),
             )?;
             row.insert("line".to_owned(), json!(l.line));
             row.insert("text".to_owned(), json!(l.text));
