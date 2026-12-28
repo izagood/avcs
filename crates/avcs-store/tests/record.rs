@@ -295,3 +295,214 @@ fn a_batch_tells_that_a_record_was_not_stored() {
     assert!(!store.has(&oid_of(&right)).unwrap());
     assert!(store.has(&oid_of(&other)).unwrap());
 }
+
+/// Whether each of `values`, stored in one call, was refused.
+fn refused(store: &ObjectStore, values: &[&Value]) -> Vec<bool> {
+    let values: Vec<Value> = values.iter().map(|value| (*value).clone()).collect();
+    let puts = store.put_many(&values).unwrap();
+    puts.iter().map(|put| put.refused.is_some()).collect()
+}
+
+fn needs_newer(value: &Value, by: u8) -> Value {
+    sign(&with(value, "must", Value::Arr(vec!["x".into()])), by)
+}
+
+#[test]
+fn what_only_a_newer_version_can_check_is_not_believed() {
+    let dir = Scratch::new();
+    let store = dir.store();
+    // Signed right by the key in it.
+    let key = needs_newer(&server_key(), 2);
+    store.put(&key).unwrap();
+    // This version does not go by that key, right or wrong.
+    let next = switch(&key);
+    for copy in [&next, &forged(&next)] {
+        let reason = store.put_one(copy).unwrap().refused.unwrap();
+        assert!(reason.contains("newer"), "{reason}");
+    }
+    // Nor by what is signed with it.
+    let last = withdraw(&next);
+    assert_eq!(refused(&store, &[&next, &last]), [true, true]);
+
+    // One that is there is not damaged. Still nothing is believed because of it.
+    let oid = dir.plant(&next, false);
+    let store = dir.store();
+    assert_eq!(sig(&store.get(&oid).unwrap()), sig(&next));
+    let reason = store.put_one(&last).unwrap().refused.unwrap();
+    assert!(reason.contains("newer"), "{reason}");
+    store.pack().unwrap();
+    for store in [store, dir.store()] {
+        assert_eq!(sig(&store.get(&oid).unwrap()), sig(&next));
+    }
+}
+
+/// The keys of owners, by the byte that they are made of.
+const OWNERS: [u8; 3] = [4, 5, 6];
+
+fn quoted(byte: u8) -> String {
+    let pem = public_key_from_private(&private(byte)).unwrap();
+    format!("\"{}\"", pem.replace('\n', "\\n"))
+}
+
+fn keys(of: &[u8]) -> String {
+    let mut keys: Vec<_> = of
+        .iter()
+        .map(|byte| {
+            let pem = public_key_from_private(&private(*byte)).unwrap();
+            let (id, key) = (sha256_hex(&pem), quoted(*byte));
+            let text =
+                format!(r#"{{"id":"{id}","kind":"backup","alg":"Ed25519","publicKey":{key}}}"#);
+            (pem, text)
+        })
+        .collect();
+    keys.sort();
+    let keys: Vec<_> = keys.into_iter().map(|(_, text)| text).collect();
+    format!("[{}]", keys.join(","))
+}
+
+/// Read `text`, with the hashes of `named` in `refs`.
+fn unsigned(text: &str, named: &[&Value]) -> Value {
+    let text = text.replace("$32", &sha256_hex("id")[..32]);
+    let value = Value::from_json(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
+    let hash = |value: &Value| {
+        let kind = value.str_field("type").unwrap();
+        compute_digest(kind, value.as_obj().unwrap()).unwrap()
+    };
+    let refs = named
+        .iter()
+        .map(|named| (oid_of(named), hash(named).into()));
+    match named {
+        [] => value,
+        _ => with(&value, "refs", Value::Obj(refs.collect())),
+    }
+}
+
+const SCOPE: &str = r#"{"serverId":"$32","account":"$32"}"#;
+
+/// What asks for a list with the keys `to` after `prev`.
+fn request(prev: Option<&Value>, to: &[u8]) -> Value {
+    let (kind, place) = match prev {
+        Some(_) => ("owner_keys", ""),
+        None => ("register", r#","place":"separate""#),
+    };
+    let list = prev.map_or("null".to_owned(), |prev| format!("\"{}\"", oid_of(prev)));
+    let text = format!(
+        r#"{{"type":"owner_request","scope":{SCOPE},"kind":"{kind}","params":{{"keys":{}{place}}},
+        "listOid":{list},"nonce":"$32","createdAt":"2026-12-29T00:00:00.000Z","by":null}}"#,
+        keys(to)
+    );
+    unsigned(&text, &prev.into_iter().collect::<Vec<_>>())
+}
+
+fn approval(request: &Value, by: u8) -> Value {
+    let digest = compute_digest("owner_request", request.as_obj().unwrap()).unwrap();
+    let text = format!("avcs/2:owner_approval:https://a.example:{digest}");
+    let signature = sign_message(&private(by), &text).unwrap();
+    let text = format!(
+        r#"{{"type":"owner_approval","requestOid":"{}","requestDigest":"{digest}","keyId":"{}",
+        "alg":"Ed25519","origin":"https://a.example","signature":"{signature}"}}"#,
+        oid_of(request),
+        sha256_hex(public_key_from_private(&private(by)).unwrap())
+    );
+    unsigned(&text, &[request])
+}
+
+/// The list of the keys `of` after `prev`, with these approvals.
+fn list(prev: Option<&Value>, of: &[u8], approvals: &[&Value]) -> Value {
+    let mut oids: Vec<_> = (approvals.iter())
+        .map(|approval| format!("\"{}\"", oid_of(approval)))
+        .collect();
+    oids.sort();
+    let (seq, before) = match prev {
+        Some(prev) => {
+            let seq = prev.get("seq").and_then(Value::as_int).unwrap();
+            (seq + 1, format!("\"{}\"", oid_of(prev)))
+        }
+        None => (0, "null".to_owned()),
+    };
+    let text = format!(
+        r#"{{"type":"owner_list","scope":{SCOPE},"seq":{seq},"prev":{before},"keys":{},"place":"separate",
+        "approvals":[{}]}}"#,
+        keys(of),
+        oids.join(",")
+    );
+    let named: Vec<&Value> = approvals.iter().copied().chain(prev).collect();
+    unsigned(&text, &named)
+}
+
+#[test]
+fn a_list_of_owners_is_stored_only_if_they_approved_it() {
+    let dir = Scratch::new();
+    let store = dir.store();
+    let asked = request(None, &OWNERS);
+    let [a, b, c] = OWNERS.map(|by| approval(&asked, by));
+    let first = list(None, &OWNERS, &[&a, &b, &c]);
+
+    // What is not here yet is named, and it can be stored after that.
+    let reason = |value: &Value| store.put_one(value).unwrap().refused.unwrap();
+    assert!(reason(&first).contains("owner_approval_"));
+    assert!(reason(&a).contains(&oid_of(&asked)));
+    assert_eq!(refused(&store, &[&asked, &a, &b]), [false; 3]);
+    assert!(reason(&first).contains(&oid_of(&c)));
+    assert!(!store.has(&oid_of(&first)).unwrap());
+    assert_eq!(refused(&store, &[&c, &first]), [false; 2]);
+
+    // The next one leaves a key out.
+    let two = &OWNERS[..2];
+    let asked = request(Some(&first), two);
+    let by_one = approval(&asked, OWNERS[0]);
+    let next = list(Some(&first), two, &[&by_one]);
+    // Approved, but for other keys.
+    let other = list(Some(&first), &OWNERS[1..], &[&by_one]);
+    // By a key that the list before does not have.
+    let by_another = approval(&asked, 9);
+    let wrong = list(Some(&first), two, &[&by_another]);
+    let all = [&other, &wrong, &next, &by_another, &by_one, &asked];
+    let found = refused(&store, &all);
+    assert_eq!(found, [true, true, false, true, false, false]);
+
+    // A new store looks at all of them again.
+    for store in [store, dir.store()] {
+        for right in [&first, &next] {
+            assert_eq!(
+                store.get(&oid_of(right)).unwrap().get("keys"),
+                right.get("keys")
+            );
+        }
+        assert!(!store.has(&oid_of(&other)).unwrap());
+    }
+
+    // In one call the order does not matter, and a list that is there without is as good as none.
+    let dir = Scratch::new();
+    let oid = dir.plant(&first, false);
+    let store = dir.store();
+    assert!(matches!(store.get(&oid), Err(StoreError::Corrupt { .. })));
+    let asked = request(None, &OWNERS);
+    assert_eq!(refused(&store, &[&first, &c, &b, &a, &asked]), [false; 5]);
+    assert!(store.get(&oid).is_ok());
+}
+
+#[test]
+fn the_first_list_needs_every_key_of_it() {
+    let dir = Scratch::new();
+    let store = dir.store();
+    let asked = request(None, &OWNERS);
+    let [a, b, _] = OWNERS.map(|by| approval(&asked, by));
+    // The two keys in it approved, but a list with three.
+    let fewer = list(None, &OWNERS[..2], &[&a, &b]);
+    let found = refused(&store, &[&asked, &a, &b, &fewer]);
+    assert_eq!(found, [false, false, false, true]);
+}
+
+#[test]
+fn a_request_to_recover_is_left_to_a_newer_version() {
+    let dir = Scratch::new();
+    let asked = request(None, &OWNERS);
+    let recover = with(&asked, "kind", "recover".into());
+    let reason = dir.store().put_one(&recover).unwrap().refused.unwrap();
+    assert!(reason.contains("newer"), "{reason}");
+    let by_owner = approval(&recover, OWNERS[0]);
+    assert_eq!(refused(&dir.store(), &[&recover, &by_owner]), [true, true]);
+    let oid = dir.plant(&recover, false);
+    assert!(dir.store().get(&oid).is_ok());
+}

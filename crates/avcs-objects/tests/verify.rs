@@ -517,7 +517,9 @@ fn a_computer_does_not_pass_for_the_server() {
     let mut both = needs_newer(returned(&store, &key));
     assert!(is_newer(&store.verify(&signed(both.clone(), SERVER))));
     *at(&mut both, "by") = public(COMPUTER).into();
-    store.wrong(&signed(both, COMPUTER));
+    let both = signed(both, COMPUTER);
+    store.wrong(&both);
+    assert!(store.signed_right(&both).is_err());
 
     // A kind that no computer signs.
     let text = format!(
@@ -527,7 +529,9 @@ fn a_computer_does_not_pass_for_the_server() {
     let mut erase = needs_newer(store.record(&text, &[&key]));
     assert!(is_newer(&store.verify(&signed(erase.clone(), SERVER))));
     *at(&mut erase, "by") = public(COMPUTER).into();
-    store.wrong(&signed(erase, COMPUTER));
+    let erase = signed(erase, COMPUTER);
+    store.wrong(&erase);
+    assert!(store.signed_right(&erase).is_err());
 
     // A key that signs its own record does not name that of the server.
     let mut own = needs_newer(store.server_key());

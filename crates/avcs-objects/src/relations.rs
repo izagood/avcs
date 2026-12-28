@@ -33,7 +33,10 @@ pub fn check_relations(record: &Value, find: Find) -> Checked {
         "owner_list" => list_fits(map, find),
         "owner_keys" => keys_fit(map, find),
         "owner_recovery" => recovery_fits(map, find),
-        "owner_request" => request_fits(map, find),
+        "owner_request" => {
+            said_fits(map, find)?;
+            request_fits(map, find)
+        }
         "test_run" => run_fits(map, find),
         "grant" => {
             grant_fits(map, find)?;
@@ -180,8 +183,9 @@ fn asked_once(map: &Map, find: Find) -> Result<Asked, RecordError> {
     }
 }
 
-fn request_fits(map: &Map, find: Find) -> Checked {
-    let kind = text(map, "kind").unwrap_or_default();
+/// What the owner was told is here, and nobody can guess it from its hash. That is for whoever asks:
+/// it does not go everywhere that the approvals go, and can be erased.
+fn said_fits(map: &Map, find: Find) -> Checked {
     if let Some(oid) = text(map, "saidOid") {
         let Some(blob) = find(oid) else {
             return Err(RecordError::Missing(oid.to_owned()));
@@ -191,6 +195,11 @@ fn request_fits(map: &Map, find: Find) -> Checked {
             return invalid("what was said is another blob");
         }
     }
+    Ok(())
+}
+
+fn request_fits(map: &Map, find: Find) -> Checked {
+    let kind = text(map, "kind").unwrap_or_default();
     if is_there(map, "listOid") {
         let (_, list) = follow(map, "listOid", "owner_list", find)?;
         let list = fields(&list)?;

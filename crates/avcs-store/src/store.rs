@@ -11,7 +11,7 @@ use avcs_core::value::Map;
 use avcs_core::{CoreError, MAX_WEIGHT, Value, assert_interop_safe, compute_oid, encode_cbor};
 
 use crate::StoreError;
-use crate::believed::{Believed, has_keys, is_checked};
+use crate::believed::{Believed, is_checked, is_used_to_check};
 use crate::condition::{Condition, condition, decode, object_in};
 use crate::error::AtPath;
 use crate::fsio::{Durability, Swaps, is_taken, is_temporary, mkdir, names, read_opt};
@@ -69,8 +69,9 @@ pub struct Put {
     /// [`delete_object`]: ObjectStore::delete_object
     pub unreadable: bool,
     /// Why this copy was not stored, if it is a record that is not right, is not signed by the key
-    /// that it names, or names one that is not here. In the last case it can be stored after the
-    /// record with that key. What was stored before stays.
+    /// that it names, or cannot be checked. That is so if a record that it takes to check it is not
+    /// here, such as the one with the key or an approval of an `owner_list`: it can be stored after
+    /// that. Or it takes a newer version of avcs. What was stored before stays.
     pub refused: Option<String>,
 }
 
@@ -166,7 +167,7 @@ pub(crate) fn evictions<'v>(objects: impl IntoIterator<Item = &'v Value>) -> Has
 /// comes after it: a redaction must not get in when a revocation did not, and which copy of it to
 /// keep depends on who is an admin.
 ///
-/// The records with the keys of others come first, so that none of those is there without.
+/// The records that others are checked with come first, so that none of those is there without.
 ///
 /// The other signed objects keep their place, for the logs to have what an object refers to
 /// before it. Those with a signature come once more after the memberships, to be compared again.
@@ -176,7 +177,7 @@ fn write_order<'v>(objects: impl Iterator<Item = &'v Value>) -> Vec<Vec<usize>> 
         match object.str_field("type") {
             Some("membership") => members.push(at),
             Some("redaction") => redactions.push(at),
-            Some(kind) if has_keys(kind) => keys.push(at),
+            Some(kind) if is_used_to_check(kind) => keys.push(at),
             kind => {
                 others.push(at);
                 if kind.is_some_and(is_signed) && object.get("sig").is_some() {
@@ -1007,6 +1008,8 @@ impl ObjectStore {
     ///
     /// A record that counts only if it is signed by the key that it names is read from any place
     /// that has a right copy. If there are only others, that is an error as for a damaged object.
+    /// One that needs a newer version of avcs is given even if nobody can tell who signed it:
+    /// [`check_signed`](avcs_objects::verify::check_signed) does, before anything is made of it.
     pub fn get(&self, oid: &str) -> Result<Value, StoreError> {
         if let Some(record) = self.get_checked(oid)? {
             return Ok(record);

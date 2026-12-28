@@ -656,6 +656,12 @@ fn what_was_said_with_a_request_is_here_and_has_a_salt() {
     store.0.borrow_mut().remove(&gone);
     let found = store.check(&request(&salted));
     assert_eq!(found, Err(RecordError::Missing(gone)));
+
+    // It is not sent to everybody who gets the list, or was erased.
+    let change = store.change(&first, &[A, B], "");
+    let change = with(&change, "saidOid", &quote_oid(Some(&salted)));
+    let change = store.put(change, &[&first]);
+    store.right(&store.list(Some(&first), &change, &[A], &[]));
 }
 
 fn grant(store: &Store, of: &str, also: &str, named: &[&Value]) -> Value {
