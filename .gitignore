@@ -1,11 +1,7 @@
-node_modules/
-# Build output — produced by `npm run build`
-dist/
 *.log
 .DS_Store
-# Local materialized workspace of demo repos
-/scratch/
-/.avcs-demo/
 
 # Rust build output (crates/)
 /target/
+# The TypeScript implementation that test/reference.sh fetches
+/reference/

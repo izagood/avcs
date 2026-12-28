@@ -7,11 +7,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { Repo } from "../../src/api/repo.ts";
-import { generateKeypair } from "../../src/core/identity.ts";
-import { pullFromHub, pushToHub } from "../../src/hub/hubClient.ts";
-import { startHub } from "../../src/hub/hubServer.ts";
-import type { Actor, RoleName } from "../../src/objects/types.ts";
+import { Repo } from "../../reference/src/api/repo.ts";
+import { generateKeypair } from "../../reference/src/core/identity.ts";
+import { pullFromHub, pushToHub } from "../../reference/src/hub/hubClient.ts";
+import { startHub } from "../../reference/src/hub/hubServer.ts";
+import type { Actor, RoleName } from "../../reference/src/objects/types.ts";
 
 const run = promisify(execFile);
 const top = fileURLToPath(new URL("../..", import.meta.url));

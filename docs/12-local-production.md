@@ -125,9 +125,7 @@ ed25519 개인키는 공개점을 담고 있으므로 신뢰 레코드를 복원
 
 ### 테스트 격리
 
-머신 보관소의 기본값은 개발자의 **실제** 자격증명 저장소다. `npm test` 는
+머신 보관소의 기본값은 개발자의 **실제** 자격증명 저장소다. `test/` 의 시험은
 `--import ./test/_isolate-keystore.ts` 로 모든 테스트 프로세스에 훅을 걸어
 테스트마다 임시 `AVCS_CONFIG_HOME` 을 부여한다. 새로 추가된 테스트가 이 사실을
 몰라도 격리되고, CLI 테스트가 띄우는 자식 프로세스도 환경을 상속받는다.
-`test/machine-keystore.test.ts` 의 `the real config home is never touched` 가
-이 보장을 가정이 아니라 단정으로 검증한다.

@@ -1,6 +1,6 @@
 # 04 — 정책 엔진
 
-구현: [`src/reducer/policy.ts`](../src/reducer/policy.ts). reducer는 정책 객체로 **매개변수화**되어 있어, materialize는 `(ops, decisions, policy, materializer)`의 순수 함수다. 정책이 바뀌면 같은 연산 집합도 다른 결과/다른 checkpoint를 낸다 — 그래서 checkpoint는 `policyOid`를 명시 기록한다.
+구현: [`src/reducer/policy.ts`](https://github.com/izagood/avcs/blob/5bb716d90e62aea5aa381d99956a40252ac8940a/src/reducer/policy.ts). reducer는 정책 객체로 **매개변수화**되어 있어, materialize는 `(ops, decisions, policy, materializer)`의 순수 함수다. 정책이 바뀌면 같은 연산 집합도 다른 결과/다른 checkpoint를 낸다 — 그래서 checkpoint는 `policyOid`를 명시 기록한다.
 
 ## 우선순위 사다리
 

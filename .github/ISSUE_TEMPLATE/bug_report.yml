@@ -44,11 +44,11 @@ body:
     validations:
       required: true
   - type: input
-    id: node
+    id: os
     attributes:
-      label: Node version & OS
-      description: AVCS requires Node ≥ 22.6. Output of `node --version`, plus your OS.
-      placeholder: "e.g. Node 22.6.0, Ubuntu 22.04"
+      label: OS
+      description: Your operating system and its version.
+      placeholder: "e.g. Ubuntu 22.04"
     validations:
       required: true
   - type: checkboxes
@@ -58,5 +58,5 @@ body:
       options:
         - label: I searched existing issues and didn't find a duplicate.
           required: true
-        - label: I'm on a supported Node version (≥ 22.6).
+        - label: I'm on the latest release.
           required: true
