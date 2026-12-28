@@ -130,6 +130,11 @@ pub fn check_for_change(object: &Value) -> Checked {
         "session" => (SESSION, |_| Ok(())),
         _ => return invalid(format!("a change does not refer to the kind {name:?} so")),
     };
+    if let Some(oid) = object.str_field("oid")
+        && oid != avcs_core::compute_oid(name, map)?
+    {
+        return invalid("it has another oid");
+    }
     let known = || EACH.iter().chain(fields);
     check_must(map, known)?;
     let mut walk = Walk {
@@ -137,11 +142,6 @@ pub fn check_for_change(object: &Value) -> Checked {
         oids: BTreeSet::new(),
     };
     walk.fields(map, known(), "")?;
-    if let Some(oid) = object.str_field("oid")
-        && oid != avcs_core::compute_oid(name, map)?
-    {
-        return invalid("it has another oid");
-    }
     rules(map)
 }
 

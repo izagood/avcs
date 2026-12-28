@@ -114,6 +114,9 @@ fn an_older_kind_says_what_it_needs_too() {
             wrong(&with(&value, "salt", salt));
         }
         wrong(&with(&value, "oid", Some(r#""x""#)));
+        // Before what it says that it needs.
+        let must = with(&value, "must", Some(r#"["x"]"#));
+        wrong(&with(&must, "oid", Some(r#""x""#)));
         wrong(&with(&value, "type", Some(r#""view""#)));
     }
 }
