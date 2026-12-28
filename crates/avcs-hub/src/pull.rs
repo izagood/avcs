@@ -339,6 +339,10 @@ pub fn pull_from_store(store: &ObjectStore, other: &ObjectStore) -> Result<Copie
         }
         let mut index = Vec::new();
         for (obj, put) in good.iter().zip(store.put_many(&good)?) {
+            if put.refused.is_some() {
+                damaged.push(put.oid);
+                continue;
+            }
             copied += usize::from(!put.existed);
             if !put.existed && type_of(&put.oid) == "operation" {
                 index.extend(keys(obj).into_iter().map(|key| (key, put.oid.clone())));

@@ -113,7 +113,8 @@ impl Batch<'_> {
 
     /// Write everything that was staged. If a stored copy cannot be read, and became so or was
     /// named by a redaction or an undo only after it was staged, the rest is written all the same
-    /// before [`StoreError::Unreadable`] is returned.
+    /// before [`StoreError::Unreadable`] is returned. So it is with a record that is not stored
+    /// because it is not right, and [`StoreError::Refused`].
     ///
     /// Returns what came of the objects, in the order they were staged. One that had nothing to
     /// add when it was staged is not among them.
@@ -121,6 +122,10 @@ impl Batch<'_> {
         check_oids(self.index.iter().map(|(_, oid)| oid.as_str()))?;
         let puts = self.store.put_prepared(&self.objects, |_| ())?;
         self.store.append_entity_index_many(&self.index)?;
+        let refused = |p: &Put| Some((p.oid.clone(), p.refused.clone()?));
+        if let Some((oid, reason)) = puts.iter().find_map(refused) {
+            return Err(StoreError::Refused { oid, reason });
+        }
         match puts.iter().find(|p| p.unreadable) {
             Some(p) => Err(StoreError::Unreadable(p.oid.clone())),
             None => Ok(puts),

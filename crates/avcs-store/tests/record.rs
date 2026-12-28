@@ -281,3 +281,17 @@ fn a_kind_that_is_not_known_is_stored_as_before() {
     assert_eq!(oid, oid_of(&value));
     assert!(store.get(&oid).is_ok());
 }
+
+#[test]
+fn a_batch_tells_that_a_record_was_not_stored() {
+    let dir = Scratch::new();
+    let store = dir.store();
+    let (right, other) = (member(1), member(2));
+    let mut batch = store.batch();
+    batch.put(&forged(&right)).unwrap();
+    batch.put(&other).unwrap();
+    let done = batch.commit();
+    assert!(matches!(done, Err(StoreError::Refused { oid, .. }) if oid == oid_of(&right)));
+    assert!(!store.has(&oid_of(&right)).unwrap());
+    assert!(store.has(&oid_of(&other)).unwrap());
+}
