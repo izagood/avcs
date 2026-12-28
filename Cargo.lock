@@ -84,6 +84,8 @@ dependencies = [
  "avcs-core",
  "serde",
  "serde_json",
+ "thiserror",
+ "unicode-normalization",
 ]
 
 [[package]]

@@ -1,0 +1,95 @@
+{
+  "note": "The names of `many` are f0, f1, ... Each file has its name as content.",
+  "records": [
+    {
+      "name": "empty",
+      "record": {
+        "type": "tree",
+        "entries": []
+      },
+      "canonical": "{\"entries\":[],\"type\":\"tree\"}",
+      "oid": "tree_909caed978c05848f5dc57905b17b126",
+      "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+    },
+    {
+      "name": "small",
+      "record": {
+        "type": "tree",
+        "entries": [
+          {
+            "name": "Makefile",
+            "kind": "file",
+            "mode": "normal",
+            "digest": "76ed074a9305c04054cdebb9e9aad2d818052b07091de1f20cad0bbac34ffb52",
+            "oid": "blob_5b7b5c70d5b0871b6f2c6f927979329c"
+          },
+          {
+            "name": "Z",
+            "kind": "file",
+            "mode": "normal",
+            "digest": "bbeebd879e1dff6918546dc0c179fdde505f2a21591c9a9c96e36b054ec5af83",
+            "oid": "blob_af92dd1e2b2f2cc730cf180fbf8229c7"
+          },
+          {
+            "name": "a\"b",
+            "kind": "file",
+            "mode": "normal",
+            "digest": "39a012772dd5c3accbc56923093422896d41ac882e3cd66914bc584c7aac966f",
+            "oid": "blob_b3f2216b3475b1079483a95161b25853"
+          },
+          {
+            "name": "latest",
+            "kind": "link",
+            "mode": "normal",
+            "digest": "42cb6807ad74b3e201c5a7ca98b911c5fa08380e942be6e4ac5807f8377f87fc",
+            "oid": "blob_610a4810d8bf53b116d2f4e9c872afae"
+          },
+          {
+            "name": "run.sh",
+            "kind": "file",
+            "mode": "exec",
+            "digest": "d31ce0453051853c17ba2a5225b3d1bfab548e095bab0967d6acfd1b3ce1b35d",
+            "oid": "blob_8d99959bc08500d401069679d1fe141f"
+          },
+          {
+            "name": "src",
+            "kind": "dir",
+            "mode": "normal",
+            "oid": "tree_bffca89604cd0478ccb579fb86ec0484",
+            "digest": "379cbe917fad71b8fda0909f72653c3dac3b41a7a81cc63f2b911dff338b157f"
+          },
+          {
+            "name": "한글.txt",
+            "kind": "file",
+            "mode": "normal",
+            "digest": "9b52dd17468e81c2b36a4073637471f71295812b405771a0f8e8d19af23cb8e6",
+            "oid": "blob_10908b7f6aa70927b96200da5a530695"
+          }
+        ]
+      },
+      "canonical": "{\"entries\":[{\"digest\":\"76ed074a9305c04054cdebb9e9aad2d818052b07091de1f20cad0bbac34ffb52\",\"kind\":\"file\",\"mode\":\"normal\",\"name\":\"Makefile\",\"oid\":\"blob_5b7b5c70d5b0871b6f2c6f927979329c\"},{\"digest\":\"bbeebd879e1dff6918546dc0c179fdde505f2a21591c9a9c96e36b054ec5af83\",\"kind\":\"file\",\"mode\":\"normal\",\"name\":\"Z\",\"oid\":\"blob_af92dd1e2b2f2cc730cf180fbf8229c7\"},{\"digest\":\"39a012772dd5c3accbc56923093422896d41ac882e3cd66914bc584c7aac966f\",\"kind\":\"file\",\"mode\":\"normal\",\"name\":\"a\\\"b\",\"oid\":\"blob_b3f2216b3475b1079483a95161b25853\"},{\"digest\":\"42cb6807ad74b3e201c5a7ca98b911c5fa08380e942be6e4ac5807f8377f87fc\",\"kind\":\"link\",\"mode\":\"normal\",\"name\":\"latest\",\"oid\":\"blob_610a4810d8bf53b116d2f4e9c872afae\"},{\"digest\":\"d31ce0453051853c17ba2a5225b3d1bfab548e095bab0967d6acfd1b3ce1b35d\",\"kind\":\"file\",\"mode\":\"exec\",\"name\":\"run.sh\",\"oid\":\"blob_8d99959bc08500d401069679d1fe141f\"},{\"digest\":\"379cbe917fad71b8fda0909f72653c3dac3b41a7a81cc63f2b911dff338b157f\",\"kind\":\"dir\",\"mode\":\"normal\",\"name\":\"src\",\"oid\":\"tree_bffca89604cd0478ccb579fb86ec0484\"},{\"digest\":\"9b52dd17468e81c2b36a4073637471f71295812b405771a0f8e8d19af23cb8e6\",\"kind\":\"file\",\"mode\":\"normal\",\"name\":\"한글.txt\",\"oid\":\"blob_10908b7f6aa70927b96200da5a530695\"}],\"type\":\"tree\"}",
+      "oid": "tree_13832db8adc3475dab8b0229dd6723de",
+      "digest": "3ba3e435080cf1adfd028155871dc2f7b7d7e47138938423ccdb24055d69db6a"
+    }
+  ],
+  "many": [
+    {
+      "count": 1000,
+      "records": 1,
+      "oid": "tree_1d67dc36e8f6a93deaee8b491766b4b1",
+      "digest": "d70339fc8e94b8e83377469b9c738e560063f5b78936bb7bb836b69f796800a7"
+    },
+    {
+      "count": 1001,
+      "records": 17,
+      "oid": "tree_9e5231f941adb6f1d4a011bc8a04727c",
+      "digest": "aa1d1898abf9e27e8b654f940643223f686496941bec17c352bd6ca5dfdc3432"
+    },
+    {
+      "count": 50000,
+      "records": 273,
+      "oid": "tree_de63002257ed6b58adb836178110ccbc",
+      "digest": "01b536d9b234c20b7da407e8781594dd68c17b8f233c1cab6dc8be63bc3dff8a"
+    }
+  ]
+}

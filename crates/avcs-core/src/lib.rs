@@ -15,7 +15,7 @@ mod outline;
 pub mod value;
 pub mod weight;
 
-pub use canonical::{assert_interop_safe, canonicalize, compute_oid, sha256_hex};
+pub use canonical::{assert_interop_safe, canonicalize, compute_digest, compute_oid, sha256_hex};
 pub use cbor::{cbor_each_field, cbor_len, cbor_text, decode_cbor, encode_cbor, looks_like_cbor};
 pub use outline::{Outline, Wanted};
 pub use value::Value;
