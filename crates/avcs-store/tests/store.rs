@@ -4458,3 +4458,103 @@ fn a_membership_that_no_root_confirms_is_told_and_is_no_damage() {
         assert!(Admins::load(&s).unwrap().is_empty());
     }
 }
+
+/// Where versions before the shard was taken from the hash put an object whose type has a `_`.
+fn former_file(s: &ObjectStore, oid: &str) -> PathBuf {
+    let shard = &oid.split_once('_').unwrap().1[..2];
+    s.root()
+        .join("objects")
+        .join(shard)
+        .join(format!("{oid}.json"))
+}
+
+fn own_file(s: &ObjectStore, oid: &str) -> PathBuf {
+    let shard = &oid.rsplit_once('_').unwrap().1[..2];
+    s.root()
+        .join("objects")
+        .join(shard)
+        .join(format!("{oid}.json"))
+}
+
+fn record(kind: &str, n: usize) -> Value {
+    obj(&format!(r#"{{"type":"{kind}","n":{n}}}"#))
+}
+
+/// Store `value` and move it to where earlier versions put it.
+fn put_formerly(s: &ObjectStore, value: &Value) -> String {
+    let oid = s.put(value).unwrap();
+    let former = former_file(s, &oid);
+    fs::create_dir_all(former.parent().unwrap()).unwrap();
+    fs::rename(own_file(s, &oid), former).unwrap();
+    oid
+}
+
+#[test]
+fn the_shard_is_the_start_of_the_hash_whatever_the_type() {
+    let dir = Scratch::new();
+    let s = dir.store().without_fsync();
+    for kind in ["test_run", "server_key", "owner_approval"] {
+        let records: Vec<Value> = (0..1000).map(|n| record(kind, n)).collect();
+        let mut shards = std::collections::HashMap::<String, usize>::new();
+        for put in s.put_many(&records).unwrap() {
+            assert!(own_file(&s, &put.oid).exists());
+            let shard = put.oid.rsplit_once('_').unwrap().1[..2].to_owned();
+            *shards.entry(shard).or_default() += 1;
+        }
+        assert!(shards.len() > 200, "{kind}: {}", shards.len());
+        assert!(shards.values().all(|n| *n < 20), "{kind}");
+    }
+    // For a type without a `_` this is where it always was.
+    let oid = s.put(&op(1)).unwrap();
+    assert_eq!(own_file(&s, &oid), former_file(&s, &oid));
+    assert!(own_file(&s, &oid).exists());
+    assert_eq!(s.list_oids(None).unwrap().len(), 3001);
+    assert!(s.fsck(false).unwrap().ok());
+}
+
+#[test]
+fn what_is_where_earlier_versions_put_it_is_an_object() {
+    let dir = Scratch::new();
+    let s = dir.store();
+    let value = record("test_run", 1);
+    let oid = put_formerly(&s, &value);
+    assert!(s.has(&oid).unwrap() && s.get(&oid).is_ok());
+    assert!(s.loose_age(&oid).unwrap().is_some());
+    assert_eq!(s.list_oids(Some("test_run")).unwrap(), [oid.as_str()]);
+    let r = s.fsck(false).unwrap();
+    assert!(r.ok() && r.foreign.is_empty(), "{r:?}");
+    // It is stored already, so nothing is written.
+    let put = &s.put_many(std::slice::from_ref(&value)).unwrap()[0];
+    assert!(put.existed && !put.replaced && !own_file(&s, &oid).exists());
+    assert_eq!(s.pack().unwrap(), 1);
+    assert!(!former_file(&s, &oid).exists() && !own_file(&s, &oid).exists());
+    assert!(s.get(&oid).is_ok() && s.fsck(false).unwrap().ok());
+    assert_eq!(s.pack().unwrap(), 0);
+
+    let oid = put_formerly(&s, &record("test_run", 2));
+    s.delete_object(&oid).unwrap();
+    assert!(!s.has(&oid).unwrap());
+}
+
+#[test]
+fn a_copy_in_its_place_or_in_a_pack_comes_before_a_former_one() {
+    let dir = Scratch::new();
+    let s = dir.store();
+    let value = record("server_key", 1);
+    let oid = put_formerly(&s, &value);
+    let former = former_file(&s, &oid);
+    fs::write(&former, [0xff]).unwrap();
+    assert!(s.get(&oid).is_err());
+    assert_eq!(s.fsck(false).unwrap().corrupt.len(), 1);
+
+    let put = &s.put_many(std::slice::from_ref(&value)).unwrap()[0];
+    assert!(put.replaced && !put.unreadable && own_file(&s, &oid).exists());
+    for packed in [false, true] {
+        assert!(former.exists() && s.get(&oid).is_ok(), "{packed}");
+        assert_eq!(s.list_oids(None).unwrap(), [oid.as_str()]);
+        let r = s.fsck(false).unwrap();
+        assert!(r.ok() && r.foreign.is_empty(), "{r:?}");
+        assert_eq!(s.pack().unwrap(), usize::from(!packed));
+    }
+    assert!(!own_file(&s, &oid).exists());
+}

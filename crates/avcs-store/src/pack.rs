@@ -892,7 +892,7 @@ impl ObjectStore {
                 more = true;
                 break;
             }
-            let path = self.path_for(oid)?;
+            let path = self.loose_path(oid)?;
             // Only what is in the pack may go. Anything else stays and shadows it.
             let is_packed = |copy: &Vec<u8>| *copy == data[range.clone()];
             if !read_opt(&path)?.is_some_and(|loose| is_packed(&loose)) {

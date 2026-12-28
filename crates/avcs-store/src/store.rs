@@ -415,12 +415,33 @@ impl ObjectStore {
         if !is_file_name(oid) {
             return Err(StoreError::InvalidOid(oid.to_owned()));
         }
-        // The shard is the first two characters after the type prefix.
-        let hex = oid.split_once('_').map_or(oid, |(_, h)| h);
+        // The shard is the first two digits of the hash. A type may contain `_`, a hash does not.
+        let hex = oid.rsplit_once('_').map_or(oid, |(_, h)| h);
+        Ok(self.in_shard(hex, oid))
+    }
+
+    fn in_shard(&self, hex: &str, oid: &str) -> PathBuf {
         let shard = hex
             .get(..2)
             .unwrap_or(if hex.is_empty() { "00" } else { hex });
-        Ok(self.objects_dir().join(shard).join(format!("{oid}.json")))
+        self.objects_dir().join(shard).join(format!("{oid}.json"))
+    }
+
+    /// Where earlier versions put `oid`, if that is another place than [`path_for`](Self::path_for):
+    /// they took what follows the first `_`, which for a type that contains one is not the hash.
+    /// Objects are still read from there, but nothing is written there any more.
+    fn former_path_for(&self, oid: &str) -> Option<PathBuf> {
+        let (_, hex) = oid.split_once('_').filter(|_| is_oid(oid))?;
+        let former = self.in_shard(hex, oid);
+        (self.path_for(oid).ok()? != former).then_some(former)
+    }
+
+    /// Where the loose copy of `oid` is that is read: in its place, or if there is none, where
+    /// earlier versions put it. If there is none either, its place.
+    pub(crate) fn loose_path(&self, oid: &str) -> Result<PathBuf, StoreError> {
+        let path = self.path_for(oid)?;
+        let former = self.former_path_for(oid).filter(|_| !is_taken(&path));
+        Ok(former.filter(|former| is_taken(former)).unwrap_or(path))
     }
 
     /// Check, address and encode an object. This is the only way into the store, so the
@@ -905,6 +926,9 @@ impl ObjectStore {
     /// Delete a loose object: garbage collection of an unreachable one, or a copy that cannot be
     /// read and that a person decided to replace (see [`Put::unreadable`]).
     pub fn delete_object(&self, oid: &str) -> Result<(), StoreError> {
+        if let Some(former) = self.former_path_for(oid) {
+            remove(&former)?;
+        }
         remove(&self.path_for(oid)?).map(drop)
     }
 
@@ -912,7 +936,7 @@ impl ObjectStore {
     /// was last stored, also if it was there already, as far as the time of the file could be set. A
     /// time in the future counts as now.
     pub fn loose_age(&self, oid: &str) -> Result<Option<Duration>, StoreError> {
-        let path = self.path_for(oid)?;
+        let path = self.loose_path(oid)?;
         match fs::symlink_metadata(&path).and_then(|found| found.modified()) {
             Ok(written) => Ok(Some(written.elapsed().unwrap_or_default())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -935,15 +959,23 @@ impl ObjectStore {
                 return Ok(raw);
             }
         }
-        self.read_packed(oid)?
-            .ok_or_else(|| StoreError::NotFound(oid.to_owned()))
+        if let Some(raw) = self.read_packed(oid)? {
+            return Ok(raw);
+        }
+        let former = self.former_path_for(oid);
+        let raw = former.map_or(Ok(None), |former| read_opt(&former))?;
+        raw.ok_or_else(|| StoreError::NotFound(oid.to_owned()))
     }
 
     /// Whether an object is stored.
     pub fn has(&self, oid: &str) -> Result<bool, StoreError> {
         let path = self.path_for(oid)?;
         // Twice, for the same reason as in `read_raw`.
-        Ok(path.exists() || self.is_packed(oid)? || path.exists())
+        let former = self.former_path_for(oid);
+        Ok(path.exists()
+            || self.is_packed(oid)?
+            || path.exists()
+            || former.is_some_and(|former| former.exists()))
     }
 
     /// Oids of the loose objects, by file name. A file that is not named like an object, or is not
@@ -957,7 +989,8 @@ impl ObjectStore {
     }
 
     /// The oids of the objects that are stored in `dir`, and the names of the other files there
-    /// that look like objects, without the extension.
+    /// that look like objects, without the extension. A copy that earlier versions put there and
+    /// that is not read any more, because there is one in its place or in a pack, is neither.
     ///
     /// What counts is whether the object is found under its oid. The file system may take names
     /// for the same that are written differently, and then keeps the one that was there first.
@@ -965,6 +998,9 @@ impl ObjectStore {
         let (mut oids, mut others) = (Vec::new(), Vec::new());
         let files = names(dir, false)?;
         for name in files.iter().filter_map(|f| f.strip_suffix(".json")) {
+            if self.is_superseded(name, dir)? {
+                continue;
+            }
             let oid = match is_oid(name) {
                 true => Some(name.to_owned()).filter(|oid| self.belongs(oid, dir)),
                 false => self.oid_of_alias(name, dir, &files)?,
@@ -977,9 +1013,19 @@ impl ObjectStore {
         Ok((oids, others))
     }
 
-    /// Whether `dir` is where the object `oid` is stored, under whatever name.
+    /// Whether `dir` is where earlier versions put the object `oid`, and there is a copy in its
+    /// place or in a pack now.
+    fn is_superseded(&self, oid: &str, dir: &Path) -> Result<bool, StoreError> {
+        let former = self.former_path_for(oid);
+        if former.is_none_or(|former| former.parent() != Some(dir)) {
+            return Ok(false);
+        }
+        Ok(is_taken(&self.path_for(oid)?) || self.is_packed(oid)?)
+    }
+
+    /// Whether `dir` is where the loose copy of `oid` that is read is, under whatever name.
     fn belongs(&self, oid: &str, dir: &Path) -> bool {
-        let path = self.path_for(oid).ok();
+        let path = self.loose_path(oid).ok();
         path.as_deref().and_then(Path::parent).is_some_and(|own| {
             let real = |dir: &Path| fs::canonicalize(dir).ok();
             own == dir || real(own).is_some_and(|own| real(dir) == Some(own))
@@ -1011,7 +1057,7 @@ impl ObjectStore {
         // If there is no file of this name and it is found, it is this one.
         let found = self.belongs(&oid, dir)
             && !files.contains(&format!("{oid}.json"))
-            && exists(&self.path_for(&oid)?);
+            && exists(&self.loose_path(&oid)?);
         Ok(found.then_some(oid))
     }
 

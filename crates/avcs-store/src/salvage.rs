@@ -466,7 +466,7 @@ impl ObjectStore {
         if terms.given_up.contains(oid) {
             return Ok(true);
         }
-        let mut copies: Vec<Vec<u8>> = read_opt(&self.path_for(oid)?)?.into_iter().collect();
+        let mut copies: Vec<Vec<u8>> = read_opt(&self.loose_path(oid)?)?.into_iter().collect();
         for loc in self.packed_places(oid)? {
             if Some(loc.file.as_path()) != except {
                 copies.extend(read_place(loc.read(oid))?);
