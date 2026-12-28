@@ -384,6 +384,46 @@ fn every_record_names_its_repository_signer_and_refs() {
 }
 
 #[test]
+fn another_oid_is_wrong_whatever_must_says() {
+    for text in all() {
+        let mut value = record(&plus(&text, r#""must":["x"]"#));
+        let kind = value.str_field("type").unwrap().to_owned();
+        let own = avcs_core::compute_oid(&kind, value.as_obj().unwrap()).unwrap();
+        set(&mut value, "oid", own.into());
+        let newer = Err(RecordError::Newer(vec!["x".to_owned()]));
+        assert_eq!(check_record(&value), newer, "{text}");
+        for other in [oid(&kind).into(), Value::Num(5.0)] {
+            set(&mut value, "oid", other);
+            let found = check_record(&value);
+            assert!(
+                matches!(found, Err(RecordError::Invalid(_))),
+                "{found:?}: {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn refs_names_kinds_and_in_a_returned_only_what_it_refers_to() {
+    for text in all() {
+        let with_ref = |kind: &str| {
+            let mut value = record(&text);
+            let mut refs = value.get("refs").unwrap().as_obj().unwrap().clone();
+            refs.insert(oid(kind), digest(kind).into());
+            set(&mut value, "refs", Value::Obj(refs));
+            check_record(&value)
+        };
+        let is_closed = text.contains(r#""type":"returned""#);
+        for kind in ["new-kind_2", "proposal"] {
+            assert_eq!(with_ref(kind).is_err(), is_closed, "{kind}: {text}");
+        }
+        for kind in ["", "a b", "Change", "한글", "a.b", "a\nb"] {
+            assert!(with_ref(kind).is_err(), "{kind:?}: {text}");
+        }
+    }
+}
+
+#[test]
 fn a_key_is_written_in_one_way() {
     for key in [
         KEY.replace('\n', "\r\n"),
@@ -679,6 +719,8 @@ fn a_grant_has_a_limit_only_for_a_newer_version() {
     wrong(&with(&text, r#""nonce":"$32","#, ""));
     wrong(&plus(&text, r#""expiresAt":"tomorrow""#));
     newer(&plus(&text, r#""limit":["read"]"#), &["limit"]);
+    right(&plus(&text, r#""approvals":["<owner_approval>"]"#));
+    wrong(&plus(&text, r#""approvals":[]"#));
 }
 
 #[test]
@@ -710,6 +752,7 @@ fn a_revoke_names_keys_as_its_mode_says() {
     );
     right(&owner);
     right(&with(&owner, r#"["KEY"]"#, two));
+    wrong(&with(&owner, r#"["<owner_approval>"]"#, "[]"));
 }
 
 #[test]

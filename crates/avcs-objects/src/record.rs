@@ -674,7 +674,7 @@ fn is_known_value(shape: &Shape, value: &str) -> bool {
     }
 }
 
-/// Look at `must` before anything else is made of the record.
+/// Look at `must` before anything else is made of the record than its oid.
 fn check_must(map: &Map, is_known: impl Fn(&str) -> bool) -> Checked {
     let names = match map.get("must") {
         None => return Ok(()),
@@ -707,6 +707,8 @@ pub fn check_record(record: &Value) -> Checked {
     let Some(kind) = KINDS.iter().find(|kind| kind.name == name) else {
         return invalid(format!("the kind {name:?} is not known"));
     };
+    // A record with another oid is wrong for every version.
+    check_oid(name, map)?;
     let is_own = |field: &&Field| match field.0 {
         // A test run has two times of its own instead of the one.
         "createdAt" => name != "test_run",
@@ -732,22 +734,32 @@ pub fn check_record(record: &Value) -> Checked {
         oids: BTreeSet::new(),
     };
     walk.fields(map, known(), "")?;
-    check_refs(map, &walk.oids)?;
+    check_refs(map, &walk.oids, kind.is_closed)?;
     let signers =
         ["serverKeyOid", "by"].map(|name| map.get(name).is_some_and(|v| *v != Value::Null));
     if signers[0] == signers[1] {
         return invalid("not exactly one of serverKeyOid and by");
     }
-    if let Some(oid) = record.str_field("oid")
-        && oid != avcs_core::compute_oid(name, map)?
-    {
-        return invalid("it has another oid");
-    }
     (kind.rules)(map)
 }
 
+/// Whether the oid that is written in a record of the kind `kind`, if one is, is its own.
+fn check_oid(kind: &str, map: &Map) -> Checked {
+    match map.get("oid") {
+        None | Some(Value::Null) => Ok(()),
+        Some(oid) if oid.as_str() == Some(&avcs_core::compute_oid(kind, map)?) => Ok(()),
+        Some(_) => invalid("it has another oid"),
+    }
+}
+
+/// Whether `kind` can be the name of a kind, known here or not.
+fn is_kind_name(kind: &str) -> bool {
+    let fits = |b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-');
+    !kind.is_empty() && kind.bytes().all(fits)
+}
+
 fn is_in_refs(oid: &str) -> bool {
-    kind_of(oid).is_some_and(|kind| !NOT_IN_REFS.contains(&kind))
+    kind_of(oid).is_some_and(|kind| is_kind_name(kind) && !NOT_IN_REFS.contains(&kind))
 }
 
 /// Whether `digest` can be the whole hash of `oid`, which is one that `refs` names.
@@ -757,13 +769,17 @@ fn is_ref((oid, digest): (&String, &Value)) -> bool {
     is_in_refs(oid) && digest.as_str().is_some_and(fits)
 }
 
-/// Whether `refs` has each of `oids` that it has to name. It may have others: what is not known
-/// here can refer to something, too.
-fn check_refs(map: &Map, oids: &BTreeSet<String>) -> Checked {
+/// Whether `refs` has each of `oids` that it has to name. It may have others, as what is not known
+/// here can refer to something, too, unless the record `is_closed`.
+fn check_refs(map: &Map, oids: &BTreeSet<String>, is_closed: bool) -> Checked {
     let refs = map.get("refs").and_then(Value::as_obj);
     let is_there = |oid: &String| refs.is_some_and(|refs| refs.contains_key(oid));
-    match oids.iter().find(|oid| is_in_refs(oid) && !is_there(oid)) {
-        Some(oid) => invalid(format!("refs does not have {oid}")),
+    if let Some(oid) = oids.iter().find(|oid| is_in_refs(oid) && !is_there(oid)) {
+        return invalid(format!("refs does not have {oid}"));
+    }
+    let mut named = refs.into_iter().flat_map(Map::keys);
+    match named.find(|oid| is_closed && !oids.contains(*oid)) {
+        Some(oid) => invalid(format!("refs has {oid}, which nothing else in it names")),
         None => Ok(()),
     }
 }
@@ -958,7 +974,16 @@ fn returned_rules(map: &Map) -> Checked {
     Ok(())
 }
 
+/// Approvals are left out if there are none.
+fn check_approvals(map: &Map) -> Checked {
+    match is_null(map, "approvals") || !list(map, "approvals").is_empty() {
+        true => Ok(()),
+        false => invalid("approvals has none"),
+    }
+}
+
 fn grant_rules(map: &Map) -> Checked {
+    check_approvals(map)?;
     // This version cannot check who set it.
     match is_null(map, "limit") {
         true => Ok(()),
@@ -967,6 +992,7 @@ fn grant_rules(map: &Map) -> Checked {
 }
 
 fn revoke_rules(map: &Map) -> Checked {
+    check_approvals(map)?;
     let Some(target) = map.get("target").and_then(Value::as_obj) else {
         return invalid("no target");
     };
