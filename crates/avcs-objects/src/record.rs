@@ -7,11 +7,13 @@
 //! not known here is refused. What a later version adds and an earlier one must not pass over is
 //! named in the field `must`, and then the record is [newer](RecordError::Newer), not wrong.
 
+mod owner;
+
 use std::collections::BTreeSet;
 
-use avcs_core::identity::PublicKey;
+use avcs_core::identity::{PublicKey, is_p256_pem};
 use avcs_core::value::Map;
-use avcs_core::{CoreError, Value, canonicalize, compute_digest, sha256_hex};
+use avcs_core::{CoreError, Value, base64, canonicalize, compute_digest, sha256_hex};
 
 use crate::tree::check_name;
 
@@ -51,6 +53,17 @@ enum Shape {
     GitCommit,
     /// The PEM of a public key, written as this crate writes it.
     Key,
+    /// The PEM of a public key of Ed25519 or P-256, written in the one way there is.
+    AnyKey,
+    Bool,
+    /// Bytes in base64, written in the one way there is.
+    Base64,
+    /// 64 bytes in base64: a signature.
+    Sig64,
+    /// The number that a server gave an account: 1 to 64 visible characters of ASCII.
+    Account,
+    /// Where a server is, as a browser writes it: `https://name` or `https://name:port`.
+    Address,
     /// A time in UTC with milliseconds.
     Time,
     /// A path in the repository.
@@ -473,6 +486,34 @@ const KINDS: &[Kind] = &[
         is_closed: false,
         rules: |_| Ok(()),
     },
+    Kind {
+        name: "owner_keys",
+        fields: owner::KEYS_FIELDS,
+        signer: BY_SERVER,
+        is_closed: false,
+        rules: owner::keys_rules,
+    },
+    Kind {
+        name: "owner_list",
+        fields: owner::LIST_FIELDS,
+        signer: &[],
+        is_closed: false,
+        rules: owner::list_rules,
+    },
+    Kind {
+        name: "owner_approval",
+        fields: owner::APPROVAL_FIELDS,
+        signer: &[],
+        is_closed: false,
+        rules: owner::approval_rules,
+    },
+    Kind {
+        name: "owner_recovery",
+        fields: owner::RECOVERY_FIELDS,
+        signer: &[],
+        is_closed: false,
+        rules: owner::recovery_rules,
+    },
 ];
 
 /// The names of the kinds that [`check_record`] knows.
@@ -515,6 +556,32 @@ fn is_time(s: &str) -> bool {
         && is_in(11..13, 0..=23)
         && is_in(14..16, 0..=59)
         && is_in(17..19, 0..=59)
+}
+
+/// The bytes of `text`, if it is their base64 and no other way of writing it.
+fn bytes(text: &str) -> Option<Vec<u8>> {
+    let bytes = base64::decode_lenient(text);
+    (base64::encode(&bytes) == text).then_some(bytes)
+}
+
+fn is_address(address: &str) -> bool {
+    let Some(at) = address.strip_prefix("https://") else {
+        return false;
+    };
+    let (name, port) = match at.split_once(':') {
+        Some((name, port)) => (name, Some(port)),
+        None => (at, None),
+    };
+    let is_label = |label: &str| {
+        let fits = |b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-');
+        !label.is_empty() && label.bytes().all(fits)
+    };
+    // 443 is not written, and neither is a zero in front.
+    let is_port = |port: &str| {
+        let number = port.parse::<u16>();
+        number.is_ok_and(|n| n != 0 && n != 443 && n.to_string() == port)
+    };
+    name.split('.').all(is_label) && port.is_none_or(is_port)
 }
 
 fn is_key(pem: &str) -> bool {
@@ -574,6 +641,14 @@ impl Walk {
             Digest => is_text(|s| is_hex(s, 64)),
             GitCommit => is_text(|s| is_hex(s, 40) || is_hex(s, 64)),
             Key => is_text(is_key),
+            AnyKey => is_text(|s| is_key(s) || is_p256_pem(s)),
+            Bool => matches!(value, Value::Bool(_)),
+            Base64 => is_text(|s| bytes(s).is_some_and(|bytes| !bytes.is_empty())),
+            Sig64 => is_text(|s| bytes(s).is_some_and(|bytes| bytes.len() == 64)),
+            Account => {
+                is_text(|s| (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_graphic()))
+            }
+            Address => is_text(is_address),
             Time => is_text(is_time),
             Path => is_text(is_path),
             Scope => {
@@ -699,7 +774,19 @@ fn check_must(map: &Map, is_known: impl Fn(&str) -> bool) -> Checked {
 
 /// Check the fields of `record`, one of the [`known_kinds`]. Its signature, and what it refers to,
 /// are not looked at.
+///
+/// What this version does not use yet is [newer](RecordError::Newer), right or wrong.
 pub fn check_record(record: &Value) -> Checked {
+    check(record, true)
+}
+
+/// As [`check_record`], and also checks the parts of the records of owners that this version does
+/// not use yet. That they are right does not mean that they can be used.
+pub fn check_unused_parts(record: &Value) -> Checked {
+    check(record, false)
+}
+
+fn check(record: &Value, only_used: bool) -> Checked {
     let Some(map) = record.as_obj() else {
         return invalid("not an object");
     };
@@ -709,9 +796,10 @@ pub fn check_record(record: &Value) -> Checked {
     };
     let is_own = |field: &&Field| match field.0 {
         // A test run has two times of its own instead of the one.
-        "createdAt" => name != "test_run",
-        // A member of a server belongs to no repository.
-        "repoId" => name != "server_member",
+        "createdAt" => name != "test_run" && !owner::is_unsigned(name),
+        // A member of a server belongs to no repository, and neither does an account.
+        "repoId" => name != "server_member" && !owner::has_no_repo(name),
+        "sig" => !owner::is_unsigned(name),
         _ => true,
     };
     let known = [COMMON, kind.signer, kind.fields];
@@ -727,6 +815,9 @@ pub fn check_record(record: &Value) -> Checked {
             None => shape_at(known(), name).is_some(),
         }
     })?;
+    if only_used {
+        owner::check_used(name, map)?;
+    }
     let mut walk = Walk {
         is_closed: kind.is_closed,
         oids: BTreeSet::new(),
@@ -735,7 +826,7 @@ pub fn check_record(record: &Value) -> Checked {
     check_refs(map, &walk.oids)?;
     let signers =
         ["serverKeyOid", "by"].map(|name| map.get(name).is_some_and(|v| *v != Value::Null));
-    if signers[0] == signers[1] {
+    if !kind.signer.is_empty() && signers[0] == signers[1] {
         return invalid("not exactly one of serverKeyOid and by");
     }
     if let Some(oid) = record.str_field("oid")

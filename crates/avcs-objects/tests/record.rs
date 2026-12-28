@@ -11,6 +11,9 @@ fn other_key() -> String {
     KEY.replace("11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=", point)
 }
 
+/// The base point of P-256.
+const P256: &str = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEaxfR8uEsQkf4vOblY6RA8ncDfYEt\n6zOg9KE5RdiYwpZP40Li/hp/m47n60p8D54WK84zV2sxXs7LtkBoN79R9Q==\n-----END PUBLIC KEY-----\n";
+
 fn digest(name: &str) -> String {
     sha256_hex(name)
 }
@@ -24,6 +27,8 @@ fn oid(kind: &str) -> String {
 fn record(text: &str) -> Value {
     let mut text = text.replace("KEY", &KEY.replace('\n', "\\n"));
     text = text.replace("OTHER", &other_key().replace('\n', "\\n"));
+    text = text.replace("SIG", &format!("{}==", "A".repeat(86)));
+    text = text.replace("P256", &P256.replace('\n', "\\n"));
     let mut refs = Vec::new();
     for kind in [
         "blob",
@@ -43,6 +48,11 @@ fn record(text: &str) -> Value {
         "git_import",
         "owner_approval",
         "server_member",
+        "owner_keys",
+        "owner_list",
+        "owner_request",
+        "owner_recovery",
+        "moved",
     ] {
         let short = format!("<{kind}>");
         if text.contains(&short)
@@ -53,6 +63,9 @@ fn record(text: &str) -> Value {
         text = text.replace(&short, &oid(kind));
     }
     text = text
+        .replace("#key", &sha256_hex(KEY))
+        .replace("#other", &sha256_hex(other_key()))
+        .replace("#request", &digest("owner_request"))
         .replace("#x", &digest("x"))
         .replace("$32", &digest("x")[..32]);
     let mut value = Value::from_json(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
@@ -185,7 +198,45 @@ fn server_member() -> String {
         .to_owned()
 }
 
-/// One of each kind, and what else there is of some.
+const BACKUP: &str = r##"{"id":"#key","kind":"backup","alg":"Ed25519","publicKey":"KEY"}"##;
+const OTHER_BACKUP: &str =
+    r##"{"id":"#other","kind":"backup","alg":"Ed25519","publicKey":"OTHER"}"##;
+const PASSKEY: &str =
+    r#"{"id":"AQID","kind":"passkey","alg":"ES256","publicKey":"P256","rpId":"r","synced":true}"#;
+
+fn owner_keys() -> String {
+    format!(
+        r#"{{"type":"owner_keys","seq":0,"prev":null,"keys":[{BACKUP},{PASSKEY}],"listOid":"<owner_list>",
+        "approvals":["<owner_approval>"],"releaseOid":null,"confirmOid":null,"place":"unknown",
+        "serverKeyOid":"<server_key>","by":null,{END}}}"#
+    )
+}
+
+/// A list after the first one, so that one approval is enough.
+fn owner_list() -> String {
+    format!(
+        r#"{{"type":"owner_list","scope":{{"serverId":"$32","account":"a"}},"seq":1,"prev":"<owner_list>",
+        "keys":[{BACKUP},{PASSKEY}],"place":"separate","approvals":["<owner_approval>"]}}"#
+    )
+}
+
+const RECOVERY: &str = r##""recovery":{"publicKey":"KEY","alg":"Ed25519","enrollment":"#x"}"##;
+
+fn owner_approval() -> String {
+    r##"{"type":"owner_approval","requestOid":"<owner_request>","requestDigest":"#request","keyId":"1","alg":"ES256",
+        "signature":"SIG","authenticatorData":"AQID","clientDataJSON":"e30="}"##
+        .to_owned()
+}
+
+fn owner_recovery(step: &str, prev: &str) -> String {
+    format!(
+        r##"{{"type":"owner_recovery","scope":{{"serverId":"$32","account":"a"}},"step":"{step}",
+        "requestOid":"<owner_request>","requestDigest":"#request","listOid":"<owner_list>","prev":{prev},
+        "factors":["google","something new"],"nonce":"$32","createdAt":"2026-12-29T00:00:00.000Z"}}"##
+    )
+}
+
+/// One of each kind that this version uses, and what else there is of some.
 fn all() -> Vec<String> {
     vec![
         change(),
@@ -202,6 +253,9 @@ fn all() -> Vec<String> {
         grant(),
         revoke(),
         server_member(),
+        owner_keys(),
+        owner_list(),
+        owner_approval(),
     ]
 }
 
@@ -247,7 +301,8 @@ fn what_follows_the_rules_is_right() {
         .iter()
         .map(|text| record(text).str_field("type").unwrap().to_owned());
     let kinds: std::collections::BTreeSet<String> = kinds.collect();
-    assert!(known_kinds().all(|kind| kinds.contains(kind)));
+    let is_there = |kind: &str| kinds.contains(kind) || kind == "owner_recovery";
+    assert!(known_kinds().all(is_there));
 }
 
 #[test]
@@ -330,14 +385,20 @@ fn a_value_that_is_not_known_is_refused() {
 #[test]
 fn every_record_names_its_repository_signer_and_refs() {
     for text in all() {
-        if text.contains(r#""type":"server_member""#) {
+        // An owner and what an owner approves are of no repository, and nobody else signs them.
+        let is_owner = ["owner_list", "owner_approval"]
+            .iter()
+            .any(|kind| text.contains(&format!(r#""type":"{kind}""#)));
+        if is_owner {
+        } else if text.contains(r#""type":"server_member""#) {
             wrong(&with(&text, r#""serverId":"s""#, r#""x":1"#));
         } else {
             wrong(&with(&text, r#""repoId":"r""#, r#""x":1"#));
         }
         // Both, or none.
         let is_server = record(&text).str_field("serverKeyOid").is_some();
-        if is_server {
+        if is_owner {
+        } else if is_server {
             wrong(&with(&text, r#""by":null"#, r#""by":"KEY""#));
             let at = text.rfind(r#""serverKeyOid":"<server_key>""#).unwrap();
             wrong(&format!(
@@ -731,4 +792,261 @@ fn a_record_that_nobody_vouches_for_stops_nothing() {
         assert_eq!(halt(kind, false, true), Halt::Record, "{kind}");
         assert_eq!(halt(kind, true, true), Halt::Commits, "{kind}");
     }
+}
+
+/// As [`right`] and [`wrong`], for what this version does not use yet.
+#[track_caller]
+fn unused(text: &str, names: &[&str], is_right: bool) {
+    newer(text, names);
+    let found = check_unused_parts(&record(text));
+    match is_right {
+        true => assert!(found.is_ok(), "{found:?}: {text}"),
+        false => assert!(
+            matches!(found, Err(RecordError::Invalid(_))),
+            "{found:?}: {text}"
+        ),
+    }
+}
+
+#[test]
+fn an_owner_has_two_keys_that_differ() {
+    for text in [owner_keys(), owner_list()] {
+        let both = format!("{BACKUP},{PASSKEY}");
+        let keys = |keys: &[&str]| with(&text, &both, &keys.join(","));
+        wrong(&keys(&[]));
+        wrong(&keys(&[BACKUP]));
+        wrong(&keys(&[BACKUP, BACKUP]));
+        // The same key as another credential.
+        wrong(&keys(&[BACKUP, PASSKEY, &PASSKEY.replace("AQID", "AQIE")]));
+        // In the order of the keys. That of the two others is not the order here.
+        wrong(&keys(&[PASSKEY, BACKUP]));
+        let (a, b) = match KEY < other_key().as_str() {
+            true => (BACKUP, OTHER_BACKUP),
+            false => (OTHER_BACKUP, BACKUP),
+        };
+        right(&keys(&[a, b]));
+        wrong(&keys(&[b, a]));
+        for (from, to) in [
+            (r#""ES256""#, r#""Ed25519""#),
+            (r#""ES256""#, r#""RS256""#),
+            (r#""Ed25519""#, r#""ES256""#),
+            (r#""backup""#, r#""x""#),
+            (r#""synced":true"#, r#""synced":"true""#),
+            (r#","synced":true"#, ""),
+            (r#""rpId":"r","#, ""),
+            (r#""kind":"backup""#, r#""kind":"backup","synced":false"#),
+            ("#key", "#other"),
+            ("AQID", "AQID="),
+            ("AQID", ""),
+            (r#""place":""#, r#""place":"x"#),
+        ] {
+            wrong(&with(&text, from, to));
+        }
+    }
+}
+
+#[test]
+fn a_key_of_p256_is_written_in_one_way() {
+    let with_key = |pem: &str| {
+        let mut value = record(&owner_list());
+        let Some(Value::Arr(keys)) = map(&mut value).get_mut("keys") else {
+            panic!("no keys")
+        };
+        set(&mut keys[1], "publicKey", pem.into());
+        check_record(&value)
+    };
+    assert_eq!(with_key(P256), Ok(()));
+    let line = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEaxfR8uEsQkf4vOblY6RA8ncDfYEt";
+    for pem in [
+        P256.replace('\n', "\r\n"),
+        P256.trim_end().to_owned(),
+        P256.replace(&format!("{line}\n"), line),
+        format!("{P256}\n"),
+        format!(" {P256}"),
+        P256.replace("PUBLIC", "PRIVATE"),
+        // Not on the curve.
+        P256.replace("R9Q==", "R9g=="),
+        // Bits that nothing reads.
+        P256.replace("R9Q==", "R9R=="),
+        "x".to_owned(),
+    ] {
+        assert_ne!(pem, P256);
+        let found = with_key(&pem);
+        assert!(matches!(found, Err(RecordError::Invalid(_))), "{pem:?}");
+    }
+    // Computers have the other kind of key.
+    wrong(&with(&change(), "KEY", "P256"));
+}
+
+#[test]
+fn the_keys_of_a_repository_are_approved_or_released() {
+    let text = owner_keys();
+    let approvals = r#""approvals":["<owner_approval>"]"#;
+    wrong(&with(&text, approvals, r#""approvals":[]"#));
+    wrong(&with(&text, r#""listOid":"<owner_list>","#, ""));
+    // The server signs, and nobody else.
+    let by = r#""serverKeyOid":null,"by":"KEY""#;
+    wrong(&with(
+        &text,
+        r#""serverKeyOid":"<server_key>","by":null"#,
+        by,
+    ));
+
+    let next = with(&text, r#""prev":null"#, r#""prev":"<owner_keys>""#);
+    right(&next);
+    let released = with(&next, r#""releaseOid":null"#, r#""releaseOid":"<moved>""#);
+    wrong(&released);
+    right(&with(&released, approvals, r#""approvals":[]"#));
+    let first = with(&text, r#""releaseOid":null"#, r#""releaseOid":"<moved>""#);
+    wrong(&with(&first, approvals, r#""approvals":[]"#));
+
+    let confirmed = |text: &str| {
+        with(
+            text,
+            r#""confirmOid":null"#,
+            r#""confirmOid":"<owner_recovery>""#,
+        )
+    };
+    unused(&confirmed(&next), &["confirmOid"], true);
+    unused(&confirmed(&text), &["confirmOid"], false);
+    // It waits for a newer version whatever is in there.
+    let odd = with(&next, r#""confirmOid":null"#, r#""confirmOid":1"#);
+    unused(&odd, &["confirmOid"], false);
+}
+
+#[test]
+fn a_list_of_keys_has_approvals_and_no_signature() {
+    let text = owner_list();
+    for field in [
+        r#""sig":"s""#,
+        r#""by":"KEY""#,
+        r#""serverKeyOid":"<server_key>""#,
+        r#""repoId":"r""#,
+    ] {
+        wrong(&plus(&text, field));
+        wrong(&plus(&owner_approval(), field));
+    }
+    let approvals = r#"["<owner_approval>"]"#;
+    wrong(&with(&text, approvals, "[]"));
+    right(&with(&text, r#","account":"a""#, ""));
+    for (from, to) in [
+        (r#""account":"a""#, r#""account":"a b""#.to_owned()),
+        (r#""account":"a""#, r#""account":"""#.to_owned()),
+        (
+            r#""account":"a""#,
+            format!(r#""account":"{}""#, "a".repeat(65)),
+        ),
+        ("$32", "s".to_owned()),
+    ] {
+        wrong(&with(&text, from, &to));
+    }
+    // Each key of the first list approves it.
+    let first = with(&text, r#""prev":"<owner_list>""#, r#""prev":null"#);
+    wrong(&first);
+    wrong(&with(
+        &first,
+        approvals,
+        r#"["<owner_approval>","<owner_approval>"]"#,
+    ));
+    let mut value = record(&first);
+    let other = format!("owner_approval_{}", &digest("other")[..32]);
+    let mut oids = vec![oid("owner_approval"), other.clone()];
+    oids.sort();
+    let both = |oids: &[String]| Value::Arr(oids.iter().cloned().map(Value::from).collect());
+    set(&mut value, "approvals", both(&oids));
+    assert!(matches!(check_record(&value), Err(RecordError::Invalid(_))));
+    let Some(Value::Obj(refs)) = map(&mut value).get_mut("refs") else {
+        panic!("no refs")
+    };
+    refs.insert(other, digest("other").into());
+    assert_eq!(check_record(&value), Ok(()));
+    oids.reverse();
+    set(&mut value, "approvals", both(&oids));
+    assert!(check_record(&value).is_err());
+}
+
+#[test]
+fn what_recovers_a_list_waits_for_a_newer_version() {
+    let text = plus(&owner_list(), RECOVERY);
+    unused(&text, &["recovery"], true);
+    for (from, to) in [
+        ("#x", &digest("x")[..63]),
+        ("#x", &digest("x").to_uppercase()),
+        (
+            r#""publicKey":"KEY","alg":"Ed25519","enr"#,
+            r#""publicKey":"KEY","alg":"ES256","enr"#,
+        ),
+    ] {
+        unused(&with(&text, from, to), &["recovery"], false);
+    }
+    let recovered = plus(&text, r#""recoveryOid":"<owner_recovery>""#);
+    unused(&recovered, &["recovery", "recoveryOid"], true);
+    let first = with(&recovered, r#""prev":"<owner_list>""#, r#""prev":null"#);
+    unused(&first, &["recovery", "recoveryOid"], false);
+}
+
+#[test]
+fn an_approval_is_of_a_passkey_or_of_another_key() {
+    let text = owner_approval();
+    let passkey = r#","authenticatorData":"AQID","clientDataJSON":"e30=""#;
+    right(&with(&text, passkey, r#","origin":"https://example.com""#));
+    wrong(&with(&text, passkey, ""));
+    wrong(&with(&text, r#","clientDataJSON":"e30=""#, ""));
+    wrong(&plus(&text, r#""origin":"https://example.com""#));
+    wrong(&with(&text, "#request", "#x"));
+    for (from, to) in [
+        ("SIG", "AQID"),
+        ("SIG", ""),
+        ("AQID", "AQI"),
+        ("e30=", "e30"),
+        ("e30=", "e31="),
+    ] {
+        wrong(&with(&text, from, to));
+    }
+    let at = |origin: &str| with(&text, passkey, &format!(r#","origin":"{origin}""#));
+    right(&at("https://a-1.example.com:8443"));
+    right(&at("https://xn--9t4b11yi5a.com"));
+    for origin in [
+        "http://example.com",
+        "https://",
+        "https://example.com/",
+        "https://Example.com",
+        "https://example..com",
+        "https://example.com:443",
+        "https://example.com:",
+        "https://example.com:080",
+        "https://example.com:65536",
+        "https://a@example.com",
+        "https://한글.com",
+    ] {
+        wrong(&at(origin));
+    }
+}
+
+#[test]
+fn a_recovery_follows_its_start() {
+    let kind = &["owner_recovery"];
+    let start = r#""<owner_recovery>""#;
+    for step in ["start", "confirm"] {
+        unused(&owner_recovery(step, "null"), kind, true);
+        unused(&owner_recovery(step, start), kind, false);
+    }
+    for step in ["cancel", "finish"] {
+        unused(&owner_recovery(step, start), kind, true);
+        unused(&owner_recovery(step, "null"), kind, false);
+    }
+    let text = owner_recovery("start", "null");
+    for field in [
+        r#""by":"KEY""#,
+        r#""serverKeyOid":"<server_key>""#,
+        r#""repoId":"r""#,
+    ] {
+        unused(&plus(&text, field), kind, false);
+    }
+    unused(&owner_recovery("x", "null"), kind, false);
+    unused(&with(&text, "#request", "#x"), kind, false);
+    let factors = r#"["google","something new"]"#;
+    unused(&with(&text, factors, r#"["b","a"]"#), kind, false);
+    // What it says it needs comes first.
+    newer(&plus(&text, r#""must":["x"]"#), &["x"]);
 }

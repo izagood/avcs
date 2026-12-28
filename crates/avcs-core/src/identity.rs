@@ -146,6 +146,33 @@ impl PublicKey {
     }
 }
 
+/// DER header of an SPKI P-256 public key; the uncompressed point of 65 bytes follows.
+const P256_PREFIX: [u8; 26] = [
+    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
+    0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+];
+
+/// Whether `pem` is a P-256 public key, as passkeys have, in the one way of writing it: SPKI,
+/// lines of 64 characters that end with LF, and an uncompressed point.
+pub fn is_p256_pem(pem: &str) -> bool {
+    let body = pem
+        .strip_prefix("-----BEGIN PUBLIC KEY-----\n")
+        .and_then(|rest| rest.strip_suffix("\n-----END PUBLIC KEY-----\n"));
+    let Some(body) = body else {
+        return false;
+    };
+    let der = base64::decode_lenient(body);
+    let is_key = der
+        .strip_prefix(&P256_PREFIX)
+        .is_some_and(|point| point.len() == 65 && p256::PublicKey::from_sec1_bytes(point).is_ok());
+    // 91 bytes are 124 characters.
+    let text = base64::encode(&der);
+    is_key
+        && text
+            .split_at_checked(64)
+            .is_some_and(|(a, b)| body == format!("{a}\n{b}"))
+}
+
 /// A trusted public key and the actor it belongs to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
