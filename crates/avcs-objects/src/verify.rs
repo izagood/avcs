@@ -104,8 +104,15 @@ fn signer(kind: &str, map: &Map, find: Find) -> Result<Option<String>, RecordErr
     key_in(fields(&found)?)
 }
 
-fn is_null(map: &Map, name: &str) -> bool {
+pub(crate) fn is_null(map: &Map, name: &str) -> bool {
     matches!(map.get(name), None | Some(Value::Null))
+}
+
+pub(crate) fn items<'m>(map: &'m Map, name: &str) -> &'m [Value] {
+    match map.get(name) {
+        Some(Value::Arr(items)) => items,
+        _ => &[],
+    }
 }
 
 /// Check the oid of a record, who it says signed it, and then its `sig`, and nothing else.
@@ -164,11 +171,7 @@ pub fn verify_record(record: &Value, find: Find) -> Checked {
             Some(_) => check_inner(record, Inner::Founder),
         },
         "test_run" => {
-            let jobs = match map.get("jobs") {
-                Some(Value::Arr(jobs)) => jobs.as_slice(),
-                _ => &[],
-            };
-            for (at, job) in jobs.iter().enumerate() {
+            for (at, job) in items(map, "jobs").iter().enumerate() {
                 if job.str_field("runnerSig").is_some() {
                     check_inner(record, Inner::Runner(at))?;
                 }
@@ -180,24 +183,70 @@ pub fn verify_record(record: &Value, find: Find) -> Checked {
     }
 }
 
+/// An approval that is signed right, and whether its key is one of those that are asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovedBy {
+    /// Which key it was, and where.
+    pub approved: Approved,
+    /// Whether only the request itself brings the key, and the list that it names does not have it.
+    /// Such an approval says that the key can be used, and nothing else: it does not count among
+    /// those that the request needs, for how long to wait, or to cancel anything.
+    pub is_new: bool,
+}
+
 /// Check the signature in an `owner_approval` with the keys that may approve what it is for: those
-/// of the list that the request names, or those that the request itself brings.
+/// of the list that the request names, and those that the request itself brings.
 ///
 /// The signature is over `requestDigest`, so that has to be the hash of this very request.
-pub fn approved(approval: &Value, find: Find) -> Result<Approved, RecordError> {
+pub fn approved(approval: &Value, find: Find) -> Result<ApprovedBy, RecordError> {
     let map = fields(approval)?;
     let request = referred(map, "requestOid", "owner_request", find)?;
-    let digest = compute_digest("owner_request", fields(&request)?)?;
-    if text(map, "requestDigest") != Some(&digest) {
+    approved_with(approval, &request, |map, name, kind| {
+        referred(map, name, kind, find)
+    })
+}
+
+/// As [`approved`], for the `request` that the approval names. `follow` gives the record of a kind
+/// that a field of another one has the oid of.
+pub(crate) fn approved_with(
+    approval: &Value,
+    request: &Value,
+    follow: impl Fn(&Map, &str, &str) -> Result<Value, RecordError>,
+) -> Result<ApprovedBy, RecordError> {
+    let request = fields(request)?;
+    let digest = compute_digest("owner_request", request)?;
+    if text(fields(approval)?, "requestDigest") != Some(&digest) {
         return invalid("requestDigest is not that of the request");
     }
-    let from = match request.str_field("kind") {
-        // There is no list yet, or nobody has its keys any more.
-        Some("register" | "recover") => request.get("params").cloned(),
-        _ => Some(referred(fields(&request)?, "listOid", "owner_list", find)?),
+    let kind = text(request, "kind").unwrap_or_default();
+    let params = request.get("params").and_then(Value::as_obj);
+    // For a register there is no list yet, and for a recover nobody has its keys any more.
+    let mut keys = match kind {
+        "register" | "recover" => Vec::new(),
+        _ => {
+            let list = follow(request, "listOid", "owner_list")?;
+            items(fields(&list)?, "keys").to_vec()
+        }
     };
-    match from.as_ref().and_then(|from| from.get("keys")) {
-        Some(Value::Arr(keys)) => check_approval(approval, keys),
-        _ => invalid("the request has no keys that could approve it"),
+    let of_list = keys.len();
+    // Who moves to another server brings no key: those there are registered there.
+    let brings_keys = match kind {
+        "register" | "recover" => true,
+        "owner_keys" => params.is_some_and(|params| is_null(params, "moveTo")),
+        _ => false,
+    };
+    if let Some(params) = params.filter(|_| brings_keys) {
+        for key in items(params, "keys") {
+            let public = key.str_field("publicKey");
+            if !keys.iter().any(|old| old.str_field("publicKey") == public) {
+                keys.push(key.clone());
+            }
+        }
     }
+    let approved = check_approval(approval, &keys)?;
+    let public = Some(approved.public_key.as_str());
+    let is_new = !keys[..of_list]
+        .iter()
+        .any(|key| key.str_field("publicKey") == public);
+    Ok(ApprovedBy { approved, is_new })
 }

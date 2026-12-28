@@ -387,7 +387,8 @@ fn an_approval_is_by_a_key_of_the_list_that_the_request_names() {
     store.add(&list);
     assert_eq!(store.verify(&approval), Ok(()));
     let found = approved(&approval, &|oid| store.0.borrow().get(oid).cloned()).unwrap();
-    assert_eq!(found.public_key, public(OWNER[0]));
+    assert_eq!(found.approved.public_key, public(OWNER[0]));
+    assert!(!found.is_new);
     store.wrong(&store.approval(&request, NEW));
     let mut other = approval.clone();
     *at(&mut other, "origin") = "https://b.example".into();
@@ -446,6 +447,13 @@ fn an_approval_of_one_request_is_none_of_another() {
     let find = |oid: &str| store.0.borrow().get(oid).cloned();
     let right = store.approval(&limit, OWNER[0]);
     assert!(approved(&right, &find).is_ok());
+    // One that the list does not have cannot cancel it either.
+    let cancel = format!(r#"{{"target":"{}"}}"#, oid_of(&limit));
+    let mut cancel = store.request("cancel", REPO, &cancel, Some(&list));
+    map(at(&mut cancel, "refs")).insert(oid_of(&limit), digest_of(&limit).into());
+    store.add(&cancel);
+    assert!(approved(&store.approval(&cancel, OWNER[0]), &find).is_ok());
+    assert!(approved(&store.approval(&cancel, NEW), &find).is_err());
 
     // The signature and what it is over stay as they are.
     let mut other = right.clone();
@@ -616,4 +624,41 @@ fn newer_does_not_say_that_the_signature_is_right() {
     let by_another = signed(returned(&store, &key), COMPUTER);
     assert!(is_newer(&store.verify(&by_another)));
     assert!(store.signed_right(&by_another).is_err());
+}
+
+#[test]
+fn a_key_that_the_request_brings_approves_as_a_new_one() {
+    let store = Store::default();
+    let list = store.list();
+    store.add(&list);
+    let find = |oid: &str| store.0.borrow().get(oid).cloned();
+    let key = |by: u8| {
+        let (id, key) = (sha256_hex(public(by)), public(by).replace('\n', "\\n"));
+        format!(r#"{{"id":"{id}","kind":"backup","alg":"Ed25519","publicKey":"{key}"}}"#)
+    };
+    let mut keys = [(public(OWNER[0]), key(OWNER[0])), (public(NEW), key(NEW))];
+    keys.sort();
+    let [(_, one), (_, two)] = keys;
+    let change = |more: &str| {
+        let params = format!(r#"{{"keys":[{one},{two}]{more}}}"#);
+        let request = store.request("owner_keys", ACCOUNT, &params, Some(&list));
+        store.add(&request);
+        request
+    };
+    let request = change("");
+    for (by, is_new) in [(OWNER[0], false), (OWNER[1], false), (NEW, true)] {
+        let approval = store.approval(&request, by);
+        assert_eq!(store.verify(&approval), Ok(()));
+        assert_eq!(approved(&approval, &find).unwrap().is_new, is_new);
+    }
+    store.wrong(&store.approval(&request, RUNNER));
+
+    // At the other server they are registered there.
+    let there = &oid_of(&list);
+    let request = change(&format!(
+        r#","moveTo":{{"serverId":"$32","address":"https://b.example","publicKey":"KEY1","listOid":"{there}","repos":["$32"]}}"#
+    ));
+    assert!(approved(&store.approval(&request, OWNER[0]), &find).is_ok());
+    let found = approved(&store.approval(&request, NEW), &find);
+    assert!(matches!(found, Err(RecordError::Invalid(_))), "{found:?}");
 }

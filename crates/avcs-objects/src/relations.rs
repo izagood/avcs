@@ -6,16 +6,19 @@
 //! be used, which `verify_record` tells.
 //!
 //! What only the chain of commits or the time can tell is not looked at: whether a list is the one
-//! that a repository follows now, whether a request was used before, and how long to wait.
+//! that a repository follows now, whether a request was used before, which computers there are, and
+//! how long to wait. Where nothing can be said without that, the record needs a newer version.
 
 use std::collections::BTreeSet;
 
 use avcs_core::Value;
 use avcs_core::value::Map;
 
-use crate::record::{RecordError, check_salt};
-use crate::signature::{check_approval, check_signature};
-use crate::verify::{Find, fields, look_up, oid_in, text};
+use crate::record::{RecordError, check_salt, check_unused_parts};
+use crate::signature::check_signature;
+use crate::verify::{
+    ApprovedBy, Find, approved_with, fields, is_null, items, look_up, oid_in, text,
+};
 
 type Checked = Result<(), RecordError>;
 
@@ -23,10 +26,17 @@ fn invalid<T>(reason: impl Into<String>) -> Result<T, RecordError> {
     Err(RecordError::Invalid(reason.into()))
 }
 
+fn newer<T>(name: &str) -> Result<T, RecordError> {
+    Err(RecordError::Newer(vec![name.to_owned()]))
+}
+
 /// Check that `record` fits the records that it refers to.
 ///
 /// `find` gives those. They, and `record` itself, have to have been verified. One that is not there
 /// is [`Missing`](RecordError::Missing), and nothing is known yet.
+///
+/// The `prev` of an `owner_keys` has to have been checked with this, too: every list after the one
+/// that it follows is looked at here, but not that one again.
 pub fn check_relations(record: &Value, find: Find) -> Checked {
     let map = fields(record)?;
     match text(map, "type").unwrap_or_default() {
@@ -59,14 +69,7 @@ fn follow<'m>(
 }
 
 fn is_there(map: &Map, name: &str) -> bool {
-    !matches!(map.get(name), None | Some(Value::Null))
-}
-
-fn items<'m>(map: &'m Map, name: &str) -> &'m [Value] {
-    match map.get(name) {
-        Some(Value::Arr(items)) => items,
-        _ => &[],
-    }
+    !is_null(map, name)
 }
 
 fn same(a: &Map, b: &Map, names: &[&str], what: &str) -> Checked {
@@ -95,7 +98,10 @@ fn check_next(map: &Map, prev: &Map) -> Checked {
 struct Asked {
     oid: String,
     request: Value,
+    /// Those of the list that the request names. Only these count for what it needs.
     by: BTreeSet<String>,
+    /// Those that only the request brings, which so say that they can be used.
+    by_new: BTreeSet<String>,
 }
 
 impl Asked {
@@ -111,9 +117,14 @@ impl Asked {
         params(self.map()?)
     }
 
-    /// How many of `keys` approved it.
-    fn count(&self, keys: &BTreeSet<&str>) -> usize {
-        keys.iter().filter(|key| self.by.contains(**key)).count()
+    /// Whether each of `keys`, which the request brings, approved it.
+    fn is_by_new(&self, keys: &BTreeSet<&str>) -> bool {
+        keys.iter().all(|key| self.by_new.contains(*key))
+    }
+
+    /// Whether it is one of the two that give a repository to another owner.
+    fn is_transfer(&self) -> bool {
+        matches!(self.kind(), "transfer" | "receive")
     }
 }
 
@@ -130,56 +141,54 @@ fn asked(map: &Map, find: Find) -> Result<Vec<Asked>, RecordError> {
     let mut all: Vec<Asked> = Vec::new();
     for oid in items(map, "approvals").iter().filter_map(Value::as_str) {
         let approval = look_up(map, oid, "owner_approval", find)?;
-        let of = fields(&approval)?;
-        let (oid, request) = follow(of, "requestOid", "owner_request", find)?;
-        let digest = of.get("refs").and_then(|refs| refs.get(oid));
-        if digest != of.get("requestDigest") {
-            return invalid("requestDigest is not that of the request in refs");
-        }
-        let key = check_approval(&approval, &may_approve(fields(&request)?, find)?)?.public_key;
-        match all.iter_mut().find(|asked| asked.oid == oid) {
-            Some(asked) => {
-                asked.by.insert(key);
+        let (oid, request) = follow(fields(&approval)?, "requestOid", "owner_request", find)?;
+        let ApprovedBy { approved, is_new } =
+            approved_with(&approval, &request, |map, name, kind| {
+                follow(map, name, kind, find).map(|(_, found)| found)
+            })?;
+        let at = match all.iter().position(|asked| asked.oid == oid) {
+            Some(at) => at,
+            None => {
+                all.push(Asked {
+                    oid: oid.to_owned(),
+                    request,
+                    by: BTreeSet::new(),
+                    by_new: BTreeSet::new(),
+                });
+                all.len() - 1
             }
-            None => all.push(Asked {
-                oid: oid.to_owned(),
-                by: BTreeSet::from([key]),
-                request,
-            }),
-        }
+        };
+        let by = match is_new {
+            true => &mut all[at].by_new,
+            false => &mut all[at].by,
+        };
+        by.insert(approved.public_key);
     }
     Ok(all)
 }
 
-/// The keys that can approve `request`: those of the list that it names, and those that it brings
-/// itself, as each new key of a list has to approve it, too.
-fn may_approve(request: &Map, find: Find) -> Result<Vec<Value>, RecordError> {
-    let kind = text(request, "kind").unwrap_or_default();
-    let mut keys = Vec::new();
-    if !matches!(kind, "register" | "recover") {
-        let (_, list) = follow(request, "listOid", "owner_list", find)?;
-        keys.extend_from_slice(items(fields(&list)?, "keys"));
-    }
-    if matches!(kind, "register" | "recover" | "owner_keys") {
-        for key in items(params(request)?, "keys") {
-            let public = key.str_field("publicKey");
-            if !keys.iter().any(|old| old.str_field("publicKey") == public) {
-                keys.push(key.clone());
-            }
-        }
-    }
-    Ok(keys)
-}
-
-/// The one request that all the `approvals` of `map` are for.
-fn asked_once(map: &Map, find: Find) -> Result<Asked, RecordError> {
-    let mut all = asked(map, find)?;
+/// The one of `all` if there are no others, which fits what it refers to.
+fn only_one(mut all: Vec<Asked>, find: Find) -> Result<Asked, RecordError> {
     match (all.pop(), all.is_empty()) {
         (Some(asked), true) => {
             request_fits(asked.map()?, find)?;
             Ok(asked)
         }
         _ => invalid("the approvals are not all for one request"),
+    }
+}
+
+/// The one request that all the `approvals` of `map` are for.
+fn asked_once(map: &Map, find: Find) -> Result<Asked, RecordError> {
+    only_one(asked(map, find)?, find)
+}
+
+/// As [`asked_once`], for what can also come of a transfer. This version has no transfers.
+fn asked_once_or_transfer(map: &Map, find: Find) -> Result<Asked, RecordError> {
+    let all = asked(map, find)?;
+    match !all.is_empty() && all.iter().all(Asked::is_transfer) {
+        true => newer("kind=transfer"),
+        false => only_one(all, find),
     }
 }
 
@@ -218,6 +227,16 @@ fn request_fits(map: &Map, find: Find) -> Checked {
                 return invalid("a key of the list is not a new one");
             }
         }
+        let to = params(map)?.get("moveTo").and_then(Value::as_obj);
+        if let Some(to) = to.filter(|_| kind == "owner_keys") {
+            // Those at the other server are registered there.
+            same(params(map)?, list, &["keys"], "the list that is left")?;
+            let oid = oid_in(to, "listOid", "owner_list")?;
+            let there = look_up(map, oid, "owner_list", find)?;
+            if there.get("scope").and_then(|scope| scope.get("serverId")) != to.get("serverId") {
+                return invalid("the list to move to is of another server");
+            }
+        }
     }
     let (name, wanted) = match kind {
         "cancel" => ("target", None),
@@ -228,6 +247,10 @@ fn request_fits(map: &Map, find: Find) -> Checked {
     let target = look_up(map, oid, "owner_request", find)?;
     let target = fields(&target)?;
     same(map, target, &["scope"], "the request that it is about")?;
+    if kind == "cancel" {
+        // Otherwise the keys of a list that nobody follows yet could cancel it.
+        same(map, target, &["listOid"], "the request that it is about")?;
+    }
     match text(target, "kind") {
         // Only an owner_recovery cancels that.
         Some("recover") => invalid("a recover is not cancelled by a request"),
@@ -293,13 +316,16 @@ fn list_fits(map: &Map, find: Find) -> Checked {
     let asked = asked_once(map, find)?;
     let (request, params) = (asked.map()?, asked.params()?);
     same(map, request, &["scope"], "the request")?;
+    if is_there(params, "moveTo") {
+        return invalid("a request to move makes no list");
+    }
     same(map, params, &["keys", "recovery"], "the request")?;
     // To change the keys does not ask for a place.
     if asked.kind() != "owner_keys" {
         same(map, params, &["place"], "the request")?;
     }
     let keys = public_keys(map);
-    let is_by_all = asked.count(&keys) == keys.len();
+    let is_by_all = asked.is_by_new(&keys);
     if !is_there(map, "prev") {
         return match asked.kind() == "register" && is_by_all {
             true => Ok(()),
@@ -318,18 +344,28 @@ fn list_fits(map: &Map, find: Find) -> Checked {
     let old = public_keys(prev);
     match asked.kind() {
         "owner_keys" => {
+            // The request does not say another place.
+            same(map, prev, &["place"], "prev")?;
+            let of = |list, key: &Value| {
+                let is_it = |other: &&Value| other.get("publicKey") == key.get("publicKey");
+                items(list, "keys").iter().find(is_it).cloned()
+            };
+            for key in items(map, "keys") {
+                if of(prev, key).is_some_and(|old| old != *key) {
+                    return invalid("a key that stays is not as it was");
+                }
+            }
             let added: BTreeSet<&str> = keys.difference(&old).copied().collect();
-            if asked.count(&added) != added.len() {
+            if !asked.is_by_new(&added) {
                 return invalid("a new key did not approve");
             }
-            let by_old = asked.count(&old);
             let is_changed = prev.get("recovery") != map.get("recovery");
             // To begin with a recovery needs two, as nobody can confirm it.
             let needed = match is_changed && !is_there(prev, "recovery") {
                 true => 2,
                 false => 1,
             };
-            if by_old < needed {
+            if asked.by.len() < needed {
                 return invalid("too few keys of the list before approved");
             }
             match is_changed && is_there(prev, "recovery") {
@@ -346,17 +382,35 @@ fn list_fits(map: &Map, find: Find) -> Checked {
     }
 }
 
+/// Check `list`, and each one before it down to the first, or to the one with the oid `until`, which
+/// was checked. That one of them is stored does not say that it was, so all of it is looked at.
+fn lists_fit(list: &Map, until: Option<&str>, find: Find) -> Checked {
+    let mut at = list.clone();
+    loop {
+        check_unused_parts(&Value::Obj(at.clone()))?;
+        list_fits(&at, find)?;
+        let before = match text(&at, "prev") {
+            Some(oid) if Some(oid) == until => return Ok(()),
+            Some(oid) => look_up(&at, oid, "owner_list", find)?,
+            None if until.is_none() => return Ok(()),
+            None => return invalid("the list does not follow the one before"),
+        };
+        at = fields(&before)?.clone();
+    }
+}
+
 fn keys_fit(map: &Map, find: Find) -> Checked {
     let (list_oid, list) = follow(map, "listOid", "owner_list", find)?;
     let list = fields(&list)?;
-    same(map, list, &["keys"], "the list")?;
+    same(map, list, &["keys", "place"], "the list")?;
     if !is_there(map, "prev") {
         let asked = asked_once(map, find)?;
         let request = asked.map()?;
         if asked.kind() != "accept" || text(request, "listOid") != Some(list_oid) {
             return invalid("the first keys are not those that accepted the repository");
         }
-        return check_repo(map, request);
+        check_repo(map, request)?;
+        return lists_fit(list, None, find);
     }
 
     let (_, prev) = follow(map, "prev", "owner_keys", find)?;
@@ -364,18 +418,13 @@ fn keys_fit(map: &Map, find: Find) -> Checked {
     check_next(map, prev)?;
     same(map, prev, &["repoId"], "prev")?;
     if is_there(map, "releaseOid") {
-        // Which list it goes back to, the chain tells.
+        // Whether it may go back, and to which list, only the chain tells.
         return match is_there(map, "confirmOid") {
             true => invalid("a release has nothing to confirm"),
-            false => Ok(()),
+            false => newer("releaseOid"),
         };
     }
-    let kinds = asked(map, find)?;
-    if kinds.iter().any(|asked| asked.kind() == "transfer") {
-        // This version has no transfers.
-        return Err(RecordError::Newer(vec!["kind=transfer".to_owned()]));
-    }
-    let asked = asked_once(map, find)?;
+    let asked = asked_once_or_transfer(map, find)?;
     let (request, params) = (asked.map()?, asked.params()?);
     let (left_oid, left) = follow(prev, "listOid", "owner_list", find)?;
     let left = fields(&left)?;
@@ -386,37 +435,31 @@ fn keys_fit(map: &Map, find: Find) -> Checked {
         if text(to, "listOid") != Some(list_oid) {
             return invalid("listOid is not the list that it moves to");
         }
-        let repo = text(map, "repoId");
-        if !items(to, "repos").iter().any(|to| to.as_str() == repo) {
-            return invalid("the request does not move this repository");
-        }
-        if asked.count(&public_keys(left)) == 0 {
-            return invalid("no key of the list that is left approved");
-        }
-        return match is_there(left, "recovery") {
+        check_moved(map, to)?;
+        match is_there(left, "recovery") {
             true => {
                 let about = [asked.oid.as_str(), left_oid];
-                recovery_in(map, "confirmOid", "confirm", about, find).map(drop)
+                recovery_in(map, "confirmOid", "confirm", about, find)?;
             }
-            false => no_confirm(map),
-        };
+            false => no_confirm(map)?,
+        }
+        return lists_fit(list, None, find);
     }
     no_confirm(map)?;
     // The approvals are those of the list, so they are looked at with it.
     if map.get("approvals") != list.get("approvals") {
         return invalid("the approvals are not those of the list");
     }
-    list_fits(list, find)?;
-    let mut at = list.clone();
-    while let Some(oid) = text(&at, "prev").map(str::to_owned) {
-        if oid == left_oid {
-            return Ok(());
-        }
-        let before = look_up(&at, &oid, "owner_list", find)?;
-        check_next(&at, fields(&before)?)?;
-        at = fields(&before)?.clone();
+    lists_fit(list, Some(left_oid), find)
+}
+
+/// The repository of `map` is one of those that go to `to`.
+fn check_moved(map: &Map, to: &Map) -> Checked {
+    let repo = text(map, "repoId");
+    match items(to, "repos").iter().any(|to| to.as_str() == repo) {
+        true => Ok(()),
+        false => invalid("the request does not move this repository"),
     }
-    invalid("the list does not follow the one before")
 }
 
 fn no_confirm(map: &Map) -> Checked {
@@ -435,12 +478,100 @@ fn check_repo(map: &Map, request: &Map) -> Checked {
     }
 }
 
+/// The approvals are for one request, and `map` is what that asks for.
 fn approvals_fit(map: &Map, find: Find) -> Checked {
-    for asked in asked(map, find)? {
-        request_fits(asked.map()?, find)?;
-        check_repo(map, asked.map()?)?;
+    if !is_there(map, "approvals") {
+        return Ok(());
     }
-    Ok(())
+    let record = text(map, "type").unwrap_or_default();
+    let asked = match record {
+        "grant" | "revoke" => asked_once_or_transfer(map, find)?,
+        _ => asked_once(map, find)?,
+    };
+    check_repo(map, asked.map()?)?;
+    let params = asked.params()?;
+    // The field `name` is what the request has as `wanted`. None is the same as null.
+    let has = |name: &str, wanted: &str| {
+        let of = |map: &Map, name| map.get(name).cloned().unwrap_or(Value::Null);
+        match of(map, name) == of(params, wanted) {
+            true => Ok(()),
+            false => invalid(format!("{name} is not what was approved")),
+        }
+    };
+    match (record, asked.kind()) {
+        ("grant", kind @ ("add_computer" | "limit")) => {
+            has("key", "publicKey")?;
+            if !is_there(map, "replaces") && is_there(map, "parent") {
+                return invalid("who comes in by the owner is under nobody");
+            }
+            if kind == "limit" {
+                has("limit", "limit")?;
+                // What the key could do before, only the chain tells.
+                return newer("kind=limit");
+            }
+            has("can", "can")?;
+            match is_there(map, "limit") {
+                // It is the one that the key had last.
+                true => newer("limit"),
+                false => Ok(()),
+            }
+        }
+        ("revoke", "add_computer") => match params.get("endOthers") {
+            Some(Value::Bool(true)) => Ok(()),
+            _ => invalid("to end the others was not approved"),
+        },
+        ("server_key", "server_key") if text(map, "step") == Some("cut") => {
+            for name in ["prev", "publicKey", "throughCommit", "moveOid"] {
+                has(name, name)?;
+            }
+            Ok(())
+        }
+        ("hide", "unhide") if text(map, "step") == Some("unhide") => unhide_fits(map, params, find),
+        ("moved", "owner_keys") if text(map, "step") == Some("move") => {
+            let Some(to) = params.get("moveTo").and_then(Value::as_obj) else {
+                return invalid("the request does not move anything");
+            };
+            check_moved(map, to)?;
+            let there = map.get("toServer").and_then(Value::as_obj);
+            match there {
+                Some(there) => same(there, to, &["serverId", "address"], "the request")?,
+                None => return invalid("it does not say where to"),
+            }
+            let (_, switch) = follow(map, "switchOid", "server_key", find)?;
+            let switch = fields(&switch)?;
+            if text(switch, "step") != Some("switch") {
+                return invalid("switchOid is not a switch");
+            }
+            same(switch, to, &["publicKey"], "the request")?;
+            match switch.get("throughCommit") == map.get("lastCommit") {
+                true => Ok(()),
+                false => invalid("lastCommit is not the last one before the switch"),
+            }
+        }
+        (_, kind) => invalid(format!("a request for {kind} makes no such {record}")),
+    }
+}
+
+/// What is shown again was hidden by the record that the owner approved to undo, and that is one of
+/// those before this one.
+fn unhide_fits(map: &Map, params: &Map, find: Find) -> Checked {
+    let wanted = oid_in(params, "hideOid", "hide")?;
+    let mut at = map.clone();
+    loop {
+        if !is_there(&at, "prev") {
+            return invalid("prev does not lead to the hide that was approved");
+        }
+        let (oid, before) = follow(&at, "prev", "hide", find)?;
+        let is_it = oid == wanted;
+        at = fields(&before)?.clone();
+        if is_it {
+            let hidden = items(&at, "targets");
+            return match items(map, "targets").iter().all(|oid| hidden.contains(oid)) {
+                true => Ok(()),
+                false => invalid("more is shown again than was approved"),
+            };
+        }
+    }
 }
 
 fn grant_fits(map: &Map, find: Find) -> Checked {
@@ -459,6 +590,7 @@ fn run_fits(map: &Map, find: Find) -> Checked {
         };
         let oid = oid_in(from, "oid", "test_run")?;
         let run = look_up(map, oid, "test_run", find)?;
+        same(map, fields(&run)?, &["repoId"], "the run")?;
         let mut jobs = items(fields(&run)?, "jobs")
             .iter()
             .filter_map(Value::as_obj);
