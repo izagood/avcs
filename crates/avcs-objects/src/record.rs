@@ -6,15 +6,19 @@
 //! Unlike the objects in the rest of this crate, these have closed lists of values: one that is
 //! not known here is refused. What a later version adds and an earlier one must not pass over is
 //! named in the field `must`, and then the record is [newer](RecordError::Newer), not wrong.
+//!
+//! There is one way to write what a record says, as another way would give it another oid: a list
+//! without an order of its own is in the order of its bytes, and a field that need not be there is
+//! left out, and not null or empty.
 
 mod older;
 mod owner;
 
 use std::collections::BTreeSet;
 
-use avcs_core::identity::{PublicKey, is_p256_pem};
+use avcs_core::signature::{RecordKey, SignatureBytes};
 use avcs_core::value::Map;
-use avcs_core::{CoreError, Value, base64, canonicalize, compute_digest, sha256_hex};
+use avcs_core::{CoreError, Value, base64, compute_digest, sha256_hex};
 
 use crate::tree::check_name;
 
@@ -54,7 +58,7 @@ enum Shape {
     Oid(&'static [&'static str]),
     /// The id of a commit of git.
     GitCommit,
-    /// The PEM of a public key, written as this crate writes it.
+    /// The PEM of a public key of Ed25519, written in the one way there is.
     Key,
     /// The PEM of a public key of Ed25519 or P-256, written in the one way there is.
     AnyKey,
@@ -65,8 +69,8 @@ enum Shape {
     Base64,
     /// 64 bytes in base64: a signature.
     Sig64,
-    /// The number that a server gave an account: 1 to 64 visible characters of ASCII.
-    Account,
+    /// The name of a host, as an [`Address`] has it.
+    Host,
     /// Where a server is, as a browser writes it: `https://name` or `https://name:port`.
     Address,
     /// A time in UTC with milliseconds.
@@ -81,18 +85,19 @@ enum Shape {
     Scope,
     /// Two whole numbers, the second not smaller.
     Range,
-    /// Is there. What it looks like is checked with the signature.
-    Signature,
     /// The whole hashes of the records that this one refers to, by oid.
     Refs,
+    /// A list in an order that means something.
     List(&'static Shape),
-    /// Any keys that are paths, with such values.
-    ByPath(&'static Shape),
+    /// A list in the order of the bytes of its texts, or of these fields of its objects, with
+    /// nothing twice.
+    Set(&'static Shape, &'static [&'static str]),
     Obj(&'static [Field]),
     OrNull(&'static Shape),
 }
 
-/// A field, what it looks like, and whether it has to be there. One that has not may be null.
+/// A field, what it looks like, and whether it has to be there. If there is nothing to say, one
+/// that has to be there is null, where its shape has that, and any other is left out.
 struct Field(&'static str, Shape, bool);
 
 const REQUIRED: bool = true;
@@ -106,10 +111,11 @@ const CHANGE: Shape = Oid(&["change"]);
 const COMMIT: Shape = Oid(&["commit"]);
 const TREE: Shape = Oid(&["tree"]);
 
-const MOVES: Shape = List(&Obj(&[
-    Field("from", Path, REQUIRED),
-    Field("to", Path, REQUIRED),
-]));
+const MOVES: Shape = Set(
+    &Obj(&[Field("from", Path, REQUIRED), Field("to", Path, REQUIRED)]),
+    &["from"],
+);
+const PATHS: Shape = Set(&Path, &[]);
 const CONVERSATION: Shape = Obj(&[
     Field("id", Text(LONG), REQUIRED),
     Field("tool", Text(LONG), REQUIRED),
@@ -120,17 +126,52 @@ const CONVERSATION: Shape = Obj(&[
 const COMMON: &[Field] = &[
     Field("type", Text(LONG), REQUIRED),
     Field("oid", Text(LONG), OPTIONAL),
-    Field("sig", Signature, OPTIONAL),
-    Field("must", List(&Text(LONG)), OPTIONAL),
+    Field("sig", Sig64, REQUIRED),
+    Field("must", Set(&Text(LONG), &[]), OPTIONAL),
     Field("refs", Refs, OPTIONAL),
-    Field("repoId", Text(LONG), REQUIRED),
+    Field("repoId", Hex32, REQUIRED),
     Field("createdAt", Time, REQUIRED),
 ];
-const BY_COMPUTER: &[Field] = &[Field("by", Key, REQUIRED)];
-const BY_SERVER: &[Field] = &[
-    Field("serverKeyOid", Oid(&["server_key"]), OPTIONAL),
-    Field("by", Key, OPTIONAL),
-];
+
+/// Who signs a kind of record, and so which fields say who did. The others are not there, not even
+/// as null.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Signer {
+    Computer,
+    Server,
+    /// One of the two. The field of the other is null.
+    ComputerOrServer,
+    /// Neither of them: something else in the record tells who vouches for it.
+    Other,
+}
+
+impl Signer {
+    fn fields(self) -> &'static [Field] {
+        const SERVER_KEY: Shape = Oid(&["server_key"]);
+        match self {
+            Self::Computer => &[Field("by", Key, REQUIRED)],
+            Self::Server => &[Field("serverKeyOid", SERVER_KEY, REQUIRED)],
+            Self::ComputerOrServer => &[
+                Field("serverKeyOid", OrNull(&SERVER_KEY), REQUIRED),
+                Field("by", OrNull(&Key), REQUIRED),
+            ],
+            Self::Other => &[],
+        }
+    }
+
+    /// Refuse a field of a signer that the kind does not have.
+    fn check(self, map: &Map) -> Checked {
+        match self {
+            Self::Computer => check_absent(map, &["serverKeyOid"]),
+            Self::Server => check_absent(map, &["by"]),
+            Self::ComputerOrServer if is_null(map, "serverKeyOid") == is_null(map, "by") => {
+                invalid("not exactly one of serverKeyOid and by")
+            }
+            Self::ComputerOrServer => Ok(()),
+            Self::Other => check_absent(map, &["serverKeyOid", "by"]),
+        }
+    }
+}
 
 const CHANGE_FIELDS: &[Field] = &[
     Field("view", Text(LONG), REQUIRED),
@@ -144,7 +185,7 @@ const CHANGE_FIELDS: &[Field] = &[
     Field("sessionOid", Oid(&["session"]), REQUIRED),
     Field("sessionDigest", Digest, REQUIRED),
     Field("moves", MOVES, REQUIRED),
-    Field("deletes", List(&Path), REQUIRED),
+    Field("deletes", PATHS, REQUIRED),
     Field("proposalOid", Oid(&["proposal"]), OPTIONAL),
     Field("replaces", CHANGE, OPTIONAL),
 ];
@@ -153,7 +194,17 @@ const VERIFICATION_FIELDS: &[Field] = &[
     Field("verdict", One(&["ok", "reject"]), REQUIRED),
     Field("conversation", CONVERSATION, REQUIRED),
     Field("note", Text(2000), REQUIRED),
-    Field("testReasons", ByPath(&Text(LONG)), REQUIRED),
+    Field(
+        "testReasons",
+        Set(
+            &Obj(&[
+                Field("path", Path, REQUIRED),
+                Field("reason", Text(LONG), REQUIRED),
+            ]),
+            &["path"],
+        ),
+        REQUIRED,
+    ),
     Field("salt", Hex32, REQUIRED),
 ];
 /// From the weakest to the strongest.
@@ -192,8 +243,8 @@ const JOB: &[Field] = &[
         ])),
         REQUIRED,
     ),
-    Field("logOid", Oid(BLOB), OPTIONAL),
-    Field("runnerSig", Signature, OPTIONAL),
+    Field("logOid", OrNull(&Oid(BLOB)), REQUIRED),
+    Field("runnerSig", OrNull(&Sig64), REQUIRED),
 ];
 const TEST_RUN_FIELDS: &[Field] = &[
     Field("baseCommit", COMMIT, REQUIRED),
@@ -206,10 +257,13 @@ const TEST_RUN_FIELDS: &[Field] = &[
     Field("jobs", List(&Obj(JOB)), REQUIRED),
     Field(
         "configs",
-        List(&Obj(&[
-            Field("oid", Oid(BLOB), REQUIRED),
-            Field("from", One(&["commit", "change"]), REQUIRED),
-        ])),
+        Set(
+            &Obj(&[
+                Field("oid", Oid(BLOB), REQUIRED),
+                Field("from", One(&["commit", "change"]), REQUIRED),
+            ]),
+            &["from", "oid"],
+        ),
         REQUIRED,
     ),
     Field("place", One(PLACES), REQUIRED),
@@ -223,19 +277,22 @@ const TEST_CHANGE_FIELDS: &[Field] = &[
     Field("changeOid", CHANGE, REQUIRED),
     Field(
         "items",
-        List(&Obj(&[
-            Field("path", Path, REQUIRED),
-            Field(
-                "kind",
-                One(&["added", "modified", "deleted", "config"]),
-                REQUIRED,
-            ),
-            Field("before", Oid(BLOB), OPTIONAL),
-            Field("after", Oid(BLOB), OPTIONAL),
-        ])),
+        Set(
+            &Obj(&[
+                Field("path", Path, REQUIRED),
+                Field(
+                    "kind",
+                    One(&["added", "modified", "deleted", "config"]),
+                    REQUIRED,
+                ),
+                Field("before", OrNull(&Oid(BLOB)), REQUIRED),
+                Field("after", OrNull(&Oid(BLOB)), REQUIRED),
+            ]),
+            &["path"],
+        ),
         REQUIRED,
     ),
-    Field("matchedBy", List(&Text(LONG)), REQUIRED),
+    Field("matchedBy", Set(&Text(LONG), &[]), REQUIRED),
 ];
 const AUTH_KINDS: &[&str] = &["grant", "revoke", "owner_keys", "server_key"];
 const COMMIT_FIELDS: &[Field] = &[
@@ -245,9 +302,9 @@ const COMMIT_FIELDS: &[Field] = &[
     Field("treeOid", TREE, REQUIRED),
     Field("treeDigest", Digest, REQUIRED),
     Field("changes", List(&CHANGE), REQUIRED),
-    Field("verifications", List(&Oid(&["verification"])), REQUIRED),
+    Field("verifications", Set(&Oid(&["verification"]), &[]), REQUIRED),
     Field("testRun", OrNull(&Oid(&["test_run"])), REQUIRED),
-    Field("testChanges", List(&Oid(&["test_change"])), REQUIRED),
+    Field("testChanges", Set(&Oid(&["test_change"]), &[]), REQUIRED),
     Field(
         "auth",
         List(&Obj(&[
@@ -260,23 +317,23 @@ const COMMIT_FIELDS: &[Field] = &[
         "root",
         Obj(&[
             Field("founder", Key, REQUIRED),
-            Field("founderAccount", OrNull(&Text(LONG)), REQUIRED),
-            Field("founderSig", OrNull(&Signature), REQUIRED),
+            Field("founderAccount", OrNull(&Hex32), REQUIRED),
+            Field("founderSig", OrNull(&Sig64), REQUIRED),
             Field("serverKeyOid", OrNull(&Oid(&["server_key"])), REQUIRED),
-            Field("legacyRoots", List(&Key), OPTIONAL),
+            Field("legacyRoots", Set(&Key, &[]), REQUIRED),
         ]),
         OPTIONAL,
     ),
-    Field("merged", List(&Path), REQUIRED),
+    Field("merged", PATHS, REQUIRED),
     Field("moves", MOVES, REQUIRED),
-    Field("deletes", List(&Path), REQUIRED),
+    Field("deletes", PATHS, REQUIRED),
     Field("mergeVersion", Text(LONG), REQUIRED),
     Field(
         "origin",
         Obj(&[
             Field("kind", One(&["git", "avcs", "local", "empty"]), REQUIRED),
-            Field("ref", Text(LONG), OPTIONAL),
-            Field("legacyTreeHash", Text(LONG), OPTIONAL),
+            Field("ref", OrNull(&Text(LONG)), REQUIRED),
+            Field("legacyTreeHash", OrNull(&Text(LONG)), REQUIRED),
         ]),
         OPTIONAL,
     ),
@@ -306,19 +363,22 @@ const RETURNED_FIELDS: &[Field] = &[
     Field("reason", One(REASONS), REQUIRED),
     Field(
         "conflicts",
-        List(&Obj(&[
-            Field("path", Path, REQUIRED),
-            Field("kind", One(CONFLICT_KINDS), REQUIRED),
-            Field(
-                "regions",
-                List(&Obj(&[
-                    Field("base", Range, REQUIRED),
-                    Field("head", Range, REQUIRED),
-                    Field("change", Range, REQUIRED),
-                ])),
-                REQUIRED,
-            ),
-        ])),
+        Set(
+            &Obj(&[
+                Field("path", Path, REQUIRED),
+                Field("kind", One(CONFLICT_KINDS), REQUIRED),
+                Field(
+                    "regions",
+                    List(&Obj(&[
+                        Field("base", Range, REQUIRED),
+                        Field("head", Range, REQUIRED),
+                        Field("change", Range, REQUIRED),
+                    ])),
+                    REQUIRED,
+                ),
+            ]),
+            &["path", "kind"],
+        ),
         REQUIRED,
     ),
     Field("testRun", Oid(&["test_run"]), OPTIONAL),
@@ -332,7 +392,7 @@ const PROPOSAL_FIELDS: &[Field] = &[
     Field("resultTree", TREE, REQUIRED),
     Field("resultDigest", Digest, REQUIRED),
     Field("moves", MOVES, REQUIRED),
-    Field("deletes", List(&Path), REQUIRED),
+    Field("deletes", PATHS, REQUIRED),
     Field("title", Text(200), REQUIRED),
     Field("words", Text(4000), REQUIRED),
     Field("replaces", Oid(&["proposal"]), OPTIONAL),
@@ -365,15 +425,17 @@ const CAN: &[&str] = &[
     "mirror",
     "settings",
 ];
-const APPROVALS: Shape = List(&Oid(&["owner_approval"]));
+const CAN_SET: Shape = Set(&One(CAN), &[]);
+const COMPUTERS: Shape = Set(&Key, &[]);
+const APPROVALS: Shape = Set(&Oid(&["owner_approval"]), &[]);
 const GRANT_FIELDS: &[Field] = &[
     Field("key", Key, REQUIRED),
-    Field("can", List(&One(CAN)), REQUIRED),
-    Field("limit", List(&One(CAN)), OPTIONAL),
+    Field("can", CAN_SET, REQUIRED),
+    Field("limit", CAN_SET, OPTIONAL),
     Field("parent", OrNull(&Oid(&["grant"])), REQUIRED),
     Field("replaces", Oid(&["grant"]), OPTIONAL),
     Field("approvals", APPROVALS, OPTIONAL),
-    Field("account", Text(LONG), OPTIONAL),
+    Field("account", Hex32, OPTIONAL),
     Field("expiresAt", Time, OPTIONAL),
     Field("nonce", Hex32, REQUIRED),
 ];
@@ -381,8 +443,8 @@ const REVOKE_FIELDS: &[Field] = &[
     Field(
         "target",
         Obj(&[
-            Field("keys", List(&Key), REQUIRED),
-            Field("account", Text(LONG), OPTIONAL),
+            Field("keys", COMPUTERS, REQUIRED),
+            Field("account", Hex32, OPTIONAL),
         ]),
         REQUIRED,
     ),
@@ -391,12 +453,12 @@ const REVOKE_FIELDS: &[Field] = &[
         One(&["below", "single", "account", "owner"]),
         REQUIRED,
     ),
-    Field("keep", List(&Key), OPTIONAL),
+    Field("keep", COMPUTERS, OPTIONAL),
     Field("approvals", APPROVALS, OPTIONAL),
     Field("nonce", Hex32, REQUIRED),
 ];
 const SERVER_MEMBER_FIELDS: &[Field] = &[
-    Field("serverId", Text(LONG), REQUIRED),
+    Field("serverId", Hex32, REQUIRED),
     Field("step", One(&["add", "end"]), REQUIRED),
     Field("key", Key, REQUIRED),
     Field("parent", OrNull(&Oid(&["server_member"])), REQUIRED),
@@ -407,7 +469,7 @@ const SERVER_MEMBER_FIELDS: &[Field] = &[
 struct Kind {
     name: &'static str,
     fields: &'static [Field],
-    signer: &'static [Field],
+    signer: Signer,
     /// Whether a field that is not known is refused, not kept.
     is_closed: bool,
     rules: fn(&Map) -> Checked,
@@ -417,105 +479,105 @@ const KINDS: &[Kind] = &[
     Kind {
         name: "change",
         fields: CHANGE_FIELDS,
-        signer: BY_COMPUTER,
+        signer: Signer::Computer,
         is_closed: false,
         rules: change_rules,
     },
     Kind {
         name: "verification",
         fields: VERIFICATION_FIELDS,
-        signer: BY_COMPUTER,
+        signer: Signer::Computer,
         is_closed: false,
         rules: |_| Ok(()),
     },
     Kind {
         name: "test_run",
         fields: TEST_RUN_FIELDS,
-        signer: BY_SERVER,
+        signer: Signer::ComputerOrServer,
         is_closed: false,
         rules: test_run_rules,
     },
     Kind {
         name: "test_change",
         fields: TEST_CHANGE_FIELDS,
-        signer: BY_SERVER,
+        signer: Signer::ComputerOrServer,
         is_closed: false,
         rules: |_| Ok(()),
     },
     Kind {
         name: "commit",
         fields: COMMIT_FIELDS,
-        signer: BY_SERVER,
+        signer: Signer::ComputerOrServer,
         is_closed: false,
         rules: commit_rules,
     },
     Kind {
         name: "returned",
         fields: RETURNED_FIELDS,
-        signer: BY_SERVER,
+        signer: Signer::ComputerOrServer,
         is_closed: true,
         rules: returned_rules,
     },
     Kind {
         name: "proposal",
         fields: PROPOSAL_FIELDS,
-        signer: BY_COMPUTER,
+        signer: Signer::Computer,
         is_closed: false,
         rules: change_rules,
     },
     Kind {
         name: "git_import",
         fields: GIT_IMPORT_FIELDS,
-        signer: BY_COMPUTER,
+        signer: Signer::Computer,
         is_closed: false,
         rules: |_| Ok(()),
     },
     Kind {
         name: "grant",
         fields: GRANT_FIELDS,
-        signer: BY_SERVER,
+        signer: Signer::ComputerOrServer,
         is_closed: false,
         rules: grant_rules,
     },
     Kind {
         name: "revoke",
         fields: REVOKE_FIELDS,
-        signer: BY_SERVER,
+        signer: Signer::ComputerOrServer,
         is_closed: false,
         rules: revoke_rules,
     },
     Kind {
         name: "server_member",
         fields: SERVER_MEMBER_FIELDS,
-        signer: BY_COMPUTER,
+        signer: Signer::Computer,
         is_closed: false,
         rules: |_| Ok(()),
     },
     Kind {
         name: "owner_keys",
         fields: owner::KEYS_FIELDS,
-        signer: BY_SERVER,
+        signer: Signer::Server,
         is_closed: false,
         rules: owner::keys_rules,
     },
     Kind {
         name: "owner_list",
         fields: owner::LIST_FIELDS,
-        signer: &[],
+        signer: Signer::Other,
         is_closed: false,
         rules: owner::list_rules,
     },
     Kind {
         name: "owner_approval",
         fields: owner::APPROVAL_FIELDS,
-        signer: &[],
+        signer: Signer::Other,
         is_closed: false,
         rules: owner::approval_rules,
     },
     Kind {
         name: "owner_recovery",
         fields: owner::RECOVERY_FIELDS,
-        signer: &[],
+        signer: Signer::Other,
         is_closed: false,
         rules: owner::recovery_rules,
     },
@@ -563,34 +625,35 @@ fn is_time(s: &str) -> bool {
         && is_in(17..19, 0..=59)
 }
 
-/// The bytes of `text`, if it is their base64 and no other way of writing it.
-fn bytes(text: &str) -> Option<Vec<u8>> {
-    let bytes = base64::decode_lenient(text);
-    (base64::encode(&bytes) == text).then_some(bytes)
-}
-
-fn is_address(address: &str) -> bool {
-    let Some(at) = address.strip_prefix("https://") else {
-        return false;
-    };
-    let (name, port) = match at.split_once(':') {
-        Some((name, port)) => (name, Some(port)),
-        None => (at, None),
-    };
+/// Whether `name` is the name of a host, or an address of IPv4, as a browser writes it.
+fn is_host(name: &str) -> bool {
     let is_label = |label: &str| {
         let fits = |b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-');
         !label.is_empty() && label.bytes().all(fits)
+    };
+    let last = name.rsplit('.').next().unwrap_or_default();
+    // A browser reads such a name as numbers, whatever is before it.
+    if last.starts_with("0x") || last.bytes().all(|b| b.is_ascii_digit()) {
+        return name
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.to_string() == name);
+    }
+    name.split('.').all(is_label)
+}
+
+/// The name of the host in `address`, if that is written as a browser writes it.
+pub(crate) fn host_of(address: &str) -> Option<&str> {
+    let at = address.strip_prefix("https://")?;
+    let (name, port) = match at.split_once(':') {
+        Some((name, port)) => (name, Some(port)),
+        None => (at, None),
     };
     // 443 is not written, and neither is a zero in front.
     let is_port = |port: &str| {
         let number = port.parse::<u16>();
         number.is_ok_and(|n| n != 0 && n != 443 && n.to_string() == port)
     };
-    name.split('.').all(is_label) && port.is_none_or(is_port)
-}
-
-fn is_key(pem: &str) -> bool {
-    PublicKey::from_pem(pem).is_ok_and(|key| key.to_pem() == pem)
+    (is_host(name) && port.is_none_or(is_port)).then_some(name)
 }
 
 /// The start and the end of a [`Range`].
@@ -608,9 +671,14 @@ fn range(value: &Value) -> Option<(i64, i64)> {
 }
 
 /// Goes through a record and collects the oids in it.
+#[derive(Default)]
 struct Walk {
     is_closed: bool,
+    /// Whether null is as good as a field that is left out, as in the older kinds.
+    is_lenient: bool,
     oids: BTreeSet<String>,
+    /// The hashes that are written next to an oid.
+    digests: Vec<(String, String)>,
 }
 
 impl Walk {
@@ -625,9 +693,17 @@ impl Walk {
             match map.get(*name) {
                 None if *required => return invalid(format!("{at} is missing")),
                 None => {}
-                Some(Value::Null) if !required => {}
+                Some(Value::Null) if !required && self.is_lenient => {}
+                Some(Value::Arr(items)) if items.is_empty() && !required && !self.is_lenient => {
+                    return invalid(format!("{at} has nothing in it, and is not left out"));
+                }
                 Some(value) => self.value(value, shape, &at)?,
             }
+        }
+        if let (Some(oid), Some(digest)) = (map.get("oid"), map.get("digest"))
+            && let (Some(oid), Some(digest)) = (oid.as_str(), digest.as_str())
+        {
+            self.digests.push((oid.to_owned(), digest.to_owned()));
         }
         let is_known = |key: &String| fields.clone().any(|field| field.0 == key);
         match map.keys().find(|key| self.is_closed && !is_known(key)) {
@@ -645,16 +721,14 @@ impl Walk {
             Hex32 => is_text(|s| is_hex(s, 32)),
             Digest => is_text(|s| is_hex(s, 64)),
             GitCommit => is_text(|s| is_hex(s, 40) || is_hex(s, 64)),
-            Key => is_text(is_key),
-            AnyKey => is_text(|s| is_key(s) || is_p256_pem(s)),
+            Key => is_text(|s| matches!(RecordKey::from_pem(s), Some(RecordKey::Ed25519(_)))),
+            AnyKey => is_text(|s| RecordKey::from_pem(s).is_some()),
             Any => true,
             Bool => matches!(value, Value::Bool(_)),
-            Base64 => is_text(|s| bytes(s).is_some_and(|bytes| !bytes.is_empty())),
-            Sig64 => is_text(|s| bytes(s).is_some_and(|bytes| bytes.len() == 64)),
-            Account => {
-                is_text(|s| (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_graphic()))
-            }
-            Address => is_text(is_address),
+            Base64 => is_text(is_base64),
+            Sig64 => is_text(|s| SignatureBytes::from_text(s).is_some()),
+            Host => is_text(is_host),
+            Address => is_text(|s| host_of(s).is_some()),
             Time => is_text(is_time),
             Path => is_text(is_path),
             Scope => {
@@ -663,8 +737,9 @@ impl Walk {
             One(known) => text.is_some_and(|s| known.contains(&s)),
             Command => value.as_int().is_some_and(|n| n >= 1) || text == Some("avcs:notes/1"),
             Range => range(value).is_some(),
-            Refs => value.as_obj().is_some_and(|refs| refs.iter().all(is_ref)),
-            Signature => matches!(value, Value::Str(_) | Value::Obj(_)),
+            Refs => value
+                .as_obj()
+                .is_some_and(|refs| !refs.is_empty() && refs.iter().all(is_ref)),
             Oid(kinds) => match text.filter(|s| kind_of(s).is_some_and(|k| kinds.contains(&k))) {
                 Some(oid) => {
                     self.oids.insert(oid.to_owned());
@@ -672,24 +747,17 @@ impl Walk {
                 }
                 None => false,
             },
-            List(item) => {
+            List(item) | Set(item, _) => {
                 let Value::Arr(items) = value else {
                     return invalid(format!("{at} is not a list"));
                 };
                 for (n, value) in items.iter().enumerate() {
                     self.value(value, item, &format!("{at}[{n}]"))?;
                 }
-                true
-            }
-            ByPath(item) => {
-                let Some(map) = value.as_obj() else {
-                    return invalid(format!("{at} is not an object"));
-                };
-                for (path, value) in map {
-                    if !is_path(path) {
-                        return invalid(format!("{at} has {path:?}, which is no path"));
-                    }
-                    self.value(value, item, &format!("{at}[{path:?}]"))?;
+                if let Set(_, by) = shape
+                    && !is_in_order(items, by)
+                {
+                    return invalid(format!("{at} is not in order, or has something twice"));
                 }
                 true
             }
@@ -713,6 +781,25 @@ impl Walk {
     }
 }
 
+/// Whether `items` are in the order of their bytes, or of those of the fields `by`, with none
+/// twice.
+fn is_in_order(items: &[Value], by: &[&str]) -> bool {
+    let is_before = |a: &Value, b: &Value| match by {
+        [] => a.as_str() < b.as_str(),
+        by => {
+            let of = |item: &Value, name: &&str| item.str_field(name).map(str::to_owned);
+            by.iter()
+                .map(|name| of(a, name))
+                .lt(by.iter().map(|name| of(b, name)))
+        }
+    };
+    items.is_sorted_by(is_before)
+}
+
+fn is_base64(text: &str) -> bool {
+    base64::decode(text).is_some_and(|bytes| !bytes.is_empty())
+}
+
 fn is_path(path: &str) -> bool {
     path.split('/').all(|name| check_name(name).is_ok())
 }
@@ -733,7 +820,7 @@ fn shape_at<'f>(fields: impl Iterator<Item = &'f Field>, path: &str) -> Option<&
         shape = inner;
     }
     if is_list {
-        let List(item) = shape else {
+        let (List(item) | Set(item, _)) = shape else {
             return None;
         };
         shape = item;
@@ -750,7 +837,7 @@ fn is_known_value(shape: &Shape, value: &str) -> bool {
         One(known) => known.contains(&value),
         Scope => value == "all",
         Command => value == "avcs:notes/1",
-        OrNull(shape) | List(shape) => is_known_value(shape, value),
+        OrNull(shape) | List(shape) | Set(shape, _) => is_known_value(shape, value),
         _ => false,
     }
 }
@@ -824,7 +911,7 @@ fn check(record: &Value, only_used: bool) -> Checked {
         "sig" => !owner::is_unsigned(name),
         _ => true,
     };
-    let known = [COMMON, kind.signer, kind.fields];
+    let known = [COMMON, kind.signer.fields(), kind.fields];
     let known = || known.into_iter().flatten().filter(is_own);
     check_must(map, known)?;
     if only_used {
@@ -832,22 +919,18 @@ fn check(record: &Value, only_used: bool) -> Checked {
     }
     let mut walk = Walk {
         is_closed: kind.is_closed,
-        oids: BTreeSet::new(),
+        ..Walk::default()
     };
     walk.fields(map, known(), "")?;
-    check_refs(map, &walk.oids, kind.is_closed)?;
-    let signers =
-        ["serverKeyOid", "by"].map(|name| map.get(name).is_some_and(|v| *v != Value::Null));
-    if !kind.signer.is_empty() && signers[0] == signers[1] {
-        return invalid("not exactly one of serverKeyOid and by");
-    }
+    kind.signer.check(map)?;
+    check_refs(map, &walk)?;
     (kind.rules)(map)
 }
 
 /// Whether the oid that is written in a record of the kind `kind`, if one is, is its own.
 fn check_oid(kind: &str, map: &Map) -> Checked {
     match map.get("oid") {
-        None | Some(Value::Null) => Ok(()),
+        None => Ok(()),
         Some(oid) if oid.as_str() == Some(&avcs_core::compute_oid(kind, map)?) => Ok(()),
         Some(_) => invalid("it has another oid"),
     }
@@ -870,17 +953,33 @@ fn is_ref((oid, digest): (&String, &Value)) -> bool {
     is_in_refs(oid) && digest.as_str().is_some_and(fits)
 }
 
-/// Whether `refs` has each of `oids` that it has to name. It may have others, as what is not known
-/// here can refer to something, too, unless the record `is_closed`.
-fn check_refs(map: &Map, oids: &BTreeSet<String>, is_closed: bool) -> Checked {
+/// Whether `refs` has each oid in the record that it has to name, with the hash that is written
+/// next to it if one is. It may have others, as what is not known here can refer to something,
+/// too, unless the record is closed.
+fn check_refs(map: &Map, walk: &Walk) -> Checked {
     let refs = map.get("refs").and_then(Value::as_obj);
-    let is_there = |oid: &String| refs.is_some_and(|refs| refs.contains_key(oid));
-    if let Some(oid) = oids.iter().find(|oid| is_in_refs(oid) && !is_there(oid)) {
+    let digest_of = |oid: &String| refs.and_then(|refs| refs.get(oid)).and_then(Value::as_str);
+    let mut to_name = walk.oids.iter().filter(|oid| is_in_refs(oid));
+    if let Some(oid) = to_name.find(|oid| digest_of(oid).is_none()) {
         return invalid(format!("refs does not have {oid}"));
     }
+    let differs = |(oid, digest): &&(String, String)| {
+        walk.oids.contains(oid) && is_in_refs(oid) && digest_of(oid) != Some(digest)
+    };
+    if let Some((oid, _)) = walk.digests.iter().find(differs) {
+        return invalid(format!("refs has another hash of {oid}"));
+    }
     let mut named = refs.into_iter().flat_map(Map::keys);
-    match named.find(|oid| is_closed && !oids.contains(*oid)) {
+    match named.find(|oid| walk.is_closed && !walk.oids.contains(*oid)) {
         Some(oid) => invalid(format!("refs has {oid}, which nothing else in it names")),
+        None => Ok(()),
+    }
+}
+
+/// Refuse fields that the kind does not have, even as null.
+fn check_absent(map: &Map, names: &[&str]) -> Checked {
+    match names.iter().find(|name| map.contains_key(**name)) {
+        Some(name) => invalid(format!("{name} does not belong here")),
         None => Ok(()),
     }
 }
@@ -900,26 +999,17 @@ fn text<'m>(map: &'m Map, name: &str) -> &'m str {
     map.get(name).and_then(Value::as_str).unwrap_or_default()
 }
 
-/// Whether the texts in `name` are in the order of their bytes, each there once.
-fn check_order(map: &Map, name: &str) -> Checked {
-    match list(map, name).is_sorted_by(|a, b| a.as_str() < b.as_str()) {
-        true => Ok(()),
-        false => invalid(format!("{name} is not in order, or has something twice")),
-    }
-}
-
 /// How many operations a change may have.
 const MOST_OPS: usize = 5000;
 
 fn change_rules(map: &Map) -> Checked {
-    if !(1..=MOST_OPS).contains(&list(map, "ops").len()) {
-        return invalid("ops has none or too many");
+    match (1..=MOST_OPS).contains(&list(map, "ops").len()) {
+        true => Ok(()),
+        false => invalid("ops has none or too many"),
     }
-    check_order(map, "deletes")
 }
 
 fn commit_rules(map: &Map) -> Checked {
-    check_order(map, "deletes")?;
     let is_first = map.get("seq").and_then(Value::as_int) == Some(0);
     for name in ["prev", "testRun"] {
         if is_null(map, name) != is_first {
@@ -1053,10 +1143,6 @@ fn returned_rules(map: &Map) -> Checked {
     if (text(map, "reason") == "conflict") == conflicts.is_empty() {
         return invalid("conflicts are there if they are the reason and only then");
     }
-    let key = |c: &Value| ["path", "kind"].map(|name| c.str_field(name).map(str::to_owned));
-    if !conflicts.is_sorted_by(|a, b| key(a) < key(b)) {
-        return invalid("the conflicts are not in order, or one is there twice");
-    }
     for conflict in conflicts.iter().filter_map(Value::as_obj) {
         let regions = list(conflict, "regions");
         if (text(conflict, "kind") == "lines") == regions.is_empty() {
@@ -1075,16 +1161,7 @@ fn returned_rules(map: &Map) -> Checked {
     Ok(())
 }
 
-/// Approvals are left out if there are none.
-fn check_approvals(map: &Map) -> Checked {
-    match is_null(map, "approvals") || !list(map, "approvals").is_empty() {
-        true => Ok(()),
-        false => invalid("approvals has none"),
-    }
-}
-
 fn grant_rules(map: &Map) -> Checked {
-    check_approvals(map)?;
     // This version cannot check who set it.
     match is_null(map, "limit") {
         true => Ok(()),
@@ -1093,14 +1170,13 @@ fn grant_rules(map: &Map) -> Checked {
 }
 
 fn revoke_rules(map: &Map) -> Checked {
-    check_approvals(map)?;
     let Some(target) = map.get("target").and_then(Value::as_obj) else {
         return invalid("no target");
     };
     let mode = text(map, "mode");
-    let keys: BTreeSet<_> = list(target, "keys").iter().map(Value::as_str).collect();
-    if keys.is_empty() || keys.len() != list(target, "keys").len() {
-        return invalid("target.keys has none, or one twice");
+    let keys = list(target, "keys");
+    if keys.is_empty() {
+        return invalid("target.keys has none");
     }
     if matches!(mode, "below" | "single") && keys.len() != 1 {
         return invalid("more than one key at once");
@@ -1163,46 +1239,4 @@ pub fn ops_digest<'d>(digests: impl IntoIterator<Item = &'d str>) -> String {
 pub fn signed_text(kind: &str, record: &Map) -> Result<String, RecordError> {
     let digest = compute_digest(kind, record)?;
     Ok(format!("avcs/2:{kind}:{digest}"))
-}
-
-/// The text that a runner signs for the job `at` of the test run `record`.
-pub fn runner_result_text(record: &Map, at: usize) -> Result<String, RecordError> {
-    const OF_RUN: &[&str] = &[
-        "repoId",
-        "ticket",
-        "attempt",
-        "scope",
-        "purpose",
-        "baseCommit",
-        "changes",
-        "treeOid",
-        "treeDigest",
-    ];
-    const OF_JOB: &[&str] = &[
-        "name",
-        "runner",
-        "runnerOwner",
-        "inputsDigest",
-        "runsOn",
-        "image",
-        "needs",
-        "configOid",
-        "place",
-        "isolation",
-        "result",
-        "steps",
-        "logOid",
-    ];
-    let Some(job) = list(record, "jobs").get(at).and_then(Value::as_obj) else {
-        return invalid("no such job");
-    };
-    let mut result = Map::new();
-    for (from, names) in [(record, OF_RUN), (job, OF_JOB)] {
-        for name in names {
-            let value = from.get(*name).cloned().unwrap_or(Value::Null);
-            result.insert((*name).to_owned(), value);
-        }
-    }
-    let digest = sha256_hex(canonicalize(&Value::Obj(result))?);
-    Ok(format!("avcs/2:runner_result:{digest}"))
 }

@@ -6,19 +6,22 @@ const LIST: Shape = Oid(&["owner_list"]);
 const RECOVERY: Shape = Oid(&["owner_recovery"]);
 const ALGS: &[&str] = &["ES256", "Ed25519"];
 
-const KEYS: Shape = List(&Obj(&[
-    Field("id", Text(LONG), REQUIRED),
-    Field("kind", One(&["passkey", "backup"]), REQUIRED),
-    Field("alg", One(ALGS), REQUIRED),
-    Field("publicKey", AnyKey, REQUIRED),
-    Field("rpId", Text(LONG), OPTIONAL),
-    Field("synced", Bool, OPTIONAL),
-]));
+const KEYS: Shape = Set(
+    &Obj(&[
+        Field("id", Text(LONG), REQUIRED),
+        Field("kind", One(&["passkey", "backup"]), REQUIRED),
+        Field("alg", One(ALGS), REQUIRED),
+        Field("publicKey", AnyKey, REQUIRED),
+        Field("rpId", Host, OPTIONAL),
+        Field("synced", Bool, OPTIONAL),
+    ]),
+    &["publicKey"],
+);
 const PLACE: Shape = One(&["separate", "same_computer", "unknown"]);
 const ACCOUNT: Shape = Obj(&[
     Field("serverId", Hex32, REQUIRED),
     // A server without accounts has none.
-    Field("account", Account, OPTIONAL),
+    Field("account", Hex32, OPTIONAL),
 ]);
 
 pub(super) const KEYS_FIELDS: &[Field] = &[
@@ -72,7 +75,7 @@ pub(super) const RECOVERY_FIELDS: &[Field] = &[
     Field("requestDigest", Digest, REQUIRED),
     Field("listOid", LIST, REQUIRED),
     Field("prev", OrNull(&RECOVERY), REQUIRED),
-    Field("factors", List(&Text(LONG)), REQUIRED),
+    Field("factors", Set(&Text(LONG), &[]), REQUIRED),
     Field("nonce", Hex32, REQUIRED),
 ];
 
@@ -102,19 +105,11 @@ pub(super) fn check_used(kind: &str, map: &Map) -> Checked {
     }
 }
 
-/// Refuse fields that say who signed, or for which repository, where something else does.
-fn check_absent(map: &Map, names: &[&str]) -> Checked {
-    match names.iter().find(|name| !is_null(map, name)) {
-        Some(name) => invalid(format!("{name} does not belong here")),
-        None => Ok(()),
-    }
-}
-
 /// `publicKey` is a key for `alg`.
 fn check_alg(key: &Map) -> Checked {
-    match is_p256_pem(text(key, "publicKey")) == (text(key, "alg") == "ES256") {
-        true => Ok(()),
-        false => invalid("a publicKey is not one for its alg"),
+    match RecordKey::from_pem(text(key, "publicKey")) {
+        Some(public) if public.alg() == text(key, "alg") => Ok(()),
+        _ => invalid("a publicKey is not one for its alg"),
     }
 }
 
@@ -123,6 +118,7 @@ fn check_keys(map: &Map) -> Checked {
     if keys.len() < 2 {
         return invalid("fewer than two keys");
     }
+    let mut ids = BTreeSet::new();
     for key in keys.iter().filter_map(Value::as_obj) {
         check_alg(key)?;
         let is_passkey = text(key, "kind") == "passkey";
@@ -134,23 +130,31 @@ fn check_keys(map: &Map) -> Checked {
         }
         let id = text(key, "id");
         let is_right = match is_passkey {
-            true => bytes(id).is_some_and(|bytes| !bytes.is_empty()),
+            true => is_base64(id),
             false => id == sha256_hex(text(key, "publicKey")),
         };
         if !is_right {
             return invalid("the id of a key is not that of its credential, or not its hash");
         }
+        if !ids.insert(id) {
+            return invalid("two keys have the same id");
+        }
     }
-    match keys.is_sorted_by(|a, b| a.str_field("publicKey") < b.str_field("publicKey")) {
+    Ok(())
+}
+
+/// The first list, and no other, has the number 0 and follows none.
+fn check_first(map: &Map) -> Checked {
+    let is_first = map.get("seq").and_then(Value::as_int) == Some(0);
+    match is_null(map, "prev") == is_first {
         true => Ok(()),
-        false => invalid("the keys are not in order, or one is there twice"),
+        false => invalid("prev is null if seq is 0 and only then"),
     }
 }
 
 pub(super) fn keys_rules(map: &Map) -> Checked {
-    check_absent(map, &["by"])?;
+    check_first(map)?;
     check_keys(map)?;
-    check_order(map, "approvals")?;
     let approvals = list(map, "approvals").len();
     if is_null(map, "releaseOid") == (approvals == 0) {
         return invalid("there are approvals, or a releaseOid, and not both");
@@ -162,9 +166,9 @@ pub(super) fn keys_rules(map: &Map) -> Checked {
 }
 
 pub(super) fn list_rules(map: &Map) -> Checked {
-    check_absent(map, &["sig", "by", "serverKeyOid", "repoId"])?;
+    check_absent(map, &["sig", "repoId"])?;
+    check_first(map)?;
     check_keys(map)?;
-    check_order(map, "approvals")?;
     let approvals = list(map, "approvals").len();
     if approvals == 0 {
         return invalid("no approvals");
@@ -194,7 +198,7 @@ fn check_request(map: &Map) -> Checked {
 }
 
 pub(super) fn approval_rules(map: &Map) -> Checked {
-    check_absent(map, &["sig", "by", "serverKeyOid", "repoId"])?;
+    check_absent(map, &["sig", "repoId"])?;
     check_request(map)?;
     let is_passkey = !is_null(map, "authenticatorData");
     if is_null(map, "clientDataJSON") == is_passkey || is_null(map, "origin") != is_passkey {
@@ -206,9 +210,8 @@ pub(super) fn approval_rules(map: &Map) -> Checked {
 }
 
 pub(super) fn recovery_rules(map: &Map) -> Checked {
-    check_absent(map, &["by", "serverKeyOid", "repoId"])?;
+    check_absent(map, &["repoId"])?;
     check_request(map)?;
-    check_order(map, "factors")?;
     let follows_a_start = matches!(text(map, "step"), "cancel" | "finish");
     match is_null(map, "prev") != follows_a_start {
         true => Ok(()),

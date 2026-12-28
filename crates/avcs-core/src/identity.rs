@@ -164,13 +164,8 @@ const P256_PREFIX: [u8; 26] = [
     0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
 ];
 
-/// Whether `pem` is a P-256 public key, as passkeys have, in the one way of writing it: SPKI,
-/// lines of 64 characters that end with LF, and an uncompressed point.
-pub fn is_p256_pem(pem: &str) -> bool {
-    p256_key(pem).is_some()
-}
-
-/// The key in a PEM that [`is_p256_pem`].
+/// The key in `pem` if it is a P-256 public key, as passkeys have, in the one way of writing it:
+/// SPKI, lines of 64 characters that end with LF, and an uncompressed point.
 pub(crate) fn p256_key(pem: &str) -> Option<p256::PublicKey> {
     let body = pem
         .strip_prefix("-----BEGIN PUBLIC KEY-----\n")?

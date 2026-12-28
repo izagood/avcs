@@ -17,7 +17,15 @@ const ACTOR: Shape = Obj(&[
 const EACH: &[Field] = &[
     Field("type", Text(LONG), REQUIRED),
     Field("oid", Text(LONG), OPTIONAL),
-    Field("sig", Signature, OPTIONAL),
+    Field(
+        "sig",
+        Obj(&[
+            Field("keyId", Text(LONG), REQUIRED),
+            Field("alg", Text(LONG), REQUIRED),
+            Field("sig", Text(LONG), REQUIRED),
+        ]),
+        OPTIONAL,
+    ),
     Field("must", TEXTS, OPTIONAL),
     // Without it a short secret in a text could be found from the oid.
     Field("salt", Hex32, REQUIRED),
@@ -130,44 +138,78 @@ pub fn check_for_change(object: &Value) -> Checked {
         "session" => (SESSION, |_| Ok(())),
         _ => return invalid(format!("a change does not refer to the kind {name:?} so")),
     };
-    if let Some(oid) = object.str_field("oid")
-        && oid != avcs_core::compute_oid(name, map)?
-    {
-        return invalid("it has another oid");
+    if !is_null(map, "oid") {
+        check_oid(name, map)?;
     }
     let known = || EACH.iter().chain(fields);
     check_must(map, known)?;
     let mut walk = Walk {
-        is_closed: false,
-        oids: BTreeSet::new(),
+        is_lenient: true,
+        ..Walk::default()
     };
     walk.fields(map, known(), "")?;
     rules(map)
 }
 
+/// The fields of the body of an operation that not every kind of it has.
+const BODY: &[&str] = &[
+    "path",
+    "fromPath",
+    "blobOid",
+    "baseBlobOid",
+    "mode",
+    "entryKind",
+];
+
 fn operation_rules(map: &Map) -> Checked {
-    if !is_null(map, "imported") {
+    if map.contains_key("imported") {
         return invalid("imported is not named in must");
     }
-    let Some(body) = map.get("body").and_then(Value::as_obj) else {
-        return invalid("no body");
+    if map.get("private") == Some(&Value::Bool(true)) {
+        return invalid("what is private does not go into a change");
+    }
+    let (Some(body), Some(target)) = (
+        map.get("body").and_then(Value::as_obj),
+        map.get("target").and_then(Value::as_obj),
+    ) else {
+        return invalid("no body or no target");
     };
-    let needs: &[&str] = match text(body, "kind") {
-        "put_file" | "edit_file" => &["path", "blobOid", "mode", "entryKind"],
-        "delete_file" => &["path"],
-        "rename_file" => &["path", "fromPath"],
-        _ => &[],
+    let kind = text(body, "kind");
+    // What it has to have, and what it may have.
+    let (needs, may): (&[&str], &[&str]) = match kind {
+        "put_file" => (&["path", "blobOid", "mode", "entryKind"], &[]),
+        "edit_file" => (&["path", "blobOid", "mode", "entryKind"], &["baseBlobOid"]),
+        "delete_file" => (&["path"], &[]),
+        "rename_file" => (&["path", "fromPath"], &[]),
+        _ => (&[], &["path"]),
     };
-    match needs.iter().find(|name| is_null(body, name)) {
-        Some(name) => invalid(format!("body.{name} is missing")),
-        None => Ok(()),
+    for name in BODY {
+        match body.get(*name) {
+            None if needs.contains(name) => return invalid(format!("body.{name} is missing")),
+            None => {}
+            Some(Value::Null) => return invalid(format!("body.{name} is null")),
+            Some(_) if needs.contains(name) || may.contains(name) => {}
+            Some(_) => return invalid(format!("body.{name} is not for {kind}")),
+        }
+    }
+    let path = match kind {
+        "note" => return Ok(()),
+        "rename_file" => text(body, "fromPath"),
+        _ => text(body, "path"),
+    };
+    match text(target, "entityId") == path {
+        true => Ok(()),
+        false => invalid("target.entityId is another path than that of the body"),
     }
 }
 
 fn intent_rules(map: &Map) -> Checked {
-    let words = text(map, "wordsOid");
-    match !words.is_empty() && words == text(map, "maskedWordsOid") {
-        true => invalid("the masked words are the words"),
+    let [words, masked] = ["wordsOid", "maskedWordsOid"].map(|name| map.get(name));
+    if [words, masked].contains(&Some(&Value::Null)) {
+        return invalid("wordsOid or maskedWordsOid is null, and is not left out");
+    }
+    match masked.is_some() && (words.is_none() || words == masked) {
+        true => invalid("the masked words are the words, or there are no words"),
         false => Ok(()),
     }
 }
@@ -182,7 +224,9 @@ pub fn check_salt(blob: &Value) -> Checked {
 }
 
 /// Check that `masked`, a copy of the text `original` without its secrets, has a salt of its own.
+/// The original needs one, too.
 pub fn check_masked(original: &Value, masked: &Value) -> Checked {
+    check_salt(original)?;
     check_salt(masked)?;
     match original.str_field("salt") == masked.str_field("salt") {
         true => invalid("the masked text has the salt of the original"),

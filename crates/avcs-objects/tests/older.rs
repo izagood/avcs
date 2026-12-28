@@ -114,6 +114,13 @@ fn an_older_kind_says_what_it_needs_too() {
             wrong(&with(&value, "salt", salt));
         }
         wrong(&with(&value, "oid", Some(r#""x""#)));
+        // The signature is that of the older kinds.
+        let signature = r#"{"keyId":"k","alg":"ed25519","sig":"s"}"#;
+        assert_eq!(
+            check_for_change(&with(&value, "sig", Some(signature))),
+            Ok(())
+        );
+        wrong(&with(&value, "sig", Some(r#""s""#)));
         // Before what it says that it needs.
         let must = with(&value, "must", Some(r#"["x"]"#));
         wrong(&with(&must, "oid", Some(r#""x""#)));
@@ -167,6 +174,63 @@ fn an_operation_tells_what_becomes_of_the_file() {
     wrong(&with(&moved, "body.path", Some(r#""../a""#)));
     let note = with(&operation(), "body", Some(r#"{"kind":"note"}"#));
     assert_eq!(check_for_change(&note), Ok(()));
+    let edit = with(&operation(), "body.kind", Some(r#""edit_file""#));
+    assert_eq!(check_for_change(&edit), Ok(()));
+    let edit = with(&edit, "body.baseBlobOid", Some(r#""""#));
+    assert_eq!(check_for_change(&edit), Ok(()));
+    wrong(&with(&edit, "body.baseBlobOid", Some("null")));
+
+    // A field that is known, but not for such an operation, and one that is not known.
+    let delete = with(
+        &operation(),
+        "body",
+        Some(r#"{"kind":"delete_file","path":"a/run.sh"}"#),
+    );
+    assert_eq!(check_for_change(&delete), Ok(()));
+    let blob = r#""blob_00000000000000000000000000000000""#;
+    for (value, name, to) in [
+        (&operation(), "fromPath", r#""a""#),
+        (&operation(), "baseBlobOid", blob),
+        (&moved, "blobOid", blob),
+        (&moved, "mode", r#""exec""#),
+        (&delete, "blobOid", blob),
+        (&note, "fromPath", r#""a""#),
+    ] {
+        let path = format!("body.{name}");
+        for to in [to, "null"] {
+            let odd = with(value, &path, Some(to));
+            wrong(&odd);
+            wrong(&with(&odd, "must", Some(&format!(r#"["{path}"]"#))));
+            newer(&with(&odd, "must", Some(r#"["rule:x/1"]"#)), "rule:x/1");
+        }
+    }
+    for to in ["1", "null"] {
+        let odd = with(&moved, "body.x", Some(to));
+        assert_eq!(check_for_change(&odd), Ok(()));
+        newer(&with(&odd, "must", Some(r#"["body.x"]"#)), "body.x");
+    }
+}
+
+#[test]
+fn an_operation_is_about_the_file_that_it_changes() {
+    let entity = |value: &Value, to: &str| with(value, "target.entityId", Some(to));
+    wrong(&entity(&operation(), r#""a/other""#));
+    let moved = example("an operation that moves a file");
+    assert_eq!(
+        moved.get("target").unwrap().str_field("entityId"),
+        Some("a/run.sh")
+    );
+    wrong(&entity(&moved, r#""b/run.sh""#));
+    let note = with(&operation(), "body", Some(r#"{"kind":"note","path":"b"}"#));
+    assert_eq!(check_for_change(&entity(&note, r#""c""#)), Ok(()));
+
+    // Others cannot check what is private.
+    wrong(&with(&operation(), "private", Some("true")));
+    assert_eq!(
+        check_for_change(&with(&operation(), "private", Some("false"))),
+        Ok(())
+    );
+    wrong(&with(&operation(), "imported", Some("null")));
 }
 
 #[test]
@@ -175,6 +239,14 @@ fn an_intent_and_a_session_tell_where_they_are_from() {
     wrong(&with(&intent, "by", None));
     let words = format!("{:?}", intent.str_field("wordsOid").unwrap());
     wrong(&with(&intent, "maskedWordsOid", Some(&words)));
+    // The masked words alone cannot be compared with anything.
+    wrong(&with(&intent, "wordsOid", None));
+    let bare = with(&intent, "maskedWordsOid", None);
+    assert_eq!(check_for_change(&bare), Ok(()));
+    assert_eq!(check_for_change(&with(&bare, "wordsOid", None)), Ok(()));
+    for name in ["wordsOid", "maskedWordsOid"] {
+        wrong(&with(&intent, name, Some("null")));
+    }
     wrong(&with(&example("a session"), "conversation", None));
 }
 
@@ -187,6 +259,7 @@ fn a_text_has_a_salt_and_its_masked_copy_another() {
     let bare = with(&words, "salt", None);
     assert!(check_salt(&bare).is_err());
     assert!(check_masked(&words, &bare).is_err());
+    assert!(check_masked(&bare, &masked).is_err());
     assert!(check_salt(&with(&words, "salt", Some(r#""x""#))).is_err());
     assert!(check_salt(&operation()).is_err());
 }

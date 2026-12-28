@@ -8,7 +8,7 @@ use avcs_core::signature::{RecordKey, SignatureBytes};
 use avcs_core::value::Map;
 use avcs_core::{Value, base64, compute_digest, sha256, sha256_hex};
 
-use crate::record::{RecordError, signed_text};
+use crate::record::{RecordError, host_of, signed_text};
 
 type Checked = Result<(), RecordError>;
 
@@ -365,28 +365,11 @@ fn check_passkey(
         return invalid("approved inside a page of another origin");
     }
     let origin = text(client, "origin")?;
-    if !is_at_host(origin, rp_id) {
+    if host_of(origin) != Some(rp_id) {
         return invalid("the origin is not https at the rpId of the key");
     }
 
     signed.extend(sha256(&client_json));
     check(key, &signed, map, "signature")?;
     Ok(origin.to_owned())
-}
-
-/// Whether `origin` is `https://host` or that with a port, as a browser writes it.
-fn is_at_host(origin: &str, host: &str) -> bool {
-    let is_label = |label: &str| {
-        let fits = |b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-');
-        !label.is_empty() && label.bytes().all(fits)
-    };
-    let rest = origin
-        .strip_prefix("https://")
-        .and_then(|at| at.strip_prefix(host));
-    let is_port = |port: &str| {
-        let number = port.parse::<u16>();
-        number.is_ok_and(|n| n != 0 && n != 443 && n.to_string() == port)
-    };
-    let fits = |rest: &str| rest.is_empty() || rest.strip_prefix(':').is_some_and(is_port);
-    host.split('.').all(is_label) && rest.is_some_and(fits)
 }
