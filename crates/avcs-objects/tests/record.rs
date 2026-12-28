@@ -6,6 +6,11 @@ use avcs_objects::record::*;
 
 const KEY: &str = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=\n-----END PUBLIC KEY-----\n";
 
+fn other_key() -> String {
+    let point = "PUAXw+hDiVqStwqnTRt+vJyYLM8uxJaMwM1V8Sr0Zgw=";
+    KEY.replace("11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=", point)
+}
+
 fn digest(name: &str) -> String {
     sha256_hex(name)
 }
@@ -18,6 +23,7 @@ fn oid(kind: &str) -> String {
 /// what has to be there.
 fn record(text: &str) -> Value {
     let mut text = text.replace("KEY", &KEY.replace('\n', "\\n"));
+    text = text.replace("OTHER", &other_key().replace('\n', "\\n"));
     let mut refs = Vec::new();
     for kind in [
         "blob",
@@ -35,6 +41,8 @@ fn record(text: &str) -> Value {
         "server_key",
         "grant",
         "git_import",
+        "owner_approval",
+        "server_member",
     ] {
         let short = format!("<{kind}>");
         if text.contains(&short)
@@ -158,6 +166,25 @@ fn git_import() -> String {
     )
 }
 
+fn grant() -> String {
+    format!(
+        r#"{{"type":"grant","key":"KEY","can":["read","write"],"parent":"<grant>","replaces":null,"nonce":"$32",
+        "serverKeyOid":null,"by":"KEY",{END}}}"#
+    )
+}
+
+fn revoke() -> String {
+    format!(
+        r#"{{"type":"revoke","target":{{"keys":["KEY"]}},"mode":"single","nonce":"$32","serverKeyOid":null,"by":"KEY",{END}}}"#
+    )
+}
+
+fn server_member() -> String {
+    r#"{"type":"server_member","serverId":"s","step":"add","key":"KEY","parent":null,"nonce":"$32","by":"KEY",
+        "createdAt":"2026-12-29T00:00:00.000Z"}"#
+        .to_owned()
+}
+
 /// One of each kind, and what else there is of some.
 fn all() -> Vec<String> {
     vec![
@@ -172,6 +199,9 @@ fn all() -> Vec<String> {
         lines(&region("[0,1]", "[0,2]", "[3,3]")),
         proposal(),
         git_import(),
+        grant(),
+        revoke(),
+        server_member(),
     ]
 }
 
@@ -224,10 +254,10 @@ fn what_follows_the_rules_is_right() {
 fn must_is_looked_at_first() {
     for text in all() {
         // Known names only.
-        right(&plus(&text, r#""must":["repoId"]"#));
+        right(&plus(&text, r#""must":["refs"]"#));
         for name in ["x", "jobs[].x", "scope=x", "rule:x/1"] {
             // Whatever else is wrong with it.
-            let broken = with(&text, r#""repoId":"r""#, r#""x":1,"repoId":5"#);
+            let broken = plus(&text, r#""x":1,"refs":5"#);
             newer(&plus(&broken, &format!(r#""must":["{name}"]"#)), &[name]);
         }
         for must in [
@@ -300,7 +330,11 @@ fn a_value_that_is_not_known_is_refused() {
 #[test]
 fn every_record_names_its_repository_signer_and_refs() {
     for text in all() {
-        wrong(&with(&text, r#""repoId":"r""#, r#""x":1"#));
+        if text.contains(r#""type":"server_member""#) {
+            wrong(&with(&text, r#""serverId":"s""#, r#""x":1"#));
+        } else {
+            wrong(&with(&text, r#""repoId":"r""#, r#""x":1"#));
+        }
         // Both, or none.
         let is_server = record(&text).str_field("serverKeyOid").is_some();
         if is_server {
@@ -634,4 +668,67 @@ fn what_is_signed_names_the_kind_and_the_whole_hash() {
     let both = ops_digest([a.as_str(), b.as_str()]);
     assert_eq!(both, sha256_hex(format!("avcs/2:ops:{a}\n{b}\n")));
     assert_ne!(both, ops_digest([b.as_str(), a.as_str()]));
+}
+
+#[test]
+fn a_grant_has_a_limit_only_for_a_newer_version() {
+    let text = grant();
+    right(&with(&text, r#""<grant>""#, "null"));
+    wrong(&with(&text, r#""parent":"<grant>","#, ""));
+    wrong(&with(&text, r#""write""#, r#""own""#));
+    wrong(&with(&text, r#""nonce":"$32","#, ""));
+    wrong(&plus(&text, r#""expiresAt":"tomorrow""#));
+    newer(&plus(&text, r#""limit":["read"]"#), &["limit"]);
+}
+
+#[test]
+fn a_revoke_names_keys_as_its_mode_says() {
+    let text = revoke();
+    let mode = |mode: &str| with(&text, "single", mode);
+    right(&mode("below"));
+    right(&plus(&mode("below"), r#""keep":["KEY"]"#));
+    wrong(&plus(&text, r#""keep":["KEY"]"#));
+    wrong(&with(&text, r#"["KEY"]"#, r#"["<grant>"]"#));
+    wrong(&with(&text, r#"["KEY"]"#, "[]"));
+    let two = r#"["KEY","OTHER"]"#;
+    wrong(&with(&mode("below"), r#"["KEY"]"#, two));
+    let account = with(
+        &mode("account"),
+        r#"["KEY"]"#,
+        &format!(r#"{two},"account":"a""#),
+    );
+    right(&account);
+    wrong(&with(&account, r#"account""#, r#"single""#));
+    wrong(&mode("account"));
+    wrong(&mode("owner"));
+    let owner = plus(&mode("owner"), r#""approvals":["<owner_approval>"]"#);
+    wrong(&owner);
+    let owner = with(
+        &owner,
+        r#""serverKeyOid":null,"by":"KEY""#,
+        r#""serverKeyOid":"<server_key>","by":null"#,
+    );
+    right(&owner);
+    right(&with(&owner, r#"["KEY"]"#, two));
+}
+
+#[test]
+fn a_record_that_nobody_vouches_for_stops_nothing() {
+    for kind in [
+        "hide",
+        "revoke",
+        "erase",
+        "server_key",
+        "owner_keys",
+        "owner_approval",
+        "owner_recovery",
+    ] {
+        assert_eq!(halt(kind, false, false), Halt::Record, "{kind}");
+        assert_eq!(halt(kind, false, true), Halt::Receiving, "{kind}");
+        assert_eq!(halt(kind, true, false), Halt::Commits, "{kind}");
+    }
+    for kind in ["change", "grant", "returned", "proposal"] {
+        assert_eq!(halt(kind, false, true), Halt::Record, "{kind}");
+        assert_eq!(halt(kind, true, true), Halt::Commits, "{kind}");
+    }
 }

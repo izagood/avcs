@@ -338,6 +338,53 @@ const GIT_IMPORT_FIELDS: &[Field] = &[
     Field("nonce", Hex32, REQUIRED),
 ];
 
+const CAN: &[&str] = &[
+    "read",
+    "write",
+    "invite",
+    "hide",
+    "proposals",
+    "mirror",
+    "settings",
+];
+const APPROVALS: Shape = List(&Oid(&["owner_approval"]));
+const GRANT_FIELDS: &[Field] = &[
+    Field("key", Key, REQUIRED),
+    Field("can", List(&One(CAN)), REQUIRED),
+    Field("limit", List(&One(CAN)), OPTIONAL),
+    Field("parent", OrNull(&Oid(&["grant"])), REQUIRED),
+    Field("replaces", Oid(&["grant"]), OPTIONAL),
+    Field("approvals", APPROVALS, OPTIONAL),
+    Field("account", Text(LONG), OPTIONAL),
+    Field("expiresAt", Time, OPTIONAL),
+    Field("nonce", Hex32, REQUIRED),
+];
+const REVOKE_FIELDS: &[Field] = &[
+    Field(
+        "target",
+        Obj(&[
+            Field("keys", List(&Key), REQUIRED),
+            Field("account", Text(LONG), OPTIONAL),
+        ]),
+        REQUIRED,
+    ),
+    Field(
+        "mode",
+        One(&["below", "single", "account", "owner"]),
+        REQUIRED,
+    ),
+    Field("keep", List(&Key), OPTIONAL),
+    Field("approvals", APPROVALS, OPTIONAL),
+    Field("nonce", Hex32, REQUIRED),
+];
+const SERVER_MEMBER_FIELDS: &[Field] = &[
+    Field("serverId", Text(LONG), REQUIRED),
+    Field("step", One(&["add", "end"]), REQUIRED),
+    Field("key", Key, REQUIRED),
+    Field("parent", OrNull(&Oid(&["server_member"])), REQUIRED),
+    Field("nonce", Hex32, REQUIRED),
+];
+
 /// A kind of record: its own fields, who signs it, and what else holds for it.
 struct Kind {
     name: &'static str,
@@ -401,6 +448,27 @@ const KINDS: &[Kind] = &[
     Kind {
         name: "git_import",
         fields: GIT_IMPORT_FIELDS,
+        signer: BY_COMPUTER,
+        is_closed: false,
+        rules: |_| Ok(()),
+    },
+    Kind {
+        name: "grant",
+        fields: GRANT_FIELDS,
+        signer: BY_SERVER,
+        is_closed: false,
+        rules: grant_rules,
+    },
+    Kind {
+        name: "revoke",
+        fields: REVOKE_FIELDS,
+        signer: BY_SERVER,
+        is_closed: false,
+        rules: revoke_rules,
+    },
+    Kind {
+        name: "server_member",
+        fields: SERVER_MEMBER_FIELDS,
         signer: BY_COMPUTER,
         is_closed: false,
         rules: |_| Ok(()),
@@ -639,8 +707,13 @@ pub fn check_record(record: &Value) -> Checked {
     let Some(kind) = KINDS.iter().find(|kind| kind.name == name) else {
         return invalid(format!("the kind {name:?} is not known"));
     };
-    // A test run has two times of its own instead of the one.
-    let is_own = |field: &&Field| field.0 != "createdAt" || name != "test_run";
+    let is_own = |field: &&Field| match field.0 {
+        // A test run has two times of its own instead of the one.
+        "createdAt" => name != "test_run",
+        // A member of a server belongs to no repository.
+        "repoId" => name != "server_member",
+        _ => true,
+    };
     let known = [COMMON, kind.signer, kind.fields];
     let known = || known.into_iter().flatten().filter(is_own);
     check_must(map, |name| {
@@ -883,6 +956,70 @@ fn returned_rules(map: &Map) -> Checked {
         }
     }
     Ok(())
+}
+
+fn grant_rules(map: &Map) -> Checked {
+    // This version cannot check who set it.
+    match is_null(map, "limit") {
+        true => Ok(()),
+        false => Err(RecordError::Newer(vec!["limit".to_owned()])),
+    }
+}
+
+fn revoke_rules(map: &Map) -> Checked {
+    let Some(target) = map.get("target").and_then(Value::as_obj) else {
+        return invalid("no target");
+    };
+    let mode = text(map, "mode");
+    let keys: BTreeSet<_> = list(target, "keys").iter().map(Value::as_str).collect();
+    if keys.is_empty() || keys.len() != list(target, "keys").len() {
+        return invalid("target.keys has none, or one twice");
+    }
+    if matches!(mode, "below" | "single") && keys.len() != 1 {
+        return invalid("more than one key at once");
+    }
+    for (name, from, only) in [
+        ("target.account", is_null(target, "account"), "account"),
+        ("approvals", is_null(map, "approvals"), "owner"),
+        (
+            "the signature of the server",
+            is_null(map, "serverKeyOid"),
+            "owner",
+        ),
+    ] {
+        if from == (mode == only) {
+            return invalid(format!("{name} goes with the mode {only} and no other"));
+        }
+    }
+    match is_null(map, "keep") || mode == "below" {
+        true => Ok(()),
+        false => invalid("keep goes with the mode below"),
+    }
+}
+
+/// How much waits for a newer avcs because of one record that needs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Halt {
+    /// The commit that needs the record, and those after it. The ones before stay good.
+    Commits,
+    /// Nothing new is taken for the repository. What is there can still be worked on.
+    Receiving,
+    /// Only the record, which is passed over.
+    Record,
+}
+
+/// What waits if a record of the kind `kind` needs a newer avcs.
+///
+/// `is_needed` is whether a commit in the chain cannot be checked without it. `is_confirmed` is
+/// whether what is known already shows that who signed it may make it, or that the owner approved
+/// it. Without that nobody can stop a repository with it.
+pub fn halt(kind: &str, is_needed: bool, is_confirmed: bool) -> Halt {
+    let is_power = matches!(kind, "hide" | "revoke" | "erase" | "server_key");
+    match (is_needed, is_power || kind.starts_with("owner_")) {
+        (true, _) => Halt::Commits,
+        (false, true) if is_confirmed => Halt::Receiving,
+        (false, _) => Halt::Record,
+    }
 }
 
 /// The digest of the operations of a change, from the whole hash of each in their order.
