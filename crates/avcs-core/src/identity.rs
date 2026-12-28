@@ -144,6 +144,42 @@ impl PublicKey {
         RawSignature::from_slice(&base64::decode_lenient(sig_b64))
             .is_ok_and(|sig| self.0.verify(message.as_bytes(), &sig).is_ok())
     }
+
+    /// Whether `signature` is this key's signature of `message`, by the strict check: no part of
+    /// it may be written in a second way, and neither the key nor R may be weak.
+    pub(crate) fn verify_strict(&self, message: &[u8], signature: &[u8; 64]) -> bool {
+        let signature = RawSignature::from_bytes(signature);
+        self.0.verify_strict(message, &signature).is_ok()
+    }
+
+    /// Whether the bytes of the key are the one way of writing its point.
+    pub(crate) fn is_canonical(&self) -> bool {
+        self.0.to_edwards().compress().as_bytes() == self.0.as_bytes()
+    }
+}
+
+/// DER header of an SPKI P-256 public key; the uncompressed point of 65 bytes follows.
+const P256_PREFIX: [u8; 26] = [
+    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
+    0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+];
+
+/// The key in `pem` if it is a P-256 public key, as passkeys have, in the one way of writing it:
+/// SPKI, lines of 64 characters that end with LF, and an uncompressed point.
+pub(crate) fn p256_key(pem: &str) -> Option<p256::PublicKey> {
+    let body = pem
+        .strip_prefix("-----BEGIN PUBLIC KEY-----\n")?
+        .strip_suffix("\n-----END PUBLIC KEY-----\n")?;
+    let der = base64::decode_lenient(body);
+    // 91 bytes are 124 characters.
+    let text = base64::encode(&der);
+    let (first, second) = text.split_at_checked(64)?;
+    if body != format!("{first}\n{second}") {
+        return None;
+    }
+    let point = der.strip_prefix(&P256_PREFIX)?;
+    let is_whole = point.len() == 65;
+    is_whole.then(|| p256::PublicKey::from_sec1_bytes(point).ok())?
 }
 
 /// A trusted public key and the actor it belongs to.

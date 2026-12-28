@@ -8,6 +8,11 @@ pub fn encode(bytes: &[u8]) -> String {
     STANDARD.encode(bytes)
 }
 
+/// Decode what [`encode`] writes, and no other way of writing the same bytes.
+pub fn decode(s: &str) -> Option<Vec<u8>> {
+    STANDARD.decode(s).ok().filter(|bytes| encode(bytes) == s)
+}
+
 /// Decode the way Node's `Buffer.from(s, "base64")` does: both alphabets are accepted,
 /// padding is optional and anything else is skipped. It never fails.
 ///
@@ -49,5 +54,13 @@ mod tests {
         }
         assert_eq!(decode_lenient(""), b"");
         assert_eq!(encode(&[0xfb, 0xff]), "+/8=");
+    }
+
+    #[test]
+    fn strict_decoding_accepts_one_way_of_writing() {
+        assert_eq!(decode("+/8="), Some(vec![0xfb, 0xff]));
+        for s in ["-_8=", "+/8", "+/8=\n", "+/\n8=", "+/9=", "+/8==", "+*/8="] {
+            assert_eq!(decode(s), None, "{s:?}");
+        }
     }
 }

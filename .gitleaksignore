@@ -1,0 +1,7 @@
+# Fixed examples of signatures and of the texts they sign. None of these is a secret.
+# One line for each finding: commit:file:rule:line.
+a67241095fa07c9a8ba4007ba9cabe5785728969:spec/signature-vectors.json:generic-api-key:151
+a67241095fa07c9a8ba4007ba9cabe5785728969:spec/signature-vectors.json:generic-api-key:156
+a67241095fa07c9a8ba4007ba9cabe5785728969:spec/signature-vectors.json:generic-api-key:160
+a67241095fa07c9a8ba4007ba9cabe5785728969:spec/signature-vectors.json:generic-api-key:184
+a67241095fa07c9a8ba4007ba9cabe5785728969:spec/signature-vectors.json:generic-api-key:188
