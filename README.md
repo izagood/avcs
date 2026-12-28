@@ -361,10 +361,11 @@ avcs member add human:them --role maintainer --root-key ../root.pem --public-key
 
 This prints the fingerprint of the key. Before you send it to the server, compare it with them some other
 way than the one the key came by, such as on the phone: if somebody swapped the key, that person would
-become the maintainer. They see theirs, after the `=`, with:
+become the maintainer. They see theirs with this command (if it prints a `=`, the
+fingerprint is what comes after it):
 
 ```bash
-avcs key show human:them | openssl pkey -pubin -outform DER | openssl dgst -sha256
+avcs key show human:them | grep -v -e ----- | openssl base64 -d | openssl dgst -sha256
 ```
 
 If it is the same, run `avcs sync`. If not, run `avcs member revoke human:them --root-key ../root.pem`
