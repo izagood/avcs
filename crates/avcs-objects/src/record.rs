@@ -36,6 +36,9 @@ pub enum RecordError {
     /// It needs a newer version of avcs, for the parts that are named. Nothing is wrong with it.
     #[error("a newer avcs is needed for {}", .0.join(", "))]
     Newer(Vec<String>),
+    /// The record with this oid is needed to tell, and is not here.
+    #[error("{0} is not here")]
+    Missing(String),
     /// It has no canonical form.
     #[error(transparent)]
     Core(#[from] CoreError),
@@ -642,7 +645,7 @@ fn is_hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn kind_of(oid: &str) -> Option<&str> {
+pub(crate) fn kind_of(oid: &str) -> Option<&str> {
     let (kind, hex) = oid.rsplit_once('_')?;
     is_hex(hex, 32).then_some(kind)
 }
@@ -997,7 +1000,7 @@ fn check(record: &Value, only_used: bool) -> Checked {
 }
 
 /// Whether the oid that is written in a record of the kind `kind`, if one is, is its own.
-fn check_oid(kind: &str, map: &Map) -> Checked {
+pub(crate) fn check_oid(kind: &str, map: &Map) -> Checked {
     match map.get("oid") {
         None => Ok(()),
         Some(oid) if oid.as_str() == Some(&avcs_core::compute_oid(kind, map)?) => Ok(()),

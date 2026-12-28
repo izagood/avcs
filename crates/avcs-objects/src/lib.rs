@@ -13,6 +13,7 @@ mod new;
 pub mod record;
 pub mod signature;
 pub mod tree;
+pub mod verify;
 
 use std::borrow::Borrow;
 use std::collections::BTreeMap;
