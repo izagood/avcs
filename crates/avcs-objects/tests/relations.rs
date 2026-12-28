@@ -807,6 +807,16 @@ fn a_repository_looks_at_every_list_on_the_way() {
     let third = third_after(&skipped);
     store.right(&third);
     store.wrong(&follow(&third), "seq is not one more");
+    // Its approvals are not in order.
+    let mut odd = second.clone();
+    let Some(Value::Arr(approvals)) = map(&mut odd).get_mut("approvals") else {
+        panic!("no approvals");
+    };
+    approvals.reverse();
+    store.0.borrow_mut().insert(oid_of(&odd), odd.clone());
+    let third = third_after(&odd);
+    store.right(&third);
+    store.wrong(&follow(&third), "approvals");
 
     // So it is with the list that a repository begins with, and those before that.
     let params = format!(r#"{{"keys":{},"place":"separate"}}"#, keys(&[A, B]));

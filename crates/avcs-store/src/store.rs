@@ -1309,3 +1309,24 @@ pub fn find_repo_root(start: &Path) -> Option<PathBuf> {
         .find(|d| is_repo(d))
         .map(Path::to_path_buf)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_list_is_written_after_what_approved_it() {
+        let made = |text: &str| Value::from_json(text).unwrap();
+        let objects = [
+            made(r#"{"type":"grant"}"#),
+            made(r#"{"type":"owner_list","seq":1}"#),
+            made(r#"{"type":"owner_list","seq":2}"#),
+            made(r#"{"type":"owner_list","seq":0}"#),
+            made(r#"{"type":"owner_recovery"}"#),
+            made(r#"{"type":"owner_approval"}"#),
+            made(r#"{"type":"owner_request"}"#),
+        ];
+        let order = write_order(objects.iter()).concat();
+        assert_eq!(order, [4, 5, 6, 3, 1, 2, 0]);
+    }
+}
