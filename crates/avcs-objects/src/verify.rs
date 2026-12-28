@@ -1,11 +1,12 @@
-//! Whether a record can be believed: its oid, its signatures and its fields, in this order.
+//! Whether a record can be believed: its oid, who it says signed it, its signature, what it needs of
+//! a newer version, and the rest of it, in this order.
 //!
 //! Whether the key that signed may do what the record says is not looked at.
 
 use avcs_core::value::Map;
 use avcs_core::{Value, compute_digest};
 
-use crate::record::{RecordError, check_oid, check_record, kind_of};
+use crate::record::{RecordError, check_oid, check_record, check_signer, kind_of};
 use crate::signature::{Approved, Inner, check_approval, check_inner, check_signature};
 
 type Checked = Result<(), RecordError>;
@@ -75,7 +76,13 @@ fn signer(kind: &str, map: &Map, find: Find) -> Result<Option<String>, RecordErr
                 None => invalid("the list cannot be recovered"),
             };
         }
-        "server_key" if matches!(text(map, "step"), Some("first" | "cut")) => return key_in(map),
+        "server_key" if matches!(text(map, "step"), Some("first" | "cut")) => {
+            // Whoever made it signed it, so it must not look as if a key known before did.
+            return match ["serverKeyOid", "by"].iter().all(|name| is_null(map, name)) {
+                true => key_in(map),
+                false => invalid("a key that signs its own record names no other"),
+            };
+        }
         _ => {}
     }
     if let Some(by) = text(map, "by") {
@@ -84,7 +91,36 @@ fn signer(kind: &str, map: &Map, find: Find) -> Result<Option<String>, RecordErr
     if kind == "owner_request" {
         return Ok(None);
     }
-    key_in(fields(&referred(map, "serverKeyOid", "server_key", find)?)?)
+    let oid = oid_in(map, "serverKeyOid", "server_key")?;
+    let found = look_up(map, oid, "server_key", find)?;
+    // The new key in an announce does not sign anything yet, and a withdraw has none.
+    if matches!(
+        found.str_field("step"),
+        None | Some("announce" | "withdraw")
+    ) {
+        return invalid("serverKeyOid is not a step that gives a key to sign with");
+    }
+    check_record(&found)?;
+    key_in(fields(&found)?)
+}
+
+fn is_null(map: &Map, name: &str) -> bool {
+    matches!(map.get(name), None | Some(Value::Null))
+}
+
+/// Check the oid of a record, who it says signed it, and then its `sig`, and nothing else.
+///
+/// Gives whether there is such a signature to check. The kinds without one, and a request from the
+/// window of an owner, have none. If the record with the key needs a newer version, so does this.
+pub fn check_signed(record: &Value, find: Find) -> Result<bool, RecordError> {
+    let map = fields(record)?;
+    let kind = text(map, "type").unwrap_or_default();
+    check_oid(kind, map)?;
+    check_signer(kind, map)?;
+    match signer(kind, map, find)? {
+        Some(key) => check_signature(record, &key).map(|()| true),
+        None => Ok(false),
+    }
 }
 
 /// Check a record before it is stored, or when it is used for the first time.
@@ -92,16 +128,22 @@ fn signer(kind: &str, map: &Map, find: Find) -> Result<Option<String>, RecordErr
 /// `find` gives the records that have the keys: those of servers and of owners. If one is not
 /// there, that is [`Missing`](RecordError::Missing), and nothing is known about this one yet.
 ///
-/// The signature is looked at before what the record needs of a newer version. So
-/// [`Newer`](RecordError::Newer) says that the signature is right, unless it is the record with
-/// the key that needs a newer version.
+/// The signature is looked at before what the record needs of a newer version. But
+/// [`Newer`](RecordError::Newer) does not say that it is right. Nobody knows that if
+///
+/// - the record with the key needs a newer version,
+/// - it is an `owner_approval` or an `owner_list`, which others vouch for or which has the
+///   signature in it, or a request that has none.
+///
+/// [`check_signed`] tells. Without a right signature anybody can have made the record, so nothing
+/// may be stopped because of it.
+///
+/// That an `owner_list` is right only means that it looks right by itself. Whether the owner
+/// approved it, [`check_relations`](crate::relations::check_relations) tells.
 pub fn verify_record(record: &Value, find: Find) -> Checked {
     let map = fields(record)?;
     let kind = text(map, "type").unwrap_or_default();
-    check_oid(kind, map)?;
-    if let Some(key) = signer(kind, map, find)? {
-        check_signature(record, &key)?;
-    }
+    check_signed(record, find)?;
     check_record(record)?;
 
     match kind {
@@ -140,8 +182,15 @@ pub fn verify_record(record: &Value, find: Find) -> Checked {
 
 /// Check the signature in an `owner_approval` with the keys that may approve what it is for: those
 /// of the list that the request names, or those that the request itself brings.
+///
+/// The signature is over `requestDigest`, so that has to be the hash of this very request.
 pub fn approved(approval: &Value, find: Find) -> Result<Approved, RecordError> {
-    let request = referred(fields(approval)?, "requestOid", "owner_request", find)?;
+    let map = fields(approval)?;
+    let request = referred(map, "requestOid", "owner_request", find)?;
+    let digest = compute_digest("owner_request", fields(&request)?)?;
+    if text(map, "requestDigest") != Some(&digest) {
+        return invalid("requestDigest is not that of the request");
+    }
     let from = match request.str_field("kind") {
         // There is no list yet, or nobody has its keys any more.
         Some("register" | "recover") => request.get("params").cloned(),

@@ -1347,12 +1347,10 @@ fn a_recovery_follows_its_start() {
         unused(&owner_recovery(step, "null"), kind, false);
     }
     let text = owner_recovery("start", "null");
-    for field in [
-        r#""by":"KEY""#,
-        r#""serverKeyOid":"<server_key>""#,
-        r#""repoId":"$32""#,
-    ] {
-        unused(&plus(&text, field), kind, false);
+    unused(&plus(&text, r#""repoId":"$32""#), kind, false);
+    // Who it says signed it comes before everything else.
+    for field in [r#""by":"KEY""#, r#""serverKeyOid":"<server_key>""#] {
+        wrong(&plus(&text, field));
     }
     unused(&owner_recovery("x", "null"), kind, false);
     unused(&with(&text, "#request", "#x"), kind, false);
@@ -1865,6 +1863,24 @@ fn a_request_to_recover_waits_for_a_newer_version() {
         false,
     );
     unused(&with(&text, OF_ACCOUNT, OF_REPO), names, false);
+}
+
+#[test]
+fn who_signed_comes_before_what_is_newer() {
+    let must = r#""must":["x"]"#;
+    // As the server and a computer at once.
+    let both = with(
+        &returned("test_failed", ""),
+        r#""by":null"#,
+        r#""by":"KEY""#,
+    );
+    wrong(&plus(&both, must));
+    let both = with(&server_key("withdraw"), r#""by":null"#, r#""by":"KEY""#);
+    wrong(&plus(&both, must));
+    // As who does not sign this kind.
+    wrong(&plus(&plus(&erase(), r#""by":"KEY""#), must));
+    wrong(&plus(&plus(&erase(), r#""by":null"#), must));
+    newer(&plus(&erase(), must), &["x"]);
 }
 
 #[test]

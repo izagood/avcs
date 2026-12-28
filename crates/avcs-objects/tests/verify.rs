@@ -415,3 +415,201 @@ fn a_request_without_a_key_needs_no_signature() {
     store.wrong(&signed(by, SERVER));
     store.wrong(&signed(unsigned, COMPUTER));
 }
+
+/// `value`, as a newer version makes it. The signature is not right any more.
+fn needs_newer(mut value: Value) -> Value {
+    map(&mut value).insert("must".to_owned(), Value::Arr(vec!["x".into()]));
+    value
+}
+
+fn is_newer(found: &Result<(), RecordError>) -> bool {
+    matches!(found, Err(RecordError::Newer(_)))
+}
+
+impl Store {
+    fn signed_right(&self, value: &Value) -> Result<bool, RecordError> {
+        check_signed(value, &|oid| self.0.borrow().get(oid).cloned())
+    }
+}
+
+#[test]
+fn an_approval_of_one_request_is_none_of_another() {
+    let store = Store::default();
+    let list = store.list();
+    store.add(&list);
+    let limit = r#"{"publicKey":"KEY1","limit":null}"#;
+    let add = r#"{"publicKey":"KEY1","can":["read"]}"#;
+    let [limit, add] = [("limit", limit), ("add_computer", add)]
+        .map(|(kind, params)| store.request(kind, REPO, params, Some(&list)));
+    store.add(&limit);
+    store.add(&add);
+    let find = |oid: &str| store.0.borrow().get(oid).cloned();
+    let right = store.approval(&limit, OWNER[0]);
+    assert!(approved(&right, &find).is_ok());
+
+    // The signature and what it is over stay as they are.
+    let mut other = right.clone();
+    *at(&mut other, "requestOid") = oid_of(&add).into();
+    let refs = [(oid_of(&add), digest_of(&add).into())];
+    map(&mut other).insert("refs".to_owned(), Value::Obj(refs.into_iter().collect()));
+    let found = approved(&other, &find);
+    assert!(matches!(found, Err(RecordError::Invalid(_))), "{found:?}");
+    store.wrong(&other);
+}
+
+/// The step after `first`, which has the key `NEW` in it.
+fn step(store: &Store, first: &Value, step: &str) -> Value {
+    let commit = "2".repeat(64);
+    let through = format!(
+        r#""throughCommit":{{"oid":"commit_{}","digest":"{commit}"}},"#,
+        &commit[..32]
+    );
+    let more = match step {
+        "announce" => r#""wait":86400,"#,
+        _ => &through,
+    };
+    let text = format!(
+        r#"{{"type":"server_key","step":"{step}","prev":"{oid}","publicKey":"KEY5","uses":["commit"],{more}
+        "serverKeyOid":"{oid}","by":null,"nonce":"$32","repoId":"$32","createdAt":"2026-12-29T00:00:00.000Z"}}"#,
+        oid = oid_of(first)
+    );
+    let mut value = store.record(&text, &[first]);
+    if step == "announce" {
+        let text = inner_text(&value, Inner::NewKey).unwrap();
+        *at(&mut value, "newKeySig") = sign(NEW, &text);
+    } else {
+        let oid = format!("commit_{}", &commit[..32]);
+        map(at(&mut value, "refs")).insert(oid, commit.into());
+    }
+    signed(value, SERVER)
+}
+
+#[test]
+fn a_new_key_signs_nothing_before_the_switch() {
+    let store = Store::default();
+    let first = store.server_key();
+    store.add(&first);
+    for (name, is_right) in [("announce", false), ("switch", true)] {
+        let key = step(&store, &first, name);
+        assert_eq!(store.verify(&key), Ok(()), "{name}");
+        store.add(&key);
+        let by_new = signed(returned(&store, &key), NEW);
+        match is_right {
+            true => assert_eq!(store.verify(&by_new), Ok(())),
+            false => store.wrong(&by_new),
+        }
+        // Nor if the key needs a newer version.
+        let key = signed(needs_newer(key), SERVER);
+        store.add(&key);
+        let by_new = signed(returned(&store, &key), NEW);
+        match is_right {
+            true => assert!(is_newer(&store.verify(&by_new))),
+            false => store.wrong(&by_new),
+        }
+    }
+}
+
+#[test]
+fn a_computer_does_not_pass_for_the_server() {
+    let store = Store::default();
+    let key = store.server_key();
+    store.add(&key);
+    let mut both = needs_newer(returned(&store, &key));
+    assert!(is_newer(&store.verify(&signed(both.clone(), SERVER))));
+    *at(&mut both, "by") = public(COMPUTER).into();
+    store.wrong(&signed(both, COMPUTER));
+
+    // A kind that no computer signs.
+    let text = format!(
+        r#"{{"type":"erase","serverKeyOid":"{}","repoId":"$32"}}"#,
+        oid_of(&key)
+    );
+    let mut erase = needs_newer(store.record(&text, &[&key]));
+    assert!(is_newer(&store.verify(&signed(erase.clone(), SERVER))));
+    *at(&mut erase, "by") = public(COMPUTER).into();
+    store.wrong(&signed(erase, COMPUTER));
+
+    // A key that signs its own record does not name that of the server.
+    let mut own = needs_newer(store.server_key());
+    assert!(is_newer(&store.verify(&signed(own.clone(), SERVER))));
+    *at(&mut own, "serverKeyOid") = oid_of(&key).into();
+    let refs = [(oid_of(&key), digest_of(&key).into())];
+    map(&mut own).insert("refs".to_owned(), Value::Obj(refs.into_iter().collect()));
+    store.wrong(&signed(own, SERVER));
+}
+
+#[test]
+fn a_cut_is_signed_by_its_own_key() {
+    let store = Store::default();
+    let first = store.server_key();
+    let mut cut = step(&store, &first, "cut");
+    let approval = "3".repeat(64);
+    let oid = format!("owner_approval_{}", &approval[..32]);
+    let all = map(&mut cut);
+    all.insert("serverKeyOid".to_owned(), Value::Null);
+    all.insert("moveOid".to_owned(), Value::Null);
+    all.insert("wait".to_owned(), Value::from_json("86400").unwrap());
+    all.insert(
+        "approvals".to_owned(),
+        Value::Arr(vec![oid.as_str().into()]),
+    );
+    map(at(&mut cut, "refs")).insert(oid, approval.into());
+    let right = signed(cut.clone(), NEW);
+    let newer = Err(RecordError::Newer(vec!["step=cut".to_owned()]));
+    assert_eq!(store.verify(&right), newer);
+    assert_eq!(store.signed_right(&right), Ok(true));
+    store.wrong(&signed(cut, SERVER));
+}
+
+#[test]
+fn newer_does_not_say_that_the_signature_is_right() {
+    let store = Store::default();
+    // A request to recover, and what approves it.
+    let recovery = format!(
+        r#"{{"publicKey":"KEY4","alg":"Ed25519","enrollment":"{}"}}"#,
+        sha256_hex("e")
+    );
+    let list = store.list();
+    let params = format!(
+        r#"{{"keys":{},"place":"separate","recovery":{recovery}}}"#,
+        owner_keys()
+    );
+    let request = store.request("recover", ACCOUNT, &params, Some(&list));
+    let newer = || Err(RecordError::Newer(vec!["kind=recover".to_owned()]));
+    assert_eq!(store.verify(&request), newer());
+    assert_eq!(store.signed_right(&request), Ok(false));
+    store.add(&request);
+    for by in [OWNER[0], NEW] {
+        let approval = store.approval(&request, by);
+        assert_eq!(store.verify(&approval), newer());
+        assert_eq!(store.signed_right(&approval), Ok(false));
+    }
+
+    // What the service that recovers signs, for a list that has one and for one that has not.
+    let mut has_one = store.list();
+    let to = Value::from_json(&recovery.replace("KEY4", &public(ROOT).replace('\n', "\\n")));
+    map(&mut has_one).insert("recovery".to_owned(), to.unwrap());
+    for (list, is_there) in [(&list, false), (&has_one, true)] {
+        store.add(list);
+        let text = format!(
+            r#"{{"type":"owner_recovery","scope":{ACCOUNT},"step":"start","requestOid":"{}","requestDigest":"{}",
+            "listOid":"{}","prev":null,"factors":["a"],"nonce":"$32","createdAt":"2026-12-29T00:00:00.000Z"}}"#,
+            oid_of(&request),
+            digest_of(&request),
+            oid_of(list)
+        );
+        let start = signed(store.record(&text, &[&request, list]), ROOT);
+        match is_there {
+            true => assert!(is_newer(&store.verify(&start))),
+            false => store.wrong(&start),
+        }
+    }
+
+    // The key needs a newer version, so nobody looked at what it signed.
+    let key = signed(needs_newer(store.server_key()), SERVER);
+    assert_eq!(store.signed_right(&key), Ok(true));
+    store.add(&key);
+    let by_another = signed(returned(&store, &key), COMPUTER);
+    assert!(is_newer(&store.verify(&by_another)));
+    assert!(store.signed_right(&by_another).is_err());
+}

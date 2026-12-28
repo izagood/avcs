@@ -33,7 +33,9 @@ pub enum RecordError {
     /// It breaks a rule.
     #[error("not a valid record: {0}")]
     Invalid(String),
-    /// It needs a newer version of avcs, for the parts that are named. Nothing is wrong with it.
+    /// It needs a newer version of avcs, for the parts that are named. Nothing is known to be wrong
+    /// with it, but what was not looked at can be, and that may be the signature: see
+    /// [`check_signed`](crate::verify::check_signed).
     #[error("a newer avcs is needed for {}", .0.join(", "))]
     Newer(Vec<String>),
     /// The record with this oid is needed to tell, and is not here.
@@ -181,6 +183,9 @@ impl Signer {
             Self::Server => check_absent(map, &["by"]),
             Self::ComputerOrServer if is_null(map, "serverKeyOid") == is_null(map, "by") => {
                 invalid("not exactly one of serverKeyOid and by")
+            }
+            Self::ByStep if !is_null(map, "serverKeyOid") && !is_null(map, "by") => {
+                invalid("both serverKeyOid and by")
             }
             Self::ComputerOrServer | Self::ByStep => Ok(()),
             Self::Other => check_absent(map, &["serverKeyOid", "by"]),
@@ -959,8 +964,9 @@ fn check(record: &Value, only_used: bool) -> Checked {
     let Some(kind) = KINDS.iter().find(|kind| kind.name == name) else {
         return invalid(format!("the kind {name:?} is not known"));
     };
-    // A record with another oid is wrong for every version.
+    // A record with another oid, or that does not say who signed it, is wrong for every version.
     check_oid(name, map)?;
+    kind.signer.check(map)?;
     let is_own = |field: &&Field| match field.0 {
         // A test run has two times of its own instead of the one.
         "createdAt" => name != "test_run" && !owner::is_unsigned(name),
@@ -989,13 +995,21 @@ fn check(record: &Value, only_used: bool) -> Checked {
         ..Walk::default()
     };
     walk.fields(map, known(), "")?;
-    kind.signer.check(map)?;
     check_refs(map, &walk)?;
     (kind.rules)(map)?;
     // It is right, but this version does not know how to go on after it.
     match only_used && name == "server_key" && text(map, "step") == "cut" {
         true => Err(RecordError::Newer(vec!["step=cut".to_owned()])),
         false => Ok(()),
+    }
+}
+
+/// Refuse a record of the kind `kind` with a field of a signer that the kind does not have, or
+/// with two signers.
+pub(crate) fn check_signer(kind: &str, map: &Map) -> Checked {
+    match KINDS.iter().find(|known| known.name == kind) {
+        Some(known) => known.signer.check(map),
+        None => invalid(format!("the kind {kind:?} is not known")),
     }
 }
 
