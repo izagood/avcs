@@ -5,11 +5,13 @@ mod common;
 use std::fs;
 use std::path::PathBuf;
 
-use avcs_objects::{Actor, ActorKind, Operation, OperationKind};
+use avcs_core::Value;
+use avcs_objects::{Actor, ActorKind, AnyObject, Operation, OperationKind};
 use avcs_repo::{
     CheckoutError, FoldOptions, Writer, Written, check_out, export, fold_view, project,
 };
 use avcs_store::ObjectStore;
+use avcs_store::redaction::redacted_stub;
 use serde_json::json;
 
 /// A repository whose working directory is its own.
@@ -54,6 +56,31 @@ impl Work {
             "target": { "entityKind": "file", "entityId": path }, "createdAt": "t",
             "body": { "kind": "put_file", "path": path, "blobOid": blob }, "causalDeps": [] });
         self.store.put(&op.into()).unwrap();
+    }
+
+    /// The blob of `text`, and of its parts.
+    fn blobs(&self, text: &str) -> Vec<String> {
+        let mut to = Writer::new(&self.store);
+        let blob = to.blob(text.as_bytes()).unwrap();
+        to.flush().unwrap();
+        let parts = self.store.get(&blob).unwrap();
+        let parts = parts.get("chunks").and_then(|c| match c {
+            Value::Arr(all) => Some(all),
+            _ => None,
+        });
+        let parts = parts.into_iter().flatten().map(|p| p.as_str().unwrap());
+        let parts: Vec<String> = parts.map(str::to_owned).collect();
+        [vec![blob], parts].concat()
+    }
+
+    /// Leave of `blob` what a redaction does.
+    fn redact(&self, blob: &str) {
+        let redaction = json!({ "type": "redaction", "blobOid": blob, "reason": "leak",
+            "by": "human:d", "createdAt": "t" });
+        let by = self.store.put(&redaction.into()).unwrap();
+        let stub = AnyObject::from(redacted_stub("leak", &by));
+        let stub = stub.to_value().unwrap();
+        self.store.overwrite_at(blob, &stub).unwrap();
     }
 
     fn check_out_with(&self, force: bool) -> Result<Written, CheckoutError> {
@@ -315,6 +342,220 @@ fn an_evicted_content_does_not_get_into_a_file() {
     let refused = work.check_out_with(false);
     assert!(matches!(refused, Err(CheckoutError::Purged { path, .. }) if path == "b"));
     assert!(!work.at("a").exists());
+}
+
+const MARK: &str = "[REDACTED: leak]";
+
+#[test]
+fn a_redacted_content_is_replaced_if_told_to() {
+    // Whether the record of the last checkout is there makes no difference.
+    for has_record in [true, false] {
+        let work = Work::new();
+        work.put("a", "1");
+        work.put("b", "secret");
+        work.check_out();
+        work.redact(&work.blobs("secret")[0]);
+        if !has_record {
+            work.store.write_aux("projection.json", b"{}").unwrap();
+        }
+        for _ in 0..2 {
+            let written = work.check_out();
+            assert_eq!(
+                (written.files, written.redacted),
+                (vec!["a".into()], vec!["b".into()])
+            );
+            assert_eq!(work.read("b"), "secret");
+        }
+        for _ in 0..2 {
+            let written = work.check_out_with(true).unwrap();
+            assert_eq!(written.files, ["a", "b"]);
+            assert_eq!(written.redacted, [""; 0]);
+            assert_eq!(work.read("b"), MARK);
+        }
+        // Now it is what the view has.
+        let written = work.check_out();
+        assert_eq!((written.files.len(), written.redacted.len()), (2, 0));
+    }
+}
+
+#[test]
+fn a_file_that_was_left_with_a_redacted_content_is_still_known() {
+    let work = Work::new();
+    work.put("b", "secret");
+    work.check_out();
+    work.redact(&work.blobs("secret")[0]);
+    assert_eq!(work.check_out().redacted, ["b"]);
+    work.delete("b");
+    let written = work.check_out();
+    assert_eq!(written.kept, [""; 0]);
+    assert!(!work.at("b").exists());
+}
+
+#[test]
+fn a_change_of_a_redacted_content_is_a_change() {
+    for text in ["secret and more", "other"] {
+        let work = Work::new();
+        work.put("b", "secret");
+        work.check_out();
+        work.redact(&work.blobs("secret")[0]);
+        work.write("b", text);
+        let refused = work.check_out_with(false);
+        assert!(matches!(refused, Err(CheckoutError::Changed(paths)) if paths == ["b"]));
+        assert_eq!(work.read("b"), text);
+        assert_eq!(work.check_out_with(true).unwrap().files, ["b"]);
+        assert_eq!(work.read("b"), MARK);
+    }
+}
+
+#[test]
+fn a_missing_file_gets_the_mark_of_a_redaction() {
+    for force in [false, true] {
+        let work = Work::new();
+        work.put("b", "secret");
+        work.redact(&work.blobs("secret")[0]);
+        for _ in 0..2 {
+            assert_eq!(work.check_out_with(force).unwrap().files, ["b"]);
+            assert_eq!(work.read("b"), MARK);
+            fs::remove_file(work.at("b")).unwrap();
+        }
+    }
+}
+
+#[test]
+fn an_earlier_content_that_was_redacted_is_a_change() {
+    let work = Work::new();
+    work.put("b", "secret");
+    work.put("b", "2");
+    work.check_out();
+    work.write("b", "secret");
+    work.redact(&work.blobs("secret")[0]);
+    let refused = work.check_out_with(false);
+    assert!(matches!(refused, Err(CheckoutError::Changed(_))));
+    assert_eq!(work.read("b"), "secret");
+    assert_eq!(work.check_out_with(true).unwrap().files, ["b"]);
+    assert_eq!(work.read("b"), "2");
+}
+
+#[test]
+fn a_redacted_part_of_a_long_content_counts() {
+    let text: String = (0..100_000).map(|n| format!("{n}\n")).collect();
+    let parts = Work::new().blobs(&text).len() - 1;
+    assert!(parts > 1);
+    // All of it, as `redact` does, or a single part.
+    for which in [0..=parts, 1..=1, parts..=parts] {
+        let work = Work::new();
+        work.put("long", &text);
+        work.check_out();
+        let blobs = work.blobs(&text);
+        for blob in &blobs[which] {
+            work.redact(blob);
+        }
+        assert_eq!(work.check_out().redacted, ["long"]);
+        assert_eq!(work.read("long"), text);
+        assert_eq!(work.check_out_with(true).unwrap().files, ["long"]);
+        assert!(work.read("long").contains(MARK));
+        assert!(work.read("long").len() < text.len());
+    }
+}
+
+#[test]
+fn a_file_stays_if_the_store_lost_its_content_otherwise() {
+    let stub = |undo: Option<&str>| {
+        let mut stub = json!({ "type": "blob", "data": "", "encoding": "base64" });
+        if let Some(undo) = undo {
+            stub["redacted"] = json!(true);
+            stub["undoOid"] = json!(undo);
+        }
+        stub
+    };
+    // Damaged, evicted by an undo, and one that says it is redacted without a redaction.
+    let mut claims = stub(None);
+    claims["redacted"] = json!(true);
+    claims["redactionOid"] = json!("redaction_00000000000000000000000000000000");
+    for there in [stub(None), stub(Some("undo_1")), claims] {
+        // A redaction of it that was not applied makes no difference.
+        for is_named in [false, true] {
+            let work = Work::new();
+            work.put("b", "secret");
+            work.check_out();
+            let blob = work.blobs("secret").remove(0);
+            if is_named {
+                let redaction = json!({ "type": "redaction", "blobOid": blob, "reason": "leak",
+                    "by": "human:d", "createdAt": "t" });
+                work.store.put(&redaction.into()).unwrap();
+                assert_eq!(work.check_out_with(true).unwrap().files, ["b"]);
+                assert_eq!(work.read("b"), "secret");
+            }
+            let mut there = there.clone();
+            there["oid"] = json!(blob);
+            work.store.overwrite_at(&blob, &there.into()).unwrap();
+            for force in [false, true] {
+                let written = work.check_out_with(force).unwrap();
+                assert_eq!(
+                    (written.files, written.redacted),
+                    (vec!["b".into()], vec![])
+                );
+                assert_eq!(work.read("b"), "secret");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_merge_with_a_redacted_content_is_written_from_what_is_left() {
+    let work = Work::new();
+    let base = "1\n2\n3\n4\n5\n6\n7\n8\n9\n";
+    let (one, two) = (
+        base.replace("1\n", "secret\n"),
+        base.replace("9\n", "nine\n"),
+    );
+    work.put("m", base);
+    let before = work.store.list_oids(Some("operation")).unwrap();
+    for text in [&one, &two] {
+        let mut to = Writer::new(&work.store);
+        let actor = Actor::new(ActorKind::Human, "a");
+        let mut op = Operation::on_file("s", "i", actor, OperationKind::EditFile, "m");
+        op.body.base_blob_oid = Some(to.blob(base.as_bytes()).unwrap());
+        op.body.blob_oid = Some(to.blob(text.as_bytes()).unwrap());
+        op.causal_deps = before.clone().into();
+        to.operation(op).unwrap();
+        to.flush().unwrap();
+    }
+    work.check_out();
+    let merged = one.replace("9\n", "nine\n");
+    assert_eq!(work.read("m"), merged);
+    work.redact(&work.blobs(&one)[0]);
+    // The view has another content now, and the file is as the last checkout left it.
+    assert_eq!(work.check_out().files, ["m"]);
+    assert_eq!(work.read("m"), MARK);
+    // Without that it may be anything.
+    work.write("m", &merged);
+    work.store.write_aux("projection.json", b"{}").unwrap();
+    assert!(work.check_out_with(false).is_err());
+    assert_eq!(work.read("m"), merged);
+    work.check_out_with(true).unwrap();
+    assert_eq!(work.read("m"), MARK);
+}
+
+#[test]
+fn a_workspace_keeps_a_redacted_content_until_told_otherwise() {
+    let (work, out) = (Work::new(), common::Dir::new());
+    work.put("b", "secret");
+    let project_with = |force| {
+        let fold = fold_view(&work.store, "main", &FoldOptions::default()).unwrap();
+        project(&work.store, &out.0, &fold.reduction, force).unwrap()
+    };
+    project_with(false);
+    work.redact(&work.blobs("secret")[0]);
+    let read = || fs::read_to_string(out.0.join("b")).unwrap();
+    let written = project_with(false);
+    assert_eq!(
+        (written.files, written.redacted),
+        (vec![], vec!["b".into()])
+    );
+    assert_eq!(read(), "secret");
+    assert_eq!(project_with(true).files, ["b"]);
+    assert_eq!(read(), MARK);
 }
 
 #[test]
