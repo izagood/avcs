@@ -10,6 +10,7 @@
 //! how long to wait. Where nothing can be said without that, the record needs a newer version.
 
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 use avcs_core::Value;
 use avcs_core::value::Map;
@@ -17,7 +18,7 @@ use avcs_core::value::Map;
 use crate::record::{RecordError, check_salt, check_unused_parts};
 use crate::signature::check_signature;
 use crate::verify::{
-    ApprovedBy, Find, approved_with, fields, is_null, items, look_up, oid_in, text,
+    ApprovedBy, Find, Record, approved_with, fields, is_null, items, look_up, oid_in, text,
 };
 
 type Checked = Result<(), RecordError>;
@@ -63,7 +64,7 @@ fn follow<'m>(
     name: &str,
     kind: &str,
     find: Find,
-) -> Result<(&'m str, Value), RecordError> {
+) -> Result<(&'m str, Rc<Record>), RecordError> {
     let oid = oid_in(map, name, kind)?;
     Ok((oid, look_up(map, oid, kind, find)?))
 }
@@ -97,7 +98,7 @@ fn check_next(map: &Map, prev: &Map) -> Checked {
 /// A request, and the public keys that approved it.
 struct Asked {
     oid: String,
-    request: Value,
+    request: Rc<Record>,
     /// Those of the list that the request names. Only these count for what it needs.
     by: BTreeSet<String>,
     /// Those that only the request brings, which so say that they can be used.
@@ -271,7 +272,7 @@ fn recovery_in(
     step: &str,
     [request, list]: [&str; 2],
     find: Find,
-) -> Result<Value, RecordError> {
+) -> Result<Rc<Record>, RecordError> {
     let (_, found) = follow(map, name, "owner_recovery", find)?;
     let of = fields(&found)?;
     if text(of, "step") != Some(step) {

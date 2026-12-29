@@ -13,7 +13,7 @@ use avcs_core::{cbor_len, cbor_text, compute_oid, looks_like_cbor};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 
-use crate::believed::is_record;
+use crate::believed::{Known, is_record};
 use crate::condition::{Condition, condition, is_copy};
 use crate::error::AtPath;
 use crate::fsio::{mkdir, names, random, read_opt, read_text};
@@ -797,6 +797,7 @@ impl ObjectStore {
         let judge = Judge::new(self);
         // Whether this pack has a copy that is better than a packed one.
         let mut better = false;
+        let mut known = Known::default();
         let mut packed = Vec::new();
         let mut more = false;
         for oid in &oids {
@@ -806,7 +807,7 @@ impl ObjectStore {
                 continue;
             }
             // So can a record that is not right. It would hide a right copy in an earlier pack.
-            if is_record(oid) && !self.is_right(oid, &raw)? {
+            if is_record(oid) && !self.is_right(oid, &raw, &mut known)? {
                 continue;
             }
             // The next pack begins with this one.
