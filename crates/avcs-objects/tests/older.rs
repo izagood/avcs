@@ -1,5 +1,8 @@
 //! The kinds that a change refers to, rule by rule, and `spec/record-vectors.json`.
 
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
 use avcs_core::value::Map;
 use avcs_core::{Value, canonicalize, compute_digest, compute_oid};
 use avcs_objects::AnyObject;
@@ -74,7 +77,7 @@ fn the_fixed_examples_have_their_oids() {
         let digest = compute_digest(kind, map).unwrap();
         assert_eq!(Some(digest.as_str()), v.str_field("digest"));
         let found = match kind {
-            "blob" => check_salt(record),
+            "blob" => check_salt(record, &|_| None),
             "owner_list" => check_record(record),
             _ => check_for_change(record),
         };
@@ -256,6 +259,8 @@ fn an_intent_and_a_session_tell_where_they_are_from() {
 
 #[test]
 fn a_text_has_a_salt_and_its_masked_copy_another() {
+    let check_salt = |blob: &Value| check_salt(blob, &|_| None);
+    let check_masked = |a: &Value, b: &Value| check_masked(a, b, &|_| None);
     let words = example("words with a salt");
     let masked = example("the same words with another salt");
     assert_eq!(check_masked(&words, &masked), Ok(()));
@@ -266,4 +271,170 @@ fn a_text_has_a_salt_and_its_masked_copy_another() {
     assert!(check_masked(&bare, &masked).is_err());
     assert!(check_salt(&with(&words, "salt", Some(r#""x""#))).is_err());
     assert!(check_salt(&operation()).is_err());
+}
+
+/// Texts in parts, by oid.
+#[derive(Default)]
+struct Texts(BTreeMap<String, Value>);
+
+impl Texts {
+    /// A blob with these fields and, unless it is 0, the salt `salt`. Returns its oid.
+    fn add(&mut self, salt: u32, more: &str) -> String {
+        let salt = match salt {
+            0 => String::new(),
+            _ => format!(r#","salt":"{salt:032x}""#),
+        };
+        let text = format!(r#"{{"type":"blob","encoding":"base64"{salt}{more}}}"#);
+        let blob = Value::from_json(&text).unwrap();
+        let oid = compute_oid("blob", blob.as_obj().unwrap()).unwrap();
+        self.0.insert(oid.clone(), blob);
+        oid
+    }
+
+    fn part(&mut self, salt: u32, data: &str) -> String {
+        self.add(salt, &format!(r#","data":"{data}""#))
+    }
+
+    fn of_parts(&mut self, salt: u32, parts: &[&str]) -> String {
+        let parts = parts.join(r#"",""#);
+        let more = format!(r#","data":"","chunked":true,"chunks":["{parts}"]"#);
+        self.add(salt, &more)
+    }
+
+    /// A text with this salt, in parts that have these.
+    fn text(&mut self, salt: u32, of_parts: &[u32]) -> String {
+        // The same content each time, so that only the salts tell the parts apart.
+        let parts = of_parts.iter().map(|salt| self.part(*salt, "YQ=="));
+        let parts: Vec<String> = parts.collect();
+        self.of_parts(salt, &parts.iter().map(String::as_str).collect::<Vec<_>>())
+    }
+
+    fn check(&self, oid: &str) -> Result<(), RecordError> {
+        check_salt(&self.0[oid], &|oid| {
+            self.0.get(oid).cloned().map(|v| Rc::new(v.into()))
+        })
+    }
+
+    fn check_masked(&self, original: &str, masked: &str) -> Result<(), RecordError> {
+        let find = |oid: &str| self.0.get(oid).cloned().map(|v| Rc::new(v.into()));
+        check_masked(&self.0[original], &self.0[masked], &find)
+    }
+}
+
+#[track_caller]
+fn is_invalid(found: Result<(), RecordError>, why: &str) {
+    match found {
+        Err(RecordError::Invalid(reason)) => assert!(reason.contains(why), "{reason}"),
+        found => panic!("{found:?}"),
+    }
+}
+
+#[test]
+fn each_part_of_a_text_has_a_salt_of_its_own() {
+    let mut texts = Texts::default();
+    let good = texts.text(1, &[2, 3, 4]);
+    assert_eq!(texts.check(&good), Ok(()));
+    for (salt, parts, why) in [
+        (0, [2, 3, 4], "not a blob with a salt"),
+        (1, [2, 0, 4], "not a blob with a salt"),
+        (1, [2, 3, 2], "the same salt"),
+        (1, [2, 1, 4], "the same salt"),
+    ] {
+        let text = texts.text(salt, &parts);
+        is_invalid(texts.check(&text), why);
+    }
+    // With the same salt a part is no other one because it has another content.
+    let (one, other) = (texts.part(2, "YQ=="), texts.part(2, "Yg=="));
+    let text = texts.of_parts(1, &[&one, &other]);
+    is_invalid(texts.check(&text), "the same salt");
+
+    let nested = texts.of_parts(9, &[&good]);
+    is_invalid(texts.check(&nested), "parts itself");
+    let operation = format!("operation_{}", "0".repeat(32));
+    let text = texts.of_parts(1, &[&operation]);
+    is_invalid(texts.check(&text), "not the oid of a blob");
+    for more in [
+        r#","data":"","chunked":true"#.to_owned(),
+        r#","data":"","chunked":true,"chunks":[]"#.to_owned(),
+        r#","data":"","chunked":true,"chunks":[1]"#.to_owned(),
+        r#","data":"","chunked":true,"chunks":null"#.to_owned(),
+        format!(r#","data":"","chunks":["{one}"]"#),
+        format!(r#","data":"","chunked":false,"chunks":["{one}"]"#),
+    ] {
+        let text = texts.add(1, &more);
+        is_invalid(texts.check(&text), "");
+    }
+    // In one piece.
+    let text = texts.add(1, r#","data":"YQ==","chunked":false"#);
+    assert_eq!(texts.check(&text), Ok(()));
+}
+
+#[test]
+fn a_part_that_is_not_here_is_not_one_without_a_salt() {
+    let mut texts = Texts::default();
+    let text = texts.text(1, &[2, 3, 4]);
+    let masked = texts.text(5, &[6, 7]);
+    let part = texts.part(3, "YQ==");
+    let missing = Err(RecordError::Missing(part.clone()));
+    let whole = texts.0.remove(&part).unwrap();
+    assert_eq!(texts.check(&text), missing);
+    assert_eq!(texts.check_masked(&text, &masked), missing);
+    assert_eq!(texts.check_masked(&masked, &text), missing);
+    // What stands in for it, or is damaged, is not it either.
+    let mark = r#"{"type":"blob","data":"","encoding":"base64","redacted":true}"#;
+    for other in [
+        Value::from_json(mark).unwrap(),
+        with(&whole, "data", Some(r#""Yg==""#)),
+        Value::Null,
+    ] {
+        texts.0.insert(part.clone(), other);
+        assert_eq!(texts.check(&text), missing);
+    }
+    // What is wrong with the others is told all the same.
+    texts.0.remove(&part);
+    let bare = texts.part(0, "YQ==");
+    let worse = texts.of_parts(1, &[&part, &bare]);
+    is_invalid(texts.check(&worse), "not a blob with a salt");
+    let copy = texts.text(5, &[2]);
+    is_invalid(texts.check_masked(&text, &copy), "a salt of the original");
+}
+
+#[test]
+fn a_masked_text_shares_no_salt_with_any_part_of_the_original() {
+    let mut texts = Texts::default();
+    let original = texts.text(1, &[2, 3]);
+    let short = texts.part(1, "YQ==");
+    for (salt, parts, is_right) in [
+        (4, vec![5, 6], true),
+        (4, vec![5, 3], false),
+        (4, vec![1, 5], false),
+        (2, vec![5, 6], false),
+        (1, vec![5, 6], false),
+    ] {
+        let masked = texts.text(salt, &parts);
+        for (a, b) in [(&original, &masked), (&masked, &original)] {
+            match is_right {
+                true => assert_eq!(texts.check_masked(a, b), Ok(())),
+                false => is_invalid(texts.check_masked(a, b), "a salt of the original"),
+            }
+        }
+    }
+    // One of the two can be in one piece.
+    let masked = texts.text(4, &[5, 6]);
+    assert_eq!(texts.check_masked(&short, &masked), Ok(()));
+    let masked = texts.text(4, &[1, 5]);
+    is_invalid(
+        texts.check_masked(&short, &masked),
+        "a salt of the original",
+    );
+    // Neither goes without.
+    let bare = texts.text(4, &[5, 0]);
+    is_invalid(
+        texts.check_masked(&original, &bare),
+        "not a blob with a salt",
+    );
+    is_invalid(
+        texts.check_masked(&bare, &original),
+        "not a blob with a salt",
+    );
 }

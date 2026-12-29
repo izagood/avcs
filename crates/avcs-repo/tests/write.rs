@@ -3,17 +3,19 @@
 
 mod common;
 
+use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
 use avcs_core::Value;
 use avcs_core::identity::Keypair;
+use avcs_objects::record::{check_masked, check_salt};
 use avcs_objects::{
     Actor, ActorKind, Approval, Decision, Evidence, EvidenceKind, EvidenceResult, Intent, Lease,
     Operation, OperationKind, RoleName, Session,
 };
 use avcs_repo::{
     Concern, FoldOptions, RepoError, Signer, Undoing, WriteError, Writer, active_leases,
-    contention, fold_view, landed_workspaces, missing_role, scopes_overlap,
+    contention, fold_view, landed_workspaces, missing_role, oid_of_content, scopes_overlap,
 };
 use avcs_store::ObjectStore;
 use common::Repo;
@@ -896,4 +898,53 @@ fn an_undo_on_a_line_takes_back_only_what_was_made_there() {
     let last = Undoing::Last { workspace: None };
     let refused = to.undo("rel/1", last, "human:a", None);
     assert!(matches!(refused, Err(WriteError::NothingToUndo(of)) if of == "line rel/1"));
+}
+
+#[test]
+fn a_text_with_a_salt_has_another_in_each_part() {
+    let (_dir, store) = alone();
+    let find = |oid: &str| store.get(oid).ok().map(|v| Rc::new(v.into()));
+    let salt = |oid: &str| store.get(oid).unwrap().str_field("salt").map(str::to_owned);
+    let mut to = Writer::new(&store);
+    // The parts are all alike.
+    let long = vec![7; Writer::CHUNK_THRESHOLD + 1];
+    let texts = [&long[..], &long, &long[1..], b"short", b"short", b""];
+    let oids = texts.map(|text| to.blob_with_salt(text).unwrap());
+    let plain = to.blob(&long).unwrap();
+    to.flush().unwrap();
+
+    let mut salts = Vec::new();
+    for (oid, text) in oids.iter().zip(texts) {
+        let blob = store.get(oid).unwrap();
+        check_salt(&blob, &find).unwrap();
+        salts.push(salt(oid).unwrap());
+        let content = match blob.get("chunks") {
+            Some(_) => {
+                let parts = parts_of(&store, oid);
+                assert_eq!(parts.len(), 5);
+                salts.extend(parts.iter().map(|part| salt(part).unwrap()));
+                let parts = parts.iter().map(|part| store.get(part).unwrap());
+                parts.flat_map(|part| data_of(&part)).collect()
+            }
+            None => data_of(&blob),
+        };
+        assert_eq!(content, text);
+    }
+    assert!(store.get(&oids[2]).unwrap().get("chunks").is_none());
+    let count = salts.len();
+    assert_eq!(count, 6 + 2 * 5);
+    salts.sort();
+    salts.dedup();
+    assert_eq!(salts.len(), count);
+    let [one, other] = [0, 1].map(|at| store.get(&oids[at]).unwrap());
+    check_masked(&one, &other, &find).unwrap();
+
+    // The content of a file has none, and its oid follows from it.
+    assert_eq!(plain, oid_of_content(&long).unwrap());
+    let parts = parts_of(&store, &plain);
+    assert!(parts.iter().chain([&plain]).all(|oid| salt(oid).is_none()));
+}
+
+fn data_of(blob: &avcs_core::Value) -> Vec<u8> {
+    avcs_core::base64::decode_lenient(blob.str_field("data").unwrap())
 }

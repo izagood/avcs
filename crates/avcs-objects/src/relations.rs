@@ -204,7 +204,7 @@ fn said_fits(map: &Map, find: Find) -> Checked {
         let Some(blob) = find(oid) else {
             return Err(RecordError::Missing(oid.to_owned()));
         };
-        check_salt(&blob)?;
+        check_salt(&blob, find)?;
         if avcs_core::compute_oid("blob", fields(&blob)?)? != oid {
             return invalid("what was said is another blob");
         }

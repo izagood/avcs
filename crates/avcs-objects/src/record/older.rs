@@ -2,7 +2,10 @@
 //!
 //! None of it holds for an object that no change refers to: those stay as they are.
 
+use avcs_core::compute_oid;
+
 use super::*;
+use crate::verify::Find;
 
 const TEXTS: Shape = List(&Text(LONG));
 const ACTOR: Shape = Obj(&[
@@ -217,22 +220,90 @@ fn intent_rules(map: &Map) -> Checked {
     }
 }
 
-/// Check that `blob`, a text that a record refers to by its oid only, has a `salt`.
-pub fn check_salt(blob: &Value) -> Checked {
+/// Check that `blob`, a text that a record refers to by its oid only, has a `salt`. If it is stored
+/// in parts, each of them has one of its own, which neither `blob` nor another part has.
+///
+/// `find` gives the parts. One that is not here, or of which only something else is here, such as
+/// the mark of its eviction, is [`Missing`](RecordError::Missing): that is no text without a salt.
+pub fn check_salt(blob: &Value, find: Find) -> Checked {
+    Salts::of(blob, find)?.all().map(drop)
+}
+
+/// Check that `masked`, a copy of the text `original` without its secrets, has salts of its own: no
+/// salt of it or of its parts is one of the original or of its parts. The original needs them, too.
+pub fn check_masked(original: &Value, masked: &Value, find: Find) -> Checked {
+    let (original, masked) = (Salts::of(original, find)?, Salts::of(masked, find)?);
+    // That holds whatever else is not here.
+    if !original.known.is_disjoint(&masked.known) {
+        return invalid("the masked text has a salt of the original");
+    }
+    original.all()?;
+    masked.all().map(drop)
+}
+
+/// The salts of a text and of its parts.
+struct Salts {
+    known: BTreeSet<String>,
+    /// The first part that is not here.
+    missing: Option<String>,
+}
+
+impl Salts {
+    fn of(blob: &Value, find: Find) -> Result<Self, RecordError> {
+        let mut found = Self {
+            known: BTreeSet::from([salt_of(blob)?.to_owned()]),
+            missing: None,
+        };
+        for oid in parts_of(blob)? {
+            let part = find(oid).filter(|part| is_of(part, oid));
+            let Some(part) = part else {
+                found.missing.get_or_insert_with(|| oid.to_owned());
+                continue;
+            };
+            if !parts_of(&part)?.is_empty() {
+                return invalid("a part of the text has parts itself");
+            }
+            if !found.known.insert(salt_of(&part)?.to_owned()) {
+                return invalid("two parts of the text, or it and a part, have the same salt");
+            }
+        }
+        Ok(found)
+    }
+
+    /// The salts, if every part is here.
+    fn all(self) -> Result<BTreeSet<String>, RecordError> {
+        match self.missing {
+            Some(oid) => Err(RecordError::Missing(oid)),
+            None => Ok(self.known),
+        }
+    }
+}
+
+fn salt_of(blob: &Value) -> Result<&str, RecordError> {
     let salt = blob.str_field("salt").unwrap_or_default();
     match blob.str_field("type") == Some("blob") && is_hex(salt, 32) {
-        true => Ok(()),
+        true => Ok(salt),
         false => invalid("not a blob with a salt"),
     }
 }
 
-/// Check that `masked`, a copy of the text `original` without its secrets, has a salt of its own.
-/// The original needs one, too.
-pub fn check_masked(original: &Value, masked: &Value) -> Checked {
-    check_salt(original)?;
-    check_salt(masked)?;
-    match original.str_field("salt") == masked.str_field("salt") {
-        true => invalid("the masked text has the salt of the original"),
-        false => Ok(()),
+/// The oids of the parts of `blob`, or none if it is in one piece.
+fn parts_of(blob: &Value) -> Result<Vec<&str>, RecordError> {
+    let is_in_parts = blob.get("chunked") == Some(&Value::Bool(true));
+    match blob.get("chunks") {
+        None if !is_in_parts => Ok(Vec::new()),
+        Some(Value::Arr(parts)) if is_in_parts && !parts.is_empty() => {
+            let oids = parts.iter().map(Value::as_str);
+            let oids = oids.map(|oid| oid.filter(|oid| kind_of(oid) == Some("blob")));
+            let oids: Option<Vec<_>> = oids.collect();
+            oids.map_or_else(|| invalid("a part is not the oid of a blob"), Ok)
+        }
+        _ => invalid("chunked and chunks do not go together"),
     }
+}
+
+/// Whether `blob` is what `oid` stands for.
+fn is_of(blob: &Value, oid: &str) -> bool {
+    let of = blob.as_obj().map(|map| compute_oid("blob", map));
+    matches!(of, Some(Ok(of)) if of == oid)
 }

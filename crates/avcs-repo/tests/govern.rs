@@ -260,6 +260,49 @@ fn the_hash_of_a_text_with_a_salt_does_not_stay() {
     }
 }
 
+#[test]
+fn the_hash_of_a_part_of_a_text_with_a_salt_does_not_stay() {
+    let repo = Repo::new();
+    let admin = repo.member("d", "admin");
+    let long = [1, 2, 3, 4, 5]
+        .map(|byte| vec![byte; Writer::CHUNK_SIZE])
+        .concat();
+    // Whether the hash stays if one part of `whole` goes, and then all that is left.
+    let stays = |whole: &str| {
+        let part = pieces(&repo.store, whole).unwrap().swap_remove(0);
+        [part.as_str(), whole].map(|blob| {
+            let what = Eviction::of(&repo.store, blob).unwrap();
+            let made = by(&repo.store, &admin).redact(&what, "d", "r").unwrap();
+            assert_eq!(made.len(), what.blobs.len());
+            let of = |oid: &String| repo.store.get(oid).unwrap().get("sha256").is_some();
+            let stays: Vec<bool> = made.iter().map(of).collect();
+            assert!(stays.iter().all(|s| *s == stays[0]));
+            stays[0]
+        })
+    };
+    let mut to = Writer::new(&repo.store);
+    let salted = to.blob_with_salt(&long).unwrap();
+    let plain = to.blob(&long).unwrap();
+    to.flush().unwrap();
+
+    // Parts without a salt, of a text that has one.
+    let bare = [6, 7].map(|byte| {
+        let data = avcs_core::base64::encode(&[byte; 9]);
+        repo.put(
+            json!({ "type": "blob", "data": data, "encoding": "base64" }),
+            None,
+        )
+    });
+    let bare = json!({ "type": "blob", "data": "", "encoding": "base64", "chunked": true,
+        "chunks": bare, "salt": "0".repeat(32) });
+    let bare = repo.put(bare, None);
+
+    assert_eq!(stays(&salted), [false, false]);
+    assert_eq!(stays(&bare), [false, false]);
+    // As before.
+    assert_eq!(stays(&plain), [true, true]);
+}
+
 /// A redaction of `blob` that says it is by `by`.
 fn redaction(repo: &Repo, blob: &str, by: &str, key: Option<&Keypair>) -> String {
     repo.put(

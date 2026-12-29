@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use avcs_core::identity::{Signature, sign_message};
 use avcs_core::value::MAX_SAFE_INTEGER;
-use avcs_core::{Value, base64, compute_oid};
+use avcs_core::{CoreError, Value, base64, compute_oid};
 use avcs_objects::{
     AnyObject, Approval, Blob, Decision, Evidence, Intent, Operation, OperationKind, Protection,
     RoleName, Session, View, ViewQuery,
@@ -254,6 +254,21 @@ impl<'s> Writer<'s> {
         self.put(blob(String::new(), Some(parts)))
     }
 
+    /// Write a text that a record refers to by its oid only, such as what somebody said, and return
+    /// the oid of its blob. It has a random `salt`, so that nobody can guess the text from the oid.
+    /// If it is stored in parts, each has another one.
+    ///
+    /// The same text gets another oid each time. The contents of files go to [`blob`](Self::blob).
+    pub fn blob_with_salt(&mut self, content: &[u8]) -> Result<String, WriteError> {
+        if content.len() <= Self::CHUNK_THRESHOLD {
+            return self.put(with_salt(blob(base64::encode(content), None))?);
+        }
+        let parts = content.chunks(Self::CHUNK_SIZE);
+        let parts = parts.map(|part| self.put(with_salt(blob(base64::encode(part), None))?));
+        let parts = parts.collect::<Result<_, _>>()?;
+        self.put(with_salt(blob(String::new(), Some(parts)))?)
+    }
+
     /// Write an intent. Its `created_at` is filled in.
     pub fn intent(&mut self, mut intent: Intent) -> Result<String, WriteError> {
         intent.created_at = self.now();
@@ -400,6 +415,15 @@ fn blob(data: String, chunks: Option<Vec<String>>) -> Blob {
         undo_oid: None,
         extra: Default::default(),
     }
+}
+
+/// `blob` with a new random salt.
+fn with_salt(mut blob: Blob) -> Result<Blob, StoreError> {
+    let mut salt = [0; 16];
+    getrandom::fill(&mut salt).map_err(|e| CoreError::Random(e.to_string()))?;
+    let salt: String = salt.iter().map(|byte| format!("{byte:02x}")).collect();
+    blob.extra.insert("salt".into(), salt.into());
+    Ok(blob)
 }
 
 /// The oid of the blob that [`Writer::blob`] writes for `content`.

@@ -696,6 +696,23 @@ fn what_was_said_with_a_request_is_here_and_has_a_salt() {
     let found = store.check(&request(&salted));
     assert_eq!(found, Err(RecordError::Missing(gone)));
 
+    // So has each part of a long one.
+    let long = |part: &Value| {
+        let salt = id("whole");
+        let text = format!(
+            r#"{{"type":"blob","data":"","encoding":"base64","salt":"{salt}","chunked":true,"chunks":["{}"]}}"#,
+            oid_of(part)
+        );
+        store.add(&text, &[])
+    };
+    store.wrong(&request(&long(&said(""))), "salt");
+    let part = said(&format!(r#","salt":"{}""#, id("part")));
+    let whole = request(&long(&part));
+    store.right(&whole);
+    store.0.borrow_mut().remove(&oid_of(&part));
+    let found = store.check(&whole);
+    assert_eq!(found, Err(RecordError::Missing(oid_of(&part))));
+
     // It is not sent to everybody who gets the list, or was erased.
     let change = store.change(&first, &[A, B], "");
     let change = with(&change, "saidOid", &quote_oid(Some(&salted)));
