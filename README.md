@@ -242,10 +242,17 @@ avcs config user.name  "Ada Lovelace"
 avcs config user.email "ada@example.com"
 avcs config actor      "human:ada"      # the id commits author as (else your sole key / AVCS_ACTOR)
 avcs config                              # show what is set
+avcs config auto-key   off               # do not make a key where there is none
 ```
 
-These live in `.avcs/config.json`; `AVCS_AUTHOR_NAME` / `AVCS_AUTHOR_EMAIL` / `AVCS_ACTOR`
-override per invocation.
+On a computer without a signing key, the first command that writes makes one and tells you so. It is
+called `agent:` and the first 8 digits of the key's fingerprint, and lives with your other keys in
+`~/.avcs/private`. If a computer has several keys and none of them was made like that, choose one with
+`avcs config actor`: until then a repo without members takes the work unsigned and says so, and one
+with members does not take it. `git commit` goes on in any case.
+
+These live in `.avcs/config.json`; `AVCS_AUTHOR_NAME` / `AVCS_AUTHOR_EMAIL` / `AVCS_ACTOR` /
+`AVCS_AUTO_KEY` override per invocation.
 
 ### Work against a server
 

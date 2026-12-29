@@ -11,6 +11,7 @@ use avcs_store::find_repo_root;
 use serde_json::{Value as Json, json};
 
 use crate::answer::{Failure, envelope, string, text};
+use crate::conversation::Conversations;
 use crate::query::{Metrics, Repo};
 use crate::resources::decoded;
 use crate::watch::{Watcher, resource};
@@ -78,6 +79,7 @@ pub fn serve(host: &dyn Host, options: &Options) -> io::Result<()> {
         is_quiet: false,
         asked: 0,
         repos: HashMap::new(),
+        conversations: Conversations::new()?,
     };
     server.run(interval())
 }
@@ -112,6 +114,7 @@ struct Server<'h> {
     /// How many requests were sent to the client.
     asked: u64,
     repos: HashMap<PathBuf, (Metrics, Watcher)>,
+    conversations: Conversations,
 }
 
 /// Why a request has no result.
@@ -189,6 +192,7 @@ impl Server<'_> {
         match method {
             "initialize" => {
                 self.has_roots = params["capabilities"]["roots"].is_object();
+                self.conversations.introduce(&params["clientInfo"]);
                 let asked = params["protocolVersion"].as_str();
                 let version = asked
                     .filter(|v| VERSIONS.contains(v))
@@ -247,7 +251,9 @@ impl Server<'_> {
         let is_verbose = args["verbose"] == true;
         let write = |answer: &Json| json!([{ "type": "text", "text": text(answer, is_verbose) }]);
         let writes = WRITING.contains(&name.as_str());
+        let conversation = self.conversations.of(&params["_meta"]);
         let done = self.with(&dir, writes, |host, repo| {
+            repo.conversation = conversation;
             let answer = tools::call(host, repo, &name, args)?;
             Ok((answer, std::mem::take(&mut repo.notes)))
         });
@@ -291,6 +297,7 @@ impl Server<'_> {
                 store,
                 metrics,
                 notes,
+                conversation: self.conversations.of(&Json::Null),
             },
         )
     }
@@ -380,6 +387,7 @@ impl Server<'_> {
                 store,
                 metrics: &mut uncounted,
                 notes: Vec::new(),
+                conversation: self.conversations.of(&Json::Null),
             };
             for event in watcher.poll(&mut repo) {
                 if let Some(uri) = resource(&event) {

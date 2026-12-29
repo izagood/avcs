@@ -88,7 +88,7 @@ pub fn connect(
 ) -> Result<(Hub, Option<String>), CliError> {
     let address = Address::parse(url)?;
     let keys = Keys::of(store)?;
-    let signer = match keys.who(named)? {
+    let signer = match keys.worker(named)? {
         Some(id) => keys.signer(&id)?,
         None => None,
     };

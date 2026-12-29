@@ -39,6 +39,9 @@ pub enum CliError {
     /// Several lines for the person, none of which is empty.
     #[error("{}", .0.join("\n"))]
     Lines(Vec<String>),
+    /// Like [`Lines`](Self::Lines): it cannot be signed as it has to be.
+    #[error("{}", .0.join("\n"))]
+    Signer(Vec<String>),
     /// Anything else, in words for the person.
     #[error("{0}")]
     Told(String),

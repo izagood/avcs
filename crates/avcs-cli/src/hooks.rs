@@ -278,10 +278,29 @@ fn partly(phase: &str, ms: f64, taken: usize, left: usize) -> String {
     )
 }
 
+/// `done`, or in the inner error why it cannot be signed as it has to be. That is no reason for git
+/// to stop.
+fn unless_unsigned<T>(done: Result<T, CliError>) -> Result<Result<T, String>, CliError> {
+    match done {
+        Ok(done) => Ok(Ok(done)),
+        Err(e @ CliError::Signer(_)) => Ok(Err(e.to_string())),
+        Err(e) => Err(e),
+    }
+}
+
+/// What to say when nothing was committed because of `why`.
+fn not_written(phase: &str, why: &str) -> String {
+    format!(
+        "avcs: {phase} wrote nothing to AVCS, and git proceeds — {why}\n  This commit carries no AVCS checkpoint or trailer. Once that is settled, the next commit (or `avcs git-sync -m \"<message>\"`) takes up what is missing."
+    )
+}
+
 /// What a hook does before git goes on.
 enum Before {
     /// The trunk could not be committed in time.
     Behind(String),
+    /// Nothing could be committed, as it cannot be signed as it has to be.
+    Unsigned(String),
     Synced(Box<Synced>),
 }
 
@@ -292,9 +311,15 @@ fn pre_commit(dir: PathBuf, at: PathBuf, ms: f64, output: &mut Output) -> Result
         move || {
             let mut output = Output::default();
             let scope = scope_of(&store, &dir, None)?;
-            let by = By::of(&store, author().as_deref())?;
-            if let Some(why) = catch_up(&store, &dir, &scope, &by, &stop, &mut output)? {
-                return Ok((store, output, Before::Behind(why)));
+            let by = match unless_unsigned(By::of(&store, author().as_deref(), &mut output))? {
+                Ok(by) => by,
+                Err(why) => return Ok((store, output, Before::Unsigned(why))),
+            };
+            let behind = catch_up(&store, &dir, &scope, &by, &stop, &mut output);
+            match unless_unsigned(behind)? {
+                Ok(None) => (),
+                Ok(Some(why)) => return Ok((store, output, Before::Behind(why))),
+                Err(why) => return Ok((store, output, Before::Unsigned(why))),
             }
             let intent = intent();
             let sync = Sync {
@@ -306,7 +331,10 @@ fn pre_commit(dir: PathBuf, at: PathBuf, ms: f64, output: &mut Output) -> Result
                 intent: intent.as_deref(),
                 stop: &stop,
             };
-            let done = sync.run(&mut output)?;
+            let done = match unless_unsigned(sync.run(&mut output))? {
+                Ok(done) => done,
+                Err(why) => return Ok((store, output, Before::Unsigned(why))),
+            };
             if let Synced::Done { captured, .. } | Synced::Open(captured, _) = &done {
                 tell_contention(&store, &scope, captured, &mut output);
             }
@@ -328,6 +356,7 @@ fn pre_commit(dir: PathBuf, at: PathBuf, ms: f64, output: &mut Output) -> Result
     output.failed = false;
     let done = match done {
         Before::Behind(why) => let_go(output, &format!("avcs: {why}")),
+        Before::Unsigned(why) => let_go(output, &not_written("pre-commit", &why)),
         Before::Synced(done) => *done,
     };
     let made = match done {
@@ -426,7 +455,10 @@ fn post_merge(dir: PathBuf, at: PathBuf, ms: f64, output: &mut Output) -> Result
         // First, or what was merged would be committed once more.
         let landed = land_merged(&store, &dir)?;
         let scope = scope_of(&store, &dir, None)?;
-        let by = By::of(&store, author().as_deref())?;
+        let by = match unless_unsigned(By::of(&store, author().as_deref(), &mut output))? {
+            Ok(by) => by,
+            Err(why) => return Ok((output, landed, scope, Err(why))),
+        };
         let intent = intent();
         let sync = Sync {
             store: &store,
@@ -437,8 +469,8 @@ fn post_merge(dir: PathBuf, at: PathBuf, ms: f64, output: &mut Output) -> Result
             intent: intent.as_deref(),
             stop: &stop,
         };
-        let done = sync.run(&mut output)?;
-        if let Synced::Done { captured, .. } | Synced::Open(captured, _) = &done {
+        let done = unless_unsigned(sync.run(&mut output))?;
+        if let Ok(Synced::Done { captured, .. } | Synced::Open(captured, _)) = &done {
             tell_contention(&store, &scope, captured, &mut output);
         }
         Ok((output, landed, scope, done))
@@ -452,7 +484,7 @@ fn post_merge(dir: PathBuf, at: PathBuf, ms: f64, output: &mut Output) -> Result
             ),
         );
     };
-    if let Synced::Partly(captured) = &done {
+    if let Ok(Synced::Partly(captured)) = &done {
         output.append(told);
         let taken = captured.operations.len();
         let_go(output, &partly("post-merge", ms, taken, captured.remaining));
@@ -469,7 +501,10 @@ fn post_merge(dir: PathBuf, at: PathBuf, ms: f64, output: &mut Output) -> Result
     }
     output.append(told);
     output.failed = false;
-    if let Synced::Open(_, count) = done {
+    if let Err(why) = &done {
+        let_go(output, &not_written("post-merge", why));
+    }
+    if let Ok(Synced::Open(_, count)) = done {
         output.note(format!(
             "{count} open conflict(s) after merge — run `avcs conflicts {}`.",
             crate::plain::word(scope.line.as_deref().unwrap_or("main"))

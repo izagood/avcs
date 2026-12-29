@@ -82,7 +82,12 @@ impl Host for Device {
 
     fn actor(&self, store: &ObjectStore) -> Result<Option<String>, String> {
         let keys = Keys::of(store).map_err(|e| e.to_string())?;
-        keys.who(None).map_err(|e| e.to_string())
+        keys.worker(None).map_err(|e| e.to_string())
+    }
+
+    fn is_automatic(&self, store: &ObjectStore, id: &str) -> Result<bool, String> {
+        let keys = Keys::of(store).map_err(|e| e.to_string())?;
+        keys.is_automatic(id).map_err(|e| e.to_string())
     }
 }
 

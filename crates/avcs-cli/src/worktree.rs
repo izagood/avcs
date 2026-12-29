@@ -1,5 +1,6 @@
 //! Commands that write the files of a view, or take what somebody did with them.
 
+use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -107,7 +108,7 @@ pub fn commit(args: &Args, output: &mut Output) -> Result<(), CliError> {
         CliError::told("usage: avcs commit -m <message> [--author <id>] [--line <line>] [--intent <oid>] [--allow-mass-delete]")
     })?;
     let store = open_to_write(&dir, NOTHING, output)?;
-    let by = By::of(&store, args.needed_value("--author")?)?;
+    let by = By::of(&store, args.needed_value("--author")?, output)?;
     let scope = scope_of(&store, &dir, args.needed_value("--line")?)?;
     let ignored = Ignored::of(&dir)?;
     catch_up(&store, &dir, &scope, &by, &|| false, output)?;
@@ -178,7 +179,7 @@ pub fn import(args: &Args, output: &mut Output) -> Result<(), CliError> {
     })?;
     let store = open_to_write(&home, NOTHING, output)?;
     let dir = home.join(from);
-    let by = By::of(&store, args.needed_value("--author")?)?;
+    let by = By::of(&store, args.needed_value("--author")?, output)?;
     let message = args.value("-m").or(args.value("--message"));
     let message = message.map_or_else(|| format!("import {from}"), str::to_owned);
     let ignored = Ignored::of(&dir)?;
@@ -209,15 +210,28 @@ const NOTHING: &str = "nothing was committed";
 pub struct By {
     pub author: Actor,
     pub signer: Option<Signer>,
+    /// Why it cannot be told who works here, and what to do. Empty if it can.
+    unsure: Vec<String>,
+    /// Whether a person was told so.
+    is_told: Cell<bool>,
 }
 
 impl By {
-    /// Whoever `named` is, or who works here.
-    pub fn of(store: &ObjectStore, named: Option<&str>) -> Result<Self, CliError> {
+    /// Whoever `named` is, or who works here. If this device has no key yet, one may be made.
+    pub fn of(
+        store: &ObjectStore,
+        named: Option<&str>,
+        output: &mut Output,
+    ) -> Result<Self, CliError> {
         let keys = Keys::of(store)?;
-        let author = keys.author(named)?;
+        let (author, unsure) = keys.author(named, output)?;
         let signer = keys.signer(&author.id)?;
-        Ok(Self { author, signer })
+        Ok(Self {
+            author,
+            signer,
+            unsure,
+            is_told: Cell::new(false),
+        })
     }
 
     pub fn capture<'a>(&self, message: &'a str, scope: &'a Scope) -> Capture<'a> {
@@ -253,7 +267,17 @@ impl By {
         let view = what.line.unwrap_or("main");
         let fold = fold(store, view, what.workspace, output)?;
         let done = self.writer(store).capture(dir, &fold.reduction, what);
-        let done = done.map_err(why_not)?;
+        let done = done.map_err(|e| self.why_not(e))?;
+        if let [why, then] = &self.unsure[..]
+            && !done.operations.is_empty()
+            && !self.is_told.replace(true)
+        {
+            output.note(why);
+            output.note_more(
+                "so what was written now is not signed, and will be left out when it is pushed later",
+            );
+            output.note_more(then);
+        }
         if done.unfinished {
             output.note("the last checkout did not come to its end — run `avcs checkout` again to get the rest of the files");
         }
@@ -273,6 +297,24 @@ impl By {
             ));
         }
         Ok(done)
+    }
+}
+
+impl By {
+    /// Why nothing was committed, and what to do.
+    fn why_not(&self, e: CaptureError) -> CliError {
+        if let (CaptureError::Write(WriteError::Role { .. }), [why, then]) = (&e, &self.unsure[..])
+        {
+            return CliError::Signer(vec![
+                format!("{NOTHING}: this repo has members, so it has to be signed, but {why}"),
+                format!("  {then}"),
+            ]);
+        }
+        let is_role = matches!(e, CaptureError::Write(WriteError::Role { .. }));
+        match why_not(e) {
+            CliError::Lines(lines) if is_role => CliError::Signer(lines),
+            e => e,
+        }
     }
 }
 

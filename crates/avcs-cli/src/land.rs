@@ -30,7 +30,7 @@ fn short(oid: &str, length: usize) -> &str {
 }
 
 fn who(store: &ObjectStore, args: &Args, what: &str) -> Result<String, CliError> {
-    let id = Keys::of(store)?.who(args.value("--as"))?;
+    let id = Keys::of(store)?.worker(args.value("--as"))?;
     id.ok_or_else(|| {
         CliError::told(format!(
             "no actor identity to {what} as — pass --as <actor-id>, set AVCS_ACTOR, record `actorId` in .avcs/config.json, or run `avcs key provision <actor-id>`"

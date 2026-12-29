@@ -3494,6 +3494,7 @@ fn key_files_are_private_even_when_replacing_a_loose_one() {
         actor_id: "human:h".into(),
         private_key: "k".into(),
         actor_kind: None,
+        auto: false,
     };
     fs::create_dir_all(t.0.join("private")).unwrap();
     fs::write(t.0.join("private/human:h.json"), "x".repeat(500)).unwrap();
