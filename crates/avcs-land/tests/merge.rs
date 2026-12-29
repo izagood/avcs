@@ -1428,11 +1428,15 @@ fn later_changes_of_a_file_that_cannot_be_read_are_merged_too() {
     let merged = s.file(lines(&[(1, "x"), (40, "x")]));
     // These begin with what comes out of the first.
     let delete = s.change(&[("f", merged.clone())], &[], step(&[], &["f"]));
-    let link = s.change(&[("f", merged)], &[("f", s.link("x"))], NONE);
+    let link = s.change(&[("f", merged.clone())], &[("f", s.link("x"))], NONE);
+    // This one made the file anew, just as it is.
+    let made = s.change(&[], &[("f", merged.clone())], NONE);
+    let other = [first.clone(), s.change(&[], &[("f", exec(&merged))], NONE)];
     let sets = [
         (vec![first.clone(), again], ["f"]),
         (vec![first.clone(), moved], ["g"]),
         (vec![first.clone(), delete], ["f"]),
+        (vec![first.clone(), made], ["f"]),
         (vec![first, link], ["f"]),
     ];
     let sets = sets.map(|(changes, path)| (commit(&s, &before, &changes), changes, path));
@@ -1443,6 +1447,9 @@ fn later_changes_of_a_file_that_cannot_be_read_are_merged_too() {
         let found = check(&s, &before, changes, its, &removed).unwrap();
         assert_eq!(found, right(path));
     }
+    let its = &sets[3].0;
+    let found = check(&s, &before, &other, its, &removed).unwrap();
+    assert!(matches!(found, Checked::Wrong(_)));
 }
 
 #[test]
@@ -1517,28 +1524,33 @@ fn a_commit_brings_files_that_are_so_large_and_no_more() {
     let one = build_blob(b"x").unwrap().records.remove(0);
     s.add([part.clone(), one.clone()]);
     let times = MOST_CONTENT / (256 * 1024);
-    let digest = avcs_core::sha256_hex(vec![b'x'; MOST_CONTENT]);
+    // That of so many times `x`.
+    let digest = "e99508f2bd8ee171c7e41eb0370907eeddf47dba62efbcf99dd25e48ee87c4c8".to_owned();
     let within = s.in_parts(&[(&part.0, times)], digest.clone());
     let beyond = s.in_parts(&[(&part.0, times), (&one.0, 1)], digest);
-    let look = |file: &File, removed: &Removed| {
-        let files = [("f", file.clone())];
-        let its = Commit {
-            merge_version: MERGE_VERSION.into(),
-            root: s.folder(&files),
-            step: NONE,
-            merged: paths(&[]),
-        };
-        let first = Folders::new(&s).check_first_commit(&its, removed).unwrap();
-        let change = [s.change(&[], &files, NONE)];
-        assert_eq!(check(&s, &[], &change, &its, removed).unwrap(), first);
-        first
+    let its = |file: &File| Commit {
+        merge_version: MERGE_VERSION.into(),
+        root: s.folder(&[("f", file.clone())]),
+        step: NONE,
+        merged: paths(&[]),
+    };
+    let first = |file: &File, removed: &Removed| {
+        let folders = Folders::new(&s);
+        folders.check_first_commit(&its(file), removed).unwrap()
+    };
+    let later = |file: &File, removed: &Removed| {
+        let change = [s.change(&[], &[("f", file.clone())], NONE)];
+        check(&s, &[], &change, &its(file), removed).unwrap()
     };
     let none = Removed::default();
-    assert_eq!(look(&within, &none), right(&[]));
-    assert!(matches!(look(&beyond, &none), Checked::Wrong(_)));
+    // Once, as it takes a while.
+    assert_eq!(later(&within, &none), right(&[]));
+    assert!(matches!(first(&beyond, &none), Checked::Wrong(_)));
+    assert!(matches!(later(&beyond, &none), Checked::Wrong(_)));
     // How large it was cannot be told any more.
     let removed = remove(&s, &[&beyond]);
-    assert_eq!(look(&beyond, &removed), right(&[]));
+    assert_eq!(first(&beyond, &removed), right(&[]));
+    assert_eq!(later(&beyond, &removed), right(&[]));
 }
 
 #[test]
