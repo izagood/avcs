@@ -4,13 +4,16 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, createPublicKey } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Repo } from "../../reference/src/api/repo.ts";
 import { verifyMessage } from "../../reference/src/core/identity.ts";
-import type { Operation } from "../../reference/src/objects/types.ts";
+import { startHub } from "../../reference/src/hub/hubServer.ts";
+import type { Actor, Operation } from "../../reference/src/objects/types.ts";
 
 const RUST = process.env.AVCS_BIN ?? fileURLToPath(new URL("../../target/debug/avcs", import.meta.url));
 const scratch = await realpath(await mkdtemp(join(tmpdir(), "avcs-cross-auto-")));
@@ -55,6 +58,20 @@ function govern(dir: string, home: string, ids: string[]): string {
 }
 const provision = (home: string, dir: string, ...ids: string[]): void => ids.forEach((id) => void ok(avcs(["key", "provision", id], dir, home)));
 
+/** `n.txt` 를 서로 다르게 새로 만든 두 작업. */
+async function disagree(dir: string): Promise<void> {
+  const repo = await Repo.open(dir);
+  const intentOid = await repo.createIntent({ title: "t", owner: "human:h" });
+  for (const id of ["ai:a", "ai:b"]) {
+    const actor: Actor = { kind: "ai_agent", id };
+    const sessionOid = await repo.startSession({ intentOid, actor });
+    await repo.proposeOperation({
+      sessionOid, intentOid, actor, target: { entityKind: "file", entityId: "n.txt" }, declaredPurpose: id, causalDeps: [],
+      body: { kind: "put_file", path: "n.txt", blobOid: await repo.putBlob(`${id}\n`) },
+    });
+  }
+}
+
 const MADE = /this computer had no signing key, so one was made: (agent:[0-9a-f]{8}) /;
 const UNSIGNED = /not signed, and will be left out when it is pushed later\n.*avcs config actor/;
 
@@ -93,6 +110,86 @@ test("키가 없으면 만들고 한 번만 알리며, 그 키로 서명한다",
   assert.match(avcs(["approve", point, "--replaces", "none"], other, home).err, /no actor identity to approve as/);
 });
 
+test("사람이 할 일은 저절로 만든 키가 하나뿐이어도 누구인지 묻는다", async () => {
+  const home = fresh();
+  const dir = await sample(home);
+  const id = MADE.exec(ok(avcs(["commit", "-m", "m"], dir, home)).err)![1]!;
+  const { store } = await Repo.open(dir);
+  /** 이름을 말하지 않으면 묻고 멈추며, 말하면 묻지 않는다. */
+  const asks = async (args: string[], why: RegExp): Promise<void> => {
+    const before = await store.listOids();
+    const asked = avcs(args, dir, home);
+    assert.equal(asked.code, 1, args.join(" "));
+    assert.match(asked.err, why);
+    assert.deepEqual(await store.listOids(), before);
+    ok(avcs(["config", "actor", id], dir, home));
+    const set = avcs(args, dir, home);
+    ok(avcs(["config", "actor", "--unset"], dir, home));
+    for (const named of [set, avcs([...args, "--as", id], dir, home), avcs(args, dir, home, { AVCS_ACTOR: id })]) assert.doesNotMatch(named.err, /no actor identity/);
+  };
+  await disagree(dir);
+  const listed = ok(avcs(["conflicts"], dir, home)).out;
+  const conflict = /conflict_[0-9a-f]+/.exec(listed)?.[0];
+  assert.ok(conflict, listed);
+  await asks(["decide", conflict, "--choose", "1"], /no actor identity to decide as/);
+  // 멤버이고 역할이 있어도 묻는다.
+  const root = govern(dir, home, []);
+  ok(avcs(["member", "add", id, "--role", "admin", "--root-key", root], dir, home));
+  const point = /checkpoint_[0-9a-f]+/.exec(ok(avcs(["checkpoint"], dir, home)).out)![0];
+  await asks(["approve", point, "--replaces", "none"], /no actor identity to approve as/);
+  await asks(["protection", "set", "--approvals", "1"], /no actor identity to sign as/);
+  // 사람의 키가 하나뿐이면 전처럼 그 키를 쓴다.
+  const person = fresh();
+  const other = await sample(person);
+  provision(person, other, "human:h");
+  assert.doesNotMatch(avcs(["protection", "set", "--approvals", "1"], other, person).err, /no actor identity/);
+});
+
+test("토큰이 있으면 저절로 만든 키로는 읽지 않는다", async () => {
+  const [home, hubDir] = [fresh(), fresh()];
+  const dir = await sample(home);
+  await Repo.init(hubDir);
+  const hub = await startHub({ repoDir: hubDir, port: 0, gated: false });
+  let seen: { does: string; how: string }[] = [];
+  const between = createServer(async (request, response) => {
+    const parts: Buffer[] = [];
+    for await (const part of request) parts.push(part as Buffer);
+    const reads = request.method === "GET" || request.url!.endsWith("/objects/fetch");
+    seen.push({ does: reads ? "read" : "write", how: (request.headers.authorization ?? "none").split(" ")[0]! });
+    const answer = await fetch(new URL(request.url!, hub.url), { method: request.method!, headers: { "content-type": "application/json" }, ...(parts.length > 0 && { body: Buffer.concat(parts) }) });
+    response.writeHead(answer.status, { "content-type": "application/json" }).end(Buffer.from(await answer.arrayBuffer()));
+  });
+  await new Promise<void>((done) => between.listen(0, "127.0.0.1", done));
+  const url = `http://127.0.0.1:${(between.address() as AddressInfo).port}`;
+  /** 요청마다 읽는지 쓰는지와, 무엇으로 자기를 밝혔는지. */
+  const how = async (args: string[], more: Env, at = dir, keys = home): Promise<string[]> => {
+    seen = [];
+    const child = spawn(RUST, args, { cwd: at, env: envOf(keys, more), stdio: ["ignore", "pipe", "pipe"] });
+    let said = "";
+    for (const stream of [child.stdout, child.stderr]) stream.on("data", (part) => (said += part));
+    assert.equal(await new Promise((done) => child.on("close", done)), 0, said);
+    assert.doesNotMatch(said, /signing as/);
+    return [...new Set(seen.map((s) => `${s.does} ${s.how}`))].sort();
+  };
+  try {
+    const token = { AVCS_HUB_TOKEN: "t" };
+    assert.deepEqual(await how(["pull", url], token), ["read Bearer"]);
+    ok(avcs(["commit", "-m", "m"], dir, home));
+    assert.deepEqual(await how(["pull", url], token), ["read Bearer"]);
+    assert.deepEqual(await how(["push", url], token), ["read Bearer", "write AVCS-Sig"]);
+    assert.deepEqual(await how(["clone", url, fresh()], token), ["read Bearer"]);
+    // 토큰이 없으면 그 키로, 저절로 만든 키가 아니면 토큰이 있어도 키로 읽는다.
+    assert.deepEqual(await how(["pull", url], { AVCS_HUB_TOKEN: "" }), ["read AVCS-Sig"]);
+    const person = fresh();
+    const other = await sample(person);
+    provision(person, other, "human:h");
+    assert.deepEqual(await how(["pull", url], token, other, person), ["read AVCS-Sig"]);
+  } finally {
+    between.close();
+    await hub.close();
+  }
+});
+
 test("읽기 명령은 키를 만들지 않는다", async () => {
   const home = fresh();
   const dir = await sample(home);
@@ -124,6 +221,13 @@ test("끄면 만들지 않는다", async () => {
   ok(avcs(["commit", "-m", "m"], dir, home));
   assert.ok(!existsSync(home));
   assert.deepEqual((await operations(dir)).map((o) => [o.actor.id, o.sig]), [["human:cli", undefined]]);
+  // on 도 off 도 아니면 만들지 않고, 그렇다고 알린다.
+  for (const [value, told] of [["1", true], ["ON", true], ["off", false]] as const) {
+    await writeFile(join(dir, "a.txt"), `${value}\n`);
+    const { err } = ok(avcs(["commit", "-m", "m"], dir, home, { AVCS_AUTO_KEY: value }));
+    assert.equal(err.includes(`AVCS_AUTO_KEY has to be on or off, not "${value}", so no signing key was made`), told, err);
+    assert.ok(!existsSync(home));
+  }
   // 이미 만든 키는 꺼도 쓴다.
   ok(avcs(["commit", "-m", "m"], await sample(home), home));
   const off = await sample(home);
@@ -175,7 +279,9 @@ test("git 훅은 서명할 수 없어도 git 커밋을 막지 않는다", { skip
   govern(dir, home, ["ai:a"]);
   const count = (await operations(dir)).length;
   await writeFile(join(dir, "a.txt"), "3\n");
-  assert.match(commit(dir, home).err, /wrote nothing to AVCS, and git proceeds/);
+  const refused = commit(dir, home).err;
+  assert.match(refused, /wrote nothing to AVCS, and git proceeds/);
+  assert.match(refused, /`avcs key show agent:[0-9a-f]{8}` prints.*`avcs config actor <id>`/);
   assert.equal((await operations(dir)).length, count);
 
   // 못 고를 때: 멤버가 없으면 알리고 쓰고, 있으면 쓰지 못했다고 알린다.
@@ -189,6 +295,57 @@ test("git 훅은 서명할 수 없어도 git 커밋을 막지 않는다", { skip
   assert.match(told, /wrote nothing to AVCS, and git proceeds.*this repo has members/);
   assert.equal((await operations(at)).length, 1);
   assert.doesNotMatch(run("git", ["log", "-1", "--format=%B"], at, many).out, /AVCS-Checkpoint/);
+});
+
+test("서명할 수 없어도 git 병합은 끝나고, 쓰지 못했다고 알린다", { skip: process.platform === "win32" }, async () => {
+  const home = fresh();
+  const dir = await sample(home, true);
+  const git = (...args: string[]): Ran => ok(run("git", args, dir, home));
+  git("add", "a.txt");
+  git("commit", "-m", "m");
+  // 훅이 없는 곳에서 만든 커밋을 가져온다.
+  const far = fresh();
+  git("clone", "-q", dir, far);
+  await writeFile(join(far, "b.txt"), "b\n");
+  for (const args of [["checkout", "-q", "-b", "topic"], ["add", "b.txt"], ["commit", "-q", "-m", "b"]]) ok(run("git", args, far, home));
+  git("fetch", "-q", far, "topic:topic");
+  provision(home, dir, "ai:a");
+  govern(dir, home, ["ai:a"]);
+  const count = (await operations(dir)).length;
+  assert.match(git("merge", "--no-edit", "topic").err, /post-merge wrote nothing to AVCS, and git proceeds/);
+  assert.equal(await readFile(join(dir, "b.txt"), "utf8"), "b\n");
+  assert.equal((await operations(dir)).length, count);
+});
+
+const isRoot = process.getuid?.() === 0;
+test("키를 읽을 권한이 없어도 git 커밋을 막지 않고, 열린 충돌은 막는다", { skip: process.platform === "win32" || isRoot }, async () => {
+  const home = fresh();
+  const dir = await sample(home, true);
+  const id = MADE.exec(ok(avcs(["commit", "-m", "m"], dir, home)).err)![1]!;
+  const count = (await operations(dir)).length;
+  const closed = async (path: string, work: () => Promise<void>): Promise<void> => {
+    const mode = path.endsWith(".json") ? 0o600 : 0o700;
+    await chmod(path, 0);
+    await work().finally(() => chmod(path, mode));
+  };
+  const places = [join(home, "private", `${id}.json`), join(home, "private"), home];
+  for (const [n, path] of places.entries()) {
+    await writeFile(join(dir, "a.txt"), `${n + 2}\n`);
+    ok(run("git", ["add", "a.txt"], dir, home));
+    await closed(path, async () => {
+      assert.match(ok(run("git", ["commit", "-m", "m"], dir, home)).err, /wrote nothing to AVCS, and git proceeds[^]*Permission denied[^]*see to it that you can read them/, path);
+      assert.equal(avcs(["commit", "-m", "m"], dir, home).code, 1);
+    });
+    assert.equal((await operations(dir)).length, count);
+  }
+  await disagree(dir);
+  await writeFile(join(dir, "a.txt"), "9\n");
+  ok(run("git", ["add", "a.txt"], dir, home));
+  await closed(places[0]!, async () => {
+    const stopped = run("git", ["commit", "-m", "m"], dir, home);
+    assert.equal(stopped.code, 1);
+    assert.match(stopped.err, /open conflict\(s\) — resolve/);
+  });
 });
 
 type Json = any;

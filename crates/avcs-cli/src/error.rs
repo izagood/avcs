@@ -39,7 +39,8 @@ pub enum CliError {
     /// Several lines for the person, none of which is empty.
     #[error("{}", .0.join("\n"))]
     Lines(Vec<String>),
-    /// Like [`Lines`](Self::Lines): it cannot be signed as it has to be.
+    /// Like [`Lines`](Self::Lines): it cannot be signed as it has to be, or the keys of this device
+    /// cannot be read.
     #[error("{}", .0.join("\n"))]
     Signer(Vec<String>),
     /// Anything else, in words for the person.
@@ -57,5 +58,16 @@ impl CliError {
     pub fn at(path: impl Into<PathBuf>) -> impl FnOnce(std::io::Error) -> Self {
         let path = path.into();
         move |source| Self::Io { path, source }
+    }
+
+    /// If `self` is that a file or a directory cannot be read, says that it is one for keys.
+    pub fn of_keys(self) -> Self {
+        match self {
+            Self::Io { .. } | Self::Store(StoreError::Io { .. }) => Self::Signer(vec![
+                self.to_string(),
+                "  the keys of this computer are there: see to it that you can read them".into(),
+            ]),
+            e => e,
+        }
     }
 }

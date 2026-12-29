@@ -68,12 +68,24 @@ pub fn configured_actor(store: &ObjectStore) -> Result<Option<String>, CliError>
 }
 
 /// Whether a key is made by itself where this device has none. It is unless somebody turned it off.
-pub fn makes_keys(store: &ObjectStore) -> Result<bool, CliError> {
-    let set = std::env::var("AVCS_AUTO_KEY")
-        .ok()
-        .filter(|v| !v.is_empty());
-    let set = set.map_or_else(|| setting(store, AUTO_KEY), |set| Ok(Some(set)))?;
-    Ok(set.is_none_or(|set| set == "on"))
+/// What is neither `on` nor `off` counts as `off`, and is told.
+pub fn makes_keys(store: &ObjectStore, output: &mut Output) -> Result<bool, CliError> {
+    const VARIABLE: &str = "AVCS_AUTO_KEY";
+    let set = std::env::var_os(VARIABLE).filter(|v| !v.is_empty());
+    let (name, set) = match set {
+        Some(set) => (VARIABLE, Some(set.to_string_lossy().into_owned())),
+        None => (AUTO_KEY, setting(store, AUTO_KEY)?),
+    };
+    Ok(match set.as_deref() {
+        None | Some("on") => true,
+        Some("off") => false,
+        Some(other) => {
+            output.note(format!(
+                "{name} has to be on or off, not {other:?}, so no signing key was made"
+            ));
+            false
+        }
+    })
 }
 
 /// Set `key`, or remove it. Fails if the settings cannot be read, as writing would lose the others.

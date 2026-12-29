@@ -240,7 +240,11 @@ fn opened(phase: &str, at: PathBuf, ms: f64, output: &mut Output) -> Result<Obje
         let mut output = Output::default();
         let store = open_to_write(&at, "nothing was committed", &mut output)?;
         Ok((store, output))
-    })?;
+    });
+    let done = match unless_unsigned(done)? {
+        Ok(done) => done,
+        Err(why) => let_go(output, &not_written(phase, &why)),
+    };
     let Some((store, told)) = done else {
         let_go(
             output,
@@ -251,6 +255,17 @@ fn opened(phase: &str, at: PathBuf, ms: f64, output: &mut Output) -> Result<Obje
     };
     output.append(told);
     Ok(store)
+}
+
+/// The store at `at`, to finish what `pre-commit` began.
+fn opened_again(phase: &str, at: &Path, output: &mut Output) -> Result<ObjectStore, CliError> {
+    match unless_unsigned(open(at))? {
+        Ok(store) => Ok(store),
+        Err(why) => let_go(
+            output,
+            &format!("avcs: {phase} did nothing, and git proceeds — {why}"),
+        ),
+    }
 }
 
 fn author() -> Option<String> {
@@ -278,8 +293,8 @@ fn partly(phase: &str, ms: f64, taken: usize, left: usize) -> String {
     )
 }
 
-/// `done`, or in the inner error why it cannot be signed as it has to be. That is no reason for git
-/// to stop.
+/// `done`, or in the inner error why it cannot be signed as it has to be, or why the keys cannot be
+/// read. That is no reason for git to stop.
 fn unless_unsigned<T>(done: Result<T, CliError>) -> Result<Result<T, String>, CliError> {
     match done {
         Ok(done) => Ok(Ok(done)),
@@ -299,8 +314,8 @@ fn not_written(phase: &str, why: &str) -> String {
 enum Before {
     /// The trunk could not be committed in time.
     Behind(String),
-    /// Nothing could be committed, as it cannot be signed as it has to be.
-    Unsigned(String),
+    /// Nothing could be committed, as it cannot be signed as it has to be. So many conflicts are open.
+    Unsigned(String, usize),
     Synced(Box<Synced>),
 }
 
@@ -311,15 +326,29 @@ fn pre_commit(dir: PathBuf, at: PathBuf, ms: f64, output: &mut Output) -> Result
         move || {
             let mut output = Output::default();
             let scope = scope_of(&store, &dir, None)?;
+            // Conflicts stop git, whoever can sign. If they cannot be told, that is no reason to.
+            let unsigned = |why| {
+                let view = scope.line.as_deref().unwrap_or("main");
+                let told = &mut Output::default();
+                let fold = views::fold(&store, view, scope.workspace.as_deref(), told);
+                let count = fold.map_or(0, |fold| fold.reduction.conflicts.len());
+                Before::Unsigned(why, count)
+            };
             let by = match unless_unsigned(By::of(&store, author().as_deref(), &mut output))? {
                 Ok(by) => by,
-                Err(why) => return Ok((store, output, Before::Unsigned(why))),
+                Err(why) => {
+                    let done = unsigned(why);
+                    return Ok((store, output, done));
+                }
             };
             let behind = catch_up(&store, &dir, &scope, &by, &stop, &mut output);
             match unless_unsigned(behind)? {
                 Ok(None) => (),
                 Ok(Some(why)) => return Ok((store, output, Before::Behind(why))),
-                Err(why) => return Ok((store, output, Before::Unsigned(why))),
+                Err(why) => {
+                    let done = unsigned(why);
+                    return Ok((store, output, done));
+                }
             }
             let intent = intent();
             let sync = Sync {
@@ -333,7 +362,10 @@ fn pre_commit(dir: PathBuf, at: PathBuf, ms: f64, output: &mut Output) -> Result
             };
             let done = match unless_unsigned(sync.run(&mut output))? {
                 Ok(done) => done,
-                Err(why) => return Ok((store, output, Before::Unsigned(why))),
+                Err(why) => {
+                    let done = unsigned(why);
+                    return Ok((store, output, done));
+                }
             };
             if let Synced::Done { captured, .. } | Synced::Open(captured, _) = &done {
                 tell_contention(&store, &scope, captured, &mut output);
@@ -356,7 +388,12 @@ fn pre_commit(dir: PathBuf, at: PathBuf, ms: f64, output: &mut Output) -> Result
     output.failed = false;
     let done = match done {
         Before::Behind(why) => let_go(output, &format!("avcs: {why}")),
-        Before::Unsigned(why) => let_go(output, &not_written("pre-commit", &why)),
+        Before::Unsigned(why, 0) => let_go(output, &not_written("pre-commit", &why)),
+        Before::Unsigned(why, count) => {
+            output.note(format!("nothing was written to AVCS — {why}"));
+            stop_for_conflicts(count, output);
+            return Ok(());
+        }
         Before::Synced(done) => *done,
     };
     let made = match done {
@@ -365,10 +402,7 @@ fn pre_commit(dir: PathBuf, at: PathBuf, ms: f64, output: &mut Output) -> Result
             let_go(output, &partly("pre-commit", ms, taken, captured.remaining))
         }
         Synced::Open(_, count) => {
-            output.note(format!(
-                "{count} open conflict(s) — resolve via `avcs conflicts` before committing."
-            ));
-            output.failed = true;
+            stop_for_conflicts(count, output);
             return Ok(());
         }
         Synced::Done { made, .. } => made,
@@ -387,6 +421,13 @@ fn pre_commit(dir: PathBuf, at: PathBuf, ms: f64, output: &mut Output) -> Result
     made.write(&store, &dir)
 }
 
+fn stop_for_conflicts(count: usize, output: &mut Output) {
+    output.note(format!(
+        "{count} open conflict(s) — resolve via `avcs conflicts` before committing."
+    ));
+    output.failed = true;
+}
+
 fn prepare_message(
     dir: PathBuf,
     at: &Path,
@@ -394,7 +435,7 @@ fn prepare_message(
     ms: f64,
     output: &mut Output,
 ) -> Result<(), CliError> {
-    let store = open(at)?;
+    let store = opened_again("prepare-commit-msg", at, output)?;
     let done = within(ms, move || {
         let Some(made) = Provenance::read(&store, &dir)? else {
             return Ok(());
@@ -422,7 +463,7 @@ fn prepare_message(
 }
 
 fn post_commit(dir: PathBuf, at: &Path, ms: f64, output: &mut Output) -> Result<(), CliError> {
-    let store = open(at)?;
+    let store = opened_again("post-commit", at, output)?;
     let commit = git::line(&dir, &["rev-parse", "HEAD"]);
     let commit = commit.ok_or_else(|| CliError::told("git does not tell which commit this is"))?;
     let done = within(ms, move || {

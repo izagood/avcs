@@ -64,8 +64,19 @@ fn kind_of(id: &str) -> String {
 fn held(keys: &Keystore, id: &str) -> Result<Option<KeyFile>, CliError> {
     match keys.load(id) {
         Err(StoreError::Invalid(_)) => Ok(None),
-        key => Ok(key?.filter(|key| public_key_from_private(&key.private_key).is_ok())),
+        key => Ok(key
+            .map_err(unread)?
+            .filter(|key| public_key_from_private(&key.private_key).is_ok())),
     }
+}
+
+/// The actors that `keys` has a file for.
+fn listed(keys: &Keystore) -> Result<Vec<String>, CliError> {
+    keys.list().map_err(unread)
+}
+
+fn unread(e: StoreError) -> CliError {
+    CliError::from(e).of_keys()
 }
 
 /// The words of a command that takes the key in `file` as that of `id`.
@@ -86,13 +97,14 @@ impl<'s> Keys<'s> {
 
     /// Every actor that there is a key for, and whether the store itself has one.
     fn all(&self) -> Result<BTreeMap<String, bool>, CliError> {
-        let machine = self.machine.list()?.into_iter().map(|id| (id, false));
-        let own = self.own.list()?.into_iter().map(|id| (id, true));
+        let machine = listed(&self.machine)?.into_iter().map(|id| (id, false));
+        let own = listed(&self.own)?.into_iter().map(|id| (id, true));
         Ok(machine.chain(own).collect())
     }
 
     /// Who works here: `named`, or `$AVCS_ACTOR`, or who the settings say, or whose the only key
-    /// of this device is.
+    /// of this device is. One that avcs made by itself says nothing about a person, so it is only
+    /// taken if somebody named it.
     pub fn who(&self, named: Option<&str>) -> Result<Option<String>, CliError> {
         let set = |id: &String| !id.is_empty();
         let known = named.map(str::to_owned);
@@ -103,18 +115,20 @@ impl<'s> Keys<'s> {
         if let Some(id) = configured_actor(self.store)?.filter(set) {
             return Ok(Some(id));
         }
-        let mut all = self.machine.list()?.into_iter();
-        Ok(all.next().filter(|_| all.next().is_none()))
+        match &listed(&self.machine)?[..] {
+            [id] if !self.is_automatic(id)? => Ok(Some(id.clone())),
+            _ => Ok(None),
+        }
     }
 
-    /// Like [`who`](Self::who), but of several keys the one that avcs made by itself is taken.
+    /// Like [`who`](Self::who), but if that does not tell, the one key that avcs made by itself is taken.
     /// This is for what goes on under any name, and not for what a person has to stand for.
     pub fn worker(&self, named: Option<&str>) -> Result<Option<String>, CliError> {
         if let Some(id) = self.who(named)? {
             return Ok(Some(id));
         }
         let mut made = Vec::new();
-        for id in self.machine.list()? {
+        for id in listed(&self.machine)? {
             if self.is_automatic(&id)? {
                 made.push(id);
             }
@@ -126,7 +140,7 @@ impl<'s> Keys<'s> {
     pub fn is_automatic(&self, id: &str) -> Result<bool, CliError> {
         match self.machine.is_automatic(id) {
             Err(StoreError::Invalid(_)) => Ok(false),
-            is => Ok(is?),
+            is => is.map_err(unread),
         }
     }
 
@@ -147,13 +161,13 @@ impl<'s> Keys<'s> {
             }
             return Ok(Worker::Known(id));
         }
-        if self.machine.list()?.is_empty() {
-            for id in self.own.list()? {
+        if listed(&self.machine)?.is_empty() {
+            for id in listed(&self.own)? {
                 if let Some(file) = self.in_store(&id)? {
                     return Err(self.whose(&id, &file, None));
                 }
             }
-            if !makes_keys(self.store)? {
+            if !makes_keys(self.store, output)? {
                 return Ok(Worker::Nobody);
             }
             match self.create() {
@@ -183,7 +197,7 @@ impl<'s> Keys<'s> {
                 return Ok(Worker::Known(id));
             }
         }
-        let held = self.machine.list()?;
+        let held = listed(&self.machine)?;
         Ok(Worker::Unsure(vec![
             format!(
                 "this computer has {} signing keys, and which one to use here is not set",
@@ -199,7 +213,7 @@ impl<'s> Keys<'s> {
     /// Make a key for this device, unless it has one by now.
     fn create(&self) -> Result<Option<(String, PathBuf)>, CliError> {
         let lock = self.machine.lock()?;
-        if !self.machine.list()?.is_empty() {
+        if !listed(&self.machine)?.is_empty() {
             return Ok(None);
         }
         let key = KeyFile::automatic()?;
@@ -305,7 +319,7 @@ impl<'s> Keys<'s> {
         };
         match fs::symlink_metadata(&file) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            found => found.map_err(CliError::at(&file))?,
+            found => found.map_err(|e| CliError::at(&file)(e).of_keys())?,
         };
         let real = |keys: &Keystore| fs::canonicalize(keys.dir()).ok();
         let is_shared = real(&self.own).is_some_and(|dir| real(&self.machine) == Some(dir));

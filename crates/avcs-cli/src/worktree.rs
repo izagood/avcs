@@ -18,6 +18,7 @@ use crate::error::CliError;
 use crate::git::{self, Ignored};
 use crate::keys::Keys;
 use crate::open::open_to_write;
+use crate::plain::word;
 use crate::setup::ignore_caches;
 use crate::views::{Scope, fold, ready};
 
@@ -312,7 +313,16 @@ impl By {
         }
         let is_role = matches!(e, CaptureError::Write(WriteError::Role { .. }));
         match why_not(e) {
-            CliError::Lines(lines) if is_role => CliError::Signer(lines),
+            CliError::Lines(mut lines) if is_role => {
+                if self.signer.is_some() {
+                    let id = word(&self.author.id);
+                    lines.push(format!(
+                        "  a membership needs the public key that `avcs key show {id}` prints. \
+                         `avcs config actor <id>` sets who works here"
+                    ));
+                }
+                CliError::Signer(lines)
+            }
             e => e,
         }
     }

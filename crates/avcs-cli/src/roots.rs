@@ -47,6 +47,10 @@ impl Roots {
     /// The registered roots, the one added last first. A file that is not a key is an error:
     /// going on without it would drop what only that root vouches for.
     pub fn list(&self) -> Result<Vec<Root>, CliError> {
+        self.read().map_err(CliError::of_keys)
+    }
+
+    fn read(&self) -> Result<Vec<Root>, CliError> {
         let entries = match fs::read_dir(&self.dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
