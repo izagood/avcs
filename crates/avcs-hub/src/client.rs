@@ -118,6 +118,8 @@ pub struct Hub {
     address: Address,
     pub(crate) signer: Option<Signer>,
     token: Option<String>,
+    /// Whether to read with the token even if there is a signer.
+    prefers_token: bool,
     retry: Retry,
     agent: Agent,
 }
@@ -272,6 +274,7 @@ impl Hub {
             address,
             signer,
             token: None,
+            prefers_token: false,
             retry: Retry::default(),
             agent: config.into(),
         }
@@ -283,6 +286,19 @@ impl Hub {
     pub fn with_token(mut self, token: Option<&str>) -> Self {
         self.token = token.and_then(usable_token);
         self
+    }
+
+    /// Read with the token also if there is a signer. That is for a key that the hub may not know,
+    /// as it refuses such a request even where the token would do. What changes something is signed.
+    #[must_use]
+    pub fn preferring_token(mut self) -> Self {
+        self.prefers_token = true;
+        self
+    }
+
+    /// Whether requests that only read have the token, and no signature.
+    pub fn reads_with_token(&self) -> bool {
+        self.token.is_some() && (self.signer.is_none() || self.prefers_token)
     }
 
     /// Change how long to go on when the hub is busy.
@@ -354,7 +370,11 @@ impl Hub {
         let method = request.method();
         let url = format!("{}{}{}", self.address.base, request.path, request.query);
         let mut headers = Vec::new();
-        if let Some(signer) = &self.signer {
+        let token = self.token.as_ref();
+        let token = token.filter(|_| request.does == Does::Read && self.reads_with_token());
+        if let Some(token) = token {
+            headers.push(("authorization", format!("Bearer {token}")));
+        } else if let Some(signer) = &self.signer {
             let hash = sha256_hex(request.body.unwrap_or_default());
             let scope = self.address.scope();
             let credential = signer.header(method, request.path, &hash, scope)?;
@@ -362,8 +382,6 @@ impl Hub {
             if request.does == Does::Write {
                 headers.push((BODY_HASH, hash));
             }
-        } else if let (Does::Read, Some(token)) = (request.does, &self.token) {
-            headers.push(("authorization", format!("Bearer {token}")));
         }
         let unreachable = |e: ureq::Error| HubError::Unreachable {
             request: request.name(),

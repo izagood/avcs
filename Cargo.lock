@@ -91,6 +91,7 @@ dependencies = [
  "avcs-reducer",
  "avcs-repo",
  "avcs-store",
+ "getrandom 0.4.4",
  "serde",
  "serde_json",
 ]

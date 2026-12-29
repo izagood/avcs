@@ -16,6 +16,7 @@ use avcs_store::membership::{Admins, memberships, role_weight};
 use serde_json::{Map, Value as Json, json};
 
 use crate::answer::{Failure, json as to_json, told};
+use crate::conversation::Conversation;
 
 /// How often something was done and how long it took.
 #[derive(Debug, Default)]
@@ -46,6 +47,8 @@ pub struct Repo<'a> {
     pub metrics: &'a mut Metrics,
     /// What whoever asked should know besides the answer.
     pub notes: Vec<String>,
+    /// Which conversation this is about.
+    pub conversation: Conversation,
 }
 
 impl Repo<'_> {

@@ -80,7 +80,8 @@ fn add_remote(store: &ObjectStore, name: &str, url: &str, more: Json) -> Result<
     keep(store, REMOTES, remotes)
 }
 
-/// A hub, with the key and the token that this device has for it. Also returns who signs.
+/// A hub, with the key and the token that this device has for it. Also returns who signs. A key that
+/// avcs made by itself may not be known there, so what only reads has the token if there is one.
 pub fn connect(
     store: &ObjectStore,
     url: &str,
@@ -88,14 +89,19 @@ pub fn connect(
 ) -> Result<(Hub, Option<String>), CliError> {
     let address = Address::parse(url)?;
     let keys = Keys::of(store)?;
-    let signer = match keys.who(named)? {
+    let signer = match keys.worker(named)? {
         Some(id) => keys.signer(&id)?,
         None => None,
     };
     let id = signer.as_ref().map(|s| s.key_id.clone());
     let signer = signer.map(|s| Signer::new(s.key_id, s.private_key));
-    let hub = Hub::new(address, signer.transpose()?);
-    Ok((hub.with_token(token_from_env().as_deref()), id))
+    let mut hub = Hub::new(address, signer.transpose()?).with_token(token_from_env().as_deref());
+    if let Some(id) = &id
+        && keys.is_automatic(id)?
+    {
+        hub = hub.preferring_token();
+    }
+    Ok((hub, id))
 }
 
 /// Get what the store lacks, and what is damaged in it.
@@ -347,8 +353,8 @@ pub fn clone(args: &Args, output: &mut Output) -> Result<(), CliError> {
     add_remote(&store, "origin", url, json!({}))?;
     let files = write_files(&store, &dir, args.value("--at"), output)?;
     let signing = match &signs {
-        Some(id) => format!("  [signing as {id}]"),
-        None => String::new(),
+        Some(id) if !hub.reads_with_token() => format!("  [signing as {id}]"),
+        _ => String::new(),
     };
     output.say(format!(
         "cloned {} object(s) from {url} into {}, wrote {files} file(s)  [remote origin recorded]{signing}",

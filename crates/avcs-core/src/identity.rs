@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::CoreError;
 use crate::base64;
+use crate::sha256_hex;
 
 /// DER header of a PKCS#8 v1 ed25519 private key; the 32-byte seed follows.
 const PKCS8_PREFIX: [u8; 16] = [
@@ -135,6 +136,12 @@ impl PublicKey {
     /// The PEM that key files and memberships hold.
     pub fn to_pem(&self) -> String {
         to_pem("PUBLIC KEY", &SPKI_PREFIX, self.0.as_bytes())
+    }
+
+    /// The SHA-256 of the key's DER, in hex: what
+    /// `openssl pkey -pubin -outform DER | shasum -a 256` says.
+    pub fn fingerprint(&self) -> String {
+        sha256_hex([&SPKI_PREFIX[..], self.0.as_bytes()].concat())
     }
 
     /// Whether `sig_b64` is this key's signature of `message`.

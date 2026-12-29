@@ -260,7 +260,8 @@ test("쓰는 도구는 두 구현이 같은 것을 쓰고 같게 답한다", asy
     }
     if (Array.isArray(value)) return value.map((v) => plain(v, n));
     if (value === null || typeof value !== "object") return value;
-    const times = ["createdAt", "startedAt", "acquiredAt", "expiresAt", "expires_at"];
+    // 참조 구현은 대화 번호를 적지 않는다. auto-key.test.ts 가 본다.
+    const times = ["conversation", "createdAt", "startedAt", "acquiredAt", "expiresAt", "expires_at"];
     return Object.fromEntries(Object.keys(value).sort().filter((k) => !times.includes(k)).map((k) => [plain(k, n), plain(value[k], n)]));
   };
   type Given = Json | ((n: number) => Json);

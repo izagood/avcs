@@ -72,6 +72,8 @@ pub fn call(host: &dyn Host, repo: &mut Repo, name: &str, i: &Json) -> Result<Js
         "avcs.session.start" => {
             let mut session = Session::new(string(&i["intentOid"]), actor(i)?);
             session.summary = text(&i["summary"]).unwrap_or_default();
+            let conversation = repo.conversation.to_json().into();
+            session.extra.insert("conversation".into(), conversation);
             to.session(session)
         }
         "avcs.operation.propose" => {

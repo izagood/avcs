@@ -100,7 +100,7 @@ impl Output {
 
     /// Say why the command did not do what it was asked to.
     fn fail(&mut self, e: &CliError) {
-        let CliError::Lines(lines) = e else {
+        let (CliError::Lines(lines) | CliError::Signer(lines)) = e else {
             return self.complain("error", &e.to_string());
         };
         let mut lines = lines.iter();

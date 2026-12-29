@@ -5,6 +5,7 @@
 
 mod answer;
 mod context;
+mod conversation;
 mod prompts;
 mod query;
 mod resources;
@@ -61,4 +62,8 @@ pub trait Host {
 
     /// Who works in this repository, if that is known.
     fn actor(&self, store: &ObjectStore) -> Result<Option<String>, String>;
+
+    /// Whether the key that this device has for `id` is one that avcs made by itself, and `id` the
+    /// name that goes with it. No person is behind such a name.
+    fn is_automatic(&self, store: &ObjectStore, id: &str) -> Result<bool, String>;
 }
