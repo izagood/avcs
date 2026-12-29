@@ -8,7 +8,7 @@ use avcs_reducer::keys_of;
 use avcs_store::lock::LockOptions;
 use avcs_store::membership::{Admins, Governance};
 use avcs_store::redaction::{Redactions, apply_redactions};
-use avcs_store::{Listed, ObjectStore, StoreError};
+use avcs_store::{Listed, ObjectStore, Refusal, StoreError, is_used_to_check};
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
@@ -74,6 +74,9 @@ pub struct Pulled {
     /// Objects that are not what their oid stands for, or that this implementation cannot read.
     /// They are not stored, and are asked for again the next time.
     pub unusable: Listed<String>,
+    /// Records that were not stored because the one that it takes to check them is not here, such as
+    /// the one with the key. They are asked for again the next time.
+    pub unchecked: Listed<String>,
     /// Objects that the hub named and did not give. They are asked for again the next time.
     pub missing: Listed<String>,
     /// Objects whose stored copy cannot be read and was not replaced; see
@@ -117,20 +120,19 @@ impl Hub {
         // Until the redactions are applied, what they evict may be here.
         store.write_aux(DUE, b"")?;
         let mut fetch = Fetch::new(self, store, batch, options.at_once);
-        // Memberships decide which copy of the rest is the better one.
-        wanted.sort_by_key(|oid| match type_of(oid) {
-            "membership" => 0,
-            "redaction" => 2,
-            _ => 1,
-        });
-        fetch.get(wanted)?;
+        fetch.get_all(wanted)?;
         // Of what is here already, only the copy is in question, so nothing is missing without it.
-        let lacking = std::mem::take(&mut fetch.lacking);
+        let mut lacking = std::mem::take(&mut fetch.lacking);
         let mut again: BTreeSet<String> = options.again.iter().cloned().collect();
         let uncounted = uncounted(store, held, fetch.members_came);
         again.extend(uncounted.map_err(HubError::Redactions)?);
         again.retain(|oid| is_oid(oid));
-        fetch.get(again.into_iter().collect())?;
+        fetch.get_all(again.into_iter().collect())?;
+        for oid in &fetch.waiting {
+            if !store.has(oid)? {
+                lacking.insert(oid.clone());
+            }
+        }
 
         let mut redactions = apply_redactions(store).map_err(HubError::Redactions)?;
         let better: Vec<String> = redactions
@@ -153,10 +155,12 @@ impl Hub {
             keep(store, base, cursor, &lacking)?;
         }
 
-        let Fetch { mut came, .. } = fetch;
+        let Fetch {
+            mut came, waiting, ..
+        } = fetch;
         came.missing = lacking
             .into_iter()
-            .filter(|oid| !came.is_unusable.contains(oid))
+            .filter(|oid| !came.is_unusable.contains(oid) && !waiting.contains(oid))
             .collect();
         Ok(Pulled {
             pulled: came.pulled,
@@ -164,6 +168,7 @@ impl Hub {
             max_lamport: came.max_lamport,
             withheld: came.withheld.into_iter().collect(),
             unusable: came.is_unusable.into_iter().collect(),
+            unchecked: waiting.into_iter().collect(),
             missing: came.missing,
             unreadable: came.unreadable,
             redactions,
@@ -308,6 +313,9 @@ pub struct Copied {
     pub unclear: usize,
     /// Objects that cannot be read there or are not what their oid stands for.
     pub damaged: Listed<String>,
+    /// Records that were not taken because the one that it takes to check them is not here, such as
+    /// the one with the key.
+    pub unchecked: Listed<String>,
     /// What came of the redactions in the store.
     pub redactions: Redactions,
 }
@@ -323,9 +331,11 @@ pub fn pull_from_store(store: &ObjectStore, other: &ObjectStore) -> Result<Copie
     }
     let staying = staying(other, &lacks)?;
     lacks.retain(|oid| !staying.has(oid));
+    // So each part has all that it takes to check it, or that is here already.
     arrange(other, &mut lacks)?;
     store.write_aux(DUE, b"")?;
-    let (mut copied, mut damaged) = (0, Listed::default());
+    let mut copied = 0;
+    let (mut damaged, mut unchecked) = (Listed::default(), Listed::default());
     for part in lacks.chunks(128) {
         let mut good = Vec::with_capacity(part.len());
         for oid in part {
@@ -339,9 +349,16 @@ pub fn pull_from_store(store: &ObjectStore, other: &ObjectStore) -> Result<Copie
         }
         let mut index = Vec::new();
         for (obj, put) in good.iter().zip(store.put_many(&good)?) {
-            if put.refused.is_some() {
-                damaged.push(put.oid);
-                continue;
+            match put.refused {
+                None => {}
+                Some(Refusal::Missing(_)) => {
+                    unchecked.push(put.oid);
+                    continue;
+                }
+                Some(Refusal::Wrong(_) | Refusal::Newer(_)) => {
+                    damaged.push(put.oid);
+                    continue;
+                }
             }
             copied += usize::from(!put.existed);
             if !put.existed && type_of(&put.oid) == "operation" {
@@ -358,6 +375,7 @@ pub fn pull_from_store(store: &ObjectStore, other: &ObjectStore) -> Result<Copie
         private: private.filter(|oid| type_of(oid) == "blob").count(),
         unclear: staying.unclear.len(),
         damaged,
+        unchecked,
         redactions,
     })
 }
@@ -469,6 +487,10 @@ struct Fetch<'a> {
     at_once: usize,
     /// Whether a membership came that was not here.
     members_came: bool,
+    /// How many records came that others are checked with.
+    keys_came: usize,
+    /// The records that came before the one that it takes to check them.
+    waiting: BTreeSet<String>,
     /// What was asked for and did not come, or not in a form that can be stored.
     lacking: BTreeSet<String>,
     came: Came,
@@ -511,8 +533,30 @@ impl<'a> Fetch<'a> {
             batch,
             at_once: at_once.max(1),
             members_came: false,
+            keys_came: 0,
+            waiting: BTreeSet::new(),
             lacking: BTreeSet::new(),
             came: Came::default(),
+        }
+    }
+
+    /// Get `wanted`, and then those that could not be checked again, as long as something comes that
+    /// they may have waited for.
+    fn get_all(&mut self, mut wanted: Vec<String>) -> Result<(), HubError> {
+        loop {
+            // Memberships decide which copy of the rest is the better one.
+            wanted.sort_by_key(|oid| match type_of(oid) {
+                "membership" => 0,
+                kind if is_used_to_check(kind) => 1,
+                "redaction" => 3,
+                _ => 2,
+            });
+            let before = self.keys_came;
+            self.get(wanted)?;
+            if self.keys_came == before || self.waiting.is_empty() {
+                return Ok(());
+            }
+            wanted = self.waiting.iter().cloned().collect();
         }
     }
 
@@ -626,11 +670,19 @@ impl<'a> Fetch<'a> {
         let puts = self.store.put_many(&good)?;
         let mut index = Vec::new();
         for (obj, put) in good.iter().zip(&puts) {
-            // Not what its name says, as far as can be told here.
-            if put.refused.is_some() {
-                self.lacking.insert(put.oid.clone());
-                self.came.is_unusable.insert(put.oid.clone());
-                continue;
+            self.waiting.remove(&put.oid);
+            match &put.refused {
+                None => {}
+                Some(Refusal::Missing(_)) => {
+                    self.waiting.insert(put.oid.clone());
+                    continue;
+                }
+                // Not what its name says, as far as can be told here.
+                Some(Refusal::Wrong(_) | Refusal::Newer(_)) => {
+                    self.lacking.insert(put.oid.clone());
+                    self.came.is_unusable.insert(put.oid.clone());
+                    continue;
+                }
             }
             if put.unreadable {
                 self.came.unreadable.push(put.oid.clone());
@@ -638,7 +690,9 @@ impl<'a> Fetch<'a> {
             }
             self.came.replaced += usize::from(put.replaced);
             let kind = type_of(&put.oid);
-            self.members_came |= kind == "membership" && (put.replaced || !put.existed);
+            let is_new = put.replaced || !put.existed;
+            self.members_came |= kind == "membership" && is_new;
+            self.keys_came += usize::from(is_used_to_check(kind) && is_new);
             if kind == "operation" {
                 let lamport = obj.get("lamport").and_then(Value::as_int).unwrap_or(0);
                 self.came.max_lamport = self.came.max_lamport.max(lamport);

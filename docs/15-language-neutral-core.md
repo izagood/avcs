@@ -54,7 +54,9 @@ type OperationKind =
 
 - 에이전트는 **자기가 쓴 파일 전체**(`blobOid`)와 **어떤 내용에서 시작했는지**(`baseBlobOid`)만
   제출한다. 심볼을 선언할 필요가 없다 — 파일만 쓰면 된다.
-- `baseBlobOid`는 이 편집의 3-way 머지 base(공통 조상)다. 비어 있으면("") base가 빈 파일.
+- `baseBlobOid`는 이 편집의 3-way 머지 base(공통 조상)다. `edit_file`에는 늘 blob의 oid를 적는다.
+  빈 파일을 고쳤으면 빈 파일의 blob oid다. (전에는 빈 글(`""`)도 빈 파일로 읽었고, 그렇게 적힌 옛
+  op은 그대로 읽는다. MCP의 `avcs.operation.propose`는 `""`를 받으면 빈 파일의 blob oid로 바꿔 적는다.)
 - 저장은 content-addressed라 통짜 내용도 dedup된다. 델타 저장은 후속 최적화.
 
 ### put_file vs edit_file

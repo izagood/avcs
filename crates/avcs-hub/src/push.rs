@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use avcs_core::{CoreError, Value, compute_oid};
 use avcs_store::lock::LockOptions;
-use avcs_store::{Listed, ObjectStore, StoreError};
+use avcs_store::{Listed, ObjectStore, StoreError, is_used_to_check};
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
@@ -248,20 +248,56 @@ pub(crate) fn staying(store: &ObjectStore, lacks: &[String]) -> Result<Staying, 
     Ok(stay)
 }
 
+/// The place of each of `oids` that others are checked with, so that one comes after those that it
+/// refers to itself.
+fn places_of_keys(
+    store: &ObjectStore,
+    oids: &[String],
+) -> Result<HashMap<String, usize>, StoreError> {
+    let keys = oids.iter().filter(|oid| is_used_to_check(type_of(oid)));
+    let mut open: HashSet<&str> = keys.map(String::as_str).collect();
+    let mut places = HashMap::new();
+    // How long a row of them is, is for whoever made them to say, so this does not call itself.
+    let mut stack: Vec<(&str, bool)> = Vec::new();
+    for oid in oids {
+        stack.push((oid, false));
+        while let Some((oid, is_done)) = stack.pop() {
+            if is_done {
+                places.insert(oid.to_owned(), places.len());
+                continue;
+            }
+            let Some(oid) = open.take(oid) else {
+                continue;
+            };
+            stack.push((oid, true));
+            let object = read(store, oid)?;
+            let refs = object.as_ref().and_then(|o| o.get("refs")?.as_obj());
+            for named in refs.into_iter().flat_map(|refs| refs.keys()) {
+                if let Some(named) = open.get(named.as_str()) {
+                    stack.push((named, false));
+                }
+            }
+        }
+    }
+    Ok(places)
+}
+
 /// Bring objects into an order in which a hub can take them one after the other: who is a member
-/// comes first, content before the operations with it, and operations after those they were built
-/// on.
+/// comes first, then the records that others are checked with, content before the operations with
+/// it, and operations after those they were built on.
 pub(crate) fn arrange(store: &ObjectStore, oids: &mut [String]) -> Result<(), StoreError> {
     let log = store.read_op_log()?;
-    let place: HashMap<String, usize> = log.into_iter().map(|e| e.oid).zip(1..).collect();
+    let mut place: HashMap<String, usize> = log.into_iter().map(|e| e.oid).zip(1..).collect();
+    place.extend(places_of_keys(store, oids)?);
     oids.sort_by_cached_key(|oid| {
         let rank = match type_of(oid) {
             "membership" => 0,
-            "blob" => 1,
-            "policy" | "protection" | "intent" | "session" => 2,
-            "operation" => 3,
-            "redaction" => 5,
-            _ => 4,
+            kind if is_used_to_check(kind) => 1,
+            "blob" => 2,
+            "policy" | "protection" | "intent" | "session" => 3,
+            "operation" => 4,
+            "redaction" => 6,
+            _ => 5,
         };
         (rank, place.get(oid).copied(), oid.clone())
     });

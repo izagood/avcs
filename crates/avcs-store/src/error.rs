@@ -3,6 +3,8 @@ use std::path::PathBuf;
 
 use avcs_core::CoreError;
 
+use crate::Refusal;
+
 /// Why a store operation failed.
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -35,8 +37,8 @@ pub enum StoreError {
     Refused {
         /// The record.
         oid: String,
-        /// What is wrong with it.
-        reason: String,
+        /// What is wrong with it, or what it takes to check it.
+        reason: Refusal,
     },
     /// The string cannot name an object file. Oids arrive from peers inside other objects, so
     /// one that would escape the objects directory is refused rather than joined to a path.

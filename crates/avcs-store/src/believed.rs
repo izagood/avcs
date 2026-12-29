@@ -12,6 +12,7 @@
 //! nothing is believed because of it.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
 
 use avcs_core::{Value, compute_oid, sha256};
 use avcs_objects::record::{RecordError, known_kinds};
@@ -33,8 +34,9 @@ pub(crate) fn is_record(oid: &str) -> bool {
     type_of(oid).is_some_and(is_checked)
 }
 
-/// Whether other records are checked with one of this kind.
-pub(crate) fn is_used_to_check(kind: &str) -> bool {
+/// Whether other records are checked with one of this kind, such as the one with the key of a server.
+/// So it has to be stored before those.
+pub fn is_used_to_check(kind: &str) -> bool {
     matches!(
         kind,
         "server_key" | "owner_list" | "owner_request" | "owner_approval" | "owner_recovery"
@@ -66,6 +68,28 @@ fn check(copy: &Value, find: Find) -> Result<(), RecordError> {
     }
 }
 
+/// Why a copy of a record is not stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// It is not right, or not signed by the key that it names. It never will be.
+    Wrong(String),
+    /// It takes the record with this oid to check it, such as the one with the key or an approval of
+    /// an `owner_list`, and no right copy of that is here. It can be stored after that.
+    Missing(String),
+    /// It takes a newer version of avcs to check it, for the parts that are named.
+    Newer(Vec<String>),
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::Wrong(reason) => f.write_str(reason),
+            Self::Missing(oid) => RecordError::Missing(oid.clone()).fmt(f),
+            Self::Newer(names) => RecordError::Newer(names.clone()).fmt(f),
+        }
+    }
+}
+
 /// What came of the copies of a record.
 enum Found {
     /// One that is right, or that needs a newer version and is signed right.
@@ -73,8 +97,8 @@ enum Found {
     /// None of those, but one that needs a newer version for the parts that are named before
     /// anybody can tell.
     Unsure(Value, Vec<String>),
-    /// What is wrong with the last one.
-    Wrong(String),
+    /// What is wrong with the last one, or which record it takes to check one of them.
+    Not(Refusal),
 }
 
 /// The copies that were found to be right, by the hash of all of it.
@@ -90,8 +114,9 @@ struct Open {
     needs: Vec<String>,
     /// The first one that only a newer version can check, and what for.
     unsure: Option<(Value, Vec<String>)>,
-    /// What is wrong with the last one that was looked at.
-    reason: String,
+    /// Why the others do not count: a record that is missing, if there is one that may be right with
+    /// it, or else what is wrong with the last one.
+    refusal: Refusal,
 }
 
 /// The records in one call that others in it may need, by oid.
@@ -103,7 +128,7 @@ enum Verdict {
     /// It needs a newer version, and is signed right.
     Right,
     Unsure(Vec<String>),
-    Wrong(String),
+    Not(Refusal),
 }
 
 /// What was found out in one call. A record can be needed by many others, and there can be many
@@ -169,7 +194,7 @@ impl ObjectStore {
             copies,
             needs: Vec::new(),
             unsure: None,
-            reason: "no copy of it can be read".to_owned(),
+            refusal: Refusal::Wrong("no copy of it can be read".to_owned()),
         };
         // Those in the stack.
         let mut waiting = HashSet::from([oid.to_owned()]);
@@ -193,7 +218,10 @@ impl ObjectStore {
                         top.needs.push(key);
                         continue;
                     }
-                    Err(key) => Verdict::Wrong(format!("it needs {key}, which needs it")),
+                    Err(key) => {
+                        let reason = format!("it needs {key}, which needs it");
+                        Verdict::Not(Refusal::Wrong(reason))
+                    }
                 };
                 let Some(copy) = top.copies.pop_front() else {
                     break;
@@ -204,15 +232,17 @@ impl ObjectStore {
                         top.unsure.get_or_insert((copy, names));
                         continue;
                     }
-                    Verdict::Wrong(reason) => {
-                        top.reason = reason;
+                    Verdict::Not(refusal) => {
+                        if !matches!(top.refusal, Refusal::Missing(_)) {
+                            top.refusal = refusal;
+                        }
                         continue;
                     }
                 }
             } else if let Some((copy, names)) = top.unsure.take() {
                 Found::Unsure(copy, names)
             } else {
-                Found::Wrong(std::mem::take(&mut top.reason))
+                Found::Not(top.refusal.clone())
             };
             let Some(done) = stack.pop() else { break };
             waiting.remove(&done.oid);
@@ -231,11 +261,12 @@ impl ObjectStore {
                     known.unsure.insert(done.oid.clone(), names);
                     None
                 }
-                Found::Wrong(_) => None,
+                Found::Not(_) => None,
             };
             known.settled.insert(done.oid, copy);
         }
-        Ok(Found::Wrong("it was not looked at".to_owned()))
+        let reason = "it was not looked at".to_owned();
+        Ok(Found::Not(Refusal::Wrong(reason)))
     }
 
     /// What is to be said of `copy`, which is to be the record `oid`, or the oid of a record that
@@ -247,7 +278,8 @@ impl ObjectStore {
         known: &mut Known,
     ) -> Result<Result<Verdict, String>, StoreError> {
         if !is_of(copy, oid) {
-            return Ok(Ok(Verdict::Wrong("it is another object".to_owned())));
+            let reason = "it is another object".to_owned();
+            return Ok(Ok(Verdict::Not(Refusal::Wrong(reason))));
         }
         let hash = hash_of(copy)?;
         if self.is_believed(&hash) {
@@ -274,7 +306,8 @@ impl ObjectStore {
             // One that is signed right is kept for the version that knows the rest of it.
             (Some(_), _) if matches!(check_signed(copy, &find), Ok(true)) => Verdict::Right,
             (Some(names), _) => Verdict::Unsure(names),
-            (None, Err(e)) => Verdict::Wrong(e.to_string()),
+            (None, Err(RecordError::Missing(key))) => Verdict::Not(Refusal::Missing(key)),
+            (None, Err(e)) => Verdict::Not(Refusal::Wrong(e.to_string())),
             (None, Ok(())) => Verdict::Right,
         };
         known.copies.insert(hash, verdict.clone());
@@ -287,7 +320,7 @@ impl ObjectStore {
     pub(crate) fn refused<'p>(
         &self,
         objects: impl Iterator<Item = (usize, &'p Prepared)>,
-    ) -> Result<HashMap<usize, String>, StoreError> {
+    ) -> Result<HashMap<usize, Refusal>, StoreError> {
         let records: Vec<_> = objects.filter(|(_, p)| is_record(&p.oid)).collect();
         let mut batch = Batch::new();
         for (_, p) in &records {
@@ -299,14 +332,33 @@ impl ObjectStore {
         let mut refused = HashMap::new();
         for (at, p) in records {
             let copy = VecDeque::from([p.value.clone()]);
-            let reason = match self.first_right(&p.oid, copy, &batch, &mut known)? {
+            let refusal = match self.first_right(&p.oid, copy, &batch, &mut known)? {
                 Found::Right(_) => continue,
-                Found::Unsure(_, names) => RecordError::Newer(names).to_string(),
-                Found::Wrong(reason) => reason,
+                Found::Unsure(_, names) => Refusal::Newer(names),
+                Found::Not(refusal) => refusal,
             };
-            refused.insert(at, reason);
+            refused.insert(at, refusal);
         }
         Ok(refused)
+    }
+
+    /// Those of `oids` that are records of which every copy that can be read is not right, and why.
+    pub(crate) fn not_right<'o>(
+        &self,
+        oids: impl Iterator<Item = &'o String>,
+    ) -> Result<Vec<(String, Refusal)>, StoreError> {
+        let mut known = Known::default();
+        let mut found = Vec::new();
+        for oid in oids.filter(|oid| is_record(oid)) {
+            let copies = self.copies_of(oid)?;
+            if copies.is_empty() {
+                continue;
+            }
+            if let Found::Not(refusal) = self.first_right(oid, copies, &Batch::new(), &mut known)? {
+                found.push((oid.clone(), refusal));
+            }
+        }
+        Ok(found)
     }
 
     /// Whether `raw` is a right copy of the record `oid`, as far as this version can tell. If only a
@@ -338,9 +390,9 @@ impl ObjectStore {
         }
         match self.first_right(oid, copies, &Batch::new(), &mut Known::default())? {
             Found::Right(copy) | Found::Unsure(copy, _) => Ok(Some(copy)),
-            Found::Wrong(reason) => Err(StoreError::Corrupt {
+            Found::Not(refusal) => Err(StoreError::Corrupt {
                 oid: oid.to_owned(),
-                reason,
+                reason: refusal.to_string(),
             }),
         }
     }

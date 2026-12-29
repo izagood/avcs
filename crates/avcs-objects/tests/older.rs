@@ -175,10 +175,14 @@ fn an_operation_tells_what_becomes_of_the_file() {
     let note = with(&operation(), "body", Some(r#"{"kind":"note"}"#));
     assert_eq!(check_for_change(&note), Ok(()));
     let edit = with(&operation(), "body.kind", Some(r#""edit_file""#));
+    wrong(&edit);
+    let base = r#""blob_00000000000000000000000000000000""#;
+    let edit = with(&edit, "body.baseBlobOid", Some(base));
     assert_eq!(check_for_change(&edit), Ok(()));
-    let edit = with(&edit, "body.baseBlobOid", Some(r#""""#));
-    assert_eq!(check_for_change(&edit), Ok(()));
-    wrong(&with(&edit, "body.baseBlobOid", Some("null")));
+    let other = r#""tree_00000000000000000000000000000000""#;
+    for base in ["null", r#""""#, r#""junk""#, r#""blob_0""#, other] {
+        wrong(&with(&edit, "body.baseBlobOid", Some(base)));
+    }
 
     // A field that is known, but not for such an operation, and one that is not known.
     let delete = with(

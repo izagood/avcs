@@ -35,6 +35,7 @@ mod store;
 mod unread;
 
 pub use batch::Batch;
+pub use believed::{Refusal, is_used_to_check};
 pub use compare::{Comparison, Listed};
 pub use error::StoreError;
 pub use fsck::{Corrupt, FsckReport, Unverified};

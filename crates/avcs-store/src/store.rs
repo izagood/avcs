@@ -11,7 +11,7 @@ use avcs_core::value::Map;
 use avcs_core::{CoreError, MAX_WEIGHT, Value, assert_interop_safe, compute_oid, encode_cbor};
 
 use crate::StoreError;
-use crate::believed::{Believed, is_checked, is_used_to_check};
+use crate::believed::{Believed, Refusal, is_checked, is_used_to_check};
 use crate::condition::{Condition, condition, decode, object_in};
 use crate::error::AtPath;
 use crate::fsio::{Durability, Swaps, is_taken, is_temporary, mkdir, names, read_opt};
@@ -68,11 +68,9 @@ pub struct Put {
     /// [`apply_redactions`]: crate::redaction::apply_redactions
     /// [`delete_object`]: ObjectStore::delete_object
     pub unreadable: bool,
-    /// Why this copy was not stored, if it is a record that is not right, is not signed by the key
-    /// that it names, or cannot be checked. That is so if a record that it takes to check it is not
-    /// here, such as the one with the key or an approval of an `owner_list`: it can be stored after
-    /// that. Or it takes a newer version of avcs. What was stored before stays.
-    pub refused: Option<String>,
+    /// Why this copy was not stored, if it is a record that is not right or cannot be checked. What
+    /// was stored before stays.
+    pub refused: Option<Refusal>,
 }
 
 /// An object checked, addressed and encoded, ready to write.
@@ -528,7 +526,7 @@ impl ObjectStore {
     }
 
     /// The outcome for an object that is not stored because of `reason`.
-    fn refusal(&self, oid: &str, reason: String) -> Result<Put, StoreError> {
+    fn refusal(&self, oid: &str, reason: Refusal) -> Result<Put, StoreError> {
         Ok(Put {
             oid: oid.to_owned(),
             existed: self.has(oid)?,

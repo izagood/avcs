@@ -244,10 +244,22 @@ fn intent(i: &Json) -> Result<Intent, Failure> {
     Ok(intent)
 }
 
+/// Whether `oid` can be that of a blob.
+fn is_blob(oid: &str) -> bool {
+    let is_hex = |b| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    let hex = oid.strip_prefix("blob_");
+    hex.is_some_and(|hex| hex.len() == 32 && hex.bytes().all(is_hex))
+}
+
 /// Write a file, or an edit of one if it is said what the content was made from.
 fn propose(to: &mut Writer, i: &Json) -> Result<String, Failure> {
     let content = to.blob(string(&i["content"]).as_bytes()).map_err(told)?;
     let base = match (text(&i["baseBlobOid"]), text(&i["baseText"])) {
+        // An empty file has a blob, too.
+        (Some(base), _) if base.is_empty() => Some(to.blob(b"").map_err(told)?),
+        (Some(base), _) if !is_blob(&base) => {
+            return Err(format!("baseBlobOid is not the oid of a blob: {base:?}"));
+        }
         (None, Some(base)) => Some(to.blob(base.as_bytes()).map_err(told)?),
         (base, _) => base,
     };
@@ -592,4 +604,48 @@ fn release(repo: &mut Repo, i: &Json) -> Result<Json, Failure> {
         repo.note_held(&trusted::held(&fold), &view);
     }
     Ok(json!({ "released": true, "releaseOid": oid }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_edit_names_the_blob_that_it_was_made_from() {
+        let dir = std::env::temp_dir().join(format!("avcs-propose-{}", std::process::id()));
+        let store = ObjectStore::new(&dir);
+        store.init().unwrap();
+        let mut to = Writer::new(&store);
+        let empty = to.blob(b"").unwrap();
+        let one = to.blob(b"1").unwrap();
+        for (base, meant) in [
+            (json!({}), None),
+            (json!({ "baseBlobOid": one }), Some(&one)),
+            (json!({ "baseBlobOid": "" }), Some(&empty)),
+            (json!({ "baseText": "" }), Some(&empty)),
+            (json!({ "baseText": "1" }), Some(&one)),
+        ] {
+            let mut said = json!({ "sessionOid": "s", "intentOid": "i", "path": "a",
+                "content": "2", "declaredPurpose": "p", "actor": { "id": "ai:a" } });
+            let more = base.as_object().unwrap().clone();
+            said.as_object_mut().unwrap().extend(more);
+            let oid = propose(&mut to, &said).unwrap();
+            to.flush().unwrap();
+            let op = store.get(&oid).unwrap();
+            let body = op.get("body").unwrap();
+            let kind = if meant.is_some() {
+                "edit_file"
+            } else {
+                "put_file"
+            };
+            assert_eq!(body.str_field("kind"), Some(kind), "{base}");
+            assert_eq!(body.str_field("baseBlobOid"), meant.map(|m| &**m), "{base}");
+        }
+        for base in ["junk", "blob_1", "tree_00000000000000000000000000000000"] {
+            let said = json!({ "content": "2", "path": "a", "baseBlobOid": base });
+            assert!(propose(&mut to, &said).is_err(), "{base}");
+        }
+        drop(to);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
