@@ -25,10 +25,13 @@ getrandom = "0.4"
 httpdate = "1"
 # 패스키의 공개 키와 서명은 P-256 이다.
 p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
+# 메모용 시험의 결과가 여기에 달린다. 판을 올릴 때는 그 시험의 고정 예시가 그대로인지 본다.
+pulldown-cmark = { version = "=0.13.6", default-features = false }
 # 두 파일을 한 번에 맞바꾸는 호출이 표준 라이브러리에 없다.
 rustix = { version = "1", default-features = false, features = ["fs", "std"] }
 # ring: 다른 암호 구현(aws-lc)은 빌드에 도구가 더 필요하다.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+saphyr-parser = "0.5"
 serde = { version = "1", features = ["derive"] }
 # float_roundtrip: 기본 파서는 마지막 자리가 틀릴 수 있고, 그러면 같은 수가 다른 oid 가 된다.
 serde_json = { version = "1", features = ["float_roundtrip"] }
