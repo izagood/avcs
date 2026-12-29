@@ -48,7 +48,7 @@ impl File {
     }
 }
 
-fn file_of(entry: &TreeEntry) -> Option<File> {
+pub(crate) fn file_of(entry: &TreeEntry) -> Option<File> {
     (entry.kind != EntryKind::Dir).then(|| File {
         kind: entry.kind,
         mode: entry.mode,
@@ -57,7 +57,7 @@ fn file_of(entry: &TreeEntry) -> Option<File> {
     })
 }
 
-fn folder_of(entry: &TreeEntry) -> Option<TreeRef> {
+pub(crate) fn folder_of(entry: &TreeEntry) -> Option<TreeRef> {
     (entry.kind == EntryKind::Dir).then(|| TreeRef {
         oid: entry.oid.clone(),
         digest: entry.digest.clone(),
@@ -158,28 +158,30 @@ impl<'r> Folders<'r> {
         Ok(names)
     }
 
-    /// What is at `path` in `root`.
-    pub(crate) fn entry(&self, root: &TreeRef, path: &str) -> Result<Option<TreeEntry>, LandError> {
-        let mut folder = root.clone();
-        let mut names = path.split('/').peekable();
-        while let Some(name) = names.next() {
-            let Some(entry) = self.names(&folder)?.get(name).cloned() else {
-                return Ok(None);
-            };
-            if names.peek().is_none() {
-                return Ok(Some(entry));
-            }
-            match folder_of(&entry) {
-                Some(next) => folder = next,
-                None => return Ok(None),
-            }
+    /// What has this name in `folder`; nothing if that is no folder.
+    pub(crate) fn entry_in(
+        &self,
+        folder: Option<&TreeRef>,
+        name: &str,
+    ) -> Result<Option<TreeEntry>, LandError> {
+        match folder {
+            Some(folder) => Ok(self.names(folder)?.get(name).cloned()),
+            None => Ok(None),
         }
-        Ok(None)
     }
 
     /// The file or link at `path` in `root`.
     pub fn file(&self, root: &TreeRef, path: &str) -> Result<Option<File>, LandError> {
-        Ok(self.entry(root, path)?.as_ref().and_then(file_of))
+        let mut folder = Some(root.clone());
+        let mut names = path.split('/').peekable();
+        while let Some(name) = names.next() {
+            let entry = self.entry_in(folder.as_ref(), name)?;
+            if names.peek().is_none() {
+                return Ok(entry.as_ref().and_then(file_of));
+            }
+            folder = entry.as_ref().and_then(folder_of);
+        }
+        Ok(None)
     }
 
     /// The files that differ between `a` and `b`.

@@ -16,6 +16,7 @@ pub use avcs_objects::tree::LONGEST_TARGET;
 pub use content::{BuiltBlob, MOST_CONTENT, build_blob};
 pub use error::LandError;
 pub use folders::{File, Folders, MOST_DEPTH, MOST_FILES, MOST_LINKS, MOST_PATH_BYTES, Records};
+pub use links::MOST_LINK_NAMES;
 pub use merge::{Batch, Change, Conflict, ConflictKind, Outcome, Removed, Returned};
 pub use step::Step;
 pub use text::{MOST_LINES, MOST_TEXT_BYTES, Region};

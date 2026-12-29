@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use avcs_core::Value;
 use avcs_land::{
     Batch, Change, Conflict, ConflictKind, File, Folders, LONGEST_TARGET, LandError, MOST_CONTENT,
-    MOST_DEPTH, MOST_FILES, MOST_LINES, MOST_LINKS, MOST_PATH_BYTES, MOST_TEXT_BYTES, Outcome,
-    Records, Region, Removed, Returned, Step, build_blob,
+    MOST_DEPTH, MOST_FILES, MOST_LINES, MOST_LINK_NAMES, MOST_LINKS, MOST_PATH_BYTES,
+    MOST_TEXT_BYTES, Outcome, Records, Region, Removed, Returned, Step, build_blob,
 };
 use avcs_objects::tree::{EntryKind, EntryMode, TreeEntry, TreeRef, build_tree};
 
@@ -1042,6 +1042,80 @@ fn so_many_links_are_followed_and_no_more() {
         files
     };
     assert_limit(&s, &chain(40), &chain(41));
+}
+
+#[test]
+fn the_targets_of_links_have_so_many_names_and_no_more() {
+    let s = Store::default();
+    // Each kind of name counts: 1,000 in each target.
+    let target = |names: usize| "a/..//./".repeat(names / 4 - 1) + "a/.././a";
+    assert_eq!(target(1000).split('/').count(), 1000);
+    let names: Vec<String> = (0..MOST_LINK_NAMES / 1000).map(|n| n.to_string()).collect();
+    let links = |target: File| -> Vec<(&str, File)> {
+        names.iter().map(|n| (n.as_str(), target.clone())).collect()
+    };
+    let within = links(s.link(&target(1000)));
+    let beyond = [&within[..], &[("one", s.link("a"))]].concat();
+    assert_limit(&s, &within, &beyond);
+
+    // A link that others lead through counts each time: 1 + 498 * (1 + 2,000) + 1,502 = 1,000,000.
+    let mut through = vec![("l", s.link(&("./".repeat(1999) + "a")))];
+    through.extend(names[..498].iter().map(|n| (n.as_str(), s.link("l"))));
+    let rest = MOST_LINK_NAMES - 2000 - 498 * 2001;
+    let last = |names: usize| ("m", s.link(&("./".repeat(names - 1) + "a")));
+    let within = [&through[..], &[last(rest)]].concat();
+    let beyond = [&through[..], &[last(rest + 1)]].concat();
+    assert_limit(&s, &within, &beyond);
+}
+
+#[test]
+fn links_far_down_that_lead_through_each_other_are_counted_together() {
+    let s = Store::default();
+    let folder = "d/".repeat(100);
+    let names: Vec<String> = (0..=MOST_LINKS).map(|n| format!("{folder}{n}")).collect();
+    let links = |padding: usize| -> Vec<(&str, File)> {
+        let mut files: Vec<_> = (0..MOST_LINKS)
+            .map(|n| {
+                // Every 40th leads to the file.
+                let to = if n % 40 == 39 { MOST_LINKS } else { n + 1 };
+                let target = "./".repeat(padding) + &to.to_string();
+                (names[n].as_str(), s.link(&target))
+            })
+            .collect();
+        files.push((&names[MOST_LINKS], s.file("end")));
+        files
+    };
+    assert_limit(&s, &links(3), &links(2000));
+}
+
+#[test]
+fn a_link_leads_on_from_where_the_last_one_did() {
+    let s = Store::default();
+    let f = s.file("f");
+    let leads = |files: Files| {
+        let change = s.change(&[], files, NONE);
+        merge(&s, &[], &[], &change).0 == Outcome::Merged
+    };
+    // `up` is in x/y, so that what follows it begins in x.
+    let with = |target: &str| {
+        leads(&[
+            ("x/y/f", f.clone()),
+            ("x/y/up", s.link("..")),
+            ("d", s.link("x/y")),
+            ("a/b/c/l", s.link(target)),
+        ])
+    };
+    assert!(with("../../../d/up/../a"));
+    assert!(!with("../../../d/up/../../a"));
+    // Below a file and below nothing there is nothing, but it can be left again.
+    assert!(with("../../../x/y/f/no/../../up/.."));
+    assert!(!with("../../../x/y/f/no/../../up/../.."));
+    assert!(with("no/such/../../../../../d/.."));
+    assert!(!with("no/such/../../../../../d/../.."));
+    // The same target leads out of one folder and not of another.
+    let up = s.link("../../f");
+    assert!(leads(&[("a/b/l", up.clone()), ("c/d/l", up.clone())]));
+    assert!(!leads(&[("a/b/l", up.clone()), ("c/l", up)]));
 }
 
 #[test]
