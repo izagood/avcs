@@ -10,11 +10,12 @@ use std::thread;
 use std::time::Duration;
 
 use avcs_core::identity::{Keypair, PublicKey, generate_keypair, sign_message, verify_message};
-use avcs_core::{Value, compute_oid, sha256_hex};
+use avcs_core::{Value, compute_digest, compute_oid, sha256_hex};
 use avcs_hub::{
     Address, Hub, HubError, PullOptions, Pulled, PushOptions, Retry, Signer, apply_due,
     pull_from_store,
 };
+use avcs_objects::record::signed_text;
 use avcs_store::ObjectStore;
 use avcs_store::redaction::apply_redactions;
 use serde_json::{Value as Json, json};
@@ -793,4 +794,184 @@ fn a_hub_without_batches_gets_and_gives_one_at_a_time() {
     assert_eq!((pushed.pushed, pushed.refused.count), (1, 1));
     assert_eq!(pushed.refused.first[0].reason, "no");
     assert_eq!(ledger(&store), Json::Null);
+}
+
+/// A record that a server made and signed with `key`: its key the first time, or after `prev` for
+/// the same key once more.
+fn server_key(prev: Option<&Json>, key: &Keypair) -> Json {
+    let id = &sha256_hex("id")[..32];
+    let mut record = json!({
+        "type": "server_key", "step": "first", "prev": null, "publicKey": key.public_key,
+        "uses": ["commit"], "serverKeyOid": null, "by": null, "nonce": id, "repoId": id,
+        "createdAt": "2026-12-29T00:00:00.000Z",
+    });
+    if let Some(prev) = prev {
+        let commit = "1".repeat(64);
+        let through = format!("commit_{}", &commit[..32]);
+        record["step"] = json!("switch");
+        record["prev"] = prev["oid"].clone();
+        record["serverKeyOid"] = prev["oid"].clone();
+        record["throughCommit"] = json!({ "oid": through, "digest": commit });
+        let value = Value::from(prev.clone());
+        let digest = compute_digest("server_key", value.as_obj().unwrap()).unwrap();
+        record["refs"] = json!({ through: commit, oid(prev): digest });
+    }
+    signed_record(record, key)
+}
+
+/// The end of the use of the key in `prev`.
+fn withdraw(prev: &Json, key: &Keypair) -> Json {
+    let mut record = server_key(Some(prev), key);
+    record["step"] = json!("withdraw");
+    for name in ["publicKey", "uses", "throughCommit", "oid", "sig"] {
+        record.as_object_mut().unwrap().remove(name);
+    }
+    let prev = oid(prev);
+    record["refs"] = json!({ prev: record["refs"][prev] });
+    signed_record(record, key)
+}
+
+fn signed_record(mut record: Json, key: &Keypair) -> Json {
+    let value = Value::from(record.clone());
+    let kind = value.str_field("type").unwrap();
+    let text = signed_text(kind, value.as_obj().unwrap()).unwrap();
+    record["sig"] = json!(sign_message(&key.private_key, &text).unwrap());
+    record["oid"] = json!(oid_of(&record));
+    record
+}
+
+/// `n` records with the key of a server, each after the one before it, and one that ends the last.
+fn row_of_keys(n: usize) -> Vec<Json> {
+    let key = generate_keypair().unwrap();
+    let mut row = vec![server_key(None, &key)];
+    while row.len() < n {
+        row.push(server_key(row.last(), &key));
+    }
+    row.push(withdraw(row.last().unwrap(), &key));
+    row
+}
+
+/// The place in `row` of each of `oids` that is in it.
+fn places(row: &[Json], oids: &[String]) -> Vec<usize> {
+    let place = |sent: &String| row.iter().position(|r| oid(r) == sent);
+    oids.iter().filter_map(place).collect()
+}
+
+#[test]
+fn records_are_taken_from_a_hub_in_any_order() {
+    let row = row_of_keys(6);
+    let all: Vec<Json> = row.iter().rev().cloned().collect();
+    let fake = Fake::new(holding(all));
+    let dir = Dir::new();
+    let store = dir.store();
+    let options = PullOptions {
+        at_once: 2,
+        ..PullOptions::default()
+    };
+    let done = fake.hub(None).pull(&store, &options).unwrap();
+    assert_eq!(done.pulled, row.len());
+    assert!(done.unchecked.is_empty() && done.unusable.is_empty() && done.missing.is_empty());
+    for record in &row {
+        store.get(oid(record)).unwrap();
+    }
+}
+
+#[test]
+fn a_record_whose_key_does_not_come_is_asked_for_again() {
+    let row = row_of_keys(2);
+    // Without the first one.
+    let (first, rest) = row.split_first().unwrap();
+    let dir = Dir::new();
+    let store = dir.store();
+    let fake = Fake::new(holding(rest.to_vec()));
+    for _ in 0..2 {
+        let done = pull(&fake, &store).unwrap();
+        assert_eq!((done.pulled, done.unchecked.count), (0, rest.len()));
+        assert!(done.unusable.is_empty() && done.missing.is_empty());
+    }
+    let fetched = fake.asked();
+    let fetched = fetched.iter().filter(|a| a.is("POST /objects/fetch"));
+    // Once in each pull, as nothing came that could have helped.
+    assert_eq!(fetched.count(), 2);
+    let pending = || {
+        let raw = store.read_aux("hub-pending.json").unwrap()?;
+        let all: Json = serde_json::from_slice(&raw).unwrap();
+        Some(all.as_object().unwrap().values().next()?.as_array()?.len())
+    };
+    assert_eq!(pending(), Some(rest.len()));
+    // Now it is here from elsewhere.
+    store.put(&first.clone().into()).unwrap();
+    let done = pull(&fake, &store).unwrap();
+    assert_eq!((done.pulled, done.unchecked.count), (rest.len(), 0));
+    assert_eq!(pending(), None);
+}
+
+#[test]
+fn records_are_sent_after_those_that_they_are_checked_with() {
+    let row = row_of_keys(30);
+    let content = blob("x");
+    let dir = Dir::new();
+    let store = dir.store();
+    let all: Vec<Value> = row
+        .iter()
+        .chain([&content])
+        .cloned()
+        .map(Value::from)
+        .collect();
+    store.put_many(&all).unwrap();
+    let fake = Fake::new(holding(Vec::new()));
+    let options = PushOptions {
+        at_once: 4,
+        ..PushOptions::default()
+    };
+    let done = fake.hub(None).push(&store, &options).unwrap();
+    assert_eq!(done.pushed, all.len());
+    let sent = sent(&fake);
+    assert_eq!(sent.last().unwrap(), oid(&content));
+    assert_eq!(places(&row, &sent), (0..row.len()).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_long_row_of_records_is_taken_from_a_store_at_once() {
+    let row = row_of_keys(300);
+    let (from, to) = (Dir::new(), Dir::new());
+    let (other, store) = (from.store().without_fsync(), to.store().without_fsync());
+    let all: Vec<Value> = row.iter().cloned().map(Value::from).collect();
+    other.put_many(&all).unwrap();
+    let done = pull_from_store(&store, &other).unwrap();
+    assert_eq!(done.copied, row.len());
+    assert!(done.damaged.is_empty() && done.unchecked.is_empty());
+}
+
+#[test]
+fn a_record_from_a_store_whose_key_is_wrong_here_is_told_of() {
+    let key = generate_keypair().unwrap();
+    let first = server_key(None, &key);
+    let last = withdraw(&first, &key);
+    let (from, to) = (Dir::new(), Dir::new());
+    let (other, store) = (from.store(), to.store());
+    other
+        .put_many(&[first.clone().into(), last.clone().into()])
+        .unwrap();
+    // As earlier versions stored it, without a look.
+    let mut wrong = Value::from(first.clone()).as_obj().unwrap().clone();
+    wrong.insert("sig".into(), "x".into());
+    let hex = oid(&first).rsplit_once('_').unwrap().1;
+    let shard = store.root().join("objects").join(&hex[..2]);
+    std::fs::create_dir_all(&shard).unwrap();
+    let raw = avcs_core::encode_cbor(&Value::Obj(wrong)).unwrap();
+    std::fs::write(shard.join(format!("{}.json", oid(&first))), raw).unwrap();
+    let done = pull_from_store(&store, &other).unwrap();
+    assert_eq!(done.unchecked.first, [oid(&last)]);
+    assert!(done.copied == 0 && done.damaged.is_empty());
+    // A hub is asked for the right copy if it is said which one.
+    let fake = Fake::new(holding(vec![last.clone(), first.clone()]));
+    let options = PullOptions {
+        again: vec![oid(&first).to_owned()],
+        ..PullOptions::default()
+    };
+    let done = fake.hub(None).pull(&store, &options).unwrap();
+    assert_eq!((done.pulled, done.replaced), (1, 1));
+    assert!(done.unchecked.is_empty());
+    assert!(store.get(oid(&last)).is_ok());
 }

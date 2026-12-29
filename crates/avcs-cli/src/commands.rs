@@ -440,6 +440,17 @@ fn fsck(args: &Args, output: &mut Output) -> Result<(), CliError> {
             store.read_op_log()?.len()
         ));
     }
+    if !r.refused.is_empty() {
+        output.part(format!(
+            "✗ {} record(s) that are not right or cannot be checked, so they count as not there:",
+            r.refused.count
+        ));
+        for c in &r.refused.first {
+            output.say(format!("   {}  — {}", c.oid, c.reason));
+        }
+        output.say("   pull from the hub to get them again");
+        output.failed = true;
+    }
     tell_unverified(&r, output);
     let sound = !r.is_damaged() && r.outranked.is_empty();
     output.part(match (sound, missing) {

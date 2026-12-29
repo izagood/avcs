@@ -82,6 +82,13 @@ pub struct FsckReport {
     /// Always empty without root keys, as nothing can be confirmed and nobody is an admin; see
     /// [`has_roots`](ObjectStore::has_roots).
     pub unverified: Listed<Unverified>,
+    /// Records that others can make copies of, and of which no copy here is right, or none can be
+    /// checked with what is here. Reading one is an error, so they are as good as not there. That is
+    /// no damage: earlier versions stored such copies without a look, and so it is no reason to
+    /// stop. Get them from a peer again; a right copy takes the place of the others.
+    ///
+    /// One of which the copy that is read is damaged is only in [`corrupt`](Self::corrupt).
+    pub refused: Listed<Corrupt>,
     /// Entries added, when the op-log was repaired.
     pub rebuilt: Option<usize>,
     /// Entries added, when the object log was completed.
@@ -96,8 +103,8 @@ impl FsckReport {
     }
 
     /// Nothing is [damaged](Self::is_damaged), no object has a better copy, and nothing is missing
-    /// from the logs. What is [`foreign`](Self::foreign) or [`unverified`](Self::unverified) does
-    /// not count.
+    /// from the logs. What is [`foreign`](Self::foreign), [`unverified`](Self::unverified) or
+    /// [`refused`](Self::refused) does not count.
     ///
     /// Without being damaged, a store that is not ok can be put right here: `rebuild` completes the
     /// logs, and [`compare_copies`](ObjectStore::compare_copies) chooses the better copies.
@@ -247,6 +254,14 @@ impl ObjectStore {
         };
         let (outranked, lost) = self.outranked_and_lost()?;
         let unverified = self.unverified_memberships(&judge, &oids)?;
+        let is_corrupt: HashSet<&str> = corrupt.iter().map(|c| c.oid.as_str()).collect();
+        let whole = oids.iter().filter(|oid| !is_corrupt.contains(oid.as_str()));
+        let refused = self.not_right(whole)?.into_iter();
+        let refused = refused.map(|(oid, why)| Corrupt {
+            oid,
+            reason: why.to_string(),
+        });
+        let refused = refused.collect();
         Ok(FsckReport {
             objects_checked,
             corrupt,
@@ -257,6 +272,7 @@ impl ObjectStore {
             outranked,
             lost,
             unverified,
+            refused,
             rebuilt,
             completed,
         })

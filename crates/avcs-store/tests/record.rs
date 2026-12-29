@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use avcs_core::identity::{public_key_from_private, sign_message};
 use avcs_core::{Value, base64, compute_digest, compute_oid, encode_cbor, sha256_hex};
 use avcs_objects::record::signed_text;
-use avcs_store::{ObjectStore, StoreError};
+use avcs_store::{ObjectStore, Refusal, StoreError};
 
 struct Scratch(PathBuf);
 
@@ -226,7 +226,7 @@ fn a_record_by_a_server_waits_for_its_key() {
     let key = server_key();
     let next = withdraw(&key);
     let put = store.put_one(&next).unwrap();
-    assert!(put.refused.unwrap().contains(&oid_of(&key)));
+    assert!(put.refused == Some(Refusal::Missing(oid_of(&key))));
     // In one call the order does not matter.
     let puts = store.put_many(&[next.clone(), key.clone()]).unwrap();
     assert!(puts.iter().all(|put| put.refused.is_none()));
@@ -317,7 +317,7 @@ fn what_only_a_newer_version_can_check_is_not_believed() {
     // This version does not go by that key, right or wrong.
     let next = switch(&key);
     for copy in [&next, &forged(&next)] {
-        let reason = store.put_one(copy).unwrap().refused.unwrap();
+        let reason = store.put_one(copy).unwrap().refused.unwrap().to_string();
         assert!(reason.contains("newer"), "{reason}");
     }
     // Nor by what is signed with it.
@@ -328,7 +328,7 @@ fn what_only_a_newer_version_can_check_is_not_believed() {
     let oid = dir.plant(&next, false);
     let store = dir.store();
     assert_eq!(sig(&store.get(&oid).unwrap()), sig(&next));
-    let reason = store.put_one(&last).unwrap().refused.unwrap();
+    let reason = store.put_one(&last).unwrap().refused.unwrap().to_string();
     assert!(reason.contains("newer"), "{reason}");
     store.pack().unwrap();
     for store in [store, dir.store()] {
@@ -439,7 +439,7 @@ fn a_list_of_owners_is_stored_only_if_they_approved_it() {
     let first = list(None, &OWNERS, &[&a, &b, &c]);
 
     // What is not here yet is named, and it can be stored after that.
-    let reason = |value: &Value| store.put_one(value).unwrap().refused.unwrap();
+    let reason = |value: &Value| store.put_one(value).unwrap().refused.unwrap().to_string();
     assert!(reason(&first).contains("owner_approval_"));
     assert!(reason(&a).contains(&oid_of(&asked)));
     assert_eq!(refused(&store, &[&asked, &a, &b]), [false; 3]);
@@ -633,7 +633,7 @@ fn time_of_approvals(n: usize) -> std::time::Duration {
     let took = (0..3).map(|_| {
         let store = dir.store();
         let start = std::time::Instant::now();
-        let reason = store.put_one(&list).unwrap().refused.unwrap();
+        let reason = store.put_one(&list).unwrap().refused.unwrap().to_string();
         assert!(reason.contains("not every key"), "{reason}");
         start.elapsed()
     });
@@ -695,10 +695,95 @@ fn a_request_to_recover_is_left_to_a_newer_version() {
     let dir = Scratch::new();
     let asked = request(None, &OWNERS);
     let recover = with(&asked, "kind", "recover".into());
-    let reason = dir.store().put_one(&recover).unwrap().refused.unwrap();
+    let reason = dir
+        .store()
+        .put_one(&recover)
+        .unwrap()
+        .refused
+        .unwrap()
+        .to_string();
     assert!(reason.contains("newer"), "{reason}");
     let by_owner = approval(&recover, OWNERS[0]);
     assert_eq!(refused(&dir.store(), &[&recover, &by_owner]), [true, true]);
     let oid = dir.plant(&recover, false);
     assert!(dir.store().get(&oid).is_ok());
+}
+
+#[test]
+fn it_is_told_why_a_record_is_not_stored() {
+    let store = Scratch::new();
+    let store = store.store();
+    let key = server_key();
+    let next = switch(&key);
+    let last = withdraw(&next);
+    let refusal = |value: &Value| store.put_one(value).unwrap().refused.unwrap();
+    assert_eq!(refusal(&next), Refusal::Missing(oid_of(&key)));
+    // It is the same if the one that it needs is there, but waits itself, or is not right.
+    let puts = store.put_many(&[last.clone(), next.clone()]).unwrap();
+    assert_eq!(
+        puts[0].refused,
+        Some(Refusal::Missing(oid_of(&next))),
+        "{puts:?}"
+    );
+    let puts = store.put_many(&[next.clone(), forged(&key)]).unwrap();
+    assert_eq!(puts[0].refused, Some(Refusal::Missing(oid_of(&key))));
+    assert!(matches!(puts[1].refused, Some(Refusal::Wrong(_))));
+    store.put(&key).unwrap();
+    assert!(matches!(refusal(&forged(&next)), Refusal::Wrong(_)));
+    let newer = needs_newer(&next, 3);
+    assert!(matches!(refusal(&newer), Refusal::Wrong(_)));
+    let after_newer = switch(&needs_newer(&server_key(), 2));
+    store.put(&needs_newer(&server_key(), 2)).unwrap();
+    assert!(matches!(refusal(&after_newer), Refusal::Newer(_)));
+    let puts = store.put_many(&[last, next]).unwrap();
+    assert!(puts.iter().all(|put| put.refused.is_none()));
+}
+
+#[test]
+fn records_that_are_not_right_are_told_of_and_are_no_damage() {
+    let dir = Scratch::new();
+    let (key, one, two) = (server_key(), member(1), member(2));
+    // With a right copy somewhere, a wrong one does not matter.
+    dir.plant(&two, false);
+    dir.store().pack().unwrap();
+    dir.plant(&forged(&two), false);
+    let newer = needs_newer(&server_key(), 2);
+    let after_newer = dir.plant(&switch(&newer), false);
+    dir.plant(&newer, false);
+    let wrong = dir.plant(&forged(&one), false);
+    let waits = dir.plant(&withdraw(&key), true);
+    let damaged = dir.plant(&member(3), false);
+    let hex = damaged.rsplit_once('_').unwrap().1;
+    let file = dir
+        .objects()
+        .join(&hex[..2])
+        .join(format!("{damaged}.json"));
+    fs::write(file, b"x").unwrap();
+
+    let store = dir.store();
+    store.fsck(true).unwrap();
+    let report = store.fsck(false).unwrap();
+    let mut told: Vec<&str> = report.refused.first.iter().map(|r| &*r.oid).collect();
+    told.sort_unstable();
+    let mut meant = [wrong.as_str(), &waits];
+    meant.sort_unstable();
+    assert_eq!(told, meant);
+    // Only a newer version can check that one, and it is read.
+    assert!(store.get(&after_newer).is_ok());
+    for oid in &meant {
+        assert!(store.get(oid).is_err());
+    }
+    let of_waiting = report.refused.first.iter().find(|r| r.oid == waits);
+    assert!(of_waiting.unwrap().reason.contains(&oid_of(&key)));
+    let corrupt: Vec<&str> = report.corrupt.iter().map(|c| &*c.oid).collect();
+    assert_eq!(corrupt, [damaged.as_str()]);
+
+    // Without the damage it is as sound as any.
+    store.put(&member(3)).unwrap();
+    let report = store.fsck(false).unwrap();
+    assert_eq!(report.refused.count, 2);
+    assert!(!report.is_damaged() && report.ok());
+    // The right copies take it off the list.
+    store.put_many(&[one, key]).unwrap();
+    assert!(store.fsck(false).unwrap().refused.is_empty());
 }

@@ -64,8 +64,7 @@ const OPERATION: &[Field] = &[
             Field("path", Path, OPTIONAL),
             Field("fromPath", Path, OPTIONAL),
             Field("blobOid", Oid(BLOB), OPTIONAL),
-            // Empty for an empty file.
-            Field("baseBlobOid", Text(LONG), OPTIONAL),
+            Field("baseBlobOid", Oid(BLOB), OPTIONAL),
             Field("mode", One(&["normal", "exec"]), OPTIONAL),
             Field("entryKind", One(&["file", "link"]), OPTIONAL),
         ]),
@@ -178,7 +177,11 @@ fn operation_rules(map: &Map) -> Checked {
     // What it has to have, and what it may have.
     let (needs, may): (&[&str], &[&str]) = match kind {
         "put_file" => (&["path", "blobOid", "mode", "entryKind"], &[]),
-        "edit_file" => (&["path", "blobOid", "mode", "entryKind"], &["baseBlobOid"]),
+        // An edit of an empty file names the blob of that, too.
+        "edit_file" => (
+            &["path", "blobOid", "baseBlobOid", "mode", "entryKind"],
+            &[],
+        ),
         "delete_file" => (&["path"], &[]),
         "rename_file" => (&["path", "fromPath"], &[]),
         _ => (&[], &["path"]),

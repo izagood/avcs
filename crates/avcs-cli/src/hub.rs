@@ -115,6 +115,7 @@ pub fn pull_with(
     let report = store.fsck(true)?;
     let mut again: Vec<String> = report.corrupt.into_iter().map(|c| c.oid).collect();
     again.extend(report.lost.first);
+    again.extend(report.refused.first.into_iter().map(|c| c.oid));
     again.extend(comparison.lost.first);
     let was_damaged = !again.is_empty();
     again.extend(more);
@@ -134,6 +135,10 @@ pub fn pull_with(
         (
             &done.unusable,
             "object(s) from the hub are not what their name says, or are not known to this version, and were not stored",
+        ),
+        (
+            &done.unchecked,
+            "record(s) from the hub were not stored: what it takes to check them is not here — they are asked for again the next time",
         ),
         (
             &done.missing,
@@ -243,6 +248,13 @@ pub fn pull(args: &Args, output: &mut Output) -> Result<(), CliError> {
         output.note(format!(
             "{} object(s) in {from} cannot be read and were not taken",
             done.damaged.count
+        ));
+        output.failed = true;
+    }
+    if !done.unchecked.is_empty() {
+        output.note(format!(
+            "{} record(s) in {from} were not taken: what it takes to check them is not here",
+            done.unchecked.count
         ));
         output.failed = true;
     }
