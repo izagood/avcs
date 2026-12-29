@@ -543,7 +543,8 @@ pub(crate) enum Backing {
     /// It has a signature, but is not known to be signed by who it names.
     Unknown,
     /// It is right if a certain key turns out to be that of a member: the one that is written in it
-    /// signed it, or it gives the name of somebody who is not known. Only for what
+    /// signed it, or it gives the name of somebody who is not known. Or it was right: a key of the
+    /// member it names signed it that was revoked since. Only for what
     /// [counts without a signature](counts_unsigned).
     Open,
     /// A member it names signed it.
@@ -627,12 +628,18 @@ fn backing_of_unsigned(
     let Some(name) = name.filter(|_| bytes.is_some()) else {
         return Backing::Unknown;
     };
-    let Some(keys) = admins.and_then(|admins| admins.keys.get(name)) else {
+    let Some((admins, keys)) = admins.and_then(|a| Some((a, a.keys.get(name)?))) else {
         return Backing::Open;
     };
-    match (keys.iter()).any(|(key, role)| may_write(role) && made(key)) {
-        true => member,
-        false => Backing::Unknown,
+    let is_by = |keys: &[(PublicKey, RoleName)]| {
+        let mut keys = keys.iter();
+        keys.any(|(key, role)| may_write(role) && made(key))
+    };
+    match admins.revoked.get(name) {
+        _ if is_by(keys) => member,
+        // As if the signature gave the key itself instead of the name.
+        Some(revoked) if is_by(revoked) => Backing::Open,
+        _ => Backing::Unknown,
     }
 }
 

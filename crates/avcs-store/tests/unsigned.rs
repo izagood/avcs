@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use avcs_core::identity::{Keypair, PublicKey, generate_keypair, sign_message};
-use avcs_core::{Value, compute_oid};
+use avcs_core::{Value, compute_oid, encode_cbor};
 use avcs_store::ObjectStore;
 
 struct Scratch(PathBuf);
@@ -345,5 +345,267 @@ fn one_without_a_signature_is_as_good_as_before() {
         assert_eq!(g.sig(&body), None);
         _ = g.store.remove_leftovers(Duration::ZERO).unwrap();
         assert!(g.store.fsck(false).unwrap().ok());
+    }
+}
+
+#[test]
+fn a_copy_signed_with_a_revoked_key_gives_way_only_to_that_of_a_member() {
+    // Whether the member has another key by now.
+    for (has_new, by_name) in [(false, false), (false, true), (true, false), (true, true)] {
+        for body in bodies() {
+            let g = Governed::new();
+            let key_id = match by_name {
+                true => "human:w",
+                false => g.writer.public_key.as_str(),
+            };
+            let old = signed(&body, key_id, &g.writer);
+            g.store.put(&old).unwrap();
+            let revoked = g.member("human:w", &g.writer, "proposer");
+            let Value::Obj(mut revoked) = with(revoked, "revokedAt", text("t")) else {
+                panic!()
+            };
+            revoked.remove("sig");
+            let revoked = signed(&Value::Obj(revoked), "r", &g.root);
+            g.store.put(&revoked).unwrap();
+            let new = keypair();
+            if has_new {
+                let member = g.member("human:w", &new, "proposer");
+                g.store.put(&member).unwrap();
+            }
+            let unknown = keypair();
+            for pack in [false, true] {
+                for other in [
+                    body.clone(),
+                    signed(&body, &unknown.public_key, &unknown),
+                    signed(&body, "human:nobody", &unknown),
+                    signed(&body, "human:w", &unknown),
+                ] {
+                    assert!(!g.store.put_one(&other).unwrap().replaced);
+                    let case = format!("{has_new} {by_name} {pack}");
+                    assert_eq!(g.sig(&body).as_ref(), old.get("sig"), "{case}");
+                }
+                g.store.pack().unwrap();
+            }
+            let right = match has_new {
+                true => signed(&body, "human:w", &new),
+                false => signed(&body, "human:a", &g.admin),
+            };
+            assert!(g.store.put_one(&right).unwrap().replaced);
+            assert_eq!(g.sig(&body).as_ref(), right.get("sig"));
+        }
+    }
+}
+
+#[test]
+fn a_revoked_key_that_could_only_read_is_as_good_as_a_wrong_one() {
+    let g = Governed::new();
+    for body in bodies() {
+        let old = signed(&body, "human:r", &g.reader);
+        g.store.put(&old).unwrap();
+    }
+    let Value::Obj(mut revoked) = g.member("human:r", &g.reader, "reader") else {
+        panic!()
+    };
+    revoked.remove("sig");
+    revoked.insert("revokedAt".into(), text("t"));
+    g.store
+        .put(&signed(&Value::Obj(revoked), "r", &g.root))
+        .unwrap();
+    g.store
+        .put(&g.member("human:r", &keypair(), "reader"))
+        .unwrap();
+    for body in bodies() {
+        let unknown = keypair();
+        let other = signed(&body, &unknown.public_key, &unknown);
+        assert!(g.store.put_one(&other).unwrap().replaced);
+    }
+}
+
+/// How an object is stored.
+fn as_stored(v: &Value) -> (String, Vec<u8>) {
+    let oid = oid_of(v);
+    let raw = encode_cbor(&with(v.clone(), "oid", text(&oid))).unwrap();
+    (oid, raw)
+}
+
+/// The bytes of an object that can still be read, but are not what they were.
+fn spoiled(raw: &[u8]) -> Vec<u8> {
+    let mut raw = raw.to_vec();
+    let at = raw.windows(5).position(|w| w == b"\x64type").unwrap();
+    raw[at + 1] ^= 1;
+    raw
+}
+
+/// Write a pack with these objects and its index, and give their path without the extension.
+fn write_pack(store: &ObjectStore, n: usize, objects: &[(String, Vec<u8>)]) -> PathBuf {
+    let (mut index, mut data) = (String::new(), Vec::new());
+    for (oid, raw) in objects {
+        index.push_str(&format!("{oid} {} {}\n", data.len(), raw.len()));
+        data.extend(raw);
+    }
+    let base = store.root().join(format!("packs/pack-{n}"));
+    fs::create_dir_all(base.parent().unwrap()).unwrap();
+    fs::write(base.with_extension("pack"), data).unwrap();
+    fs::write(base.with_extension("idx"), index).unwrap();
+    base
+}
+
+fn note(n: i64) -> Value {
+    let note = Value::from_json(r#"{"type":"note"}"#).unwrap();
+    with(note, "n", Value::from_serialize(&n).unwrap())
+}
+
+fn loose_file(store: &ObjectStore, oid: &str) -> PathBuf {
+    let hex = oid.rsplit_once('_').unwrap().1;
+    let shard = store.root().join("objects").join(&hex[..2]);
+    fs::create_dir_all(&shard).unwrap();
+    shard.join(format!("{oid}.json"))
+}
+
+impl Governed {
+    /// The same store, read anew: with the root, and without it.
+    fn opened(&self) -> [ObjectStore; 2] {
+        let trusted = PublicKey::from_pem(&self.root.public_key).unwrap();
+        [
+            ObjectStore::new(&self.dir.0).with_roots([trusted]),
+            ObjectStore::new(&self.dir.0),
+        ]
+    }
+}
+
+#[test]
+fn what_a_pack_with_a_damaged_index_has_counts_without_a_signature() {
+    for body in bodies() {
+        for rooted in [true, false] {
+            let g = Governed::new();
+            let unknown = keypair();
+            let copy = signed(&body, &unknown.public_key, &unknown);
+            write_pack(&g.store, 0, &[as_stored(&body)]);
+            // The first object is not what it was, and the index does not name the last.
+            let (first, last) = (as_stored(&note(1)), as_stored(&note(2)));
+            let of_first = (first.0, spoiled(&first.1));
+            let base = write_pack(&g.store, 1, &[of_first, as_stored(&copy), last]);
+            let index = fs::read_to_string(base.with_extension("idx")).unwrap();
+            let end = index[..index.len() - 1].rfind('\n').unwrap() + 1;
+            fs::write(base.with_extension("idx"), &index[end..]).unwrap();
+            let store = &g.opened()[usize::from(!rooted)];
+            let found = store.get(&oid_of(&body)).unwrap();
+            assert_eq!(found.get("sig"), copy.get("sig"), "{rooted}");
+        }
+    }
+}
+
+#[test]
+fn a_store_without_roots_can_be_used_though_a_copy_is_damaged() {
+    for body in bodies() {
+        let g = Governed::new();
+        let (oid, raw) = as_stored(&body);
+        write_pack(&g.store, 0, &[(oid.clone(), raw.clone())]);
+        // The bytes of the copy in this pack are gone, and only the index names it.
+        let base = write_pack(&g.store, 1, &[as_stored(&note(1)), (oid.clone(), raw)]);
+        let file = base.with_extension("pack");
+        let data = fs::read(&file).unwrap();
+        fs::write(&file, &data[..as_stored(&note(1)).1.len()]).unwrap();
+        for store in g.opened() {
+            let done = store.compare_copies().unwrap();
+            assert!(
+                done.lost.is_empty() && done.undecided.is_empty(),
+                "{done:?}"
+            );
+            assert_eq!(store.get(&oid).unwrap().get("sig"), None);
+        }
+    }
+}
+
+#[test]
+fn what_is_left_of_a_damaged_pack_is_taken_without_a_signature() {
+    for body in bodies() {
+        // Whether the index is sound, and whether the copy is not in the pack any more.
+        for (sound, is_elsewhere) in [(true, false), (true, true), (false, false)] {
+            let g = Governed::new();
+            let (oid, raw) = as_stored(&body);
+            let first = as_stored(&note(1));
+            let start = first.1.len();
+            let base = write_pack(&g.store, 0, &[first, (oid.clone(), raw.clone())]);
+            let file = base.with_extension("pack");
+            let mut data = fs::read(&file).unwrap();
+            if is_elsewhere {
+                // It is gone from the pack, and there is another copy without a signature.
+                data[start..].fill(0xff);
+                fs::write(loose_file(&g.store, &oid), &raw).unwrap();
+            } else {
+                // What comes before it cannot be read, so only the index tells where it is.
+                data[..start].fill(0xff);
+                let (first, raw) = as_stored(&note(1));
+                fs::write(loose_file(&g.store, &first), raw).unwrap();
+            }
+            fs::write(&file, &data).unwrap();
+            let mut give_up = Vec::new();
+            if !sound {
+                let file = base.with_extension("idx");
+                let index = fs::read_to_string(&file).unwrap();
+                fs::write(&file, index + "x").unwrap();
+                give_up.push("pack-0.idx".to_owned());
+            }
+            let [store, rootless] = g.opened();
+            for store in [&store, &rootless] {
+                assert_eq!(store.get(&oid).unwrap().get("sig"), None);
+            }
+            let done = store.salvage(&give_up).unwrap();
+            assert!(done.is_complete(), "{sound} {is_elsewhere} {done:?}");
+            assert_eq!(done.set_aside.len(), 2);
+            for store in g.opened() {
+                assert_eq!(store.get(&oid).unwrap().get("sig"), None);
+                assert!(!store.fsck(false).unwrap().is_damaged());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_pack_without_an_index_is_set_aside_if_the_store_has_as_good_a_copy() {
+    for body in bodies() {
+        let unknown = keypair();
+        let copy = signed(&body, &unknown.public_key, &unknown);
+        let (oid, raw) = as_stored(&body);
+        // What is in the pack, and what the store has: a damaged copy, and one that is no better.
+        for (packed, here) in [(spoiled(&raw), &body), (raw, &copy)] {
+            let g = Governed::new();
+            g.store.put(here).unwrap();
+            let base = write_pack(&g.store, 0, &[(oid.clone(), packed)]);
+            fs::remove_file(base.with_extension("idx")).unwrap();
+            let [store, _] = g.opened();
+            assert!(store.fsck(false).unwrap().ok());
+            let done = store.remove_leftovers(Duration::ZERO).unwrap();
+            assert_eq!((done.removed, done.undecided), (1, 0));
+            assert_eq!(g.sig(&body).as_ref(), here.get("sig"));
+        }
+        // One that may be better is not.
+        let g = Governed::new();
+        g.store.put(&body).unwrap();
+        let base = write_pack(&g.store, 0, &[as_stored(&copy)]);
+        fs::remove_file(base.with_extension("idx")).unwrap();
+        let [store, _] = g.opened();
+        assert!(!store.fsck(false).unwrap().ok());
+        assert_eq!(store.remove_leftovers(Duration::ZERO).unwrap().removed, 0);
+    }
+}
+
+#[test]
+fn a_damaged_copy_gives_way_to_one_in_a_pack_that_nobody_can_confirm() {
+    for body in bodies() {
+        let g = Governed::new();
+        let unknown = keypair();
+        let copy = signed(&body, &unknown.public_key, &unknown);
+        g.store.put(&copy).unwrap();
+        g.store.pack().unwrap();
+        let (oid, raw) = as_stored(&body);
+        let file = loose_file(&g.store, &oid);
+        fs::write(&file, spoiled(&raw)).unwrap();
+        let [store, _] = g.opened();
+        _ = store.remove_leftovers(Duration::ZERO).unwrap();
+        assert!(!file.exists());
+        assert_eq!(store.get(&oid).unwrap().get("sig"), copy.get("sig"));
+        assert!(store.fsck(false).unwrap().ok());
     }
 }

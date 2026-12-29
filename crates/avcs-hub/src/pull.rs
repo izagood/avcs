@@ -132,7 +132,8 @@ impl Hub {
         // Of what is here already, only the copy is in question, so nothing is missing without it.
         let mut lacking = std::mem::take(&mut fetch.lacking);
         let mut again: BTreeSet<String> = options.again.iter().cloned().collect();
-        let uncounted = uncounted(store, held, fetch.members_came);
+        let named_all = cursor.is_none();
+        let uncounted = uncounted(store, held, named_all, fetch.members_came);
         again.extend(uncounted.map_err(HubError::Redactions)?);
         again.retain(|oid| is_oid(oid));
         fetch.get_all(again.into_iter().collect())?;
@@ -429,10 +430,12 @@ pub(crate) fn landed(store: &ObjectStore) -> Result<BTreeSet<String>, StoreError
 }
 
 /// Of the objects that are here, those whose copy does not count. `held` are the ones the hub names
-/// anew. If memberships came, others may have a better copy on the hub by now, too.
+/// anew, or all it has if `named_all`. If memberships came, others may have a better copy on the hub
+/// by now, too.
 fn uncounted(
     store: &ObjectStore,
     held: Vec<String>,
+    named_all: bool,
     members_came: bool,
 ) -> Result<Vec<String>, StoreError> {
     let admins = Admins::load(store)?;
@@ -454,6 +457,8 @@ fn uncounted(
                 // Any signature would have taken the place of none, so the hub had none either.
                 Ok(obj) if counts_unsigned && obj.get("sig").is_none() && !named.contains(&oid) => {
                 }
+                // The hub names it each time, which does not tell of a better copy.
+                Ok(_) if counts_unsigned && named_all && !members_came => {}
                 Ok(_) | Err(StoreError::Corrupt { .. }) => again.push(oid),
                 Err(StoreError::NotFound(_)) => {}
                 Err(e) => return Err(e),
@@ -551,7 +556,7 @@ struct Waits {
     /// The record that was found to be missing.
     key: String,
     /// All that it refers to and that it may be checked with. Nothing if that is too much to keep:
-    /// then it is asked for without regard to its place.
+    /// then it is asked for after `key`, without regard to the others.
     needs: Vec<String>,
 }
 
@@ -609,8 +614,24 @@ impl<'a> Fetch<'a> {
     /// Only what came tells what a record needs. So the second time each is asked for after those
     /// that it needs, and there is a third time only if the hub gives them in another order. After
     /// [`MOST_AGAIN`] the rest is left waiting, for the next pull.
-    fn get_all(&mut self, mut wanted: Vec<String>) -> Result<(), HubError> {
+    ///
+    /// If what others are checked with does not fit in one request, all of that comes before the
+    /// rest, so that the rest is asked for once.
+    fn get_all(&mut self, wanted: Vec<String>) -> Result<(), HubError> {
         self.asked += wanted.len();
+        let is_first = |oid: &String| {
+            let kind = type_of(oid);
+            kind == "membership" || is_used_to_check(kind)
+        };
+        let (first, rest): (Vec<_>, Vec<_>) = wanted.into_iter().partition(is_first);
+        if !self.batch || first.len() > self.at_once {
+            self.get_with_waiting(first)?;
+            return self.get_with_waiting(rest);
+        }
+        self.get_with_waiting([first, rest].concat())
+    }
+
+    fn get_with_waiting(&mut self, mut wanted: Vec<String>) -> Result<(), HubError> {
         while !wanted.is_empty() {
             // Memberships decide which copy of the rest is the better one.
             wanted.sort_by_key(|oid| match type_of(oid) {
@@ -653,7 +674,12 @@ impl<'a> Fetch<'a> {
         }
         let places = places_of_keys(&ready, |oid| {
             let waits = self.waiting.get(oid);
-            Ok(waits.map(|w| w.needs.clone()).unwrap_or_default())
+            Ok(
+                waits.map_or_else(Vec::new, |waits| match waits.needs.is_empty() {
+                    true => vec![waits.key.clone()],
+                    false => waits.needs.clone(),
+                }),
+            )
         })?;
         ready.sort_by_cached_key(|oid| (places.get(oid).copied(), oid.clone()));
         Ok(ready)
@@ -900,6 +926,30 @@ mod tests {
         assert_eq!(most, 5);
         assert_eq!((fetch.came.pulled, fetch.waiting.len()), (row.len(), 0));
         assert_eq!(fetch.needs, 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn records_of_which_not_all_needs_are_kept_come_after_the_one_they_wait_for() {
+        let dir = std::env::temp_dir().join(format!("avcs-order-{}", std::process::id()));
+        let store = ObjectStore::new(&dir);
+        store.init().unwrap();
+        let row = row_of_keys(12);
+        let hub = Hub::new(Address::parse("http://127.0.0.1:1/a/b").unwrap(), None);
+        let mut fetch = Fetch::new(&hub, &store, true, 1);
+        fetch.most_needs = 0;
+        for record in row[1..].iter().rev() {
+            let oid = record.str_field("oid").unwrap().to_owned();
+            let mut open = HashSet::from([oid]);
+            fetch.take(vec![record.clone()], &mut open).unwrap();
+        }
+        assert_eq!((fetch.waiting.len(), fetch.needs), (row.len() - 1, 0));
+        fetch.key_replaced = true;
+        let expected: Vec<&str> = row[1..]
+            .iter()
+            .map(|record| record.str_field("oid").unwrap())
+            .collect();
+        assert_eq!(fetch.ready().unwrap(), expected);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
