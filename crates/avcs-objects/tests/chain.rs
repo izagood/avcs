@@ -562,3 +562,211 @@ fn the_first_commit_names_a_first_key_that_is_signed_right() {
     let found = store.begin(&first, &NEW_HERE).map(drop);
     assert!(matches!(found, Err(Stop::Copy { oid, .. }) if oid == oid_of(&key)));
 }
+
+/// A key of an owner as its list has it.
+fn owner_key(byte: u8) -> String {
+    let id = sha256_hex(public(byte));
+    format!(r#"{{"id":"{id}","kind":"backup","alg":"Ed25519","publicKey":"KEY{byte}"}}"#)
+}
+
+fn owner_keys_of(of: &[u8]) -> String {
+    let mut of = of.to_vec();
+    of.sort_by_key(|byte| public(*byte));
+    let keys: Vec<_> = of.into_iter().map(owner_key).collect();
+    format!("[{}]", keys.join(","))
+}
+
+fn sorted_oids(values: &[Value]) -> String {
+    let mut oids: Vec<_> = values
+        .iter()
+        .map(|value| format!("\"{}\"", oid_of(value)))
+        .collect();
+    oids.sort();
+    format!("[{}]", oids.join(","))
+}
+
+/// The records of an owner. All of them are here from now on.
+impl Store {
+    fn put(&self, value: Value) -> Value {
+        self.add(&value);
+        value
+    }
+
+    fn request(&self, kind: &str, scope: &str, list: Option<&Value>, params: &str) -> Value {
+        let list_oid = list.map_or("null".to_owned(), |list| format!("\"{}\"", oid_of(list)));
+        let text = format!(
+            r#"{{"type":"owner_request","scope":{scope},"kind":"{kind}","params":{params},"listOid":{list_oid},
+            "nonce":"$x","by":null,{TIME}}}"#
+        );
+        self.put(unsigned(&text, &list.into_iter().collect::<Vec<_>>()))
+    }
+
+    fn approve(&self, request: &Value, by: &[u8]) -> Vec<Value> {
+        let digest = digest_of(request);
+        let approval = |by: &u8| {
+            let text = format!("avcs/2:owner_approval:https://a.example:{digest}");
+            let signature = sign(*by, &text);
+            let text = format!(
+                r#"{{"type":"owner_approval","requestOid":"{}","requestDigest":"{digest}","keyId":"{}",
+                "alg":"Ed25519","origin":"https://a.example","signature":"{}"}}"#,
+                oid_of(request),
+                sha256_hex(public(*by)),
+                signature.as_str().unwrap()
+            );
+            self.put(unsigned(&text, &[request]))
+        };
+        by.iter().map(approval).collect()
+    }
+
+    /// The first list of an owner with the keys `of`.
+    fn list(&self, of: &[u8]) -> Value {
+        let keys = owner_keys_of(of);
+        let params = format!(r#"{{"keys":{keys},"place":"separate"}}"#);
+        let request = self.request("register", ACCOUNT, None, &params);
+        let approvals = self.approve(&request, of);
+        let text = format!(
+            r#"{{"type":"owner_list","scope":{ACCOUNT},"seq":0,"prev":null,"keys":{keys},"place":"separate",
+            "approvals":{}}}"#,
+            sorted_oids(&approvals)
+        );
+        self.put(unsigned(&text, &approvals.iter().collect::<Vec<_>>()))
+    }
+
+    /// The keys of the owner of the repository, signed by the server with `key`. `also` is more of
+    /// it, and `named` what that refers to.
+    fn owner_keys(
+        &self,
+        (prev, key): (Option<&Value>, &Value),
+        (list, of): (&Value, &[u8]),
+        approvals: &[Value],
+        also: &str,
+        named: &[&Value],
+    ) -> Value {
+        let seq = prev.map_or(0, |prev| prev.get("seq").unwrap().as_int().unwrap() + 1);
+        let before = prev.map_or("null".to_owned(), |prev| format!("\"{}\"", oid_of(prev)));
+        let text = format!(
+            r#"{{"type":"owner_keys","seq":{seq},"prev":{before},"listOid":"{}","approvals":{},"place":"separate",
+            "keys":{},{also}"serverKeyOid":"{}","repoId":"$x",{TIME}}}"#,
+            oid_of(list),
+            sorted_oids(approvals),
+            owner_keys_of(of),
+            oid_of(key),
+        );
+        let all: Vec<&Value> = approvals
+            .iter()
+            .chain(prev)
+            .chain([list, key])
+            .chain(named.iter().copied())
+            .collect();
+        self.put(record(&text, &all, SERVER))
+    }
+}
+
+const ACCOUNT: &str = r#"{"serverId":"$x","account":"$x"}"#;
+
+#[test]
+fn an_owner_goes_back_only_to_the_list_that_was_left() {
+    let (store, key, first, mut chain) = begun();
+    let key_oid = oid_of(&key);
+    let of = [OTHER, ROOT];
+    let list = store.list(&of);
+    let through = format!(
+        r#"{{"oid":"{}","digest":"{}"}}"#,
+        oid_of(&first),
+        digest_of(&first)
+    );
+    let accept = |server_key: &str| {
+        let params =
+            format!(r#"{{"commit":{through},"serverKeyOid":"{server_key}","computers":[]}}"#);
+        let request = store.request("accept", r#"{"repoId":"$x"}"#, Some(&list), &params);
+        let approvals = store.approve(&request, &[OTHER]);
+        store.owner_keys((None, &key), (&list, &of), &approvals, "", &[])
+    };
+    // Those that were accepted with another key of a server.
+    let elsewhere = accept(&format!("server_key_{}", id("other")));
+    let wrong = store.commit(&first, &key, &[&elsewhere], &[]);
+    assert_wrong_as(store.next(&mut chain, &wrong), "serverKeyOid is not that");
+    let begin = accept(&key_oid);
+    let one = store.commit(&first, &key, &[&begin], &[]);
+    assert_eq!(store.next(&mut chain, &one), Ok(()));
+
+    // It moves to a list of others.
+    let others = [COMPUTER, NEW];
+    let there = store.list(&others);
+    let params = format!(
+        r#"{{"keys":{},"moveTo":{{"serverId":"$x","address":"https://b.example","publicKey":"KEY5",
+        "listOid":"{}","repos":["$x"]}}}}"#,
+        owner_keys_of(&of),
+        oid_of(&there)
+    );
+    let request = store.request("owner_keys", ACCOUNT, Some(&list), &params);
+    let mut request = request;
+    map(at(&mut request, "refs")).insert(oid_of(&there), digest_of(&there).into());
+    let request = store.put(request);
+    let approvals = store.approve(&request, &[OTHER]);
+    let left = store.owner_keys((Some(&begin), &key), (&there, &others), &approvals, "", &[]);
+    let two = store.commit(&one, &key, &[&left], &[]);
+    assert_eq!(store.next(&mut chain, &two), Ok(()));
+
+    let server_record = |text: &str, named: &[&Value]| {
+        let text =
+            format!(r#"{{{text},"serverKeyOid":"{key_oid}","nonce":"$x","repoId":"$x",{TIME}}}"#);
+        store.put(record(&text, &[named, &[&key]].concat(), SERVER))
+    };
+    let switch = server_record(
+        &format!(
+            r#""type":"server_key","step":"switch","by":null,"prev":"{key_oid}","publicKey":"KEY5",
+            "uses":["commit","test"],"throughCommit":{through}"#
+        ),
+        &[&first],
+    );
+    let moved = |approvals: &[Value]| {
+        let named: Vec<&Value> = approvals.iter().chain([&switch, &first]).collect();
+        let text = format!(
+            r#""type":"moved","step":"move","lastCommit":{through},"switchOid":"{}",
+            "toServer":{{"serverId":"$x","address":"https://b.example"}},"approvals":{}"#,
+            oid_of(&switch),
+            sorted_oids(approvals)
+        );
+        server_record(&text, &named)
+    };
+    let release = |of: &Value, back: &Value| {
+        let text = format!(
+            r#""type":"moved","step":"release","lastCommit":{through},"releases":"{}","returnOid":"{}""#,
+            oid_of(of),
+            oid_of(back)
+        );
+        server_record(&text, &[of, back, &first])
+    };
+    let back = |to: (&Value, &[u8]), approvals: &[Value], release: &Value| {
+        let also = format!(r#""releaseOid":"{}","#, oid_of(release));
+        store.owner_keys((Some(&left), &key), to, approvals, &also, &[release])
+    };
+    let mut stops = |keys: &Value, why: &str| {
+        let wrong = store.commit(&two, &key, &[keys], &[]);
+        assert_wrong_as(store.next(&mut chain, &wrong), why);
+        assert_eq!(chain.head(), oid_of(&two), "the chain is as it was");
+    };
+    let its = moved(&approvals);
+    let home: (&Value, &[u8]) = (&list, &of);
+    let right = release(&its, &switch);
+    // All of it fits, but the key of the server did not go back.
+    stops(&back(home, &[], &right), "did not go back");
+    stops(&back(home, &approvals, &right), "not both");
+    stops(&back((&there, &others), &[], &right), "does not follow");
+    stops(&back(home, &[], &its), "is not a release");
+    // Another of those keys approved another move.
+    let other = moved(&store.approve(&request, &[ROOT]));
+    stops(
+        &back(home, &[], &release(&other, &switch)),
+        "approvals is not that",
+    );
+    // It is not here.
+    let keys = back(home, &[], &right);
+    store.0.borrow_mut().remove(&oid_of(&right));
+    let three = store.commit(&two, &key, &[&keys], &[]);
+    assert_eq!(
+        store.next(&mut chain, &three),
+        Err(Stop::Missing(oid_of(&right)))
+    );
+}
