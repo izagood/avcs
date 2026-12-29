@@ -11,7 +11,7 @@ use crate::fsio::{
     Staged, Swapped, is_taken, is_temporary, mkdir, names, put_new, random, read_opt,
 };
 use crate::lock::LockGuard;
-use crate::membership::is_signed;
+use crate::membership::{counts_unsigned, is_signed};
 use crate::oid::{has_type, is_oid, type_of};
 use crate::store::{Judge, Prepared, decode_object};
 use crate::{ObjectStore, StoreError};
@@ -97,6 +97,12 @@ pub(crate) enum Supplanted {
 
 /// Whether copies of this object can differ in who vouches for them, which the root keys tell.
 pub(crate) fn needs_roots(oid: &str) -> bool {
+    needs_signature(oid) || type_of(oid).is_some_and(counts_unsigned)
+}
+
+/// Whether this object counts only with a signature. Of any other one, each copy that can be read
+/// is good enough where another is damaged.
+pub(crate) fn needs_signature(oid: &str) -> bool {
     type_of(oid).is_some_and(|kind| matches!(kind, "membership" | "redaction") || is_signed(kind))
 }
 

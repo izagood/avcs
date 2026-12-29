@@ -17,7 +17,7 @@ use crate::believed::is_record;
 use crate::condition::{Condition, condition, is_copy};
 use crate::error::AtPath;
 use crate::fsio::{mkdir, names, random, read_opt, read_text};
-use crate::leftovers::{Settled, aside_path, needs_roots, remove};
+use crate::leftovers::{Settled, aside_path, needs_roots, needs_signature, remove};
 use crate::oid::{folded, has_type, is_oid};
 use crate::orphan::size_of;
 use crate::store::{Judge, decode_object};
@@ -398,7 +398,7 @@ pub(crate) fn sort_out(text: &str, data: &[u8]) -> Sorted {
         // An index that was cut short does not name all.
         let known = |oid: &&str| r.intact || named.contains(&(*oid, r.offset, r.length));
         if let Some(oid) = r.oid.as_deref().filter(|oid| is_oid(oid)).filter(known) {
-            if whole || n < agreed || !needs_roots(oid) {
+            if whole || n < agreed || !needs_signature(oid) {
                 sorted.found.push((oid.to_owned(), r.offset, r.length));
             } else {
                 let place = Some((r.offset, r.length));
@@ -587,10 +587,10 @@ impl ObjectStore {
         })
     }
 
-    /// The objects that need a signature and of which the packs may have several copies.
+    /// The objects that may have a signature and of which the packs may have several copies.
     pub(crate) fn packed_repeatedly(&self) -> Result<BTreeSet<String>, StoreError> {
         self.with_packs(|index| {
-            let doubtful = index.doubtful.keys().filter(|oid| needs_roots(oid));
+            let doubtful = index.doubtful.keys().filter(|oid| needs_signature(oid));
             index.older.keys().chain(doubtful).cloned().collect()
         })
     }
@@ -690,7 +690,7 @@ impl ObjectStore {
                 raw => raw?,
             };
             if oid_in(&raw).is_some_and(|(of, _)| of == oid)
-                && (!needs_roots(oid) || judge.confirms(oid, &decode_object(&raw, oid)?)?)
+                && (!needs_signature(oid) || judge.confirms(oid, &decode_object(&raw, oid)?)?)
             {
                 copies.push(raw);
             }

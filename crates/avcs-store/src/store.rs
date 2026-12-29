@@ -15,10 +15,10 @@ use crate::believed::{Believed, Refusal, is_checked, is_used_to_check};
 use crate::condition::{Condition, condition, decode, object_in};
 use crate::error::AtPath;
 use crate::fsio::{Durability, Swaps, is_taken, is_temporary, mkdir, names, read_opt};
-use crate::leftovers::{Supplanted, needs_roots, remove};
+use crate::leftovers::{Supplanted, needs_roots, needs_signature, remove};
 use crate::lock::{COPIES, LockGuard, LockOptions};
 use crate::logs::op_log_line;
-use crate::membership::{Admins, Backing, backing, endorsement, is_signed};
+use crate::membership::{Admins, Backing, backing, counts_unsigned, endorsement, is_signed};
 use crate::oid::{has_type, is_file_name, is_oid, is_type, type_of};
 use crate::pack::PackIndex;
 
@@ -140,6 +140,12 @@ pub(crate) enum Moment {
     PlacingFirst,
 }
 
+/// Whether an object of this type may have the signature of a member: it [needs one](is_signed), or
+/// [counts without](counts_unsigned).
+fn may_be_signed(kind: &str) -> bool {
+    is_signed(kind) || counts_unsigned(kind)
+}
+
 /// The blobs whose content `record`, a redaction or an undo, says to evict.
 fn evicted_by(record: &Value) -> impl Iterator<Item = &str> {
     let (blob, purged) = match record.str_field("type") {
@@ -181,7 +187,7 @@ fn write_order<'v>(objects: impl Iterator<Item = &'v Value>) -> Vec<Vec<usize>> 
             Some(kind) if is_used_to_check(kind) => keys.push(at),
             kind => {
                 others.push(at);
-                if kind.is_some_and(is_signed) && object.get("sig").is_some() {
+                if kind.is_some_and(may_be_signed) && object.get("sig").is_some() {
                     again.push(at);
                 }
             }
@@ -250,15 +256,15 @@ impl Prepared {
         self.is_redaction() || self.value.str_field("type") == Some("membership")
     }
 
-    /// Whether the object counts because a member signed it; see [`is_signed`].
-    fn is_signed(&self) -> bool {
-        self.value.str_field("type").is_some_and(is_signed)
+    /// Whether copies of the object can differ in which member signed them; see [`may_be_signed`].
+    fn may_be_signed(&self) -> bool {
+        self.value.str_field("type").is_some_and(may_be_signed)
     }
 
     /// Whether this copy, which is no better than another one, could be once more memberships are
     /// stored.
     pub(crate) fn may_be_better_later(&self) -> bool {
-        self.is_redaction() || self.is_signed() && self.value.get("sig").is_some()
+        self.is_redaction() || self.may_be_signed() && self.value.get("sig").is_some()
     }
 }
 
@@ -315,7 +321,7 @@ impl<'a> Judge<'a> {
                     (new, old) => new.is_some() && old.is_none(),
                 })
             }
-            Some(kind) if kind == "redaction" || is_signed(kind) => {
+            Some(kind) if kind == "redaction" || may_be_signed(kind) => {
                 if new.value == *old || new.value.get("sig").is_none() {
                     return Ok(false);
                 }
@@ -491,8 +497,9 @@ impl ObjectStore {
 
     /// Store an object and return its oid. Storing the same content again is a no-op, except
     /// that a membership signed by a root key, a redaction signed by an admin, or another object
-    /// signed by the member it names replaces a copy that is not, and that a copy which can no
-    /// longer be read is written again. The loose copy of a blob counts as written now, see
+    /// signed by the member it names replaces a copy that is not. So does an intent or a session
+    /// that is signed by a member who may write, though they are stored without a signature, too.
+    /// A copy which can no longer be read is written again. The loose copy of a blob counts as written now, see
     /// [`loose_age`](Self::loose_age). A blob that a redaction or an undo names is left as it is:
     /// what was there may have been the mark of its eviction. If the object cannot be read after
     /// all this, the error is [`StoreError::Unreadable`]; [`Put::unreadable`] tells what to do
@@ -825,14 +832,14 @@ impl ObjectStore {
         let choice = self.choose(items, evicted, false)?;
         let shards = self.make_shards(&choice)?;
         at(Moment::PlacingFirst);
-        let placed = in_parallel(&choice.fresh, |f| match f.object.is_signed() {
+        let placed = in_parallel(&choice.fresh, |f| match f.object.may_be_signed() {
             true => Ok(!f.exists && self.disk.stage(&f.path, &f.bytes)?.publish_new()?),
             false => self.disk.replace(&f.path, &f.bytes).map(|()| true),
         })?;
         let (mut rest, mut new) = (HashSet::new(), Vec::new());
         for (f, placed) in choice.fresh.iter().zip(placed) {
             match placed {
-                true if f.object.is_signed() => new.push(f.object.oid.clone()),
+                true if f.object.may_be_signed() => new.push(f.object.oid.clone()),
                 true => {}
                 false => _ = rest.insert(f.object.oid.clone()),
             }
@@ -950,7 +957,10 @@ impl ObjectStore {
                     continue;
                 }
                 // Without a confirmed signature in its place, nothing would tell of the damage.
-                if self.is_lost(oid, &old) && !judge.confirms(oid, &better.value)? {
+                if needs_signature(oid)
+                    && self.is_lost(oid, &old)
+                    && !judge.confirms(oid, &better.value)?
+                {
                     continue;
                 }
                 // Without the lock, whoever has it now may have stored or packed another copy.

@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use avcs_core::identity::PublicKey;
+use avcs_core::signature::{RecordKey, SignatureBytes};
 use avcs_core::{Value, compute_oid};
 use avcs_objects::RoleName;
 
@@ -185,6 +186,17 @@ impl Admins {
     /// object is.
     pub fn revoked_voucher(&self, oid: &str, obj: &Value) -> Option<Voucher<'_>> {
         voucher_in(&self.revoked, oid, obj)
+    }
+
+    /// Whether `obj`, stored as `oid`, has a signature that no other copy can improve on by who is
+    /// a member: one of somebody that it names as its author, see [`voucher`](Self::voucher). For an
+    /// intent or a session it is one of a member who may write, by the key that it says it is of.
+    pub fn is_settled(&self, oid: &str, obj: &Value) -> bool {
+        let kind = obj.str_field("type").unwrap_or_default();
+        match counts_unsigned(kind) {
+            true => matches!(backing(Some(self), kind, oid, obj), Backing::Member { .. }),
+            false => self.voucher(oid, obj).is_some(),
+        }
     }
 
     /// Whether there are keys that a root revoked.
@@ -454,6 +466,14 @@ pub(crate) fn is_signed(kind: &str) -> bool {
     SIGNED.contains(&kind)
 }
 
+/// The types of object that count without a signature, but may have one: older ones do not.
+const MAY_BE_SIGNED: [&str; 2] = ["intent", "session"];
+
+/// Whether an object of this type counts without a signature, and is better with the right one.
+pub(crate) fn counts_unsigned(kind: &str) -> bool {
+    MAY_BE_SIGNED.contains(&kind)
+}
+
 /// The field with the actor who signs an object of type `kind`, if it is not a text.
 pub(crate) fn author_field(kind: &str) -> Option<&'static str> {
     match kind {
@@ -522,6 +542,10 @@ pub(crate) enum Backing {
     None,
     /// It has a signature, but is not known to be signed by who it names.
     Unknown,
+    /// It is right if a certain key turns out to be that of a member: the one that is written in it
+    /// signed it, or it gives the name of somebody who is not known. Only for what
+    /// [counts without a signature](counts_unsigned).
+    Open,
     /// A member it names signed it.
     Member {
         /// The weight of the role that goes with the key.
@@ -538,6 +562,9 @@ pub(crate) fn backing(admins: Option<&Admins>, kind: &str, oid: &str, v: &Value)
     let Some((_, sig)) = signature(v, kind).filter(|(signed, _)| signed == oid) else {
         return Backing::None;
     };
+    if counts_unsigned(kind) {
+        return backing_of_unsigned(admins, kind, oid, v, sig);
+    }
     let Some(admins) = admins else {
         return Backing::Unknown;
     };
@@ -552,6 +579,61 @@ pub(crate) fn backing(admins: Option<&Admins>, kind: &str, oid: &str, v: &Value)
         })
         .max()
         .unwrap_or(Backing::Unknown)
+}
+
+/// [`backing`] for an object that [counts without a signature](counts_unsigned) and has `sig`.
+///
+/// The key is the one in `by` of an intent that has that, else the one in `keyId`, which may also be
+/// the name of a member. The actor and the owner are labels and tell nothing. All who may write are
+/// as good as each other, so the first right copy stays.
+fn backing_of_unsigned(
+    admins: Option<&Admins>,
+    kind: &str,
+    oid: &str,
+    v: &Value,
+    sig: &str,
+) -> Backing {
+    let text = |field| v.get("sig").and_then(|s| s.str_field(field));
+    let bytes = SignatureBytes::from_text(sig).filter(|_| text("alg") == Some("ed25519"));
+    // The strict check, for no copy to stay that another reader may refuse.
+    let made = |key: &PublicKey| {
+        let key = RecordKey::Ed25519(*key);
+        bytes
+            .as_ref()
+            .is_some_and(|b| key.verify(oid.as_bytes(), b))
+    };
+    let may_write = |role: &RoleName| role_weight(role) >= role_weight(&RoleName::Proposer);
+    let member = Backing::Member {
+        role: 0,
+        named: false,
+    };
+    let key_id = text("keyId").unwrap_or_default();
+    let (pem, name) = match v.get("by").filter(|_| kind == "intent") {
+        Some(by) => (by.as_str().unwrap_or_default(), None),
+        None => (key_id, Some(key_id)),
+    };
+    if let Some(key) = RecordKey::from_pem(pem) {
+        return match key {
+            RecordKey::Ed25519(key) if made(&key) => {
+                let mut keys = admins.iter().flat_map(|a| a.keys.values().flatten());
+                match keys.any(|(k, role)| *k == key && may_write(role)) {
+                    true => member,
+                    false => Backing::Open,
+                }
+            }
+            _ => Backing::Unknown,
+        };
+    }
+    let Some(name) = name.filter(|_| bytes.is_some()) else {
+        return Backing::Unknown;
+    };
+    let Some(keys) = admins.and_then(|admins| admins.keys.get(name)) else {
+        return Backing::Open;
+    };
+    match (keys.iter()).any(|(key, role)| may_write(role) && made(key)) {
+        true => member,
+        false => Backing::Unknown,
+    }
 }
 
 /// Which of `roots` signed `m`, the membership stored as `oid`: the position of the first.
