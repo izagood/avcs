@@ -101,7 +101,10 @@ pub fn unbundle(args: &Args, output: &mut Output) -> Result<(), CliError> {
     let puts = store.put_many(&objects)?;
     let mut index = Vec::new();
     for (object, put) in objects.iter().zip(&puts) {
-        if put.unreadable {
+        if let Some(reason) = &put.refused {
+            output.note(format!("{} was not taken in: {reason}", put.oid));
+            output.failed = true;
+        } else if put.unreadable {
             output.note(format!("{} is damaged here and stays so", put.oid));
             output.failed = true;
         } else if object.str_field("type") == Some("operation")

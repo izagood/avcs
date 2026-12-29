@@ -14,6 +14,7 @@
 //! ```
 
 mod batch;
+mod believed;
 mod compare;
 mod condition;
 mod error;

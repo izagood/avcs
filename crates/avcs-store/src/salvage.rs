@@ -16,7 +16,7 @@ use crate::lock::LockGuard;
 use crate::oid::{has_type, is_oid};
 use crate::orphan::{Identity, Orphan, Vacated};
 use crate::pack::{Line, Record, Sorted, pack_number, records, sort_out, sound_lines};
-use crate::store::{Judge, Prepared, decode_object, evictions};
+use crate::store::{Judge, Prepared, Put, decode_object, evictions};
 use crate::unread::Unread;
 use crate::{ObjectStore, StoreError};
 
@@ -537,7 +537,8 @@ impl ObjectStore {
                 value: decode_object(&raw, &oid)?,
             };
             let put = self.put_prepared(std::slice::from_ref(&object), |_| ())?;
-            done.recovered += put.iter().filter(|p| !p.existed || p.replaced).count();
+            let is_new = |p: &&Put| p.refused.is_none() && (!p.existed || p.replaced);
+            done.recovered += put.iter().filter(is_new).count();
             step::reached();
             // It may have taken a copy like this one to know who is an admin.
             if self.get(&oid).is_ok_and(|there| there == object.value) {

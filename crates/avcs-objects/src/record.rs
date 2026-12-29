@@ -13,6 +13,8 @@
 
 mod older;
 mod owner;
+mod request;
+mod server;
 
 use std::collections::BTreeSet;
 
@@ -23,6 +25,7 @@ use avcs_core::{CoreError, Value, base64, compute_digest, sha256_hex};
 use crate::tree::check_name;
 
 pub use older::{check_for_change, check_masked, check_salt};
+pub use server::hidden;
 
 /// Why a record is not used.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -30,9 +33,14 @@ pub enum RecordError {
     /// It breaks a rule.
     #[error("not a valid record: {0}")]
     Invalid(String),
-    /// It needs a newer version of avcs, for the parts that are named. Nothing is wrong with it.
+    /// It needs a newer version of avcs, for the parts that are named. Nothing is known to be wrong
+    /// with it, but what was not looked at can be, and that may be the signature: see
+    /// [`check_signed`](crate::verify::check_signed).
     #[error("a newer avcs is needed for {}", .0.join(", "))]
     Newer(Vec<String>),
+    /// The record with this oid is needed to tell, and is not here.
+    #[error("{0} is not here")]
+    Missing(String),
     /// It has no canonical form.
     #[error(transparent)]
     Core(#[from] CoreError),
@@ -56,6 +64,8 @@ enum Shape {
     Digest,
     /// The oid of an object of one of these kinds.
     Oid(&'static [&'static str]),
+    /// An oid of any kind, known here or not, that `refs` need not have.
+    AnyOid,
     /// The id of a commit of git.
     GitCommit,
     /// The PEM of a public key of Ed25519, written in the one way there is.
@@ -93,6 +103,8 @@ enum Shape {
     /// nothing twice.
     Set(&'static Shape, &'static [&'static str]),
     Obj(&'static [Field]),
+    /// As [`Obj`], but a field that is not known is refused, in what is in it, too.
+    Closed(&'static [Field]),
     OrNull(&'static Shape),
 }
 
@@ -141,6 +153,10 @@ enum Signer {
     Server,
     /// One of the two. The field of the other is null.
     ComputerOrServer,
+    /// As before, and the rules of the kind say which, or that both are null.
+    ByStep,
+    /// A computer, or nobody if `by` is null.
+    Request,
     /// Neither of them: something else in the record tells who vouches for it.
     Other,
 }
@@ -151,10 +167,11 @@ impl Signer {
         match self {
             Self::Computer => &[Field("by", Key, REQUIRED)],
             Self::Server => &[Field("serverKeyOid", SERVER_KEY, REQUIRED)],
-            Self::ComputerOrServer => &[
+            Self::ComputerOrServer | Self::ByStep => &[
                 Field("serverKeyOid", OrNull(&SERVER_KEY), REQUIRED),
                 Field("by", OrNull(&Key), REQUIRED),
             ],
+            Self::Request => &[Field("by", OrNull(&Key), REQUIRED)],
             Self::Other => &[],
         }
     }
@@ -162,12 +179,15 @@ impl Signer {
     /// Refuse a field of a signer that the kind does not have.
     fn check(self, map: &Map) -> Checked {
         match self {
-            Self::Computer => check_absent(map, &["serverKeyOid"]),
+            Self::Computer | Self::Request => check_absent(map, &["serverKeyOid"]),
             Self::Server => check_absent(map, &["by"]),
             Self::ComputerOrServer if is_null(map, "serverKeyOid") == is_null(map, "by") => {
                 invalid("not exactly one of serverKeyOid and by")
             }
-            Self::ComputerOrServer => Ok(()),
+            Self::ByStep if !is_null(map, "serverKeyOid") && !is_null(map, "by") => {
+                invalid("both serverKeyOid and by")
+            }
+            Self::ComputerOrServer | Self::ByStep => Ok(()),
             Self::Other => check_absent(map, &["serverKeyOid", "by"]),
         }
     }
@@ -581,6 +601,41 @@ const KINDS: &[Kind] = &[
         is_closed: false,
         rules: owner::recovery_rules,
     },
+    Kind {
+        name: "owner_request",
+        fields: request::FIELDS,
+        signer: Signer::Request,
+        is_closed: false,
+        rules: request::rules,
+    },
+    Kind {
+        name: "server_key",
+        fields: server::KEY_FIELDS,
+        signer: Signer::ByStep,
+        is_closed: false,
+        rules: server::key_rules,
+    },
+    Kind {
+        name: "moved",
+        fields: server::MOVED_FIELDS,
+        signer: Signer::Server,
+        is_closed: false,
+        rules: server::moved_rules,
+    },
+    Kind {
+        name: "hide",
+        fields: server::HIDE_FIELDS,
+        signer: Signer::ComputerOrServer,
+        is_closed: false,
+        rules: server::hide_rules,
+    },
+    Kind {
+        name: "erase",
+        fields: server::ERASE_FIELDS,
+        signer: Signer::Server,
+        is_closed: false,
+        rules: server::erase_rules,
+    },
 ];
 
 /// The names of the kinds that [`check_record`] knows.
@@ -595,7 +650,7 @@ fn is_hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn kind_of(oid: &str) -> Option<&str> {
+pub(crate) fn kind_of(oid: &str) -> Option<&str> {
     let (kind, hex) = oid.rsplit_once('_')?;
     is_hex(hex, 32).then_some(kind)
 }
@@ -747,6 +802,7 @@ impl Walk {
                 }
                 None => false,
             },
+            AnyOid => is_text(|s| kind_of(s).is_some_and(is_kind_name)),
             List(item) | Set(item, _) => {
                 let Value::Arr(items) = value else {
                     return invalid(format!("{at} is not a list"));
@@ -766,6 +822,13 @@ impl Walk {
                     return invalid(format!("{at} is not an object"));
                 };
                 return self.fields(map, fields.iter(), &format!("{at}."));
+            }
+            Closed(fields) => {
+                // And everything in it.
+                let was_closed = std::mem::replace(&mut self.is_closed, true);
+                let found = self.value(value, &Obj(fields), at);
+                self.is_closed = was_closed;
+                return found;
             }
             OrNull(shape) => {
                 return match value {
@@ -827,7 +890,7 @@ fn shape_at<'f>(fields: impl Iterator<Item = &'f Field>, path: &str) -> Option<&
     }
     match (rest, shape) {
         (None, shape) => Some(shape),
-        (Some(rest), Obj(fields)) => shape_at(fields.iter(), rest),
+        (Some(rest), Obj(fields) | Closed(fields)) => shape_at(fields.iter(), rest),
         _ => None,
     }
 }
@@ -901,18 +964,28 @@ fn check(record: &Value, only_used: bool) -> Checked {
     let Some(kind) = KINDS.iter().find(|kind| kind.name == name) else {
         return invalid(format!("the kind {name:?} is not known"));
     };
-    // A record with another oid is wrong for every version.
+    // A record with another oid, or that does not say who signed it, is wrong for every version.
     check_oid(name, map)?;
+    kind.signer.check(map)?;
     let is_own = |field: &&Field| match field.0 {
         // A test run has two times of its own instead of the one.
         "createdAt" => name != "test_run" && !owner::is_unsigned(name),
         // A member of a server belongs to no repository, and neither does an account.
         "repoId" => name != "server_member" && !owner::has_no_repo(name),
-        "sig" => !owner::is_unsigned(name),
+        "sig" => !owner::is_unsigned(name) && name != "owner_request",
         _ => true,
     };
-    let known = [COMMON, kind.signer.fields(), kind.fields];
-    let known = || known.into_iter().flatten().filter(is_own);
+    let params = match name {
+        "owner_request" => request::params(map),
+        _ => &[],
+    };
+    let own = [kind.signer.fields(), kind.fields, params];
+    let known = || {
+        COMMON
+            .iter()
+            .filter(is_own)
+            .chain(own.into_iter().flatten())
+    };
     check_must(map, known)?;
     if only_used {
         owner::check_used(name, map)?;
@@ -922,13 +995,26 @@ fn check(record: &Value, only_used: bool) -> Checked {
         ..Walk::default()
     };
     walk.fields(map, known(), "")?;
-    kind.signer.check(map)?;
     check_refs(map, &walk)?;
-    (kind.rules)(map)
+    (kind.rules)(map)?;
+    // It is right, but this version does not know how to go on after it.
+    match only_used && name == "server_key" && text(map, "step") == "cut" {
+        true => Err(RecordError::Newer(vec!["step=cut".to_owned()])),
+        false => Ok(()),
+    }
+}
+
+/// Refuse a record of the kind `kind` with a field of a signer that the kind does not have, or
+/// with two signers.
+pub(crate) fn check_signer(kind: &str, map: &Map) -> Checked {
+    match KINDS.iter().find(|known| known.name == kind) {
+        Some(known) => known.signer.check(map),
+        None => invalid(format!("the kind {kind:?} is not known")),
+    }
 }
 
 /// Whether the oid that is written in a record of the kind `kind`, if one is, is its own.
-fn check_oid(kind: &str, map: &Map) -> Checked {
+pub(crate) fn check_oid(kind: &str, map: &Map) -> Checked {
     match map.get("oid") {
         None => Ok(()),
         Some(oid) if oid.as_str() == Some(&avcs_core::compute_oid(kind, map)?) => Ok(()),
@@ -942,15 +1028,19 @@ fn is_kind_name(kind: &str) -> bool {
     !kind.is_empty() && kind.bytes().all(fits)
 }
 
+/// Whether `digest` is a whole hash that `oid` starts with.
+fn is_ref_of(oid: &str, digest: &str) -> bool {
+    let hex = oid.rsplit_once('_').map_or("", |(_, hex)| hex);
+    is_hex(digest, 64) && digest.starts_with(hex)
+}
+
 fn is_in_refs(oid: &str) -> bool {
     kind_of(oid).is_some_and(|kind| is_kind_name(kind) && !NOT_IN_REFS.contains(&kind))
 }
 
 /// Whether `digest` can be the whole hash of `oid`, which is one that `refs` names.
 fn is_ref((oid, digest): (&String, &Value)) -> bool {
-    let hex = oid.rsplit_once('_').map_or("", |(_, hex)| hex);
-    let fits = |digest: &str| is_hex(digest, 64) && digest.starts_with(hex);
-    is_in_refs(oid) && digest.as_str().is_some_and(fits)
+    is_in_refs(oid) && digest.as_str().is_some_and(|digest| is_ref_of(oid, digest))
 }
 
 /// Whether `refs` has each oid in the record that it has to name, with the hash that is written

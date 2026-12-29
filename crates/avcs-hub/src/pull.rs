@@ -339,6 +339,10 @@ pub fn pull_from_store(store: &ObjectStore, other: &ObjectStore) -> Result<Copie
         }
         let mut index = Vec::new();
         for (obj, put) in good.iter().zip(store.put_many(&good)?) {
+            if put.refused.is_some() {
+                damaged.push(put.oid);
+                continue;
+            }
             copied += usize::from(!put.existed);
             if !put.existed && type_of(&put.oid) == "operation" {
                 index.extend(keys(obj).into_iter().map(|key| (key, put.oid.clone())));
@@ -622,6 +626,12 @@ impl<'a> Fetch<'a> {
         let puts = self.store.put_many(&good)?;
         let mut index = Vec::new();
         for (obj, put) in good.iter().zip(&puts) {
+            // Not what its name says, as far as can be told here.
+            if put.refused.is_some() {
+                self.lacking.insert(put.oid.clone());
+                self.came.is_unusable.insert(put.oid.clone());
+                continue;
+            }
             if put.unreadable {
                 self.came.unreadable.push(put.oid.clone());
                 continue;

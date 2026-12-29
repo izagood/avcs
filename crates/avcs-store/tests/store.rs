@@ -4493,7 +4493,7 @@ fn put_formerly(s: &ObjectStore, value: &Value) -> String {
 fn the_shard_is_the_start_of_the_hash_whatever_the_type() {
     let dir = Scratch::new();
     let s = dir.store().without_fsync();
-    for kind in ["test_run", "server_key", "owner_approval"] {
+    for kind in ["new_run", "new_server_key", "new_approval"] {
         let records: Vec<Value> = (0..1000).map(|n| record(kind, n)).collect();
         let mut shards = std::collections::HashMap::<String, usize>::new();
         for put in s.put_many(&records).unwrap() {
@@ -4516,11 +4516,11 @@ fn the_shard_is_the_start_of_the_hash_whatever_the_type() {
 fn what_is_where_earlier_versions_put_it_is_an_object() {
     let dir = Scratch::new();
     let s = dir.store();
-    let value = record("test_run", 1);
+    let value = record("new_run", 1);
     let oid = put_formerly(&s, &value);
     assert!(s.has(&oid).unwrap() && s.get(&oid).is_ok());
     assert!(s.loose_age(&oid).unwrap().is_some());
-    assert_eq!(s.list_oids(Some("test_run")).unwrap(), [oid.as_str()]);
+    assert_eq!(s.list_oids(Some("new_run")).unwrap(), [oid.as_str()]);
     let r = s.fsck(false).unwrap();
     assert!(r.ok() && r.foreign.is_empty(), "{r:?}");
     // It is stored already, so nothing is written.
@@ -4531,7 +4531,7 @@ fn what_is_where_earlier_versions_put_it_is_an_object() {
     assert!(s.get(&oid).is_ok() && s.fsck(false).unwrap().ok());
     assert_eq!(s.pack().unwrap(), 0);
 
-    let oid = put_formerly(&s, &record("test_run", 2));
+    let oid = put_formerly(&s, &record("new_run", 2));
     s.delete_object(&oid).unwrap();
     assert!(!s.has(&oid).unwrap());
 }
@@ -4540,7 +4540,7 @@ fn what_is_where_earlier_versions_put_it_is_an_object() {
 fn a_copy_in_its_place_or_in_a_pack_comes_before_a_former_one() {
     let dir = Scratch::new();
     let s = dir.store();
-    let value = record("server_key", 1);
+    let value = record("new_server_key", 1);
     let oid = put_formerly(&s, &value);
     let former = former_file(&s, &oid);
     fs::write(&former, [0xff]).unwrap();
