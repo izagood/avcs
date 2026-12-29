@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use avcs_core::identity::{public_key_from_private, sign_message};
 use avcs_core::value::Map;
@@ -80,7 +81,9 @@ impl Store {
     }
 
     fn verify(&self, value: &Value) -> Result<(), RecordError> {
-        verify_record(value, &|oid| self.0.borrow().get(oid).cloned())
+        verify_record(value, &|oid| {
+            self.0.borrow().get(oid).cloned().map(|v| Rc::new(v.into()))
+        })
     }
 
     #[track_caller]
@@ -386,7 +389,15 @@ fn an_approval_is_by_a_key_of_the_list_that_the_request_names() {
     );
     store.add(&list);
     assert_eq!(store.verify(&approval), Ok(()));
-    let found = approved(&approval, &|oid| store.0.borrow().get(oid).cloned()).unwrap();
+    let found = approved(&approval, &|oid| {
+        store
+            .0
+            .borrow()
+            .get(oid)
+            .cloned()
+            .map(|v| Rc::new(v.into()))
+    })
+    .unwrap();
     assert_eq!(found.approved.public_key, public(OWNER[0]));
     assert!(!found.is_new);
     store.wrong(&store.approval(&request, NEW));
@@ -429,7 +440,9 @@ fn is_newer(found: &Result<(), RecordError>) -> bool {
 
 impl Store {
     fn signed_right(&self, value: &Value) -> Result<bool, RecordError> {
-        check_signed(value, &|oid| self.0.borrow().get(oid).cloned())
+        check_signed(value, &|oid| {
+            self.0.borrow().get(oid).cloned().map(|v| Rc::new(v.into()))
+        })
     }
 }
 
@@ -444,7 +457,14 @@ fn an_approval_of_one_request_is_none_of_another() {
         .map(|(kind, params)| store.request(kind, REPO, params, Some(&list)));
     store.add(&limit);
     store.add(&add);
-    let find = |oid: &str| store.0.borrow().get(oid).cloned();
+    let find = |oid: &str| {
+        store
+            .0
+            .borrow()
+            .get(oid)
+            .cloned()
+            .map(|v| Rc::new(v.into()))
+    };
     let right = store.approval(&limit, OWNER[0]);
     assert!(approved(&right, &find).is_ok());
     // One that the list does not have cannot cancel it either.
@@ -631,7 +651,14 @@ fn a_key_that_the_request_brings_approves_as_a_new_one() {
     let store = Store::default();
     let list = store.list();
     store.add(&list);
-    let find = |oid: &str| store.0.borrow().get(oid).cloned();
+    let find = |oid: &str| {
+        store
+            .0
+            .borrow()
+            .get(oid)
+            .cloned()
+            .map(|v| Rc::new(v.into()))
+    };
     let key = |by: u8| {
         let (id, key) = (sha256_hex(public(by)), public(by).replace('\n', "\\n"));
         format!(r#"{{"id":"{id}","kind":"backup","alg":"Ed25519","publicKey":"{key}"}}"#)
