@@ -19,6 +19,7 @@ use crate::record::{RecordError, check_salt, check_unused_parts};
 use crate::signature::check_signature;
 use crate::verify::{
     ApprovedBy, Find, Record, approved_with, fields, is_null, items, look_up, oid_in, text,
+    verify_record,
 };
 
 type Checked = Result<(), RecordError>;
@@ -415,6 +416,7 @@ fn keys_fit(map: &Map, find: Find) -> Checked {
             return invalid("the first keys are not those that accepted the repository");
         }
         check_repo(map, request)?;
+        same(map, asked.params()?, &["serverKeyOid"], "the request")?;
         return lists_fit(list, None, find);
     }
 
@@ -456,6 +458,41 @@ fn keys_fit(map: &Map, find: Find) -> Checked {
         return invalid("the approvals are not those of the list");
     }
     lists_fit(list, Some(left_oid), find)
+}
+
+/// The keys in `map` go back to the list that was left with the ones before them. That nothing came
+/// after those is for the chain to tell. Gives the release.
+pub(crate) fn release_fits(map: &Map, find: Find) -> Result<Rc<Record>, RecordError> {
+    let (list_oid, list) = follow(map, "listOid", "owner_list", find)?;
+    let (_, prev) = follow(map, "prev", "owner_keys", find)?;
+    let (_, found) = follow(map, "releaseOid", "moved", find)?;
+    verify_record(&found, find)?;
+    let release = fields(&found)?;
+    if text(release, "step") != Some("release") {
+        return invalid("releaseOid is not a release");
+    }
+    let (_, moved) = follow(release, "releases", "moved", find)?;
+    verify_record(&moved, find)?;
+    check_relations(&moved, find)?;
+    let moved = fields(&moved)?;
+    for (of, what) in [(release, "the release"), (moved, "the move")] {
+        same(map, of, &["repoId"], what)?;
+    }
+    if is_there(map, "approvals") && !items(map, "approvals").is_empty() {
+        return invalid("a release has no approvals");
+    }
+    same(
+        fields(&prev)?,
+        moved,
+        &["approvals"],
+        "the move that is released",
+    )?;
+    let asked = asked_once(moved, find)?;
+    let left = text(asked.map()?, "listOid").unwrap_or_default();
+    if left != list_oid {
+        lists_fit(fields(&list)?, Some(left), find)?;
+    }
+    Ok(found)
 }
 
 /// The repository of `map` is one of those that go to `to`.

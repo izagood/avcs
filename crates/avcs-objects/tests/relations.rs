@@ -591,6 +591,12 @@ fn a_repository_follows_the_list_of_its_owner() {
     let elsewhere = store.approve(&store.accept(&first, "other"), &[A]);
     let wrong = store.owner_keys(None, &first, &elsewhere, None);
     store.wrong(&wrong, "another repository");
+    let other_key = with(
+        &begin,
+        "serverKeyOid",
+        &format!("\"server_key_{}\"", id("other")),
+    );
+    store.wrong(&other_key, "serverKeyOid is not that");
     let registered = store.approvals(&first)[..1].to_vec();
     let wrong = store.owner_keys(None, &first, &registered, None);
     store.wrong(&wrong, "not those that accepted");
