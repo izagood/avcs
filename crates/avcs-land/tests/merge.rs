@@ -5,9 +5,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use avcs_core::Value;
 use avcs_land::{
-    Batch, Change, Conflict, ConflictKind, File, Folders, LONGEST_TARGET, LandError, MOST_CONTENT,
-    MOST_DEPTH, MOST_FILES, MOST_LINES, MOST_LINK_NAMES, MOST_LINKS, MOST_PATH_BYTES,
-    MOST_TEXT_BYTES, Outcome, Records, Region, Removed, Returned, Step, build_blob,
+    Batch, Change, Checked, Commit, Conflict, ConflictKind, Fault, File, Folders, LONGEST_TARGET,
+    LandError, MERGE_VERSION, MOST_CONTENT, MOST_DEPTH, MOST_FILES, MOST_LINES, MOST_LINK_NAMES,
+    MOST_LINKS, MOST_PATH_BYTES, MOST_TEXT_BYTES, Outcome, Records, Region, Removed, Returned,
+    Step, build_blob,
 };
 use avcs_objects::tree::{EntryKind, EntryMode, TreeEntry, TreeRef, build_tree};
 
@@ -1249,4 +1250,375 @@ fn lines_do_not_merge_into_a_content_that_was_removed() {
         assert_eq!(outcome, Outcome::Returned(Returned::ContentRemoved(paths)));
         assert_eq!(batch.root(), &head);
     }
+}
+
+/// What a commit says into which `changes` were merged.
+fn commit(s: &Store, before: Files, changes: &[Change]) -> Commit {
+    let folders = Folders::new(s);
+    let removed = Removed::default();
+    let mut batch = Batch::new(&folders, &s.folder(before), &removed);
+    for change in changes {
+        assert_eq!(batch.add(change, &[]).unwrap(), Outcome::Merged);
+    }
+    s.add(folders.built(batch.root()));
+    Commit {
+        merge_version: MERGE_VERSION.into(),
+        root: batch.root().clone(),
+        step: batch.step().unwrap(),
+        merged: batch.merged().clone(),
+    }
+}
+
+/// Look at `commit` with nothing known but what is stored.
+fn check(
+    s: &Store,
+    before: Files,
+    changes: &[Change],
+    commit: &Commit,
+    removed: &Removed,
+) -> Result<Checked, LandError> {
+    let changes: Vec<_> = changes.iter().map(|c| (c.clone(), vec![])).collect();
+    Folders::new(s).check_commit(commit, &s.folder(before), &changes, removed)
+}
+
+fn right(unchecked: &[&str]) -> Checked {
+    Checked::Right {
+        unchecked: paths(unchecked),
+    }
+}
+
+/// Take the contents of `files` away.
+fn remove(s: &Store, files: &[&File]) -> Removed {
+    for file in files {
+        s.0.borrow_mut().remove(&file.oid);
+    }
+    Removed {
+        blobs: files.iter().map(|file| file.oid.clone()).collect(),
+        digests: BTreeSet::new(),
+    }
+}
+
+#[test]
+fn a_commit_is_what_comes_out_of_its_changes_and_nothing_else() {
+    let s = Store::default();
+    let (f, q) = (s.file(lines(&[])), s.file("q"));
+    let before = [("f", f.clone()), ("m", q.clone()), ("d", q.clone())];
+    let edit = |n: usize| s.file(lines(&[(n, "x")]));
+    let changes = [
+        s.change(&before, &[("f", edit(1)), ("n", q.clone())], {
+            step(&[("m", "n")], &["d"])
+        }),
+        s.change(&[("f", f)], &[("f", edit(90)), ("new", q.clone())], NONE),
+    ];
+    let its = commit(&s, &before, &changes);
+    assert_eq!(its.merged, paths(&["f"]));
+    let none = Removed::default();
+    let look = |its: &Commit| check(&s, &before, &changes, its, &none).unwrap();
+    assert_eq!(look(&its), right(&[]));
+
+    let both = s.file(lines(&[(1, "x"), (90, "x")]));
+    let all = [("f", both), ("n", q.clone()), ("new", q)];
+    assert_eq!(its.root, s.folder(&all));
+    let mut others = vec![s.folder(&all[..2]), s.folder(&before)];
+    for n in 0..3 {
+        let mut other = all.clone();
+        other[n].1 = s.file("other");
+        others.push(s.folder(&other));
+        other[n].1 = exec(&all[n].1);
+        others.push(s.folder(&other));
+    }
+    let mut wrong: Vec<Commit> = Vec::new();
+    wrong.extend(others.into_iter().map(|root| Commit {
+        root,
+        ..its.clone()
+    }));
+    for step in [NONE, step(&[("m", "n")], &[]), step(&[], &["d"])] {
+        wrong.push(Commit {
+            step,
+            ..its.clone()
+        });
+    }
+    for merged in [paths(&[]), paths(&["f", "n"])] {
+        wrong.push(Commit {
+            merged,
+            ..its.clone()
+        });
+    }
+    for its in &wrong {
+        assert!(matches!(look(its), Checked::Wrong(_)), "{its:?}");
+    }
+    let one = check(&s, &before, &changes[..1], &its, &none).unwrap();
+    assert!(matches!(one, Checked::Wrong(_)));
+    // One that does not merge.
+    let clash = s.change(&before[..1], &[("f", s.file("other"))], NONE);
+    let twice = [changes[0].clone(), clash];
+    let twice = check(&s, &before, &twice, &its, &none).unwrap();
+    assert!(matches!(twice, Checked::Wrong(_)));
+
+    // By other rules it may be right.
+    let its = Commit {
+        merge_version: "change4/1".into(),
+        ..wrong.remove(0)
+    };
+    assert_eq!(look(&its), Checked::Newer("change4/1".into()));
+}
+
+#[test]
+fn only_the_file_whose_lines_cannot_be_read_is_left_unchecked() {
+    let s = Store::default();
+    let f = s.file(lines(&[]));
+    let edit = |n: usize| s.file(lines(&[(n, "x")]));
+    let before = [("f", edit(1)), ("g", edit(1))];
+    let old = [("f", f.clone()), ("g", f.clone())];
+    let change = [s.change(&old, &[("f", edit(90)), ("g", edit(80))], NONE)];
+    let its = commit(&s, &before, &change);
+    let one = edit(90);
+    let removed = remove(&s, &[&one]);
+    let look = |its: &Commit, removed: &Removed| check(&s, &before, &change, its, removed);
+    assert_eq!(look(&its, &removed).unwrap(), right(&["f"]));
+    // It has not arrived.
+    let found = look(&its, &Removed::default());
+    assert!(matches!(found, Err(LandError::Missing(oid)) if oid == one.oid));
+
+    let files = [
+        ("f", s.file(lines(&[(1, "x"), (90, "x")]))),
+        ("g", s.file(lines(&[(1, "x"), (80, "x")]))),
+    ];
+    assert_eq!(its.root, s.folder(&files));
+    let with = |n: usize, file: File| {
+        let mut files = files.clone();
+        files[n].1 = file;
+        let root = s.folder(&files);
+        look(
+            &Commit {
+                root,
+                ..its.clone()
+            },
+            &removed,
+        )
+        .unwrap()
+    };
+    // What is in it cannot be told, but all else can.
+    assert_eq!(with(0, s.file("other")), right(&["f"]));
+    assert!(matches!(with(0, exec(&files[0].1)), Checked::Wrong(_)));
+    assert!(matches!(with(0, s.link("g")), Checked::Wrong(_)));
+    assert!(matches!(with(1, s.file("other")), Checked::Wrong(_)));
+    let root = s.folder(&files[1..]);
+    let gone = look(
+        &Commit {
+            root,
+            ..its.clone()
+        },
+        &removed,
+    )
+    .unwrap();
+    assert!(matches!(gone, Checked::Wrong(_)));
+}
+
+#[test]
+fn later_changes_of_a_file_that_cannot_be_read_are_merged_too() {
+    let s = Store::default();
+    let f = s.file(lines(&[]));
+    let edit = |n: usize| s.file(lines(&[(n, "x")]));
+    let old = [("f", f.clone())];
+    let before = [("f", edit(1))];
+    let first = s.change(&old, &[("f", edit(40))], NONE);
+    let again = s.change(&old, &[("f", edit(90))], NONE);
+    let moved = s.change(&old, &[("g", exec(&f))], step(&[("f", "g")], &[]));
+    let merged = s.file(lines(&[(1, "x"), (40, "x")]));
+    // These begin with what comes out of the first.
+    let delete = s.change(&[("f", merged.clone())], &[], step(&[], &["f"]));
+    let link = s.change(&[("f", merged)], &[("f", s.link("x"))], NONE);
+    let sets = [
+        (vec![first.clone(), again], ["f"]),
+        (vec![first.clone(), moved], ["g"]),
+        (vec![first.clone(), delete], ["f"]),
+        (vec![first, link], ["f"]),
+    ];
+    let sets = sets.map(|(changes, path)| (commit(&s, &before, &changes), changes, path));
+    let removed = remove(&s, &[&edit(40)]);
+    s.0.borrow_mut()
+        .remove(&removed.blobs.first().unwrap().clone());
+    for (its, changes, path) in &sets {
+        let found = check(&s, &before, changes, its, &removed).unwrap();
+        assert_eq!(found, right(path));
+    }
+}
+
+#[test]
+fn a_change_goes_on_without_one_that_was_with_it() {
+    let s = Store::default();
+    let p = s.file("p");
+    let a = s.change(&[], &[("p", p.clone()), ("bad", p.clone())], NONE);
+    let b = s.change(&[], &[("p", p.clone())], NONE);
+    let both = commit(&s, &[], &[a.clone(), b.clone()]);
+    assert_eq!(both.root, s.folder(&[("bad", p.clone()), ("p", p.clone())]));
+    // The tests failed with the first.
+    let alone = commit(&s, &[], std::slice::from_ref(&b));
+    assert_eq!(alone.root, s.folder(&[("p", p)]));
+    assert_eq!((&alone.step, &alone.merged), (&NONE, &paths(&[])));
+    let look = |changes: &[Change], its: &Commit| {
+        check(&s, &[], changes, its, &Removed::default()).unwrap()
+    };
+    assert_eq!(look(std::slice::from_ref(&b), &alone), right(&[]));
+    assert!(matches!(look(&[a, b], &alone), Checked::Wrong(_)));
+}
+
+#[test]
+fn what_a_commit_brings_is_there_and_is_what_its_hash_says() {
+    let s = Store::default();
+    let (old, new) = (s.file("old"), s.file("new"));
+    let before = [("a", old.clone())];
+    let files = [("b", old.clone()), ("p", new.clone())];
+    let change = [s.change(&before, &files, step(&[("a", "b")], &[]))];
+    let its = commit(&s, &before, &change);
+    let look = |removed: &Removed| check(&s, &before, &change, &its, removed);
+    // What the commit before had is not read again, also if it is elsewhere.
+    let mut removed = remove(&s, &[&old]);
+    removed.blobs.clear();
+    assert_eq!(look(&removed).unwrap(), right(&[]));
+
+    let blob = s.0.borrow()[&new.oid].clone();
+    s.0.borrow_mut().insert(new.oid.clone(), Value::Null);
+    assert!(matches!(look(&removed), Err(LandError::Damaged(oid)) if oid == new.oid));
+    let gone = remove(&s, &[&new]);
+    assert!(matches!(look(&removed), Err(LandError::Missing(oid)) if oid == new.oid));
+    // It was removed, but which file it is is still told by the folder.
+    assert_eq!(look(&gone).unwrap(), right(&[]));
+    s.add([(new.oid.clone(), blob)]);
+
+    // The hash of the file is another.
+    let digest = s.file("other").digest;
+    let files = [(
+        "p",
+        File {
+            digest,
+            ..new.clone()
+        },
+    )];
+    let change = [s.change(&[], &files, NONE)];
+    let its = Commit {
+        merge_version: MERGE_VERSION.into(),
+        root: s.folder(&files),
+        step: NONE,
+        merged: paths(&[]),
+    };
+    let found = check(&s, &[], &change, &its, &removed);
+    assert!(matches!(found, Err(LandError::Damaged(oid)) if oid == new.oid));
+}
+
+#[test]
+fn a_commit_brings_files_that_are_so_large_and_no_more() {
+    let s = Store::default();
+    let part = build_blob(&vec![b'x'; 256 * 1024])
+        .unwrap()
+        .records
+        .remove(0);
+    let one = build_blob(b"x").unwrap().records.remove(0);
+    s.add([part.clone(), one.clone()]);
+    let times = MOST_CONTENT / (256 * 1024);
+    let digest = avcs_core::sha256_hex(vec![b'x'; MOST_CONTENT]);
+    let within = s.in_parts(&[(&part.0, times)], digest.clone());
+    let beyond = s.in_parts(&[(&part.0, times), (&one.0, 1)], digest);
+    let look = |file: &File, removed: &Removed| {
+        let files = [("f", file.clone())];
+        let its = Commit {
+            merge_version: MERGE_VERSION.into(),
+            root: s.folder(&files),
+            step: NONE,
+            merged: paths(&[]),
+        };
+        let first = Folders::new(&s).check_first_commit(&its, removed).unwrap();
+        let change = [s.change(&[], &files, NONE)];
+        assert_eq!(check(&s, &[], &change, &its, removed).unwrap(), first);
+        first
+    };
+    let none = Removed::default();
+    assert_eq!(look(&within, &none), right(&[]));
+    assert!(matches!(look(&beyond, &none), Checked::Wrong(_)));
+    // How large it was cannot be told any more.
+    let removed = remove(&s, &[&beyond]);
+    assert_eq!(look(&beyond, &removed), right(&[]));
+}
+
+#[test]
+fn the_first_commit_is_held_to_what_a_folder_may_be() {
+    let s = Store::default();
+    let f = s.file("f");
+    let first = |files: Files| Commit {
+        merge_version: MERGE_VERSION.into(),
+        root: s.folder(files),
+        step: NONE,
+        merged: paths(&[]),
+    };
+    let none = Removed::default();
+    let look = |its: &Commit| Folders::new(&s).check_first_commit(its, &none);
+    let its = first(&[("a", f.clone()), ("d/l", s.link("../a"))]);
+    assert_eq!(look(&its).unwrap(), right(&[]));
+    assert_eq!(look(&first(&[])).unwrap(), right(&[]));
+    let long = format!("{}/b", vec!["a"; MOST_DEPTH + 1].join("/"));
+    let wrong = [
+        first(&[("l", s.link("../a"))]),
+        first(&[(&long, f.clone())]),
+        Commit {
+            step: step(&[], &["a"]),
+            ..its.clone()
+        },
+        Commit {
+            merged: paths(&["a"]),
+            ..its.clone()
+        },
+    ];
+    for its in &wrong {
+        assert!(matches!(look(its).unwrap(), Checked::Wrong(_)), "{its:?}");
+    }
+    let newer = Commit {
+        merge_version: "change3/2".into(),
+        ..wrong[0].clone()
+    };
+    assert_eq!(look(&newer).unwrap(), Checked::Newer("change3/2".into()));
+    remove(&s, &[&f]);
+    assert!(matches!(look(&its), Err(LandError::Missing(oid)) if oid == f.oid));
+}
+
+#[test]
+fn an_error_says_whose_fault_it_is() {
+    let s = Store::default();
+    let [f, g, h] = [1, 40, 90].map(|n| s.file(lines(&[(n, "x")])));
+    let base = s.file(lines(&[]));
+    let head = [("f", f.clone())];
+    let change = s.change(&[("f", base.clone())], &[("f", g.clone())], NONE);
+    let fault = |change: &Change| {
+        let folders = Folders::new(&s);
+        let (head, removed) = (s.folder(&head), Removed::default());
+        let mut batch = Batch::new(&folders, &head, &removed);
+        let fault = batch.add(change, &[]).unwrap_err().fault();
+        assert_eq!(batch.root(), &head, "the batch is as it was");
+        fault
+    };
+    let other = s.change(&[("f", base.clone())], &[], NONE);
+    assert_eq!(fault(&other), Fault::Change);
+    for (file, damaged) in [(&g, Fault::Change), (&f, Fault::Here), (&base, Fault::Here)] {
+        let blob = s.0.borrow()[&file.oid].clone();
+        s.0.borrow_mut().remove(&file.oid);
+        assert_eq!(fault(&change), Fault::NotHere);
+        s.0.borrow_mut().insert(file.oid.clone(), Value::Null);
+        assert_eq!(fault(&change), damaged);
+        s.add([(file.oid.clone(), blob)]);
+    }
+    let in_h = s.folder(&[("f", h)]);
+    let to_h = Change {
+        result: in_h.clone(),
+        ..change.clone()
+    };
+    let tree = s.0.borrow_mut().remove(&in_h.oid).unwrap();
+    assert_eq!(fault(&to_h), Fault::NotHere);
+    s.0.borrow_mut().insert(in_h.oid.clone(), Value::Null);
+    assert_eq!(fault(&to_h), Fault::Change);
+    let from_h = Change {
+        base: in_h.clone(),
+        ..change
+    };
+    assert_eq!(fault(&from_h), Fault::Here);
+    s.add([(in_h.oid, tree)]);
 }

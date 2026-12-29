@@ -186,8 +186,17 @@ impl<'r> Folders<'r> {
 
     /// The files that differ between `a` and `b`.
     pub(crate) fn differences(&self, a: &TreeRef, b: &TreeRef) -> Result<Differences, LandError> {
+        self.differences_of(Some(a), b)
+    }
+
+    /// All files in `root`, as if they differed from nothing.
+    pub(crate) fn files(&self, root: &TreeRef) -> Result<Differences, LandError> {
+        self.differences_of(None, root)
+    }
+
+    fn differences_of(&self, a: Option<&TreeRef>, b: &TreeRef) -> Result<Differences, LandError> {
         let mut found = Differences::new();
-        let mut left = vec![(String::new(), Some(a.clone()), Some(b.clone()))];
+        let mut left = vec![(String::new(), a.cloned(), Some(b.clone()))];
         while let Some((path, a, b)) = left.pop() {
             let names = self.reading(|read| differing_names(a.as_ref(), b.as_ref(), read))?;
             for (a, b) in names {
