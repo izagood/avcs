@@ -21,7 +21,8 @@ import { mulberry32, rust } from "./_xcheck.ts";
 const ONE = process.env.AVCS_CROSS_SEED;
 const RUNS = Math.ceil(Number(process.env.AVCS_CROSS_RUNS ?? 400) / 10);
 // 2355452959: 거절된 작업이 체크포인트에 든 작업 위에 있어 `sameWithoutRejected` 까지 가는 seed
-const SEEDS = ONE !== undefined ? [Number(ONE)] : [2355452959, ...Array(RUNS).keys(), ...Array.from({ length: RUNS }, () => randomInt(2 ** 32))];
+// 1665327263, 799049441: 뒤에 온 작업이 없으면 `replaces` 라고 하는 seed
+const SEEDS = ONE !== undefined ? [Number(ONE)] : [2355452959, 1665327263, 799049441, ...Array(RUNS).keys(), ...Array.from({ length: RUNS }, () => randomInt(2 ** 32))];
 
 const scratch = await mkdtemp(join(tmpdir(), "avcs-cross-finalize-"));
 after(() => rm(scratch, { recursive: true, force: true }));
@@ -194,17 +195,20 @@ test("같은 요청에 같은 답을 한다", async () => {
       const want: Answer = await (await Repo.open(dir)).finalize({ view: "main", newCheckpoint: checkpoint, parentHead: parent, by: by.actor.id });
       const what = `seed ${seed} · ${round} · ${JSON.stringify({ got, want })} — 다시 돌리기: AVCS_CROSS_SEED=${seed} npm run cross`;
       // head 의 작업이 빠지면 Rust 는 지금 head 를 적은 승인만 센다. 모두 적으면 답이 같다.
-      if (got.code === "replaces") {
+      const nameHead = async (dir: string, answer: Answer): Promise<Answer> => {
+        if (answer.code !== "replaces") return answer;
         assert.ok(head !== null && unnamed.length > 0, what);
-        const copied = await Repo.open(copy);
+        const repo = await Repo.open(dir);
         for (const { approval, by } of unnamed) {
           const named = signed({ ...approval, replaces: head, createdAt: at(clock) }, by);
-          await copied.store.put(named as unknown as AnyObject);
+          await repo.store.put(named as unknown as AnyObject);
         }
         seen.replaces = (seen.replaces ?? 0) + 1;
-        got = await ask(copy);
-        assert.notEqual(got.code, "replaces", what);
-      }
+        const again = await ask(dir);
+        assert.notEqual(again.code, "replaces", what);
+        return again;
+      };
+      got = await nameHead(copy, got);
       // Rust 는 체크포인트에 든 작업만 보고 검사를 센다. 그 위에 만든 작업이 거절되었으면 TS 와 다를 수 있다.
       // 그런 작업이 없는 저장소의 TS 와 답이 같을 때만 넘긴다. `from` 은 아직 확정하지 않은 저장소다.
       const sameWithoutRejected = async (answer: Answer, from: string): Promise<boolean> => {
@@ -220,7 +224,7 @@ test("같은 요청에 같은 답을 한다", async () => {
         // 까닭이 그것뿐인지: 뒤에 온 작업이 없으면 답이 같고, 이력 밖에 접기에 드는 작업이 있었다.
         const asked = `${before}-asked`;
         await cp(before, asked, { recursive: true });
-        const then = await ask(asked);
+        const then = await nameHead(asked, await ask(asked));
         await rm(asked, { recursive: true, force: true });
         if (then.finalized !== want.finalized && !(await sameWithoutRejected(then, before))) assert.equal(then.finalized, want.finalized, `${what} · 뒤에 온 작업이 없을 때 ${JSON.stringify(then)}`);
         assert.notEqual(then.code, "tree", what);
