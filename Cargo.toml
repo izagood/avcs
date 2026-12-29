@@ -18,6 +18,7 @@ avcs-mcp = { path = "crates/avcs-mcp", version = "0.52.0" }
 avcs-objects = { path = "crates/avcs-objects", version = "0.52.0" }
 avcs-reducer = { path = "crates/avcs-reducer", version = "0.52.0" }
 avcs-repo = { path = "crates/avcs-repo", version = "0.52.0" }
+avcs-secrets = { path = "crates/avcs-secrets", version = "0.52.0" }
 avcs-store = { path = "crates/avcs-store", version = "0.52.0" }
 base64 = "0.23"
 ed25519-dalek = "3"
