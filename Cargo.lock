@@ -134,6 +134,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "avcs-secrets"
+version = "0.52.0"
+dependencies = [
+ "avcs-core",
+ "thiserror",
+]
+
+[[package]]
 name = "avcs-store"
 version = "0.52.0"
 dependencies = [

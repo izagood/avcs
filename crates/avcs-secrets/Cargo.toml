@@ -1,0 +1,18 @@
+[package]
+name = "avcs-secrets"
+description = "AVCS secret finder: keys, random-looking text, phone numbers and mail addresses in files and records"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[dependencies]
+avcs-core = { workspace = true }
+thiserror = { workspace = true }
