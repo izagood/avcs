@@ -1,0 +1,499 @@
+//! Merging one change after the other into the folders of a commit.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use avcs_objects::tree::{EntryKind, TreeRef};
+
+use crate::step::Steps;
+use crate::text::{Region, as_text, merge_lines};
+use crate::{File, Folders, LandError, Step, build_blob};
+
+/// What is merged.
+#[derive(Debug, Clone)]
+pub struct Change {
+    /// The folder that the change began with.
+    pub base: TreeRef,
+    /// The one that it ends with.
+    pub result: TreeRef,
+    /// Which files it moved and deleted between the two.
+    pub step: Step,
+}
+
+/// The contents that may not be read or that are gone.
+#[derive(Debug, Clone, Default)]
+pub struct Removed {
+    /// The blobs, those of parts as well.
+    pub blobs: BTreeSet<String>,
+    /// The hashes of the files in them, as far as they are known.
+    pub digests: BTreeSet<String>,
+}
+
+impl Removed {
+    /// Whether `file` is one of them, not looking at its parts.
+    pub(crate) fn has_one(&self, file: &File) -> bool {
+        self.blobs.contains(&file.oid) || self.digests.contains(&file.digest)
+    }
+
+    fn has(&self, file: &File, folders: &Folders) -> Result<bool, LandError> {
+        if self.has_one(file) {
+            return Ok(true);
+        }
+        if self.blobs.is_empty() {
+            return Ok(false);
+        }
+        let parts = folders.parts(file)?;
+        Ok(parts.iter().any(|part| self.blobs.contains(part)))
+    }
+}
+
+/// How two versions of a file are in each other's way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ConflictKind {
+    /// Both put another file at this path.
+    AddAdd,
+    /// Both changed a file that has no lines.
+    Binary,
+    /// One edited the file, and the other deleted it.
+    EditDelete,
+    /// One has a file at this path, and the other a folder.
+    FileDir,
+    /// Both changed the same lines.
+    Lines,
+    /// Both changed a link, or one made the file a link.
+    Link,
+    /// One moved the file, and the other deleted it.
+    MoveDelete,
+    /// Both moved the file, to different paths.
+    MoveMove,
+}
+
+impl ConflictKind {
+    /// The wire name. The kinds are in the order of these.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AddAdd => "add_add",
+            Self::Binary => "binary",
+            Self::EditDelete => "edit_delete",
+            Self::FileDir => "file_dir",
+            Self::Lines => "lines",
+            Self::Link => "link",
+            Self::MoveDelete => "move_delete",
+            Self::MoveMove => "move_move",
+        }
+    }
+}
+
+/// One file that does not merge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Conflict {
+    /// For [`Lines`](ConflictKind::Lines), [`Binary`](ConflictKind::Binary) and
+    /// [`Link`](ConflictKind::Link) the path that the file has now; for
+    /// [`AddAdd`](ConflictKind::AddAdd) and [`FileDir`](ConflictKind::FileDir) the one that both
+    /// use; for the others the one that it had in the base of the change.
+    pub path: String,
+    /// What is in the way.
+    pub kind: ConflictKind,
+    /// The lines, if it is those.
+    pub regions: Vec<Region>,
+}
+
+/// Why a change is not merged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Returned {
+    /// Files are in the way, in order of path and kind.
+    Conflict(Vec<Conflict>),
+    /// A content would come back or would have to be read that was removed. These are the paths in
+    /// the change.
+    ContentRemoved(Vec<String>),
+    /// What comes out is no folder that can be written out.
+    InvalidTree(String),
+}
+
+/// What came of a change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// It is in [`Batch::root`].
+    Merged,
+    /// It is not, and the batch is as it was.
+    Returned(Returned),
+}
+
+/// What was merged for one commit: the folder, and how it follows from that of the commit before.
+pub struct Batch<'f, 'r> {
+    folders: &'f Folders<'r>,
+    removed: &'f Removed,
+    /// Whether what comes in is new here. Otherwise it was let in already.
+    is_new: bool,
+    before: TreeRef,
+    root: TreeRef,
+    /// What each change did to the folder that it found.
+    steps: Vec<Step>,
+    merged: BTreeSet<String>,
+}
+
+/// A change that is being merged.
+#[derive(Default)]
+struct Work {
+    conflicts: Vec<Conflict>,
+    removed: BTreeSet<String>,
+    /// The paths in the head of the files that do not merge. Nothing else is said about these.
+    contested: BTreeSet<String>,
+    /// The paths in the head from which files were taken, to be put back or not.
+    taken: BTreeSet<String>,
+    /// What is put where, and whether it is a new file.
+    placed: BTreeMap<String, (File, bool)>,
+    step: Step,
+    merged: BTreeSet<String>,
+}
+
+impl Work {
+    fn conflict(&mut self, path: &str, kind: ConflictKind, regions: Vec<Region>) {
+        self.conflicts.push(Conflict {
+            path: path.to_owned(),
+            kind,
+            regions,
+        });
+    }
+
+    fn place(&mut self, path: String, file: File, is_new: bool) {
+        if self.placed.contains_key(&path) {
+            return self.conflict(&path, ConflictKind::AddAdd, Vec::new());
+        }
+        self.placed.insert(path, (file, is_new));
+    }
+}
+
+/// What came of the content of a file that both sides changed.
+enum Content {
+    Same(File),
+    Lines(File),
+    Clash(ConflictKind, Vec<Region>),
+    Removed,
+}
+
+impl<'f, 'r> Batch<'f, 'r> {
+    /// Begin with the folder of the last commit. The changes are new: they are held to all that a
+    /// change has to be.
+    pub fn new(folders: &'f Folders<'r>, head: &TreeRef, removed: &'f Removed) -> Self {
+        Self {
+            folders,
+            removed,
+            is_new: true,
+            before: head.clone(),
+            root: head.clone(),
+            steps: Vec::new(),
+            merged: BTreeSet::new(),
+        }
+    }
+
+    /// As [`new`](Self::new), for the changes of a commit that is there already. What was removed
+    /// since then does not speak against them, and only the contents are read whose lines are
+    /// merged.
+    pub fn again(folders: &'f Folders<'r>, head: &TreeRef, removed: &'f Removed) -> Self {
+        Self {
+            is_new: false,
+            ..Self::new(folders, head, removed)
+        }
+    }
+
+    /// The folder with all that was merged.
+    pub fn root(&self) -> &TreeRef {
+        &self.root
+    }
+
+    /// The files whose lines were merged.
+    pub fn merged(&self) -> &BTreeSet<String> {
+        &self.merged
+    }
+
+    /// Which files of the last commit are elsewhere or gone in [`root`](Self::root).
+    pub fn step(&self) -> Result<Step, LandError> {
+        let all = Steps::new(&self.steps);
+        let mut whole = Step::default();
+        // A file that is touched for the first time is where the commit had it, if it had it.
+        for (n, step) in self.steps.iter().enumerate() {
+            let earlier = Steps::new(&self.steps[..n]);
+            for path in step.moves.keys().chain(&step.deletes) {
+                let Some(path) = earlier.origin(path) else {
+                    continue;
+                };
+                if self.folders.file(&self.before, &path)?.is_none() {
+                    continue;
+                }
+                match all.follow(&path) {
+                    None => drop(whole.deletes.insert(path)),
+                    Some(to) if to != path => drop(whole.moves.insert(path, to)),
+                    Some(_) => {}
+                }
+            }
+        }
+        Ok(whole)
+    }
+
+    /// Merge one more change. `since` is what the commits after the one that it began with did, up
+    /// to the last.
+    pub fn add(&mut self, change: &Change, since: &[Step]) -> Result<Outcome, LandError> {
+        let folders = self.folders;
+        for root in [&change.base, &change.result, &self.root] {
+            if let Err(why) = folders.summary(root)? {
+                return Ok(Outcome::Returned(Returned::InvalidTree(why)));
+            }
+        }
+        let differing = folders.differences(&change.base, &change.result)?;
+        let mut touched: BTreeSet<&str> = BTreeSet::new();
+        touched.extend(change.step.moves.keys().map(String::as_str));
+        touched.extend(change.step.deletes.iter().map(String::as_str));
+        let old = differing.iter().filter(|(_, (before, _))| before.is_some());
+        touched.extend(old.map(|(path, _)| path.as_str()));
+
+        let history = Steps::new(since.iter().chain(&self.steps));
+        let own = Steps::new([&change.step]);
+        let moved_to: BTreeSet<&str> = change.step.moves.values().map(String::as_str).collect();
+        if moved_to.len() != change.step.moves.len() {
+            return Err(LandError::Change("two files are moved to one path".into()));
+        }
+
+        let mut work = Work::default();
+        for path in &touched {
+            self.merge_file(change, path, &history, &mut work)?;
+        }
+        // At a path that a file was touched at there may be a new one that is just the same.
+        let paths: BTreeSet<&str> = differing.keys().map(String::as_str).collect();
+        for path in paths.union(&touched) {
+            let is_new = match own.origin(path) {
+                None => true,
+                Some(from) => folders.file(&change.base, &from)?.is_none(),
+            };
+            let Some(file) = folders.file(&change.result, path)?.filter(|_| is_new) else {
+                continue;
+            };
+            self.look_at_new(path, &file, &mut work)?;
+            work.place((*path).to_owned(), file, true);
+        }
+        self.finish(change, since, work)
+    }
+
+    /// Note whether `file`, which the change has at `path`, may come in.
+    fn look_at_new(&self, path: &str, file: &File, work: &mut Work) -> Result<(), LandError> {
+        if !self.is_new {
+            return Ok(());
+        }
+        match self.removed.has(file, self.folders)? {
+            true => drop(work.removed.insert(path.to_owned())),
+            // It has to be there, down to the last part.
+            false => drop(self.folders.content(file)?),
+        }
+        Ok(())
+    }
+
+    /// Merge the file that was at `path` when the change began.
+    fn merge_file(
+        &self,
+        change: &Change,
+        path: &str,
+        history: &Steps,
+        work: &mut Work,
+    ) -> Result<(), LandError> {
+        let folders = self.folders;
+        let wrong = |why: &str| LandError::Change(format!("{path:?} {why}"));
+        let (moves, deletes) = (&change.step.moves, &change.step.deletes);
+        if moves.contains_key(path) && (deletes.contains(path) || moves[path] == path) {
+            return Err(wrong("is moved, but not to elsewhere"));
+        }
+        let base = folders.file(&change.base, path)?;
+        let base = base.ok_or_else(|| wrong("was not there"))?;
+        let ours = match change.step.follow(path) {
+            None => None,
+            Some(at) => {
+                let file = folders.file(&change.result, at)?;
+                Some((at, file.ok_or_else(|| wrong("is gone, but not deleted"))?))
+            }
+        };
+        let theirs = match history.follow(path) {
+            None => None,
+            Some(at) => {
+                let file = folders.file(&self.root, &at)?;
+                let file = file.ok_or_else(|| LandError::History(at.clone()))?;
+                Some((at, file))
+            }
+        };
+        if let Some((at, file)) = &ours
+            && !file.has_content_of(&base)
+        {
+            self.look_at_new(at, file, work)?;
+        }
+        let (at, theirs, to, ours) = match (theirs, ours) {
+            (None, None) => return Ok(()),
+            (Some((at, theirs)), None) => {
+                let kind = match (at != path, theirs == base) {
+                    (true, _) => ConflictKind::MoveDelete,
+                    (false, false) => ConflictKind::EditDelete,
+                    (false, true) => {
+                        work.taken.insert(at.clone());
+                        work.step.deletes.insert(at);
+                        return Ok(());
+                    }
+                };
+                work.contested.insert(at);
+                work.conflict(path, kind, Vec::new());
+                return Ok(());
+            }
+            (None, Some((to, _))) => {
+                let kind = match to != path {
+                    true => ConflictKind::MoveDelete,
+                    false => ConflictKind::EditDelete,
+                };
+                work.conflict(path, kind, Vec::new());
+                return Ok(());
+            }
+            (Some((at, theirs)), Some((to, ours))) => (at, theirs, to, ours),
+        };
+        let to = match (at == path, to == path) {
+            (true, _) => to.to_owned(),
+            (false, true) => at.clone(),
+            (false, false) if at == to => at.clone(),
+            (false, false) => {
+                work.contested.insert(at);
+                work.conflict(path, ConflictKind::MoveMove, Vec::new());
+                return Ok(());
+            }
+        };
+        let mut file = match self.merge_content(&base, &theirs, &ours)? {
+            Content::Same(file) => file,
+            Content::Lines(file) => {
+                work.merged.insert(to.clone());
+                file
+            }
+            Content::Clash(kind, regions) => {
+                work.conflict(&at, kind, regions);
+                work.contested.insert(at);
+                return Ok(());
+            }
+            Content::Removed => {
+                work.removed
+                    .insert(change.step.follow(path).unwrap_or(path).to_owned());
+                work.contested.insert(at);
+                return Ok(());
+            }
+        };
+        // There are two modes: if both sides changed it, they agree.
+        file.mode = match ours.mode == base.mode {
+            true => theirs.mode,
+            false => ours.mode,
+        };
+        if at != to {
+            work.step.moves.insert(at.clone(), to.clone());
+        }
+        work.taken.insert(at);
+        work.place(to, file, false);
+        Ok(())
+    }
+
+    /// The content of a file that is `theirs` now and `ours` in the change.
+    fn merge_content(&self, base: &File, theirs: &File, ours: &File) -> Result<Content, LandError> {
+        if ours.has_content_of(base) || ours.has_content_of(theirs) {
+            return Ok(Content::Same(theirs.clone()));
+        }
+        if theirs.has_content_of(base) {
+            return Ok(Content::Same(ours.clone()));
+        }
+        let all = [base, theirs, ours];
+        if all.iter().any(|file| file.kind == EntryKind::Link) {
+            return Ok(Content::Clash(ConflictKind::Link, Vec::new()));
+        }
+        for file in all {
+            if self.is_new && self.removed.has(file, self.folders)? {
+                return Ok(Content::Removed);
+            }
+        }
+        let contents = [
+            self.folders.content(base)?,
+            self.folders.content(theirs)?,
+            self.folders.content(ours)?,
+        ];
+        let texts = contents.each_ref().map(|content| as_text(content));
+        let [Some(base), Some(theirs_text), Some(ours_text)] = texts else {
+            return Ok(Content::Clash(ConflictKind::Binary, Vec::new()));
+        };
+        let merged = match merge_lines(base, theirs_text, ours_text) {
+            Ok(merged) => merged,
+            Err(regions) => return Ok(Content::Clash(ConflictKind::Lines, regions)),
+        };
+        let blob = build_blob(merged.as_bytes())?;
+        let file = File {
+            oid: blob.oid,
+            digest: blob.digest,
+            ..theirs.clone()
+        };
+        self.folders.add(blob.records);
+        match self.is_new && self.removed.has(&file, self.folders)? {
+            true => Ok(Content::Removed),
+            false => Ok(Content::Lines(file)),
+        }
+    }
+
+    /// Put the files where they belong, and look at the folder that comes out.
+    fn finish(
+        &mut self,
+        change: &Change,
+        since: &[Step],
+        mut work: Work,
+    ) -> Result<Outcome, LandError> {
+        let folders = self.folders;
+        let history = Steps::new(since.iter().chain(&self.steps));
+        let mut edits: BTreeMap<String, Option<File>> = BTreeMap::new();
+        // What does not merge is in the way of nothing else.
+        let gone = work.taken.iter().chain(&work.contested);
+        edits.extend(gone.map(|path| (path.clone(), None)));
+        for (path, (file, is_new)) in std::mem::take(&mut work.placed) {
+            let there = match work.taken.contains(&path) {
+                true => None,
+                false => folders.file(&self.root, &path)?,
+            };
+            if let Some(there) = there {
+                if work.contested.contains(&path) {
+                    continue;
+                }
+                let is_there_new = match history.origin(&path) {
+                    None => true,
+                    Some(from) => folders.file(&change.base, &from)?.is_none(),
+                };
+                if !(is_new && is_there_new && there == file) {
+                    work.conflict(&path, ConflictKind::AddAdd, Vec::new());
+                }
+                continue;
+            }
+            edits.insert(path, Some(file));
+        }
+        let (root, both) = folders.with(&self.root, &edits)?;
+        for path in both {
+            work.conflict(&path, ConflictKind::FileDir, Vec::new());
+        }
+        if !work.removed.is_empty() {
+            let paths = work.removed.into_iter().collect();
+            return Ok(Outcome::Returned(Returned::ContentRemoved(paths)));
+        }
+        if !work.conflicts.is_empty() {
+            let mut conflicts = work.conflicts;
+            conflicts.sort_by(|a, b| (&a.path, a.kind).cmp(&(&b.path, b.kind)));
+            conflicts.dedup();
+            return Ok(Outcome::Returned(Returned::Conflict(conflicts)));
+        }
+        let why = match folders.summary(&root)? {
+            Err(why) => Some(why),
+            Ok(all) => folders.wrong_link(&root, &all.links, self.removed)?,
+        };
+        if let Some(why) = why {
+            return Ok(Outcome::Returned(Returned::InvalidTree(why)));
+        }
+        let merged = std::mem::take(&mut self.merged);
+        self.merged = merged
+            .iter()
+            .filter_map(|path| work.step.follow(path).map(str::to_owned))
+            .chain(work.merged)
+            .collect();
+        self.steps.push(work.step);
+        self.root = root;
+        Ok(Outcome::Merged)
+    }
+}
