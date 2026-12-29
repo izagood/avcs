@@ -1,6 +1,6 @@
 //! Whether a record fits the ones that it refers to.
 //!
-//! [`verify_record`](crate::verify::verify_record) looks at one record and its signatures. This
+//! [`verify_record`] looks at one record and its signatures. This
 //! looks at what has to be the same, or to follow, in the others. It also looks at the parts of the
 //! records of owners that this version does not use yet: that they fit does not mean that they can
 //! be used, which `verify_record` tells.

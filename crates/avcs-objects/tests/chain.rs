@@ -385,7 +385,7 @@ fn a_new_key_signs_from_the_commit_that_switches_to_it() {
     }
     let other = switch(&one, "KEY3");
     let by_other = signed(two(&other, &[&other]), OTHER);
-    assert!(store.next(&mut chain, &by_other).is_err());
+    assert_wrong_as(store.next(&mut chain, &by_other), "not what was announced");
     let two = two(&right, &[&right]);
     assert_eq!(store.next(&mut chain, &two), Ok(()));
     let old = store.commit(&two, &key, &[], &[]);
@@ -472,4 +472,93 @@ fn who_has_older_records_and_no_root_confirms_the_founder() {
         other[n] = [id("other"), sha256_hex("other"), public(OTHER)][n].clone();
         assert_eq!(begin(confirmed(other), None), stop);
     }
+}
+
+#[test]
+fn what_a_commit_refers_to_is_about_it() {
+    let (store, key, first, mut chain) = begun();
+    let hash = format!("\"{}\"", sha256_hex("other"));
+    let (tree, commit) = (
+        format!("\"tree_{}\"", id("other")),
+        format!("commit_{}", id("other")),
+    );
+    let quoted = format!("\"{commit}\"");
+    let in_refs = |of: &str| format!("{of}.refs.{commit}");
+    // One about another change.
+    let elsewhere = store.commit(&first, &key, &[], &[("change.view", "\"other\"")]);
+    let its = at(&mut elsewhere.clone(), "verifications").clone();
+    let oid = at(&mut elsewhere.clone(), "verifications.0").clone();
+    let path = format!("commit.refs.{}", oid.as_str().unwrap());
+    let digest = digest_of(&store.0.borrow()[oid.as_str().unwrap()]);
+    let its = format!("[\"{}\"]", at(&mut its.clone(), "0").as_str().unwrap());
+    for (also, why) in [
+        (
+            [
+                ("change.baseCommit", &*quoted),
+                (&*in_refs("change"), &*hash),
+            ],
+            "began with",
+        ),
+        (
+            [("run.baseCommit", &*quoted), (&*in_refs("run"), &*hash)],
+            "testRun",
+        ),
+        (
+            [("run.treeOid", &*tree), ("run.treeDigest", &*hash)],
+            "testRun",
+        ),
+        (
+            [
+                ("commit.verifications", &*its),
+                (&*path, &*format!("\"{digest}\"")),
+            ],
+            "nobody verified",
+        ),
+    ] {
+        let wrong = store.commit(&first, &key, &[], &also);
+        assert_wrong_as(store.next(&mut chain, &wrong), why);
+    }
+}
+
+#[test]
+fn a_record_is_in_auth_once() {
+    let (store, key, first, mut chain) = begun();
+    let text = format!(
+        r#"{{"type":"grant","key":"KEY4","can":["read"],"parent":null,"by":"KEY1","serverKeyOid":null,"nonce":"$x",
+        "repoId":"$x",{TIME}}}"#
+    );
+    let grant = record(&text, &[], COMPUTER);
+    let one = store.commit(&first, &key, &[&grant], &[]);
+    assert_eq!(store.next(&mut chain, &one), Ok(()));
+    let two = store.commit(&one, &key, &[&grant], &[]);
+    assert_wrong_as(store.next(&mut chain, &two), "was in auth before");
+}
+
+#[test]
+fn the_first_commit_names_a_first_key_that_is_signed_right() {
+    let store = Store::default();
+    let mut key = first_key(None);
+    store.add(&key);
+    let text = format!(
+        r##"{{"type":"server_key","step":"switch","prev":"{oid}","publicKey":"KEY2","uses":["commit"],
+        "throughCommit":{{"oid":"commit_$x","digest":"#x"}},"serverKeyOid":"{oid}","by":null,"nonce":"$x",
+        "refs":{{"commit_$x":"#x"}},"repoId":"$x",{TIME}}}"##,
+        oid = oid_of(&key)
+    );
+    let switch = record(&text, &[&key], SERVER);
+    store.add(&switch);
+    let found = store
+        .begin(&first_commit(&switch, &[]), &NEW_HERE)
+        .map(drop);
+    assert_wrong_as(found, "not a first key");
+
+    *at(&mut key, "must") = Value::Arr(vec!["x".to_owned().into()]);
+    let key = signed(key, SERVER);
+    let first = first_commit(&key, &[]);
+    store.add(&key);
+    let found = store.begin(&first, &NEW_HERE).map(drop);
+    assert_eq!(found, Err(Stop::Newer(vec!["x".into()])));
+    store.add(&signed(key.clone(), OTHER));
+    let found = store.begin(&first, &NEW_HERE).map(drop);
+    assert!(matches!(found, Err(Stop::Copy { oid, .. }) if oid == oid_of(&key)));
 }
