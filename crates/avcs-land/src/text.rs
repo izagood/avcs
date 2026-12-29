@@ -1,9 +1,11 @@
 //! Merging the lines of a file.
 
-use avcs_reducer::merge3::{Hunk, OnConflict, diff_hunks, merge3};
+use avcs_reducer::merge3::{Hunk, OnConflict, diff_hunks, merge3_exact};
 
 /// A file with more lines than this is no text. What follows the last line break counts as one.
 pub const MOST_LINES: usize = 50_000;
+/// A file with more bytes than this is not merged by lines either.
+pub const MOST_TEXT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Lines that both sides changed, as `[start, end)` in each of the three files. The first line is 0,
 /// and what follows the last line break is a line.
@@ -43,9 +45,10 @@ fn place(hunks: &[Hunk], [start, end]: [usize; 2], is_taken: bool) -> [usize; 2]
     [at, at + within]
 }
 
-/// Merge the lines of two versions of `base`, or tell which of them both have changed.
+/// Merge the lines of two versions of `base`, or tell which of them both have changed. To delete
+/// lines and to leave one empty line instead are different changes.
 pub(crate) fn merge_lines(base: &str, head: &str, change: &str) -> Result<String, Vec<Region>> {
-    let merged = merge3(base, &[head, change], OnConflict::Base, |_| None);
+    let merged = merge3_exact(base, &[head, change], OnConflict::Base);
     if merged.conflicts.is_empty() {
         return Ok(merged.merged);
     }
@@ -76,16 +79,23 @@ mod tests {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             (seed >> 16) % n
         };
-        let mut seen = 0;
+        let (mut seen, mut empty) = (0, 0);
         for _ in 0..60_000 {
-            let base: Vec<String> = (0..pick(9)).map(|_| pick(4).to_string()).collect();
+            // One line in five is empty.
+            let mut line = |_| match pick(5) {
+                0 => String::new(),
+                n => n.to_string(),
+            };
+            let base: Vec<String> = (0..9).map(&mut line).collect();
+            let base = &base[..pick(10) as usize];
             let mut edit = || {
                 let mut lines = Vec::new();
-                for line in &base {
-                    match pick(6) {
+                for line in base {
+                    match pick(7) {
                         0 => lines.push(format!("x{}", pick(2))),
                         1 => {}
                         2 => lines.extend([format!("y{}", pick(2)), line.clone()]),
+                        3 => lines.push(String::new()),
                         _ => lines.push(line.clone()),
                     }
                 }
@@ -93,13 +103,27 @@ mod tests {
             };
             let (head, change) = (edit(), edit());
             let base = base.join("\n");
-            let merged = merge3(&base, &[&head, &change], OnConflict::Base, |_| None);
-            let Err(regions) = merge_lines(&base, &head, &change) else {
-                assert!(merged.conflicts.is_empty());
-                continue;
+            let merged = merge3_exact(&base, &[&head, &change], OnConflict::Base);
+            let swapped = merge_lines(&base, &change, &head);
+            let regions = match merge_lines(&base, &head, &change) {
+                Err(regions) => regions,
+                Ok(text) => {
+                    assert!(merged.conflicts.is_empty());
+                    assert_eq!(swapped, Ok(text), "{base:?} {head:?} {change:?}");
+                    continue;
+                }
             };
+            let swap = |r: &Region| Region {
+                head: r.change,
+                change: r.head,
+                ..*r
+            };
+            assert_eq!(swapped, Err(regions.iter().map(swap).collect()));
             assert_eq!(regions.len(), merged.conflicts.len());
             for (region, conflict) in regions.iter().zip(&merged.conflicts) {
+                let count = |text: &str, [start, end]: [usize; 2]| {
+                    text.split('\n').skip(start).take(end - start).count()
+                };
                 let cut = |text: &str, [start, end]: [usize; 2]| {
                     text.split('\n').collect::<Vec<_>>()[start..end].join("\n")
                 };
@@ -111,6 +135,12 @@ mod tests {
                 assert_eq!(cut(&base, region.base), conflict.base, "{what}");
                 assert_eq!(&cut(&head, region.head), side(0), "{what}");
                 assert_eq!(&cut(&change, region.change), side(1), "{what}");
+                // The same text only as no line and an empty one.
+                if side(0) == side(1) {
+                    let counts = [count(&head, region.head), count(&change, region.change)];
+                    assert!(matches!(counts, [0, 1] | [1, 0]), "{what}");
+                    empty += 1;
+                }
                 seen += 1;
             }
             let ordered = |of: fn(&Region) -> [usize; 2]| {
@@ -120,6 +150,6 @@ mod tests {
             };
             assert!(ordered(|r| r.base) && ordered(|r| r.head) && ordered(|r| r.change));
         }
-        assert!(seen > 10_000, "{seen}");
+        assert!(seen > 10_000 && empty > 100, "{seen} {empty}");
     }
 }

@@ -12,12 +12,13 @@ mod merge;
 mod step;
 mod text;
 
+pub use avcs_objects::tree::LONGEST_TARGET;
 pub use content::{BuiltBlob, MOST_CONTENT, build_blob};
 pub use error::LandError;
-pub use folders::{File, Folders, MOST_DEPTH, MOST_FILES, MOST_PATH_BYTES, Records};
+pub use folders::{File, Folders, MOST_DEPTH, MOST_FILES, MOST_LINKS, MOST_PATH_BYTES, Records};
 pub use merge::{Batch, Change, Conflict, ConflictKind, Outcome, Removed, Returned};
 pub use step::Step;
-pub use text::{MOST_LINES, Region};
+pub use text::{MOST_LINES, MOST_TEXT_BYTES, Region};
 
 /// The rules by which changes are merged. Whatever changes a result, down to how lines are compared
 /// and in what blob a merged file is, needs another one, and what was merged by these stays as it

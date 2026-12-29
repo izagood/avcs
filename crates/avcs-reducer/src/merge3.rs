@@ -89,14 +89,35 @@ pub fn merge3(
     }
 }
 
+/// [`merge3`], but where one variant deletes lines and another replaces them with one empty line,
+/// that is a conflict. [`merge3`] takes these for the same edit.
+pub fn merge3_exact(base: &str, variants: &[&str], on_conflict: OnConflict) -> Merged {
+    let free = |_, _| Ok::<_, Infallible>(());
+    match merge_hunks(base, variants, on_conflict, |_| Ok(None), free, true) {
+        Ok(merged) => merged,
+        Err(never) => match never {},
+    }
+}
+
 /// [`merge3`], calling `compare` with the line counts of two files before comparing them. An
 /// error of either callback ends the merge.
 pub(crate) fn merge3_metered<E>(
     base: &str,
     variants: &[&str],
     on_conflict: OnConflict,
+    arbitrate: impl FnMut(&ConflictRegion) -> Result<Option<usize>, E>,
+    compare: impl FnMut(usize, usize) -> Result<(), E>,
+) -> Result<Merged, E> {
+    merge_hunks(base, variants, on_conflict, arbitrate, compare, false)
+}
+
+fn merge_hunks<E>(
+    base: &str,
+    variants: &[&str],
+    on_conflict: OnConflict,
     mut arbitrate: impl FnMut(&ConflictRegion) -> Result<Option<usize>, E>,
     mut compare: impl FnMut(usize, usize) -> Result<(), E>,
+    is_exact: bool,
 ) -> Result<Merged, E> {
     let clean = |text: &str, atomic| Merged {
         merged: text.to_owned(),
@@ -122,14 +143,16 @@ pub(crate) fn merge3_metered<E>(
     let base_lines: Vec<&str> = base.split('\n').collect();
     let mut hunks: Vec<(Hunk, Vec<usize>)> = Vec::new();
     // Hunks that replace the same span with the same text are agreement. The key is joined
-    // text, so replacing a span with nothing and with one empty line count as the same.
-    let mut by_key: HashMap<(usize, usize, String), usize> = HashMap::new();
+    // text, so replacing a span with nothing and with one empty line count as the same, unless
+    // the merge is exact.
+    let mut by_key: HashMap<(usize, usize, bool, String), usize> = HashMap::new();
     for (side, v) in variants.iter().enumerate().filter(|(_, v)| **v != base) {
         let lines: Vec<&str> = v.split('\n').collect();
         compare(base_lines.len(), lines.len())?;
         for h in diff_hunks(&base_lines, &lines) {
+            let is_apart = is_exact && h.lines.is_empty();
             let at = *by_key
-                .entry((h.start, h.end, h.lines.join("\n")))
+                .entry((h.start, h.end, is_apart, h.lines.join("\n")))
                 .or_insert(hunks.len());
             if at == hunks.len() {
                 hunks.push((h, vec![side]));

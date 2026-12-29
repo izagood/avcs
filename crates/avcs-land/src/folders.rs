@@ -18,7 +18,9 @@ pub const MOST_FILES: u64 = 1_000_000;
 /// How many folders are in each other at most.
 pub const MOST_DEPTH: usize = 128;
 /// How long the path of a file is at most, in bytes.
-pub const MOST_PATH_BYTES: usize = 4096;
+pub const MOST_PATH_BYTES: usize = 1024;
+/// How many of the files are links at most.
+pub const MOST_LINKS: usize = 10_000;
 
 /// Where records are read from.
 pub trait Records {
@@ -219,6 +221,7 @@ impl<'r> Folders<'r> {
         depth: usize,
     ) -> Result<Result<Rc<Summary>, String>, LandError> {
         let too_deep = || Err(format!("more than {MOST_DEPTH} folders are in each other"));
+        let too_many_links = || Err(format!("more than {MOST_LINKS} links"));
         if depth > MOST_DEPTH {
             return Ok(too_deep());
         }
@@ -257,6 +260,9 @@ impl<'r> Folders<'r> {
             if all.files > MOST_FILES {
                 break;
             }
+            if all.links.len() + inner.links.len() > MOST_LINKS {
+                return Ok(too_many_links());
+            }
             all.depth = all.depth.max(inner.depth + 1);
             all.path_bytes = all.path_bytes.max(name + 1 + inner.path_bytes);
             all.links.extend(inner.links.iter().map(|link| Link {
@@ -266,6 +272,9 @@ impl<'r> Folders<'r> {
         }
         if all.files > MOST_FILES {
             return Ok(Err(format!("more than {MOST_FILES} files")));
+        }
+        if all.links.len() > MOST_LINKS {
+            return Ok(too_many_links());
         }
         if all.path_bytes > MOST_PATH_BYTES {
             return Ok(Err(format!(

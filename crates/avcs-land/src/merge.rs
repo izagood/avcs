@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use avcs_objects::tree::{EntryKind, TreeRef};
 
 use crate::step::Steps;
-use crate::text::{Region, as_text, merge_lines};
-use crate::{File, Folders, LandError, Step, build_blob};
+use crate::text::{MOST_TEXT_BYTES, Region, as_text, merge_lines};
+use crate::{File, Folders, LandError, MOST_CONTENT, Step, build_blob};
 
 /// What is merged.
 #[derive(Debug, Clone)]
@@ -233,9 +233,30 @@ impl<'f, 'r> Batch<'f, 'r> {
     /// Merge one more change. `since` is what the commits after the one that it began with did, up
     /// to the last.
     pub fn add(&mut self, change: &Change, since: &[Step]) -> Result<Outcome, LandError> {
+        match self.try_add(change, since) {
+            Err(LandError::TooLarge(oid)) => {
+                let why = format!("{oid} has more than {MOST_CONTENT} bytes");
+                Ok(Outcome::Returned(Returned::InvalidTree(why)))
+            }
+            done => done,
+        }
+    }
+
+    fn try_add(&mut self, change: &Change, since: &[Step]) -> Result<Outcome, LandError> {
         let folders = self.folders;
-        for root in [&change.base, &change.result, &self.root] {
-            if let Err(why) = folders.summary(root)? {
+        for (root, is_of_change) in [
+            (&change.base, true),
+            (&change.result, true),
+            (&self.root, false),
+        ] {
+            let why = match folders.summary(root)? {
+                Err(why) => Some(why),
+                Ok(all) if is_of_change => {
+                    folders.wrong_link(root, &all.links, self.removed, true)?
+                }
+                Ok(_) => None,
+            };
+            if let Some(why) = why {
                 return Ok(Outcome::Returned(Returned::InvalidTree(why)));
             }
         }
@@ -407,11 +428,13 @@ impl<'f, 'r> Batch<'f, 'r> {
             }
         }
         let contents = [
-            self.folders.content(base)?,
-            self.folders.content(theirs)?,
-            self.folders.content(ours)?,
+            self.folders.content_up_to(base, MOST_TEXT_BYTES)?,
+            self.folders.content_up_to(theirs, MOST_TEXT_BYTES)?,
+            self.folders.content_up_to(ours, MOST_TEXT_BYTES)?,
         ];
-        let texts = contents.each_ref().map(|content| as_text(content));
+        let texts = contents
+            .each_ref()
+            .map(|content| as_text(content.as_ref()?));
         let [Some(base), Some(theirs_text), Some(ours_text)] = texts else {
             return Ok(Content::Clash(ConflictKind::Binary, Vec::new()));
         };
@@ -481,7 +504,7 @@ impl<'f, 'r> Batch<'f, 'r> {
         }
         let why = match folders.summary(&root)? {
             Err(why) => Some(why),
-            Ok(all) => folders.wrong_link(&root, &all.links, self.removed)?,
+            Ok(all) => folders.wrong_link(&root, &all.links, self.removed, false)?,
         };
         if let Some(why) = why {
             return Ok(Outcome::Returned(Returned::InvalidTree(why)));

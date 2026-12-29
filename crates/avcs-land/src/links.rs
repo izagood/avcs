@@ -14,50 +14,68 @@ pub(crate) struct Link {
     pub file: File,
 }
 
+/// What is wrong with a link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Wrong {
+    /// It is too long or stored in parts, or too many are followed for it.
+    Size,
+    /// It leads to where it may not, or it is no path.
+    Lead,
+}
+
 /// The names of a target, the last one first.
 fn names(target: &str) -> Vec<String> {
     target.split('/').rev().map(str::to_owned).collect()
 }
 
 impl Folders<'_> {
-    fn target(&self, link: &File) -> Result<Option<String>, LandError> {
-        Ok(String::from_utf8(self.content(link)?).ok())
+    /// The target of `link`, which is in the folder `at`.
+    fn target(&self, link: &File, at: &[String]) -> Result<Result<String, Wrong>, LandError> {
+        let Some(target) = self.link_target(link)? else {
+            return Ok(Err(Wrong::Size));
+        };
+        let at: Vec<&str> = at.iter().map(String::as_str).collect();
+        let target = String::from_utf8(target).ok();
+        let target = target.filter(|target| check_link_target(&at, target).is_ok());
+        Ok(target.ok_or(Wrong::Lead))
     }
 
     /// Why one of the `links` in `root` may not be there, if one may not. Those of `removed` are
-    /// passed over: where they lead is not known any more.
+    /// passed over: where they lead is not known any more. With `size_only` it does not matter
+    /// where they lead.
     pub(crate) fn wrong_link(
         &self,
         root: &TreeRef,
         links: &[Link],
         removed: &Removed,
+        size_only: bool,
     ) -> Result<Option<String>, LandError> {
         for link in links {
-            if !removed.has_one(&link.file) && !self.leads_inside(root, link, removed)? {
-                return Ok(Some(format!("the link {:?} may not lead there", link.path)));
+            if removed.has_one(&link.file) {
+                continue;
             }
+            let why = match self.wrong_with(root, link, removed)? {
+                Some(Wrong::Size) => "is too long, in parts, or leads through too many others",
+                Some(Wrong::Lead) if !size_only => "may not lead there",
+                _ => continue,
+            };
+            return Ok(Some(format!("the link {:?} {why}", link.path)));
         }
         Ok(None)
     }
 
-    fn leads_inside(
+    fn wrong_with(
         &self,
         root: &TreeRef,
         link: &Link,
         removed: &Removed,
-    ) -> Result<bool, LandError> {
+    ) -> Result<Option<Wrong>, LandError> {
         let mut at: Vec<String> = link.path.split('/').map(str::to_owned).collect();
         at.pop();
-        let may_lead = |at: &[String], target: &str| {
-            let at: Vec<&str> = at.iter().map(String::as_str).collect();
-            check_link_target(&at, target).is_ok()
+        let target = match self.target(&link.file, &at)? {
+            Ok(target) => target,
+            Err(wrong) => return Ok(Some(wrong)),
         };
-        let Some(target) = self.target(&link.file)? else {
-            return Ok(false);
-        };
-        if !may_lead(&at, &target) {
-            return Ok(false);
-        }
         let mut left = names(&target);
         let mut followed = 1;
         while let Some(name) = left.pop() {
@@ -65,7 +83,7 @@ impl Folders<'_> {
                 "" | "." => continue,
                 ".." => match at.pop() {
                     Some(_) => continue,
-                    None => return Ok(false),
+                    None => return Ok(Some(Wrong::Lead)),
                 },
                 _ => at.push(name),
             }
@@ -82,19 +100,19 @@ impl Folders<'_> {
                 digest: entry.digest,
             };
             if removed.has_one(&next) {
-                return Ok(true);
+                return Ok(None);
             }
             at.pop();
             followed += 1;
-            let target = self.target(&next)?;
-            let Some(target) = target.filter(|target| may_lead(&at, target)) else {
-                return Ok(false);
-            };
             if followed > MOST_FOLLOWED {
-                return Ok(false);
+                return Ok(Some(Wrong::Size));
             }
+            let target = match self.target(&next, &at)? {
+                Ok(target) => target,
+                Err(wrong) => return Ok(Some(wrong)),
+            };
             left.extend(names(&target));
         }
-        Ok(true)
+        Ok(None)
     }
 }

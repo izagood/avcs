@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use avcs_core::{Value, base64, compute_oid, sha256_hex};
+use avcs_objects::tree::LONGEST_TARGET;
 
 use crate::{File, Folders, LandError};
 
@@ -101,6 +102,25 @@ impl Folders<'_> {
 
     /// What is in `file`, or where the link leads.
     pub fn content(&self, file: &File) -> Result<Vec<u8>, LandError> {
+        let content = self.content_up_to(file, MOST_CONTENT)?;
+        content.ok_or_else(|| LandError::TooLarge(file.oid.clone()))
+    }
+
+    /// Where `link` leads, if it is stored as a link is: in one blob, however short it is.
+    pub(crate) fn link_target(&self, link: &File) -> Result<Option<Vec<u8>>, LandError> {
+        match self.blob(&link.oid)?.get("chunks") {
+            Some(_) => Ok(None),
+            None => self.content_up_to(link, LONGEST_TARGET),
+        }
+    }
+
+    /// What is in `file`, unless it has more than `most` bytes. No more parts are read than it
+    /// takes to tell.
+    pub(crate) fn content_up_to(
+        &self,
+        file: &File,
+        most: usize,
+    ) -> Result<Option<Vec<u8>>, LandError> {
         let data = |oid: &str, blob: &Value| {
             let data = blob.str_field("data").unwrap_or_default();
             match blob.str_field("encoding") {
@@ -114,23 +134,27 @@ impl Folders<'_> {
         let blob = self.blob(&file.oid)?;
         let mut content = data(&file.oid, &blob)?;
         let oids = parts_of(&file.oid, &blob)?;
-        let mut parts = HashMap::new();
+        let mut parts: HashMap<&String, Vec<u8>> = HashMap::new();
+        let mut length = content.len();
         for oid in &oids {
+            if length > most {
+                break;
+            }
             if !parts.contains_key(oid) {
                 // A part has no parts: the digest would not fit.
                 parts.insert(oid, data(oid, &self.blob(oid)?)?);
             }
+            length += parts[oid].len();
         }
-        let length = content.len() + oids.iter().map(|oid| parts[oid].len()).sum::<usize>();
-        if length > MOST_CONTENT {
-            return Err(LandError::TooLarge(file.oid.clone()));
+        if length > most {
+            return Ok(None);
         }
         content.reserve_exact(length - content.len());
         for oid in &oids {
             content.extend(&parts[oid]);
         }
         match sha256_hex(&content) == file.digest {
-            true => Ok(content),
+            true => Ok(Some(content)),
             false => Err(LandError::Damaged(file.oid.clone())),
         }
     }

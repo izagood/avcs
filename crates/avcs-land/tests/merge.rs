@@ -5,8 +5,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use avcs_core::Value;
 use avcs_land::{
-    Batch, Change, Conflict, ConflictKind, File, Folders, LandError, MOST_LINES, Outcome, Records,
-    Region, Removed, Returned, Step, build_blob,
+    Batch, Change, Conflict, ConflictKind, File, Folders, LONGEST_TARGET, LandError, MOST_CONTENT,
+    MOST_DEPTH, MOST_FILES, MOST_LINES, MOST_LINKS, MOST_PATH_BYTES, MOST_TEXT_BYTES, Outcome,
+    Records, Region, Removed, Returned, Step, build_blob,
 };
 use avcs_objects::tree::{EntryKind, EntryMode, TreeEntry, TreeRef, build_tree};
 
@@ -81,6 +82,53 @@ impl Store {
             step,
         }
     }
+}
+
+fn entry(name: &str, kind: EntryKind, of: &TreeRef) -> TreeEntry {
+    TreeEntry {
+        name: name.to_owned(),
+        kind,
+        oid: of.oid.clone(),
+        mode: EntryMode::Normal,
+        digest: of.digest.clone(),
+    }
+}
+
+impl Store {
+    fn build(&self, entries: Vec<TreeEntry>) -> TreeRef {
+        let built = build_tree(entries).unwrap();
+        self.add(built.records);
+        built.root
+    }
+
+    /// A file whose blob has these parts, whatever it is then.
+    fn in_parts(&self, parts: &[(&str, usize)], digest: String) -> File {
+        let Value::Obj(mut blob) = build_blob(&vec![b'x'; 300_000])
+            .unwrap()
+            .records
+            .pop()
+            .unwrap()
+            .1
+        else {
+            panic!("a record has fields");
+        };
+        let oids = parts
+            .iter()
+            .flat_map(|(oid, times)| vec![Value::Str((*oid).to_owned()); *times]);
+        blob.insert("chunks".into(), Value::Arr(oids.collect()));
+        let oid = avcs_core::compute_oid("blob", &blob).unwrap();
+        self.add([(oid.clone(), Value::Obj(blob))]);
+        File {
+            kind: EntryKind::File,
+            mode: EntryMode::Normal,
+            oid,
+            digest,
+        }
+    }
+}
+
+fn is_invalid(outcome: &Outcome) -> bool {
+    matches!(outcome, Outcome::Returned(Returned::InvalidTree(_)))
 }
 
 fn exec(file: &File) -> File {
@@ -327,7 +375,7 @@ fn moves_and_deletions_that_disagree_are_returned() {
 #[test]
 fn a_new_file_that_both_made_is_the_same_only_if_all_of_it_is() {
     let s = Store::default();
-    let p = s.file("p");
+    let p = s.file("q");
     let add = |file: File| s.change(&[], &[("p", file)], NONE);
     let result = [("p", p.clone())];
     assert_merges(&s, &result, &[NONE], &add(p.clone()), &result, NONE);
@@ -361,7 +409,7 @@ fn a_new_file_that_both_made_is_the_same_only_if_all_of_it_is() {
     let base = [("a", p.clone()), ("b", p.clone())];
     let other = [("a", p.clone()), ("p", p)];
     let other = s.change(&base, &other, step(&[("b", "p")], &[]));
-    let head = [("b", s.file("p")), ("p", s.file("p"))];
+    let head = [("b", s.file("q")), ("p", s.file("q"))];
     assert_conflicts(&s, &head, &[its], &other, &add_add);
 }
 
@@ -828,23 +876,303 @@ fn a_change_has_to_say_what_it_did() {
 }
 
 #[test]
-fn a_content_that_grows_too_large_is_not_put_together() {
+fn deleting_a_line_and_leaving_it_empty_are_different_edits() {
     let s = Store::default();
-    let part = build_blob(&vec![b'x'; 256 * 1024]).unwrap().records[0].clone();
-    let blob = build_blob(&vec![b'x'; 300_000]).unwrap();
-    let Value::Obj(mut many) = blob.records.last().unwrap().1.clone() else {
-        panic!("a record has fields");
+    let cases = [
+        ("a\nb\nc\n", "a\nc\n", "a\n\nc\n", [1, 2], [1, 1], [1, 2]),
+        // The last line break.
+        ("a\nb", "a", "a\n", [1, 2], [1, 1], [1, 2]),
+        ("a\nb\nc\nd", "a\nd", "a\n\nd", [1, 3], [1, 1], [1, 2]),
+    ];
+    for (base, deleted, empty, in_base, in_deleted, in_empty) in cases {
+        for (head, change, in_head, in_change) in [
+            (deleted, empty, in_deleted, in_empty),
+            (empty, deleted, in_empty, in_deleted),
+        ] {
+            let change = s.change(&[("f", s.file(base))], &[("f", s.file(change))], NONE);
+            let (outcome, ..) = merge(&s, &[("f", s.file(head))], &[NONE], &change);
+            let conflict = Conflict {
+                path: "f".into(),
+                kind: ConflictKind::Lines,
+                regions: vec![Region {
+                    base: in_base,
+                    head: in_head,
+                    change: in_change,
+                }],
+            };
+            let expected = Outcome::Returned(Returned::Conflict(vec![conflict]));
+            assert_eq!(outcome, expected, "{base:?} {head:?}");
+        }
+        // Both did the same.
+        for both in [deleted, empty] {
+            let change = [("f", s.file(format!("{both}\nz\nend")))];
+            let base = [("f", s.file(format!("{base}\nz\nold")))];
+            let change = s.change(&base, &change, NONE);
+            let head = [("f", s.file(format!("{both}\nz\nold")))];
+            let (outcome, ..) = merge(&s, &head, &[NONE], &change);
+            assert_eq!(outcome, Outcome::Merged);
+        }
+    }
+}
+
+#[test]
+fn a_folder_has_so_many_files_and_no_more() {
+    let s = Store::default();
+    let f = s.file("f");
+    let of = TreeRef {
+        oid: f.oid.clone(),
+        digest: f.digest.clone(),
     };
-    many.insert(
-        "chunks".into(),
-        Value::Arr(vec![Value::Str(part.0.clone()); 5_000]),
+    let files = |n: u64| -> Vec<TreeEntry> {
+        let name = |n: u64| entry(&n.to_string(), EntryKind::File, &of);
+        (0..n).map(name).collect()
+    };
+    let thousand = s.build(files(1000));
+    let some = s.build(files(998));
+    let all: Vec<TreeEntry> = (0..MOST_FILES / 1000 - 1)
+        .map(|n| entry(&n.to_string(), EntryKind::Dir, &thousand))
+        .chain([entry("some", EntryKind::Dir, &some)])
+        .collect();
+    // Two are missing.
+    let with = |new: &[&str]| {
+        let new = new.iter().map(|name| entry(name, EntryKind::File, &of));
+        s.build(all.iter().cloned().chain(new).collect())
+    };
+    let folders = Folders::new(&s);
+    let removed = Removed::default();
+    let add = |head: &[&str], new: &[&str]| {
+        let change = Change {
+            base: with(&[]),
+            result: with(new),
+            step: NONE,
+        };
+        let mut batch = Batch::new(&folders, &with(head), &removed);
+        batch.add(&change, &[NONE]).unwrap()
+    };
+    assert_eq!(add(&[], &["a", "b"]), Outcome::Merged);
+    assert_eq!(add(&["a"], &["b"]), Outcome::Merged);
+    assert!(is_invalid(&add(&[], &["a", "b", "c"])));
+    // Each has few enough, but not both together.
+    assert!(is_invalid(&add(&["a"], &["b", "c"])));
+}
+
+/// What comes of a change that adds these files, and of one that finds them in both of its folders.
+fn add_and_keep(s: &Store, files: Files) -> [Outcome; 2] {
+    let add = s.change(&[], files, NONE);
+    let new = ("new", s.file("new"));
+    let keep = s.change(files, &[files, &[new]].concat(), NONE);
+    [
+        merge(s, &[], &[], &add).0,
+        merge(s, &[], &[step(&[], &[])], &keep).0,
+    ]
+}
+
+#[track_caller]
+fn assert_limit(s: &Store, within: Files, beyond: Files) {
+    let merged = [Outcome::Merged, Outcome::Merged];
+    assert_eq!(add_and_keep(s, within), merged);
+    let refused = add_and_keep(s, beyond);
+    assert!(refused.iter().all(is_invalid), "{refused:?}");
+}
+
+#[test]
+fn a_path_is_so_deep_and_so_long_and_no_more() {
+    let s = Store::default();
+    let f = s.file("f");
+    let deep = |folders: usize| "d/".repeat(folders) + "f";
+    assert_limit(
+        &s,
+        &[(&deep(MOST_DEPTH), f.clone())],
+        &[(&deep(MOST_DEPTH + 1), f.clone())],
     );
-    let oid = avcs_core::compute_oid("blob", &many).unwrap();
-    s.add([part, (oid.clone(), Value::Obj(many))]);
-    let file = File {
-        oid: oid.clone(),
-        ..s.file("x")
+    let long = |bytes: usize| {
+        format!(
+            "{}{}",
+            format!("{}/", "d".repeat(199)).repeat(5),
+            "f".repeat(bytes - 1000)
+        )
     };
-    let read = Folders::new(&s).content(&file);
-    assert!(matches!(read, Err(LandError::TooLarge(of)) if of == oid));
+    assert_eq!(long(MOST_PATH_BYTES).len(), MOST_PATH_BYTES);
+    assert_limit(
+        &s,
+        &[(&long(MOST_PATH_BYTES), f.clone())],
+        &[(&long(MOST_PATH_BYTES + 1), f)],
+    );
+}
+
+#[test]
+fn there_are_so_many_links_and_no_more() {
+    let s = Store::default();
+    let link = s.link("nowhere");
+    // In more than one folder.
+    let names: Vec<String> = (0..=MOST_LINKS)
+        .map(|n| format!("{}/{n}", n % 11))
+        .collect();
+    let links = |n: usize| -> Vec<(&str, File)> {
+        names[..n]
+            .iter()
+            .map(|name| (name.as_str(), link.clone()))
+            .collect()
+    };
+    assert_limit(&s, &links(MOST_LINKS), &links(MOST_LINKS + 1));
+    // In one.
+    let flat: Vec<String> = (0..=MOST_LINKS).map(|n| n.to_string()).collect();
+    let flat: Vec<_> = flat
+        .iter()
+        .map(|name| (name.as_str(), link.clone()))
+        .collect();
+    assert_limit(&s, &flat[..MOST_LINKS], &flat);
+    // Only both together have too many.
+    let few = links(MOST_LINKS);
+    let change = s.change(&[], &few, NONE);
+    let (outcome, ..) = merge(&s, &[("one", link.clone())], &[NONE], &change);
+    assert!(is_invalid(&outcome), "{outcome:?}");
+}
+
+#[test]
+fn so_many_links_are_followed_and_no_more() {
+    let s = Store::default();
+    let names: Vec<String> = (0..=41).map(|n| format!("l{n}")).collect();
+    // The first leads through all the others to a file.
+    let chain = |n: usize| -> Vec<(&str, File)> {
+        let mut files: Vec<_> = (0..n)
+            .map(|k| (names[k].as_str(), s.link(&names[k + 1])))
+            .collect();
+        files.push((&names[n], s.file("end")));
+        files
+    };
+    assert_limit(&s, &chain(40), &chain(41));
+}
+
+#[test]
+fn a_link_is_so_long_and_in_one_blob() {
+    let s = Store::default();
+    let target = |bytes: usize| {
+        "./".repeat((bytes - 1) / 2) + if bytes.is_multiple_of(2) { "aa" } else { "a" }
+    };
+    assert_eq!(target(LONGEST_TARGET).len(), LONGEST_TARGET);
+    let (within, beyond) = (target(LONGEST_TARGET), target(LONGEST_TARGET + 1));
+    assert_limit(&s, &[("l", s.link(&within))], &[("l", s.link(&beyond))]);
+
+    // The same target, but in a part, whether that is there or not.
+    let whole = s.link("a");
+    let part = whole.oid.clone();
+    let in_parts = |parts: &[(&str, usize)]| File {
+        kind: EntryKind::Link,
+        ..s.in_parts(parts, whole.digest.clone())
+    };
+    let gone = part.replace(|c: char| c.is_ascii_digit(), "0");
+    for link in [
+        in_parts(&[(&part, 1)]),
+        in_parts(&[(&gone, 1)]),
+        in_parts(&[]),
+    ] {
+        assert_limit(&s, &[("l", whole.clone())], &[("l", link.clone())]);
+        // Through another one.
+        let through = [("m", s.link("l")), ("l", link.clone())];
+        assert_limit(&s, &[("m", s.link("l"))], &through);
+        // Only in the folder that the change began with.
+        let base = [("l", link.clone())];
+        let change = s.change(&base, &[], step(&[], &["l"]));
+        let (outcome, ..) = merge(&s, &base, &[NONE], &change);
+        assert!(is_invalid(&outcome), "{outcome:?}");
+        // Before anything is said of what is in the way.
+        let change = s.change(&[], &[("l", link)], NONE);
+        let (outcome, ..) = merge(&s, &[("l", s.file("other"))], &[NONE], &change);
+        assert!(is_invalid(&outcome), "{outcome:?}");
+    }
+}
+
+#[test]
+fn a_file_is_so_large_and_no_more() {
+    let s = Store::default();
+    let part = build_blob(&vec![b'x'; 256 * 1024])
+        .unwrap()
+        .records
+        .remove(0);
+    let one = build_blob(b"x").unwrap().records.remove(0);
+    s.add([part.clone(), one.clone()]);
+    let times = MOST_CONTENT / (256 * 1024);
+    // No digest is right, so that it takes no time to tell what is read as a whole.
+    let digest = s.file("x").digest;
+    let within = s.in_parts(&[(&part.0, times)], digest.clone());
+    let beyond = s.in_parts(&[(&part.0, times), (&one.0, 1)], digest);
+    let folders = Folders::new(&s);
+    assert!(matches!(folders.content(&within), Err(LandError::Damaged(oid)) if oid == within.oid));
+    assert!(matches!(folders.content(&beyond), Err(LandError::TooLarge(oid)) if oid == beyond.oid));
+    // New, or edited.
+    let base = [("f", s.file("f"))];
+    for change in [
+        s.change(&[], &[("f", beyond.clone())], NONE),
+        s.change(&base, &[("f", beyond.clone())], NONE),
+    ] {
+        let head = s.folder(&[("f", s.file("f"))]);
+        let removed = Removed::default();
+        let mut batch = Batch::new(&folders, &head, &removed);
+        let outcome = batch.add(&change, &[NONE]).unwrap();
+        assert!(is_invalid(&outcome), "{outcome:?}");
+        assert_eq!(batch.root(), &head, "the batch is as it was");
+    }
+}
+
+#[test]
+fn a_text_is_so_large_and_no_more() {
+    let s = Store::default();
+    let line = "x".repeat(1023) + "\n";
+    let middle = line.repeat(MOST_TEXT_BYTES / 1024 - 2);
+    // The first and the last line have 1024 bytes together with their line breaks.
+    let text = |first: &str, last: &str| {
+        let fill = |text: &str| format!("{text}{}\n", "-".repeat(1023 - text.len()));
+        fill(first) + &middle + &fill(last)
+    };
+    let base = text("a", "b");
+    assert_eq!(base.len(), MOST_TEXT_BYTES);
+    let merge_with = |base: &str, head: &str, change: &str| {
+        let change = s.change(&[("f", s.file(base))], &[("f", s.file(change))], NONE);
+        let (outcome, root, _) = merge(&s, &[("f", s.file(head))], &[NONE], &change);
+        (outcome, root)
+    };
+    let (head, change) = (text("A", "b"), text("a", "B"));
+    let both = s.folder(&[("f", s.file(text("A", "B")))]);
+    assert_eq!(merge_with(&base, &head, &change), (Outcome::Merged, both));
+    let more = |text: &str| format!("{text}+");
+    for (base, head, change) in [
+        (more(&base), head.clone(), change.clone()),
+        (base.clone(), more(&head), change.clone()),
+        (base, head, more(&change)),
+    ] {
+        let (outcome, _) = merge_with(&base, &head, &change);
+        let Outcome::Returned(Returned::Conflict(found)) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(found[0].kind, ConflictKind::Binary);
+    }
+}
+
+#[test]
+fn lines_do_not_merge_into_a_content_that_was_removed() {
+    let s = Store::default();
+    let gone = s.file("A\nb\nC\n");
+    let change = s.change(
+        &[("f", s.file("a\nb\nc\n"))],
+        &[("f", s.file("a\nb\nC\n"))],
+        NONE,
+    );
+    let head = s.folder(&[("f", s.file("A\nb\nc\n"))]);
+    let folders = Folders::new(&s);
+    let by_blob = Removed {
+        blobs: [gone.oid].into(),
+        digests: BTreeSet::new(),
+    };
+    let by_digest = Removed {
+        blobs: BTreeSet::new(),
+        digests: [gone.digest].into(),
+    };
+    for removed in [by_blob, by_digest] {
+        let mut batch = Batch::new(&folders, &head, &removed);
+        let outcome = batch.add(&change, &[NONE]).unwrap();
+        let paths = vec!["f".to_owned()];
+        assert_eq!(outcome, Outcome::Returned(Returned::ContentRemoved(paths)));
+        assert_eq!(batch.root(), &head);
+    }
 }
