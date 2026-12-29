@@ -948,6 +948,18 @@ fn row_of_keys(n: usize) -> Vec<Json> {
     row
 }
 
+/// Put a copy of `record` with a wrong signature in its place, as earlier versions stored it,
+/// without a look.
+fn write_wrong_copy(store: &ObjectStore, record: &Json) {
+    let mut wrong = Value::from(record.clone()).as_obj().unwrap().clone();
+    wrong.insert("sig".into(), "x".into());
+    let hex = oid(record).rsplit_once('_').unwrap().1;
+    let shard = store.root().join("objects").join(&hex[..2]);
+    std::fs::create_dir_all(&shard).unwrap();
+    let raw = avcs_core::encode_cbor(&Value::Obj(wrong)).unwrap();
+    std::fs::write(shard.join(format!("{}.json", oid(record))), raw).unwrap();
+}
+
 /// The place in `row` of each of `oids` that is in it.
 fn places(row: &[Json], oids: &[String]) -> Vec<usize> {
     let place = |sent: &String| row.iter().position(|r| oid(r) == sent);
@@ -1031,6 +1043,68 @@ fn only_what_can_be_stored_now_is_asked_for_a_second_time() {
     // Each after the one that it needs.
     let expected: Vec<&str> = row[1..].iter().map(oid).collect();
     assert_eq!(second, expected);
+}
+
+#[test]
+fn a_better_copy_of_a_key_helps_what_needs_it_by_way_of_others() {
+    let row = row_of_keys(3);
+    let dir = Dir::new();
+    let here: Vec<Value> = row[..2].iter().cloned().map(Value::from).collect();
+    dir.store().put_many(&here).unwrap();
+    // The signature of the first one is lost; the second, which needs it, is as it was.
+    write_wrong_copy(&dir.store(), &row[0]);
+    let fake = Fake::new(holding(row.iter().rev().cloned().collect()));
+    let options = PullOptions {
+        again: vec![oid(&row[0]).to_owned()],
+        ..PullOptions::default()
+    };
+    let store = dir.store();
+    let done = fake.hub(None).pull(&store, &options).unwrap();
+    assert_eq!((done.pulled, done.replaced), (row.len() - 2, 1));
+    assert!(done.unchecked.is_empty() && done.missing.is_empty());
+    for record in &row {
+        assert_eq!(store.get(oid(record)).unwrap(), Value::from(record.clone()));
+    }
+    // What waited was asked for in the order of what it needs.
+    let asked = fetched(&fake).pop().unwrap();
+    assert_eq!(places(&row, &asked), (2..row.len()).collect::<Vec<_>>());
+}
+
+#[test]
+fn records_that_come_in_another_order_are_asked_for_again_up_to_a_limit() {
+    let row = row_of_keys(59);
+    let by_oid: HashMap<String, Json> = row
+        .iter()
+        .map(|record| (oid(record).to_owned(), record.clone()))
+        .collect();
+    let base = holding(row.clone());
+    // One at a time, and the last one first.
+    let fake = Fake::new(move |asked| {
+        if !asked.is("POST /objects/fetch") {
+            return base(asked);
+        }
+        let wanted: Vec<String> = serde_json::from_value(asked.json()["oids"].clone()).unwrap();
+        let last = &by_oid[wanted.last().unwrap()];
+        ok(json!({ "objects": [last], "truncated": wanted.len() > 1 }))
+    });
+    let dir = Dir::new();
+    let store = dir.store().without_fsync();
+    let (mut pulled, mut requests) = (0, 0);
+    for _ in 0..2 {
+        let left = row.len() - pulled;
+        let done = pull(&fake, &store).unwrap();
+        assert!(done.pulled > 0 && done.unusable.is_empty() && done.missing.is_empty());
+        pulled += done.pulled;
+        // The rest is told of, and is asked for by the next pull.
+        assert_eq!(done.unchecked.count, row.len() - pulled);
+        let so_far = fetched(&fake).len();
+        assert!(
+            so_far - requests <= 5 * left,
+            "{} requests",
+            so_far - requests
+        );
+        requests = so_far;
+    }
 }
 
 #[test]
@@ -1135,14 +1209,7 @@ fn a_record_from_a_store_whose_key_is_wrong_here_is_told_of() {
     other
         .put_many(&[first.clone().into(), last.clone().into()])
         .unwrap();
-    // As earlier versions stored it, without a look.
-    let mut wrong = Value::from(first.clone()).as_obj().unwrap().clone();
-    wrong.insert("sig".into(), "x".into());
-    let hex = oid(&first).rsplit_once('_').unwrap().1;
-    let shard = store.root().join("objects").join(&hex[..2]);
-    std::fs::create_dir_all(&shard).unwrap();
-    let raw = avcs_core::encode_cbor(&Value::Obj(wrong)).unwrap();
-    std::fs::write(shard.join(format!("{}.json", oid(&first))), raw).unwrap();
+    write_wrong_copy(&store, &first);
     let done = pull_from_store(&store, &other).unwrap();
     assert_eq!(done.unchecked.first, [oid(&last)]);
     assert!(done.copied == 0 && done.damaged.is_empty());
