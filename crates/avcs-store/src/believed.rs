@@ -13,11 +13,12 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::rc::Rc;
 
 use avcs_core::{Value, compute_oid, sha256};
 use avcs_objects::record::{RecordError, known_kinds};
 use avcs_objects::relations::check_relations;
-use avcs_objects::verify::{Find, check_signed, verify_record};
+use avcs_objects::verify::{Find, Record, check_signed, verify_record};
 
 use crate::fsio::read_opt;
 use crate::oid::type_of;
@@ -134,9 +135,9 @@ enum Verdict {
 /// What was found out in one call. A record can be needed by many others, and there can be many
 /// wrong copies of it, so nothing is looked at twice.
 #[derive(Default)]
-struct Known {
+pub(crate) struct Known {
     /// The right copies of the records that others needed, with none if there is none.
-    settled: HashMap<String, Option<Value>>,
+    settled: HashMap<String, Option<Rc<Record>>>,
     /// Those of them that only a newer version can check, and what for. So it is with all that
     /// needs them.
     unsure: HashMap<String, Vec<String>>,
@@ -251,12 +252,14 @@ impl ObjectStore {
                 if let Found::Right(copy) = &found
                     && type_of(oid).is_some_and(is_used_to_check)
                 {
-                    known.settled.insert(done.oid, Some(copy.clone()));
+                    known
+                        .settled
+                        .insert(done.oid, Some(Rc::new(copy.clone().into())));
                 }
                 return Ok(found);
             }
             let copy = match found {
-                Found::Right(copy) => Some(copy),
+                Found::Right(copy) => Some(Rc::new(copy.into())),
                 Found::Unsure(_, names) => {
                     known.unsure.insert(done.oid.clone(), names);
                     None
@@ -362,17 +365,17 @@ impl ObjectStore {
     }
 
     /// Whether `raw` is a right copy of the record `oid`, as far as this version can tell. If only a
-    /// newer one can, it is not.
-    pub(crate) fn is_right(&self, oid: &str, raw: &[u8]) -> Result<bool, StoreError> {
+    /// newer one can, it is not. What is found out is kept in `known`.
+    pub(crate) fn is_right(
+        &self,
+        oid: &str,
+        raw: &[u8],
+        known: &mut Known,
+    ) -> Result<bool, StoreError> {
         let Ok(copy) = decode_object(raw, oid) else {
             return Ok(false);
         };
-        let found = self.first_right(
-            oid,
-            VecDeque::from([copy]),
-            &Batch::new(),
-            &mut Known::default(),
-        )?;
+        let found = self.first_right(oid, VecDeque::from([copy]), &Batch::new(), known)?;
         Ok(matches!(found, Found::Right(_)))
     }
 

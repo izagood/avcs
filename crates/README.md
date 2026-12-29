@@ -10,6 +10,7 @@ finalize·integrate 판정까지 있다. MCP 서버의 도구와 CLI 의 명령�
 | `avcs-objects` | 오브젝트 타입 | `src/objects` |
 | `avcs-reducer` | 상태 접기·줄 단위 3-way 머지·정책 | `src/reducer`, `src/merge`, `src/policy` |
 | `avcs-checks` | 시험 설정 `avcs-ci.yml` 읽기·메모용 시험 `avcs:notes/1` | 없음 |
+| `avcs-land` | 변경 하나를 확정본에 합치기. 폴더 견주기, 옮긴 파일 잇기 | 없음 |
 | `avcs-store` | 디스크 저장소·로그·팩·ref·잠금·redaction·키 파일 | `src/store`, `src/api/keystore.ts` |
 | `avcs-repo` | 쓰기·뷰의 작업 고르기·서명 관문·격리·finalize·integrate 판정 | `src/api/repo.ts` 의 일부 |
 | `avcs-import` | git 이력을 작업으로 옮겨 쓰기 | `src/importer` |

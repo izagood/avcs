@@ -615,3 +615,70 @@ pub fn read_folder(
     all.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(all)
 }
+
+/// One name in two folders, as each of them has it.
+pub type Differing = (Option<TreeEntry>, Option<TreeEntry>);
+
+/// The names that the folders `a` and `b` do not have alike, in order. No folder is as one
+/// without names. The folders in them are not looked at. `read` gives the record with an oid; it is
+/// not asked for the parts that both have.
+pub fn differing_names(
+    a: Option<&TreeRef>,
+    b: Option<&TreeRef>,
+    mut read: impl FnMut(&str) -> Result<Option<Value>, TreeError>,
+) -> Result<Vec<Differing>, TreeError> {
+    let whole = |folder: &TreeRef| Wanted {
+        tree: folder.clone(),
+        prefix: String::new(),
+        count: None,
+        may_be_empty: true,
+    };
+    let mut names: BTreeMap<String, Differing> = BTreeMap::new();
+    let mut left = vec![(a.map(whole), b.map(whole))];
+    while let Some((a, b)) = left.pop() {
+        // Both are at the same place, so what is right there on one side is on the other.
+        if let (Some(a), Some(b)) = (&a, &b)
+            && a.tree == b.tree
+            && a.count == b.count
+        {
+            continue;
+        }
+        let mut read = |wanted: &Option<Wanted>| match wanted {
+            Some(wanted) => read_at(wanted, &mut read).map(Some),
+            None => Ok(None),
+        };
+        let (in_a, in_b) = (read(&a)?, read(&b)?);
+        let prefix = a.or(b).map(|wanted| wanted.prefix).unwrap_or_default();
+        let mut parts: BTreeMap<char, (Option<Wanted>, Option<Wanted>)> = BTreeMap::new();
+        match in_a {
+            Some(Tree::Entries(entries)) => {
+                for entry in entries {
+                    let name = entry.name.clone();
+                    names.entry(name).or_default().0 = Some(entry);
+                }
+            }
+            Some(Tree::Parts(all)) => {
+                for part in &all {
+                    parts.entry(part.slot).or_default().0 = Some(part_of(&prefix, part));
+                }
+            }
+            None => {}
+        }
+        match in_b {
+            Some(Tree::Entries(entries)) => {
+                for entry in entries {
+                    let name = entry.name.clone();
+                    names.entry(name).or_default().1 = Some(entry);
+                }
+            }
+            Some(Tree::Parts(all)) => {
+                for part in &all {
+                    parts.entry(part.slot).or_default().1 = Some(part_of(&prefix, part));
+                }
+            }
+            None => {}
+        }
+        left.extend(parts.into_values());
+    }
+    Ok(names.into_values().filter(|(a, b)| a != b).collect())
+}

@@ -1,0 +1,23 @@
+[package]
+name = "avcs-land"
+description = "AVCS land: merge one change into the folders of a commit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[dependencies]
+avcs-core = { workspace = true }
+avcs-objects = { workspace = true }
+avcs-reducer = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+avcs-repo = { workspace = true }

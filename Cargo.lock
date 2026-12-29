@@ -87,6 +87,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "avcs-land"
+version = "0.52.0"
+dependencies = [
+ "avcs-core",
+ "avcs-objects",
+ "avcs-reducer",
+ "avcs-repo",
+ "thiserror",
+]
+
+[[package]]
 name = "avcs-mcp"
 version = "0.52.0"
 dependencies = [

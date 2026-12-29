@@ -14,6 +14,7 @@ homepage = "https://github.com/izagood/avcs#readme"
 avcs-core = { path = "crates/avcs-core", version = "0.52.0" }
 avcs-hub = { path = "crates/avcs-hub", version = "0.52.0" }
 avcs-import = { path = "crates/avcs-import", version = "0.52.0" }
+avcs-land = { path = "crates/avcs-land", version = "0.52.0" }
 avcs-mcp = { path = "crates/avcs-mcp", version = "0.52.0" }
 avcs-objects = { path = "crates/avcs-objects", version = "0.52.0" }
 avcs-reducer = { path = "crates/avcs-reducer", version = "0.52.0" }
