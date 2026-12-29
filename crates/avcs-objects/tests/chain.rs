@@ -243,6 +243,68 @@ impl Store {
     }
 }
 
+/// What of a commit is replaced with something else.
+impl Store {
+    /// The record that `commit` has at `path`.
+    fn of(&self, commit: &Value, path: &str) -> Value {
+        let oid = at(&mut commit.clone(), path).as_str().unwrap().to_owned();
+        self.0.borrow()[&oid].clone()
+    }
+
+    /// `commit` with `all` in the field `name`, signed again by the server.
+    fn with(&self, commit: &Value, name: &str, all: &[&Value]) -> Value {
+        let mut commit = commit.clone();
+        for value in all {
+            self.add(value);
+            map(at(&mut commit, "refs")).insert(oid_of(value), digest_of(value).into());
+        }
+        *at(&mut commit, name) = match name {
+            "testRun" => oid_of(all[0]).into(),
+            _ => Value::Arr(all.iter().map(|value| oid_of(value).into()).collect()),
+        };
+        signed(commit, SERVER)
+    }
+
+    /// The test run of `commit` with other fields, signed by the runner and by `by`.
+    fn run(&self, commit: &Value, fields: &[(&str, Value)], by: u8) -> Value {
+        let mut run = self.of(commit, "testRun");
+        for (path, to) in fields {
+            *at(&mut run, path) = to.clone();
+        }
+        let text = inner_text(&run, Inner::Runner(0)).unwrap();
+        *at(&mut run, "jobs.0.runnerSig") = sign(OTHER, &text);
+        signed(run, by)
+    }
+
+    /// `commit` with these changes, a verification of each and a test of all.
+    fn with_changes(&self, commit: &Value, changes: &[&Value], verifications: &[&Value]) -> Value {
+        let oids = Value::Arr(changes.iter().map(|value| oid_of(value).into()).collect());
+        let mut refs = at(&mut self.of(commit, "testRun"), "refs").clone();
+        map(&mut refs).extend(changes.iter().map(|c| (oid_of(c), digest_of(c).into())));
+        let run = self.run(commit, &[("changes", oids), ("refs", refs)], SERVER);
+        let commit = self.with(commit, "testRun", &[&run]);
+        let mut verifications = verifications.to_vec();
+        verifications.sort_by_key(|value| oid_of(value));
+        let commit = self.with(&commit, "verifications", &verifications);
+        self.with(&commit, "changes", changes)
+    }
+}
+
+/// `value` with other fields, signed again.
+fn edited(value: &Value, fields: &[(&str, Value)], by: u8) -> Value {
+    let mut value = value.clone();
+    for (path, to) in fields {
+        *at(&mut value, path) = to.clone();
+    }
+    signed(value, by)
+}
+
+/// Another hash that begins with the digits of `oid`.
+fn other_hash(oid: &str) -> String {
+    let digits = oid.split_once('_').unwrap().1;
+    format!("{digits}{}", id("other"))
+}
+
 /// A chain of one commit, and its key.
 fn begun() -> (Store, Value, Value, Chain) {
     let store = Store::default();
@@ -512,12 +574,192 @@ fn what_a_commit_refers_to_is_about_it() {
                 ("commit.verifications", &*its),
                 (&*path, &*format!("\"{digest}\"")),
             ],
-            "nobody verified",
+            "not of this commit",
         ),
     ] {
         let wrong = store.commit(&first, &key, &[], &also);
         assert_wrong_as(store.next(&mut chain, &wrong), why);
     }
+}
+
+#[test]
+fn a_change_is_in_the_chain_once() {
+    let (store, key, first, mut chain) = begun();
+    let one = store.commit(&first, &key, &[], &[]);
+    let change = store.of(&one, "changes.0");
+    let verified = store.of(&one, "verifications.0");
+    let again = edited(&verified, &[("salt", id("again").into())], COMPUTER);
+    let twice = store.with_changes(&one, &[&change, &change], &[&verified, &again]);
+    assert_wrong_as(store.next(&mut chain, &twice), "was in changes before");
+    // It was only in commits that are refused.
+    let failed = store.run(&one, &[("purpose", "proposal".to_owned().into())], SERVER);
+    let failed = store.with(&one, "testRun", &[&failed]);
+    assert_wrong_as(store.next(&mut chain, &failed), "testRun");
+    assert_eq!(chain.head(), oid_of(&first), "the chain is as it was");
+    assert_eq!(store.next(&mut chain, &one), Ok(()));
+
+    // Whatever the commits between did, such as to undo it.
+    let two = store.commit(&one, &key, &[], &[]);
+    let next = store.with_changes(&two, &[&change], &[&verified]);
+    assert_wrong_as(store.next(&mut chain, &next), "was in changes before");
+    assert_eq!(store.next(&mut chain, &two), Ok(()));
+    let three = store.commit(&two, &key, &[], &[]);
+    let next = store.with_changes(&three, &[&change], &[&verified]);
+    assert_wrong_as(store.next(&mut chain, &next), "was in changes before");
+    assert_eq!(chain.head(), oid_of(&two), "the chain is as it was");
+    // One that does the same is another.
+    let same = edited(&change, &[("nonce", id("same").into())], COMPUTER);
+    let mut refs = at(&mut verified.clone(), "refs").clone();
+    map(&mut refs).insert(oid_of(&same), digest_of(&same).into());
+    let its = [("changeOid", oid_of(&same).into()), ("refs", refs)];
+    let its = edited(&verified, &its, COMPUTER);
+    let next = store.with_changes(&three, &[&same], &[&its]);
+    assert_eq!(store.next(&mut chain, &next), Ok(()));
+}
+
+#[test]
+fn only_an_ok_about_this_very_change_verifies_it() {
+    let (store, key, first, mut chain) = begun();
+    let one = store.commit(&first, &key, &[], &[]);
+    let right = store.of(&one, "verifications.0");
+    let change = oid_of(&store.of(&one, "changes.0"));
+    let in_refs = format!("refs.{change}");
+    let reject = edited(&right, &[("verdict", "reject".to_owned().into())], COMPUTER);
+    let other = edited(&right, &[(&in_refs, other_hash(&change).into())], COMPUTER);
+    for (verification, why) in [(&reject, "nobody verified"), (&other, "not of this commit")] {
+        let wrong = store.with(&one, "verifications", &[verification]);
+        assert_wrong_as(store.next(&mut chain, &wrong), why);
+    }
+    let mut both = [&reject, &right];
+    both.sort_by_key(|value| oid_of(value));
+    let both = store.with(&one, "verifications", &both);
+    assert_eq!(store.next(&mut chain, &both), Ok(()));
+}
+
+#[test]
+fn a_change_is_of_this_view_and_begins_with_this_very_commit() {
+    let (store, key, first, mut chain) = begun();
+    let hash = format!("\"{}\"", other_hash(&oid_of(&first)));
+    let in_refs = format!("change.refs.{}", oid_of(&first));
+    for (also, why) in [
+        (("change.view", "\"other\""), "another view"),
+        ((&*in_refs, &*hash), "began with"),
+    ] {
+        let wrong = store.commit(&first, &key, &[], &[also]);
+        assert_wrong_as(store.next(&mut chain, &wrong), why);
+    }
+}
+
+#[test]
+fn a_test_is_of_all_that_the_commit_has() {
+    let (store, key, first, mut chain) = begun();
+    let one = store.commit(&first, &key, &[], &[]);
+    let mut its = one.clone();
+    for oid in ["prev", "changes.0", "treeOid"].map(|path| at(&mut its, path).clone()) {
+        let oid = oid.as_str().unwrap();
+        let path = match oid.starts_with("tree_") {
+            true => "treeDigest".to_owned(),
+            false => format!("refs.{oid}"),
+        };
+        let run = store.run(&one, &[(&path, other_hash(oid).into())], SERVER);
+        let wrong = store.with(&one, "testRun", &[&run]);
+        assert_wrong_as(store.next(&mut chain, &wrong), "testRun");
+    }
+    assert_eq!(store.next(&mut chain, &one), Ok(()));
+}
+
+/// Another first key, which this repository does not follow.
+fn unknown_key() -> Value {
+    let fields = [("publicKey", public(OTHER).into())];
+    edited(&first_key(None), &fields, OTHER)
+}
+
+#[test]
+fn the_key_of_the_server_signs_the_tests() {
+    let (store, key, first, mut chain) = begun();
+    let one = store.commit(&first, &key, &[], &[]);
+    let unknown = unknown_key();
+    store.add(&unknown);
+    let in_refs = format!("refs.{}", oid_of(&unknown));
+    let by_unknown = [
+        ("serverKeyOid", oid_of(&unknown).into()),
+        (&*in_refs, digest_of(&unknown).into()),
+    ];
+    let run = store.run(&one, &by_unknown, OTHER);
+    let wrong = store.with(&one, "testRun", &[&run]);
+    assert_wrong_as(store.next(&mut chain, &wrong), "another key");
+
+    let change = store.of(&one, "changes.0");
+    let text = format!(
+        r#"{{"type":"test_change","changeOid":"{}","items":[],"matchedBy":[],"serverKeyOid":"{}",
+        "by":null,"repoId":"$x",{TIME}}}"#,
+        oid_of(&change),
+        oid_of(&key)
+    );
+    let right = record(&text, &[&change, &key], SERVER);
+    let elsewhere = store.commit(
+        &first,
+        &key,
+        &[],
+        &[("change.nonce", &format!("\"{}\"", id("y")))],
+    );
+    let elsewhere = store.of(&elsewhere, "changes.0");
+    let of_other = [
+        ("changeOid", oid_of(&elsewhere).into()),
+        (
+            &*format!("refs.{}", oid_of(&elsewhere)),
+            digest_of(&elsewhere).into(),
+        ),
+    ];
+    let its = format!("refs.{}", oid_of(&change));
+    for (wrong, why) in [
+        (edited(&right, &by_unknown, OTHER), "another key"),
+        (edited(&right, &of_other, SERVER), "not of this commit"),
+        (
+            edited(
+                &right,
+                &[(&its, other_hash(&oid_of(&change)).into())],
+                SERVER,
+            ),
+            "not of this commit",
+        ),
+        (
+            edited(
+                &right,
+                &[
+                    ("serverKeyOid", Value::Null),
+                    ("by", public(COMPUTER).into()),
+                ],
+                COMPUTER,
+            ),
+            "another key",
+        ),
+    ] {
+        let wrong = store.with(&one, "testChanges", &[&wrong]);
+        // That the commit names the other change does not make it one of its own.
+        let in_refs = format!("refs.{}", oid_of(&elsewhere));
+        let wrong = edited(&wrong, &[(&in_refs, digest_of(&elsewhere).into())], SERVER);
+        assert_wrong_as(store.next(&mut chain, &wrong), why);
+    }
+    let one = store.with(&one, "testChanges", &[&right]);
+    assert_eq!(store.next(&mut chain, &one), Ok(()));
+}
+
+#[test]
+fn a_key_signs_only_what_it_is_for() {
+    let with_uses = |uses: &str| {
+        let store = Store::default();
+        let uses = Value::Arr(vec![uses.to_owned().into()]);
+        let key = edited(&first_key(None), &[("uses", uses)], SERVER);
+        store.add(&key);
+        let first = first_commit(&key, &[]);
+        (store.begin(&first, &NEW_HERE), store, key, first)
+    };
+    let (found, ..) = with_uses("test");
+    assert_wrong_as(found.map(drop), "not for a commit");
+    let (found, store, key, first) = with_uses("commit");
+    let one = store.commit(&first, &key, &[], &[]);
+    assert_wrong_as(store.next(&mut found.unwrap(), &one), "not for a test");
 }
 
 #[test]
@@ -675,13 +917,25 @@ fn an_owner_goes_back_only_to_the_list_that_was_left() {
         oid_of(&first),
         digest_of(&first)
     );
-    let accept = |server_key: &str| {
-        let params =
-            format!(r#"{{"commit":{through},"serverKeyOid":"{server_key}","computers":[]}}"#);
-        let request = store.request("accept", r#"{"repoId":"$x"}"#, Some(&list), &params);
+    let accept_at = |server_key: &str, (oid, digest): (String, String)| {
+        let params = format!(
+            r#"{{"commit":{{"oid":"{oid}","digest":"{digest}"}},"serverKeyOid":"{server_key}","computers":[]}}"#
+        );
+        let mut request = store.request("accept", r#"{"repoId":"$x"}"#, Some(&list), &params);
+        map(at(&mut request, "refs")).insert(oid, digest.into());
+        let request = store.put(request);
         let approvals = store.approve(&request, &[OTHER]);
         store.owner_keys((None, &key), (&list, &of), &approvals, "", &[])
     };
+    let this = || (oid_of(&first), digest_of(&first));
+    let accept = |server_key: &str| accept_at(server_key, this());
+    // Those that were accepted at a commit that is not one of these.
+    for oid in [format!("commit_{}", id("other")), oid_of(&first)] {
+        let hash = other_hash(&oid);
+        let elsewhere = accept_at(&key_oid, (oid, hash));
+        let wrong = store.commit(&first, &key, &[&elsewhere], &[]);
+        assert_wrong_as(store.next(&mut chain, &wrong), "accepted at a commit");
+    }
     // Those that were accepted with another key of a server.
     let elsewhere = accept(&format!("server_key_{}", id("other")));
     let wrong = store.commit(&first, &key, &[&elsewhere], &[]);

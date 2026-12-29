@@ -460,6 +460,17 @@ fn keys_fit(map: &Map, find: Find) -> Checked {
     lists_fit(list, Some(left_oid), find)
 }
 
+/// The request that the first keys of an owner accepted the repository with, and the commit in it.
+pub(crate) fn accepted_commit(map: &Map, find: Find) -> Result<(Rc<Record>, String), RecordError> {
+    let request = asked_once(map, find)?.request;
+    let commit = params(fields(&request)?)?.get("commit");
+    let Some(oid) = commit.and_then(|commit| commit.str_field("oid")) else {
+        return invalid("the request has no commit");
+    };
+    let oid = oid.to_owned();
+    Ok((request, oid))
+}
+
 /// The keys in `map` go back to the list that was left with the ones before them. That nothing came
 /// after those is for the chain to tell. Gives the release.
 pub(crate) fn release_fits(map: &Map, find: Find) -> Result<Rc<Record>, RecordError> {

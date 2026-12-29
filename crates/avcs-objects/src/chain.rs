@@ -13,7 +13,7 @@ use avcs_core::value::Map;
 use avcs_core::{Value, compute_digest, compute_oid};
 
 use crate::record::RecordError;
-use crate::relations::{check_relations, release_fits};
+use crate::relations::{accepted_commit, check_relations, release_fits};
 use crate::verify::{
     Find, Record, check_signed, fields, is_null, items, look_up, oid_in, text, verify_record,
 };
@@ -127,14 +127,26 @@ fn check(record: &Value, find: Find) -> Checked {
     verify_record(record, find).map_err(its_own)
 }
 
+/// Whether `map` has the hash `digest` for `oid` in its `refs`.
+fn refers_to(map: &Map, oid: &str, digest: Option<&str>) -> bool {
+    let refs = map.get("refs").and_then(Value::as_obj);
+    digest.is_some() && refs.and_then(|refs| text(refs, oid)) == digest
+}
+
+/// A commit of the chain.
+#[derive(Debug, Clone)]
+struct Place {
+    seq: i64,
+    digest: String,
+}
+
 /// The first commits of a repository up to one of them, which all are right.
 #[derive(Debug, Clone)]
 pub struct Chain {
     repo_id: String,
     view: String,
     founder: String,
-    /// Each commit, and where it is.
-    commits: HashMap<String, i64>,
+    commits: HashMap<String, Place>,
     head: String,
     head_digest: String,
     /// The record with the key that the server signs with.
@@ -142,7 +154,10 @@ pub struct Chain {
     /// The last record about such a key, which can be one that only announces another.
     last_key: String,
     owner_keys: Option<String>,
+    /// What was in the `auth` of any of them.
     auth: HashSet<String>,
+    /// What was in the `changes` of any of them.
+    changes: HashSet<String>,
 }
 
 impl Chain {
@@ -170,6 +185,7 @@ impl Chain {
             last_key: key_oid.to_owned(),
             owner_keys: None,
             auth: HashSet::new(),
+            changes: HashSet::new(),
         };
         let key = chain.record(map, key_oid, "server_key", find)?;
         if key.str_field("step") != Some("first") {
@@ -222,25 +238,32 @@ impl Chain {
         if text(map, "repoId") != Some(&self.repo_id) || text(map, "view") != Some(&self.view) {
             return wrong("it is of another repository or view");
         }
-        let refs = map.get("refs").and_then(Value::as_obj);
         if text(map, "prev") != Some(&self.head)
-            || refs.and_then(|refs| text(refs, &self.head)) != Some(&self.head_digest)
+            || !refers_to(map, &self.head, Some(&self.head_digest))
         {
             return wrong("prev is not the last commit");
         }
-        if map.get("seq").and_then(Value::as_int) != self.commits[&self.head].checked_add(1) {
+        if map.get("seq").and_then(Value::as_int) != self.commits[&self.head].seq.checked_add(1) {
             return wrong("seq is not one more than that of prev");
         }
         let digest = compute_digest("commit", map).map_err(|e| Stop::Wrong(e.to_string()))?;
         // Not copied for each commit: they become large.
-        let all = (take(&mut self.commits), take(&mut self.auth));
-        let mut next = self.clone();
-        (next.commits, next.auth) = (all.0, all.1);
+        let commits = take(&mut self.commits);
+        let (auth, changes) = (take(&mut self.auth), take(&mut self.changes));
+        let mut next = Self {
+            commits,
+            auth,
+            changes,
+            ..self.clone()
+        };
         let done = next.follow(commit, map, digest, find);
         match &done {
             Ok(()) => *self = next,
-            // These two change only at the end of a commit that is right.
-            Err(_) => (self.commits, self.auth) = (next.commits, next.auth),
+            // These change only at the end of a commit that is right.
+            Err(_) => {
+                self.commits = next.commits;
+                (self.auth, self.changes) = (next.auth, next.changes);
+            }
         }
         done
     }
@@ -286,13 +309,32 @@ impl Chain {
         if text(map, "serverKeyOid") != Some(&self.server_key) {
             return wrong("another key than that of the server signed it");
         }
-        self.check_changes(map, find)?;
+        self.check_use(map, "commit", find)?;
+        let changes = self.check_changes(map, find)?;
         let seq = map.get("seq").and_then(Value::as_int).unwrap_or_default();
         self.head = oid_of(commit)?;
-        self.head_digest = digest;
-        self.commits.insert(self.head.clone(), seq);
+        self.head_digest.clone_from(&digest);
+        self.commits
+            .insert(self.head.clone(), Place { seq, digest });
         self.auth.extend(new);
+        self.changes.extend(changes);
         Ok(())
+    }
+
+    /// Whether the key of the server, which `map` is signed with, is for a `what`.
+    fn check_use(&self, map: &Map, what: &str, find: Find) -> Checked {
+        let key = look_up(map, &self.server_key, "server_key", find).map_err(its_own)?;
+        let mut uses = items(fields(&key).map_err(its_own)?, "uses").iter();
+        match uses.any(|is| is.as_str() == Some(what)) {
+            true => Ok(()),
+            false => wrong(format!("the key of the server is not for a {what}")),
+        }
+    }
+
+    /// Whether `map` has the hash of the commit `oid`, which is one of these.
+    fn refers_to_commit(&self, map: &Map, oid: &str) -> bool {
+        let place = self.commits.get(oid);
+        refers_to(map, oid, place.map(|place| place.digest.as_str()))
     }
 
     fn follow_key(&mut self, oid: &str, key: &Map, find: Find) -> Checked {
@@ -353,47 +395,97 @@ impl Chain {
             fits => fits,
         };
         fits.map_err(its_own)?;
+        if self.owner_keys.is_none() {
+            // Later ones follow these, and what they were approved for says no commit.
+            let (request, at) = accepted_commit(keys, find).map_err(its_own)?;
+            if !self.refers_to_commit(fields(&request).map_err(its_own)?, &at) {
+                return wrong(format!(
+                    "{oid} was accepted at a commit that is not before this"
+                ));
+            }
+        }
         self.owner_keys = Some(oid.to_owned());
         Ok(())
     }
 
-    /// The changes, what was said about them, and that they were tested together.
-    fn check_changes(&self, map: &Map, find: Find) -> Checked {
+    /// The changes, what was said about them, and that they were tested together. Gives the oids of
+    /// the changes.
+    fn check_changes(&self, map: &Map, find: Find) -> Result<HashSet<String>, Stop> {
         let oids = |name| items(map, name).iter().filter_map(Value::as_str);
+        let refs = map.get("refs").and_then(Value::as_obj);
+        // Whether `of` and the commit mean the same record.
+        let is_same = |of: &Map, oid: &str| {
+            let digest = refs.and_then(|refs| text(refs, oid));
+            refers_to(of, oid, digest)
+        };
+        let mut changes = HashSet::new();
         for oid in oids("changes") {
-            let change = self.record(map, oid, "change", find)?;
-            let base = change.str_field("baseCommit").unwrap_or_default();
-            if !self.commits.contains_key(base) {
+            if self.changes.contains(oid) || !changes.insert(oid.to_owned()) {
+                return wrong(format!("{oid} was in changes before"));
+            }
+            let found = self.record(map, oid, "change", find)?;
+            let change = fields(&found).map_err(its_own)?;
+            if text(change, "view") != Some(&self.view) {
+                return wrong(format!("{oid} is for another view"));
+            }
+            let base = text(change, "baseCommit").unwrap_or_default();
+            if !self.refers_to_commit(change, base) {
                 return wrong(format!("{oid} began with a commit that is not before this"));
             }
         }
+        // The change that a record is about, which has to be one of these.
+        let about = |oid: &str, found: &Map| match text(found, "changeOid") {
+            Some(of) if changes.contains(of) && is_same(found, of) => Ok(of.to_owned()),
+            _ => wrong(format!(
+                "{oid} is about a change that is not of this commit"
+            )),
+        };
         let mut verified = HashSet::new();
         for oid in oids("verifications") {
             let found = self.record(map, oid, "verification", find)?;
-            verified.extend(found.str_field("changeOid").map(str::to_owned));
+            let found = fields(&found).map_err(its_own)?;
+            let of = about(oid, found)?;
+            if text(found, "verdict") == Some("ok") {
+                verified.insert(of);
+            }
         }
         if let Some(oid) = oids("changes").find(|oid| !verified.contains(*oid)) {
             return wrong(format!("nobody verified {oid}"));
         }
         for oid in oids("testChanges") {
-            self.record(map, oid, "test_change", find)?;
+            let found = self.record(map, oid, "test_change", find)?;
+            let found = fields(&found).map_err(its_own)?;
+            self.check_signer(oid, found)?;
+            about(oid, found)?;
         }
         if is_null(map, "testRun") {
-            return Ok(());
+            return Ok(changes);
         }
         let oid = oid_in(map, "testRun", "test_run").map_err(its_own)?;
         let found = self.record(map, oid, "test_run", find)?;
-        check_relations(&found, find).map_err(its_own)?;
         let run = fields(&found).map_err(its_own)?;
+        self.check_signer(oid, run)?;
+        self.check_use(map, "test", find)?;
+        check_relations(&found, find).map_err(its_own)?;
         let is_of_this = text(run, "baseCommit") == Some(&self.head)
-            && ["changes", "treeOid"]
+            && self.refers_to_commit(run, &self.head)
+            && ["changes", "treeOid", "treeDigest"]
                 .iter()
-                .all(|name| run.get(*name) == map.get(*name));
+                .all(|name| run.get(*name) == map.get(*name))
+            && oids("changes").all(|oid| is_same(run, oid));
         let wanted = [("scope", "all"), ("purpose", "land"), ("result", "pass")];
         let has_passed = wanted.iter().all(|(name, is)| text(run, name) == Some(is));
         match is_of_this && has_passed {
-            true => Ok(()),
+            true => Ok(changes),
             false => wrong("testRun is not a test of all of this that passed"),
+        }
+    }
+
+    /// Whether the key that the server has now signed `found`, and no computer.
+    fn check_signer(&self, oid: &str, found: &Map) -> Checked {
+        match text(found, "serverKeyOid") == Some(&self.server_key) {
+            true => Ok(()),
+            false => wrong(format!("another key than that of the server signed {oid}")),
         }
     }
 
