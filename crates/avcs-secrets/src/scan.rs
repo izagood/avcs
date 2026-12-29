@@ -12,32 +12,41 @@ pub struct Span {
 }
 
 /// Everything in `text`, in order and without overlaps. Of two that overlap, the one with the
-/// surer reason stays.
-pub fn spans(text: &[u8]) -> Vec<Span> {
-    let mut all = Vec::new();
-    forms::find(text, &mut all);
-    let blocks = forms::open_blocks(text);
-    random::find(text, &blocks, &mut all);
-    personal::find(text, &mut all);
-    all.sort_by_key(|span| (span.why, span.start));
-    let mut kept: Vec<Span> = Vec::with_capacity(all.len());
-    // Those with the same reason are in order, so each group is put in at once.
-    for group in all.chunk_by(|a, b| a.why == b.why) {
-        let known = kept.len();
-        let mut at = 0;
-        for span in group {
-            while at < known && kept[at].end <= span.start {
-                at += 1;
+/// surer reason stays. `name` is the name that the whole text is given to, if it has one.
+///
+/// Nothing is kept here, so a text with many finds takes no more memory than one with few.
+pub fn spans<'t>(text: &'t [u8], name: Option<&str>) -> impl Iterator<Item = Span> + 't {
+    let sure = over(forms::find(text), random::find(text, name));
+    over(sure, personal::find(text))
+}
+
+/// The spans of both, in order, without those of `second` that overlap another.
+fn over(
+    first: impl Iterator<Item = Span>,
+    second: impl Iterator<Item = Span>,
+) -> impl Iterator<Item = Span> {
+    let (mut first, mut second) = (first.peekable(), second.peekable());
+    let mut done = 0;
+    std::iter::from_fn(move || {
+        let next = loop {
+            let Some(two) = second.peek() else {
+                break first.next();
+            };
+            if two.start < done {
+                second.next();
+                continue;
             }
-            let is_free = at == known || span.end <= kept[at].start;
-            let last = kept[known..].last();
-            if is_free && last.is_none_or(|last| last.end <= span.start) {
-                kept.push(*span);
+            match first.peek() {
+                Some(one) if one.end <= two.start => break first.next(),
+                Some(one) if one.start < two.end => {
+                    second.next();
+                }
+                _ => break second.next(),
             }
-        }
-        kept.sort_by_key(|span| span.start);
-    }
-    kept
+        };
+        done = next.map_or(done, |span| span.end);
+        next
+    })
 }
 
 /// Where the run of bytes from `from` ends that `is` holds for.

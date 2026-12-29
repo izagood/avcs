@@ -38,6 +38,8 @@ fn miss() {
     const LOWER: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
     const ALNUM: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     const BASE64: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/";
+    const SIGNS: &[u8] =
+        b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#%^&*_-+";
     let mut made = Made(0x5eed_5eed_5eed_5eed);
     let mut tell = |what: &str, make: &mut dyn FnMut(&mut Made) -> String| {
         let missed = (0..EACH).filter(|_| in_bytes(make(&mut made).as_bytes()).is_empty());
@@ -55,7 +57,7 @@ fn miss() {
             m.text(LOWER, len)
         });
     }
-    for len in [16, 20, 32] {
+    for len in [8, 10, 12, 15, 16, 20, 32] {
         tell(&format!("{len} of base62, named"), &mut |m| {
             format!("api_key = \"{}\"", m.text(ALNUM, len))
         });
@@ -71,9 +73,15 @@ fn miss() {
             format!("api_key = \"{}\"", m.text(b"0123456789abcdef", len))
         });
     }
-    tell("12 of base62, named", &mut |m| {
-        format!("password = \"{}\"", m.text(ALNUM, 12))
-    });
+    for len in [8, 12, 15] {
+        tell(&format!("{len} of base62 and signs, named"), &mut |m| {
+            format!("password = \"{}\"", m.text(SIGNS, len))
+        });
+        tell(
+            &format!("{len} of base62, named in a line of its own"),
+            &mut |m| format!("API_KEY={}\n", m.text(ALNUM, len)),
+        );
+    }
     tell("a key with a form (GitHub)", &mut |m| {
         format!("gh{}{}", "p_", m.text(ALNUM, 36))
     });
@@ -99,7 +107,7 @@ fn miss() {
 
 fn scan(mut left: Vec<PathBuf>) {
     let (mut files, mut bytes, mut took) = (0, 0, Duration::ZERO);
-    let mut counts: BTreeMap<Why, (usize, usize)> = BTreeMap::new();
+    let mut counts: BTreeMap<Option<Why>, (usize, usize)> = BTreeMap::new();
     let mut slowest = (Duration::ZERO, PathBuf::new());
     while let Some(path) = left.pop() {
         let Ok(kind) = std::fs::symlink_metadata(&path) else {
@@ -123,9 +131,12 @@ fn scan(mut left: Vec<PathBuf>) {
         files += 1;
         bytes += read.len();
         let mut seen = Vec::new();
-        for one in found {
+        let count = counts.entry(None).or_default();
+        count.0 += found.more;
+        count.1 += usize::from(found.more > 0);
+        for one in found.told {
             println!("{}: {one}", path.display());
-            let count = counts.entry(one.why).or_default();
+            let count = counts.entry(Some(one.why)).or_default();
             count.0 += 1;
             if !seen.contains(&one.why) {
                 seen.push(one.why);
@@ -139,6 +150,7 @@ fn scan(mut left: Vec<PathBuf>) {
         slowest.1.display()
     );
     for (why, (all, of)) in counts {
+        let why = why.map_or("more, not told".into(), |why| why.to_string());
         eprintln!("{all:6} in {of:5} files: {why}");
     }
 }

@@ -3,23 +3,32 @@
 use crate::Why;
 use crate::scan::{Span, is_start, run, run_back};
 
-/// Add every phone number and mail address in `text`.
-pub fn find(text: &[u8], found: &mut Vec<Span>) {
+/// Every phone number and mail address in `text`.
+pub fn find(text: &[u8]) -> impl Iterator<Item = Span> {
     let mut at = 0;
-    while at < text.len() {
-        let span = match text[at] {
-            b'@' => mail(text, at),
-            b'0'..=b'9' | b'+' | b'(' => phone(text, at),
-            _ => None,
-        };
-        at = match (&span, text[at].is_ascii_digit()) {
-            (Some(span), _) => span.end,
-            // Not from the middle of a number.
-            (None, true) => run(text, at, |b| b.is_ascii_digit()),
-            (None, false) => at + 1,
-        };
-        found.extend(span);
-    }
+    std::iter::from_fn(move || {
+        let mut found = None;
+        while found.is_none() && at < text.len() {
+            (found, at) = at_byte(text, at);
+        }
+        found
+    })
+}
+
+/// What is at `at`, and where to go on.
+fn at_byte(text: &[u8], at: usize) -> (Option<Span>, usize) {
+    let span = match text[at] {
+        b'@' => mail(text, at),
+        b'0'..=b'9' | b'+' | b'(' => phone(text, at),
+        _ => None,
+    };
+    let next = match (&span, text[at].is_ascii_digit()) {
+        (Some(span), _) => span.end,
+        // Not from the middle of a number.
+        (None, true) => run(text, at, |b| b.is_ascii_digit()),
+        (None, false) => at + 1,
+    };
+    (span, next)
 }
 
 /// The address around the `@` at `at`.
