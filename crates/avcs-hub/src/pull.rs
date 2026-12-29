@@ -1,6 +1,6 @@
 //! Getting objects from a hub.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use avcs_core::{CoreError, Value, assert_interop_safe, base64, compute_oid};
 use avcs_objects::{AnyObject, Operation};
@@ -14,7 +14,7 @@ use serde_json::{Value as Json, json};
 
 use crate::client::{Does, LISTS, OBJECTS, Request, SMALL, is_too_much};
 use crate::oids::{Oids, is_oid, type_of};
-use crate::push::{arrange, read, staying};
+use crate::push::{arrange, keys_in_refs, places_of_keys, read, staying};
 use crate::{Hub, HubError};
 
 /// How far each hub was read, by address. The reference implementation uses the same file.
@@ -128,7 +128,7 @@ impl Hub {
         again.extend(uncounted.map_err(HubError::Redactions)?);
         again.retain(|oid| is_oid(oid));
         fetch.get_all(again.into_iter().collect())?;
-        for oid in &fetch.waiting {
+        for oid in fetch.waiting.keys() {
             if !store.has(oid)? {
                 lacking.insert(oid.clone());
             }
@@ -160,7 +160,7 @@ impl Hub {
         } = fetch;
         came.missing = lacking
             .into_iter()
-            .filter(|oid| !came.is_unusable.contains(oid) && !waiting.contains(oid))
+            .filter(|oid| !came.is_unusable.contains(oid) && !waiting.contains_key(oid))
             .collect();
         Ok(Pulled {
             pulled: came.pulled,
@@ -168,7 +168,7 @@ impl Hub {
             max_lamport: came.max_lamport,
             withheld: came.withheld.into_iter().collect(),
             unusable: came.is_unusable.into_iter().collect(),
-            unchecked: waiting.into_iter().collect(),
+            unchecked: waiting.into_keys().collect(),
             missing: came.missing,
             unreadable: came.unreadable,
             redactions,
@@ -487,13 +487,22 @@ struct Fetch<'a> {
     at_once: usize,
     /// Whether a membership came that was not here.
     members_came: bool,
-    /// How many records came that others are checked with.
-    keys_came: usize,
+    /// The records that came since the last time [`get_all`](Self::get_all) asked, and that others
+    /// are checked with.
+    keys_came: HashSet<String>,
     /// The records that came before the one that it takes to check them.
-    waiting: BTreeSet<String>,
+    waiting: BTreeMap<String, Waits>,
     /// What was asked for and did not come, or not in a form that can be stored.
     lacking: BTreeSet<String>,
     came: Came,
+}
+
+/// What a record waits for.
+struct Waits {
+    /// The record that was found to be missing.
+    key: String,
+    /// All that it refers to and that it may be checked with.
+    needs: Vec<String>,
 }
 
 /// What an object from the hub is.
@@ -533,17 +542,19 @@ impl<'a> Fetch<'a> {
             batch,
             at_once: at_once.max(1),
             members_came: false,
-            keys_came: 0,
-            waiting: BTreeSet::new(),
+            keys_came: HashSet::new(),
+            waiting: BTreeMap::new(),
             lacking: BTreeSet::new(),
             came: Came::default(),
         }
     }
 
-    /// Get `wanted`, and then those that could not be checked again, as long as something comes that
-    /// they may have waited for.
+    /// Get `wanted`, and then those again that could not be checked, if what they waited for came.
+    ///
+    /// Only what came tells what a record needs. So the second time each is asked for after those
+    /// that it needs, and there is a third time only if the hub gives them in another order.
     fn get_all(&mut self, mut wanted: Vec<String>) -> Result<(), HubError> {
-        loop {
+        while !wanted.is_empty() {
             // Memberships decide which copy of the rest is the better one.
             wanted.sort_by_key(|oid| match type_of(oid) {
                 "membership" => 0,
@@ -551,13 +562,34 @@ impl<'a> Fetch<'a> {
                 "redaction" => 3,
                 _ => 2,
             });
-            let before = self.keys_came;
+            self.keys_came.clear();
             self.get(wanted)?;
-            if self.keys_came == before || self.waiting.is_empty() {
-                return Ok(());
-            }
-            wanted = self.waiting.iter().cloned().collect();
+            wanted = self.ready()?;
         }
+        Ok(())
+    }
+
+    /// Those of the waiting records that can be stored now, as far as can be told: what they wait
+    /// for came after them, or is one of these itself. Each comes after those that it needs.
+    fn ready(&self) -> Result<Vec<String>, HubError> {
+        let mut waiters: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (oid, waits) in &self.waiting {
+            waiters.entry(&waits.key).or_default().push(oid);
+        }
+        let mut came: Vec<&str> = self.keys_came.iter().map(String::as_str).collect();
+        let mut ready = Vec::new();
+        while let Some(key) = came.pop() {
+            // Each waits for one, so none is found twice.
+            let found = waiters.remove(key).unwrap_or_default();
+            ready.extend(found.iter().map(|oid| (*oid).to_owned()));
+            came.extend(found);
+        }
+        let places = places_of_keys(&ready, |oid| {
+            let waits = self.waiting.get(oid);
+            Ok(waits.map(|w| w.needs.clone()).unwrap_or_default())
+        })?;
+        ready.sort_by_cached_key(|oid| (places.get(oid).copied(), oid.clone()));
+        Ok(ready)
     }
 
     /// Get `wanted`, in this order.
@@ -673,8 +705,9 @@ impl<'a> Fetch<'a> {
             self.waiting.remove(&put.oid);
             match &put.refused {
                 None => {}
-                Some(Refusal::Missing(_)) => {
-                    self.waiting.insert(put.oid.clone());
+                Some(Refusal::Missing(key)) => {
+                    let (key, needs) = (key.clone(), keys_in_refs(obj));
+                    self.waiting.insert(put.oid.clone(), Waits { key, needs });
                     continue;
                 }
                 // Not what its name says, as far as can be told here.
@@ -692,7 +725,9 @@ impl<'a> Fetch<'a> {
             let kind = type_of(&put.oid);
             let is_new = put.replaced || !put.existed;
             self.members_came |= kind == "membership" && is_new;
-            self.keys_came += usize::from(is_used_to_check(kind) && is_new);
+            if is_used_to_check(kind) && is_new {
+                self.keys_came.insert(put.oid.clone());
+            }
             if kind == "operation" {
                 let lamport = obj.get("lamport").and_then(Value::as_int).unwrap_or(0);
                 self.came.max_lamport = self.came.max_lamport.max(lamport);

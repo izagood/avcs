@@ -876,6 +876,91 @@ fn records_are_taken_from_a_hub_in_any_order() {
     }
 }
 
+/// What was asked for in each request for objects.
+fn fetched(fake: &Fake) -> Vec<Vec<String>> {
+    let asked = fake.asked().into_iter();
+    asked
+        .filter(|a| a.is("POST /objects/fetch"))
+        .map(|a| serde_json::from_value(a.json()["oids"].clone()).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_long_row_of_records_is_asked_for_twice_at_most() {
+    for (n, at_once) in [(1000, 512), (200, 16)] {
+        let mut all = row_of_keys(n);
+        // The order of a hub that lists its objects by oid.
+        all.sort_by(|a, b| oid(a).cmp(oid(b)));
+        let fake = Fake::new(holding(all.clone()));
+        let dir = Dir::new();
+        let store = dir.store();
+        let options = PullOptions {
+            at_once,
+            ..PullOptions::default()
+        };
+        let done = fake.hub(None).pull(&store, &options).unwrap();
+        assert_eq!((done.pulled, done.unchecked.count), (all.len(), 0));
+        assert!(done.unusable.is_empty() && done.missing.is_empty());
+
+        let requests = fetched(&fake);
+        let records: usize = requests.iter().map(Vec::len).sum();
+        println!("{n} records: {} requests for {records}", requests.len());
+        assert!(requests.len() <= 2 * all.len().div_ceil(at_once));
+        let mut times = HashMap::new();
+        for oid in requests.into_iter().flatten() {
+            *times.entry(oid).or_insert(0) += 1;
+        }
+        assert!(times.values().all(|n| *n <= 2));
+    }
+}
+
+#[test]
+fn only_what_can_be_stored_now_is_asked_for_a_second_time() {
+    let (row, other) = (row_of_keys(4), row_of_keys(2));
+    // The first record of the other row is not there, so nothing helps the rest of that.
+    let rest = &other[1..];
+    let all: Vec<Json> = row.iter().rev().chain(rest).cloned().collect();
+    let fake = Fake::new(holding(all));
+    let dir = Dir::new();
+    let options = PullOptions {
+        at_once: 1,
+        ..PullOptions::default()
+    };
+    let done = fake.hub(None).pull(&dir.store(), &options).unwrap();
+    assert_eq!((done.pulled, done.unchecked.count), (row.len(), rest.len()));
+    let asked: Vec<String> = fetched(&fake).concat();
+    let (first, second) = asked.split_at(row.len() + rest.len());
+    assert_eq!(places(&other, first).len(), rest.len());
+    // Each after the one that it needs.
+    let expected: Vec<&str> = row[1..].iter().map(oid).collect();
+    assert_eq!(second, expected);
+}
+
+#[test]
+fn what_others_are_checked_with_is_asked_for_first() {
+    let key = generate_keypair().unwrap();
+    let text = blob("a");
+    let all = vec![
+        redaction(&text, None),
+        text,
+        server_key(None, &key),
+        membership("human:a", &key, "admin", None),
+    ];
+    let fake = Fake::new(holding(all));
+    let dir = Dir::new();
+    let options = PullOptions {
+        at_once: 1,
+        ..PullOptions::default()
+    };
+    fake.hub(None).pull(&dir.store(), &options).unwrap();
+    let asked = fetched(&fake).concat();
+    let kinds: Vec<&str> = asked[..4]
+        .iter()
+        .map(|oid| oid.rsplit_once('_').unwrap().0)
+        .collect();
+    assert_eq!(kinds, ["membership", "server_key", "blob", "redaction"]);
+}
+
 #[test]
 fn a_record_whose_key_does_not_come_is_asked_for_again() {
     let row = row_of_keys(2);
