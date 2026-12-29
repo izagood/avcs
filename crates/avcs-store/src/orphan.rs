@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 use crate::condition::{Condition, condition};
 use crate::error::AtPath;
 use crate::fsio::{Swapped, is_taken, mkdir, names, read_opt};
-use crate::leftovers::{needs_roots, remove};
+use crate::leftovers::{needs_roots, needs_signature, remove};
 use crate::oid::is_oid;
 use crate::pack::{pack_number, records};
 use crate::salvage::DAMAGED;
@@ -129,10 +129,15 @@ impl ObjectStore {
                 continue;
             }
             let is_damaged = matches!(here, Condition::Damaged(_));
+            if is_damaged && !needs_signature(oid) {
+                continue;
+            }
             if !self.roots.is_empty() && (is_damaged || judge.prefers(oid, raw, &there)?) {
                 return Ok(Orphan::Unique);
             }
-            all = Orphan::Undecided;
+            if self.roots.is_empty() || needs_signature(oid) {
+                all = Orphan::Undecided;
+            }
         }
         Ok(all)
     }

@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use avcs_core::{MAX_WEIGHT, Value};
 use serde::Serialize;
 
+use crate::leftovers::needs_signature;
 use crate::membership::endorsement;
 use crate::store::{CHUNK, Judge, Prepared, decode_object};
 use crate::{ObjectStore, StoreError};
@@ -90,8 +91,8 @@ struct Look {
 }
 
 impl ObjectStore {
-    /// Compare all copies that the packs and the loose files have of each object that needs a
-    /// signature, and see to it that the best one is read: by the same rules as when a copy is
+    /// Compare all copies that the packs and the loose files have of each object that may have
+    /// a signature, and see to it that the best one is read: by the same rules as when a copy is
     /// stored again, see [`put`](Self::put). The others stay in their packs.
     ///
     /// Give the store its root keys first, by [`with_roots`](Self::with_roots); without them this
@@ -186,7 +187,7 @@ impl ObjectStore {
         }
     }
 
-    /// The objects that need a signature and may be stored more than once.
+    /// The objects that may have a signature and may be stored more than once.
     pub(crate) fn with_several_copies(&self) -> Result<BTreeSet<String>, StoreError> {
         let mut oids = self.packed_repeatedly()?;
         oids.extend(self.covering()?);
@@ -225,7 +226,7 @@ impl ObjectStore {
             Ok(value) => judge.confirms(oid, &value),
             Err(_) => Ok(false),
         };
-        look.lost = lost && !confirmed(&best)?;
+        look.lost = needs_signature(oid) && lost && !confirmed(&best)?;
         if look.lost && seen_is_lost {
             // In its place, one without a confirmed signature would hide that there was damage.
             look.better = None;

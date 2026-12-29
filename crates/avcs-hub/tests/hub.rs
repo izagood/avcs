@@ -541,6 +541,103 @@ fn copies_that_do_not_count_are_asked_for_again() {
     assert_eq!(store.get(oid(&op)).unwrap(), Value::from(op));
 }
 
+/// An intent and a session, each without a signature, with one of an unknown key, and with the one of
+/// `key`. The key is written in the signature.
+fn older_copies(key: &Keypair) -> [[Json; 3]; 2] {
+    let other = generate_keypair().unwrap();
+    [
+        json!({ "type": "intent", "title": "t", "owner": "human:x" }),
+        json!({ "type": "session", "actor": { "kind": "human", "id": "human:x" } }),
+    ]
+    .map(|body| {
+        [None, Some(&other), Some(key)]
+            .map(|key| object(body.clone(), key.map(|key| (key.public_key.as_str(), key))))
+    })
+}
+
+#[test]
+fn a_signed_intent_or_session_is_taken_from_a_hub_for_one_that_is_not() {
+    let g = Governed::new();
+    for [none, unknown, right] in older_copies(&g.admin) {
+        for (here, there, replaced) in [
+            (&none, &right, 1),
+            (&unknown, &right, 1),
+            (&right, &none, 0),
+            (&right, &unknown, 0),
+            (&none, &none, 0),
+        ] {
+            let dir = Dir::new();
+            let store = g.store(&dir);
+            store.put(&g.member().into()).unwrap();
+            store.put(&here.clone().into()).unwrap();
+            let fake = Fake::new(holding(vec![g.member(), there.clone()]));
+            assert_eq!(pull(&fake, &store).unwrap().replaced, replaced);
+            let kept = if replaced == 1 { there } else { here };
+            assert_eq!(store.get(oid(here)).unwrap(), Value::from(kept.clone()));
+        }
+        // Without a signature it comes like before, and is not asked for twice.
+        let dir = Dir::new();
+        let store = g.store(&dir);
+        let fake = Fake::new(holding(vec![g.member(), none.clone()]));
+        assert_eq!(pull(&fake, &store).unwrap().pulled, 2);
+        assert_eq!(store.get(oid(&none)).unwrap(), Value::from(none.clone()));
+        let asked = fake.asked();
+        let asked = asked.iter().filter(|a| a.path == "/objects/fetch");
+        assert_eq!(asked.filter(|a| a.body.contains(oid(&none))).count(), 1);
+    }
+}
+
+#[test]
+fn intents_and_sessions_are_asked_for_again_when_their_signer_becomes_a_member() {
+    let g = Governed::new();
+    for [_, unknown, right] in older_copies(&g.admin) {
+        let dir = Dir::new();
+        let store = g.store(&dir);
+        store.put(&unknown.into()).unwrap();
+        // The hub names only the membership anew.
+        let base = holding(vec![g.member(), right.clone()]);
+        let member = g.member();
+        let fake = Fake::new(move |asked| match asked.path.starts_with("/sync") {
+            true => ok(json!({ "oids": [member["oid"]], "cursor": 2 })),
+            false => base(asked),
+        });
+        assert_eq!(pull(&fake, &store).unwrap().replaced, 1);
+        assert_eq!(store.get(oid(&right)).unwrap(), Value::from(right));
+    }
+}
+
+#[test]
+fn a_signed_intent_or_session_is_taken_from_a_store_for_one_that_is_not() {
+    let g = Governed::new();
+    for [none, unknown, right] in older_copies(&g.admin) {
+        for (here, there, is_better) in [
+            (&none, &right, true),
+            (&unknown, &right, true),
+            (&right, &none, false),
+            (&right, &unknown, false),
+            (&none, &none, false),
+        ] {
+            let (from, to) = (Dir::new(), Dir::new());
+            let (other, store) = (from.store(), g.store(&to));
+            store.put(&g.member().into()).unwrap();
+            store.put(&here.clone().into()).unwrap();
+            other.put(&there.clone().into()).unwrap();
+            for _ in 0..2 {
+                let done = pull_from_store(&store, &other).unwrap();
+                assert_eq!((done.copied, done.damaged.count), (0, 0));
+                let kept = if is_better { there } else { here };
+                assert_eq!(store.get(oid(here)).unwrap(), Value::from(kept.clone()));
+            }
+        }
+        // What is not here comes without a signature, too.
+        let (from, to) = (Dir::new(), Dir::new());
+        let (other, store) = (from.store(), g.store(&to));
+        other.put(&none.clone().into()).unwrap();
+        assert_eq!(pull_from_store(&store, &other).unwrap().copied, 1);
+        assert_eq!(store.get(oid(&none)).unwrap(), Value::from(none));
+    }
+}
+
 #[test]
 fn refs_have_to_name_what_they_are_for() {
     let policy = object(json!({ "type": "policy", "rules": [] }), None);

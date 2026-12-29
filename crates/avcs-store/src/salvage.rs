@@ -11,7 +11,7 @@ use crate::condition::{Condition, condition, is_evicted, object_in};
 use crate::error::AtPath;
 use crate::fsck::misplaced;
 use crate::fsio::{is_taken, mkdir, random, read_opt, read_text};
-use crate::leftovers::needs_roots;
+use crate::leftovers::needs_signature;
 use crate::lock::LockGuard;
 use crate::oid::{has_type, is_oid};
 use crate::orphan::{Identity, Orphan, Vacated};
@@ -397,7 +397,7 @@ impl ObjectStore {
         for (oid, place) in doubtful {
             let raw = place.and_then(|(offset, length)| at(offset, length));
             if let Some(raw) = raw.filter(|raw| condition(&oid, raw) == Condition::Good)
-                && (!needs_roots(&oid) || judge.confirms(&oid, &decode_object(raw, &oid)?)?)
+                && (!needs_signature(&oid) || judge.confirms(&oid, &decode_object(raw, &oid)?)?)
             {
                 remains.good.push((oid, raw.to_owned()));
                 continue;
@@ -478,7 +478,7 @@ impl ObjectStore {
             done.missing.push(oid.to_owned());
             return Ok(false);
         }
-        if !needs_roots(oid) {
+        if !needs_signature(oid) {
             return Ok(true);
         }
         for raw in &copies {

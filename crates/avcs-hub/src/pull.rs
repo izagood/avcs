@@ -39,6 +39,9 @@ const SIGNED: [&str; 7] = [
     "promotion",
 ];
 
+/// What counts without a signature, and may come again with a right one.
+const MAY_BE_SIGNED: [&str; 2] = ["intent", "session"];
+
 /// How to pull.
 #[derive(Debug, Clone)]
 pub struct PullOptions {
@@ -320,12 +323,38 @@ pub struct Copied {
     pub redactions: Redactions,
 }
 
-/// Get what `store` lacks from the store `other`, then apply the redactions. Private operations stay
+/// Whether `other` may have a better copy of `oid`, which is in both stores, if that is an intent or
+/// a session. Storing it tells.
+fn may_be_better(
+    store: &ObjectStore,
+    other: &ObjectStore,
+    admins: Option<&Admins>,
+    oid: &str,
+) -> Result<bool, HubError> {
+    if !MAY_BE_SIGNED.contains(&type_of(oid)) {
+        return Ok(false);
+    }
+    let here = read(store, oid)?;
+    if let (Some(obj), Some(admins)) = (&here, admins)
+        && admins.is_settled(oid, obj)
+    {
+        return Ok(false);
+    }
+    let there = read(other, oid)?.filter(|obj| obj.get("sig").is_some());
+    Ok(there.is_some() && there != here)
+}
+
+/// Get what `store` lacks from the store `other`, and the signatures of intents and sessions that are
+/// better there, then apply the redactions. Private operations stay
 /// there, with the content that nothing else names, and so do refs.
 pub fn pull_from_store(store: &ObjectStore, other: &ObjectStore) -> Result<Copied, HubError> {
     let mut lacks = Vec::new();
+    let admins = match Admins::load(store) {
+        Err(StoreError::Corrupt { .. }) => None,
+        admins => Some(admins?),
+    };
     for oid in other.list_oids(None)? {
-        if !store.has(&oid)? {
+        if !store.has(&oid)? || may_be_better(store, other, admins.as_ref(), &oid)? {
             lacks.push(oid);
         }
     }
@@ -407,14 +436,19 @@ fn uncounted(
         // Without a root nobody can tell which copy is the better one.
         return Ok(Vec::new());
     }
+    let named: HashSet<String> = held.into_iter().collect();
     let look = match members_came {
         true => store.list_oids(None)?,
-        false => held,
+        false => named.iter().cloned().collect(),
     };
     for oid in look {
-        if SIGNED.contains(&type_of(&oid)) {
+        let counts_unsigned = MAY_BE_SIGNED.contains(&type_of(&oid));
+        if counts_unsigned || SIGNED.contains(&type_of(&oid)) {
             match store.get(&oid) {
-                Ok(obj) if admins.voucher(&oid, &obj).is_some() => {}
+                Ok(obj) if admins.is_settled(&oid, &obj) => {}
+                // Any signature would have taken the place of none, so the hub had none either.
+                Ok(obj) if counts_unsigned && obj.get("sig").is_none() && !named.contains(&oid) => {
+                }
                 Ok(_) | Err(StoreError::Corrupt { .. }) => again.push(oid),
                 Err(StoreError::NotFound(_)) => {}
                 Err(e) => return Err(e),
