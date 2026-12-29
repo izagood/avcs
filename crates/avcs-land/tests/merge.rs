@@ -1070,6 +1070,25 @@ fn the_targets_of_links_have_so_many_names_and_no_more() {
 }
 
 #[test]
+fn a_target_that_leads_outside_counts_where_a_change_begins() {
+    let s = Store::default();
+    // Out of the folder at once, with 1,000 names.
+    let out = s.link(&("../".repeat(999) + "a"));
+    let names: Vec<String> = (0..MOST_LINK_NAMES / 1000).map(|n| n.to_string()).collect();
+    let within: Vec<_> = names.iter().map(|n| (n.as_str(), out.clone())).collect();
+    let beyond = [&within[..], &[("one", s.link(".."))]].concat();
+    let remove = |links: Files| {
+        let kept = [("f", s.file("f"))];
+        let paths: Vec<&str> = links.iter().map(|(path, _)| *path).collect();
+        let change = s.change(&[links, &kept].concat(), &kept, step(&[], &paths));
+        merge(&s, &[links, &kept].concat(), &[], &change).0
+    };
+    assert_eq!(remove(&within), Outcome::Merged);
+    let refused = remove(&beyond);
+    assert!(is_invalid(&refused), "{refused:?}");
+}
+
+#[test]
 fn links_far_down_that_lead_through_each_other_are_counted_together() {
     let s = Store::default();
     let folder = "d/".repeat(100);
