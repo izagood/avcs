@@ -280,7 +280,7 @@ impl By {
 fn why_not(e: CaptureError) -> CliError {
     let then = match &e {
         CaptureError::Evicted { .. } => {
-            "change or delete the file, or get what is there instead with `avcs checkout --force`"
+            "change or delete the file. If it is in the view, `avcs checkout --force` gets what is there instead, and gives up every other change that is not committed"
         }
         CaptureError::AllGone { .. } => {
             "get the files with `avcs checkout`, or say that you mean it with --allow-mass-delete"
@@ -440,7 +440,8 @@ pub fn export_to(
     Ok(())
 }
 
-/// Tell about files of the view that are not there. The command has failed then.
+/// Tell about files of the view that are not there, for which the command has failed, and about
+/// those that still hold what was redacted.
 pub fn tell(written: &Written, output: &mut Output) {
     let mut say = |paths: &[String], why: &str| {
         if !paths.is_empty() {
@@ -454,6 +455,14 @@ pub fn tell(written: &Written, output: &mut Output) {
         &written.same_place,
         "this file system takes the path for that of another file of the view",
     );
+    if !written.redacted.is_empty() {
+        output.note(format!(
+            "{} file(s) still hold content that was redacted, and were left as they are: {}",
+            written.redacted.len(),
+            some(&written.redacted).join(", ")
+        ));
+        output.note_more("--force replaces them with what the repo has now.");
+    }
     if let Some(first) = written.in_shared.first() {
         output.note(format!(
             "{} recorded file(s) live inside a shared path and were NOT written (e.g. {first}).",

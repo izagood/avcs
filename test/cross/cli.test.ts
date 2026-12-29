@@ -2831,7 +2831,7 @@ const governed = async () => {
   const one = await put("one.txt", "1\n", [], { actor: { kind: "human", id: "human:x" } }, "a\u001b[2J\nb");
   const two = await put("two.txt", "2\n", [one], { actor: { kind: "human", id: "human:x" } });
   const state = async (): Promise<unknown> => [(await repo.store.listOids()).sort(), await repo.store.listRefs()];
-  return { dir: s.dir, home, repo, go, ok, good, one, two, state };
+  return { dir: s.dir, home, root, repo, go, ok, good, one, two, state };
 };
 
 test("promote 는 세지 않는 작업을 보여 주고, reviewer 가 서명하면 세게 한다", async () => {
@@ -2959,6 +2959,75 @@ test("redact 는 지울 것을 먼저 보여 주고, 본 것만 지운다", asyn
   assert.equal(await other.applyRedactions(), 1);
   assert.equal(await holds(peer), false);
   assert.match(rust(["redact", blob], (await sample()).dir).err, /has no members/);
+});
+
+test("checkout 은 지워진 내용이 남은 파일을 알리고, --force 를 주면 바꾼다", async () => {
+  const { dir, home, root, repo, go, ok, good } = await governed();
+  const long = Array.from({ length: 40_000 }, (_, n) => `${n} ${SECRET}\n`).join("");
+  ok("checkout");
+  await writeFile(join(dir, "long.txt"), long);
+  ok("commit", "-m", "long", "--author", "ai:a");
+  const text = (at: string, file: string): Promise<string> => readFile(join(at, file), "utf8");
+  const blobOf = async (path: string): Promise<string> => (await repo.store.collect<Operation>("operation")).find((o) => o.body.path === path)!.body.blobOid!;
+  const total = Number(/checked out (\d+) file/.exec(ok("checkout").out)![1]);
+  ok("workspace", "project", "none", "--out", "out");
+  // 이 기록을 나중에 받을 다른 저장소.
+  const peer = await copyOf(dir);
+  rust(["root", "add", `${root}.pub`], peer, home);
+
+  for (const oid of [good, await blobOf("long.txt")]) {
+    const seen = seenOf(ok("redact", oid, "--reason", "leak"));
+    assert.match(ok("redact", oid, "--reason", "leak", "--seen", seen, "--as", "human:d").out, /working directories[^]*are as they were\.[^]*`avcs checkout --force`/);
+  }
+  ok("bundle", "all.bundle");
+  assert.equal(rust(["unbundle", join(dir, "all.bundle")], peer, home).code, 0);
+  await rm(join(dir, "all.bundle"));
+  const old = await copyOf(dir);
+  rust(["root", "add", `${root}.pub`], old, home);
+
+  for (const at of [dir, peer]) {
+    const run = (...args: string[]): Ran => rust(args, at, home);
+    for (const _ of [1, 2]) {
+      const left = run("checkout");
+      assert.equal(left.code, 0, left.err);
+      assert.ok(left.out.includes(`checked out ${total - 2} file(s)`), left.out);
+      assert.match(left.err, /2 file\(s\) still hold content that was redacted, and were left as they are: good\.txt, long\.txt\n.*--force/);
+      assert.deepEqual([await text(at, "good.txt"), await text(at, "long.txt")], [`${SECRET}\n`, long]);
+    }
+    // 안내대로 하면 풀린다.
+    const refused = run("commit", "-m", "m", "--author", "ai:a");
+    assert.equal(refused.code, 1);
+    assert.match(refused.err, /good\.txt .*was evicted by[^]*`avcs checkout --force`/);
+    const done = run("checkout", "--force");
+    assert.equal(done.code, 0, done.err);
+    assert.ok(done.out.includes(`checked out ${total} file(s)`), done.out);
+    assert.doesNotMatch(done.err, /redacted/);
+    assert.equal(await text(at, "good.txt"), "[REDACTED: leak]");
+    assert.ok(!(await text(at, "long.txt")).includes(SECRET));
+    await rm(join(at, "out"), { recursive: true, force: true });
+    assert.match(run("commit", "-m", "m", "--author", "ai:a").out, /nothing to commit/);
+  }
+
+  // 옮긴 뒤의 파일은 TS 가 쓰는 것과 같다.
+  assert.equal(ts(["checkout"], old, home).code, 0);
+  for (const file of ["good.txt", "long.txt"]) assert.equal(await text(old, file), await text(dir, file));
+
+  // 다른 폴더에 쓴 워크스페이스도 같다.
+  const project = (...more: string[]): Ran => rust(["workspace", "project", "none", "--out", "out", ...more], old, home);
+  assert.equal(await text(old, "out/good.txt"), `${SECRET}\n`);
+  const left = project();
+  assert.equal(left.code, 0, left.err);
+  assert.match(left.err, /2 file\(s\) still hold content that was redacted/);
+  assert.equal(await text(old, "out/good.txt"), `${SECRET}\n`);
+  assert.equal(project("--force").code, 0);
+  assert.equal(await text(old, "out/good.txt"), "[REDACTED: leak]");
+
+  // 이 기기에서만 되돌린 내용은 파일이 마지막 사본이다.
+  await writeFile(join(dir, "mine.txt"), "mine\n");
+  ok("commit", "-m", "mine", "--author", "ai:a");
+  ok("undo", "--last", "--purge", "--no-git");
+  assert.doesNotMatch(go("checkout", "--force").err, /redacted/);
+  assert.equal(await text(dir, "mine.txt"), "mine\n");
 });
 
 test("손상된 저장소에서는 promote, protection set, redact 가 아무것도 쓰지 않는다", async () => {
