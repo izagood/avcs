@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use avcs_core::identity::{public_key_from_private, sign_message};
 use avcs_core::value::Map;
@@ -132,7 +133,9 @@ impl Store {
     }
 
     fn check(&self, value: &Value) -> Result<(), RecordError> {
-        check_relations(value, &|oid| self.0.borrow().get(oid).cloned())
+        check_relations(value, &|oid| {
+            self.0.borrow().get(oid).cloned().map(|v| Rc::new(v.into()))
+        })
     }
 
     #[track_caller]

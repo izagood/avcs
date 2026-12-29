@@ -3,6 +3,11 @@
 //!
 //! Whether the key that signed may do what the record says is not looked at.
 
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
+use std::ops::Deref;
+use std::rc::Rc;
+
 use avcs_core::value::Map;
 use avcs_core::{Value, compute_digest};
 
@@ -15,8 +20,105 @@ fn invalid<T>(reason: impl Into<String>) -> Result<T, RecordError> {
     Err(RecordError::Invalid(reason.into()))
 }
 
+/// A record that others are checked with.
+///
+/// It does not change, so what is found out about it is kept. Whoever gives the same one each time
+/// it is asked for has that done once, however many others refer to it.
+#[derive(Debug)]
+pub struct Record {
+    value: Value,
+    /// Its hash as a record of the kind that it says it is.
+    digest: OnceCell<Result<String, RecordError>>,
+    /// What [`check_record`] says of it.
+    checked: OnceCell<Checked>,
+    /// The keys that it has as an `owner_list`.
+    keys: OnceCell<OwnerKeys>,
+    /// The keys that it brings as an `owner_request`.
+    brought: OnceCell<OwnerKeys>,
+}
+
+impl From<Value> for Record {
+    fn from(value: Value) -> Self {
+        Self {
+            value,
+            digest: OnceCell::new(),
+            checked: OnceCell::new(),
+            keys: OnceCell::new(),
+            brought: OnceCell::new(),
+        }
+    }
+}
+
+impl Deref for Record {
+    type Target = Value;
+
+    fn deref(&self) -> &Value {
+        &self.value
+    }
+}
+
+impl Record {
+    /// Its hash as a record of the kind `kind`.
+    fn digest(&self, kind: &str) -> Result<String, RecordError> {
+        let compute = || Ok(compute_digest(kind, fields(&self.value)?)?);
+        match self.value.str_field("type") == Some(kind) {
+            true => self.digest.get_or_init(compute).clone(),
+            false => compute(),
+        }
+    }
+
+    fn check(&self) -> Checked {
+        self.checked
+            .get_or_init(|| check_record(&self.value))
+            .clone()
+    }
+
+    fn keys(&self) -> &OwnerKeys {
+        self.keys
+            .get_or_init(|| OwnerKeys::of(self.value.as_obj(), false))
+    }
+
+    fn brought(&self) -> &OwnerKeys {
+        let params = || self.value.get("params").and_then(Value::as_obj);
+        self.brought.get_or_init(|| OwnerKeys::of(params(), true))
+    }
+}
+
+/// Keys of owners, to be found by what an approval says of them.
+#[derive(Debug, Default)]
+struct OwnerKeys {
+    by_id: HashMap<String, Vec<Value>>,
+    public: HashSet<Option<String>>,
+}
+
+/// The public key of the key `key` of an owner.
+fn public_of(key: &Value) -> Option<String> {
+    key.str_field("publicKey").map(str::to_owned)
+}
+
+impl OwnerKeys {
+    /// The `keys` of `map`. If `once`, then of two with the same public key only the first counts.
+    fn of(map: Option<&Map>, once: bool) -> Self {
+        let mut found = Self::default();
+        for key in map.map_or(&[][..], |map| items(map, "keys")) {
+            if !found.public.insert(public_of(key)) && once {
+                continue;
+            }
+            if let Some(id) = key.str_field("id") {
+                let same = found.by_id.entry(id.to_owned()).or_default();
+                same.push(key.clone());
+            }
+        }
+        found
+    }
+
+    fn with_id(&self, id: &str) -> &[Value] {
+        self.by_id.get(id).map_or(&[], Vec::as_slice)
+    }
+}
+
 /// Gives the record with an oid, if it is here. It has to have been verified itself.
-pub type Find<'f> = &'f dyn Fn(&str) -> Option<Value>;
+pub type Find<'f> = &'f dyn Fn(&str) -> Option<Rc<Record>>;
 
 pub(crate) fn text<'m>(map: &'m Map, name: &str) -> Option<&'m str> {
     map.get(name).and_then(Value::as_str)
@@ -31,7 +133,12 @@ pub(crate) fn fields(value: &Value) -> Result<&Map, RecordError> {
 
 /// The record of the kind `kind` with the oid `oid`, which `map` refers to. It is the one with the
 /// hash that `refs` has. What it needs of a newer version is not looked at.
-pub(crate) fn look_up(map: &Map, oid: &str, kind: &str, find: Find) -> Result<Value, RecordError> {
+pub(crate) fn look_up(
+    map: &Map,
+    oid: &str,
+    kind: &str,
+    find: Find,
+) -> Result<Rc<Record>, RecordError> {
     let refs = map.get("refs").and_then(Value::as_obj);
     let Some(digest) = refs.and_then(|refs| text(refs, oid)) else {
         return invalid(format!("refs does not have {oid}"));
@@ -39,7 +146,7 @@ pub(crate) fn look_up(map: &Map, oid: &str, kind: &str, find: Find) -> Result<Va
     let Some(found) = find(oid) else {
         return Err(RecordError::Missing(oid.to_owned()));
     };
-    match compute_digest(kind, fields(&found)?)? == digest {
+    match found.digest(kind)? == digest {
         true => Ok(found),
         false => invalid(format!("refs has another hash of {oid}")),
     }
@@ -54,10 +161,10 @@ pub(crate) fn oid_in<'m>(map: &'m Map, name: &str, kind: &str) -> Result<&'m str
 }
 
 /// The record of the kind `kind` that the field `name` of `map` has the oid of.
-fn referred(map: &Map, name: &str, kind: &str, find: Find) -> Result<Value, RecordError> {
+fn referred(map: &Map, name: &str, kind: &str, find: Find) -> Result<Rc<Record>, RecordError> {
     let found = look_up(map, oid_in(map, name, kind)?, kind, find)?;
     // What it needs of a newer version is needed here, too.
-    check_record(&found)?;
+    found.check()?;
     Ok(found)
 }
 
@@ -100,7 +207,7 @@ fn signer(kind: &str, map: &Map, find: Find) -> Result<Option<String>, RecordErr
     ) {
         return invalid("serverKeyOid is not a step that gives a key to sign with");
     }
-    check_record(&found)?;
+    found.check()?;
     key_in(fields(&found)?)
 }
 
@@ -210,43 +317,45 @@ pub fn approved(approval: &Value, find: Find) -> Result<ApprovedBy, RecordError>
 /// that a field of another one has the oid of.
 pub(crate) fn approved_with(
     approval: &Value,
-    request: &Value,
-    follow: impl Fn(&Map, &str, &str) -> Result<Value, RecordError>,
+    asked: &Record,
+    follow: impl Fn(&Map, &str, &str) -> Result<Rc<Record>, RecordError>,
 ) -> Result<ApprovedBy, RecordError> {
-    let request = fields(request)?;
-    let digest = compute_digest("owner_request", request)?;
+    let request = fields(asked)?;
+    let digest = asked.digest("owner_request")?;
     if text(fields(approval)?, "requestDigest") != Some(&digest) {
         return invalid("requestDigest is not that of the request");
     }
     let kind = text(request, "kind").unwrap_or_default();
     let params = request.get("params").and_then(Value::as_obj);
     // For a register there is no list yet, and for a recover nobody has its keys any more.
-    let mut keys = match kind {
-        "register" | "recover" => Vec::new(),
+    let list = match kind {
+        "register" | "recover" => None,
         _ => {
             let list = follow(request, "listOid", "owner_list")?;
-            items(fields(&list)?, "keys").to_vec()
+            fields(&list)?;
+            Some(list)
         }
     };
-    let of_list = keys.len();
     // Who moves to another server brings no key: those there are registered there.
     let brings_keys = match kind {
         "register" | "recover" => true,
         "owner_keys" => params.is_some_and(|params| is_null(params, "moveTo")),
         _ => false,
     };
-    if let Some(params) = params.filter(|_| brings_keys) {
-        for key in items(params, "keys") {
-            let public = key.str_field("publicKey");
-            if !keys.iter().any(|old| old.str_field("publicKey") == public) {
-                keys.push(key.clone());
-            }
-        }
-    }
+    // Only one that has the id that the approval names can be it, and none if there are two.
+    let id = approval.str_field("keyId").unwrap_or_default();
+    let of_list = list.as_ref().map(|list| list.keys());
+    let is_in_list =
+        |public: &Option<String>| of_list.is_some_and(|keys| keys.public.contains(public));
+    let old = of_list.map_or(&[][..], |keys| keys.with_id(id));
+    let new = match brings_keys {
+        true => asked.brought().with_id(id),
+        false => &[],
+    };
+    // A key that the list has, too, is as the list has it.
+    let new = new.iter().filter(|key| !is_in_list(&public_of(key)));
+    let keys: Vec<Value> = old.iter().chain(new).take(2).cloned().collect();
     let approved = check_approval(approval, &keys)?;
-    let public = Some(approved.public_key.as_str());
-    let is_new = !keys[..of_list]
-        .iter()
-        .any(|key| key.str_field("publicKey") == public);
+    let is_new = !is_in_list(&Some(approved.public_key.clone()));
     Ok(ApprovedBy { approved, is_new })
 }

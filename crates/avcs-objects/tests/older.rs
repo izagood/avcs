@@ -1,6 +1,7 @@
 //! The kinds that a change refers to, rule by rule, and `spec/record-vectors.json`.
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use avcs_core::value::Map;
 use avcs_core::{Value, canonicalize, compute_digest, compute_oid};
@@ -309,11 +310,13 @@ impl Texts {
     }
 
     fn check(&self, oid: &str) -> Result<(), RecordError> {
-        check_salt(&self.0[oid], &|oid| self.0.get(oid).cloned())
+        check_salt(&self.0[oid], &|oid| {
+            self.0.get(oid).cloned().map(|v| Rc::new(v.into()))
+        })
     }
 
     fn check_masked(&self, original: &str, masked: &str) -> Result<(), RecordError> {
-        let find = |oid: &str| self.0.get(oid).cloned();
+        let find = |oid: &str| self.0.get(oid).cloned().map(|v| Rc::new(v.into()));
         check_masked(&self.0[original], &self.0[masked], &find)
     }
 }

@@ -678,6 +678,113 @@ fn time_of_long_rows() {
     }
 }
 
+/// A pair of keys, by a number: there are more of these than of [`private`].
+fn numbered(n: usize) -> (String, String) {
+    let head = [
+        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
+        0x20,
+    ];
+    let seed = avcs_core::sha256(n.to_string().as_bytes());
+    let body = avcs_core::base64::encode(&[&head[..], &seed].concat());
+    let label = "PRIVATE KEY";
+    let private = format!("-----BEGIN {label}-----\n{body}\n-----END {label}-----\n");
+    let public = public_key_from_private(&private).unwrap();
+    (private, public)
+}
+
+/// The first list of `n` keys, all of which approved it, what they approved and the approvals. If
+/// `is_next`, then also a request about that list, which all of them approved.
+fn approved_by_all(n: usize, is_next: bool) -> Vec<Value> {
+    let mut pairs: Vec<_> = (0..n).map(numbered).collect();
+    pairs.sort_by(|a, b| a.1.cmp(&b.1));
+    let of_all: Vec<_> = (pairs.iter())
+        .map(|(_, public)| {
+            let (id, key) = (sha256_hex(public), public.replace('\n', "\\n"));
+            format!(r#"{{"id":"{id}","kind":"backup","alg":"Ed25519","publicKey":"{key}"}}"#)
+        })
+        .collect();
+    let keys = Value::from_json(&format!("[{}]", of_all.join(","))).unwrap();
+    let approvals = |request: &Value| -> Vec<Value> {
+        let digest = compute_digest("owner_request", request.as_obj().unwrap()).unwrap();
+        let text = format!("avcs/2:owner_approval:https://a.example:{digest}");
+        let by = |(private, public): &(String, String)| {
+            let approval = approval(request, OWNERS[0]);
+            let approval = with(&approval, "keyId", sha256_hex(public).into());
+            with(
+                &approval,
+                "signature",
+                sign_message(private, &text).unwrap().into(),
+            )
+        };
+        pairs.iter().map(by).collect()
+    };
+    let with_keys = |request: Value| {
+        let mut params = request.get("params").unwrap().clone();
+        if let Value::Obj(params) = &mut params {
+            params.insert("keys".to_owned(), keys.clone());
+        }
+        with(&request, "params", params)
+    };
+    let asked = with_keys(request(None, &OWNERS));
+    let mut all = approvals(&asked);
+    let first = list(None, &OWNERS, &all.iter().collect::<Vec<_>>());
+    let first = with(&first, "keys", keys.clone());
+    all.push(asked);
+    if is_next {
+        let next = with_keys(request(Some(&first), &OWNERS));
+        all.extend(approvals(&next));
+        all.push(next);
+    }
+    all.push(first);
+    all
+}
+
+/// How long it takes to store all of `values`.
+fn time_to_store(values: &[Value]) -> std::time::Duration {
+    let took = (0..3).map(|_| {
+        let dir = Scratch::new();
+        let store = dir.store().without_fsync();
+        let start = std::time::Instant::now();
+        let puts = store.put_many(values).unwrap();
+        let took = start.elapsed();
+        let refusal = puts.iter().find_map(|put| put.refused.as_ref());
+        assert!(refusal.is_none(), "{refusal:?}");
+        took
+    });
+    took.min().unwrap()
+}
+
+#[test]
+fn a_request_with_many_keys_and_approvals_is_looked_at_once() {
+    for is_next in [false, true] {
+        let make = |n| approved_by_all(n, is_next);
+        let [few, many] = [50, 400].map(|n| time_to_store(&make(n)));
+        // Eight times as many keys and approvals. It would be 64 times as long if each approval
+        // looked at all the keys.
+        assert!(many < few * 24, "{is_next}: {few:?} {many:?}");
+    }
+}
+
+/// Not a test: tells how long it takes.
+#[test]
+#[ignore = "only measures"]
+fn time_of_many_keys_and_approvals() {
+    for n in [200, 400, 800] {
+        let [first, next] =
+            [false, true].map(|is_next| time_to_store(&approved_by_all(n, is_next)));
+        println!("{n}: the first list {first:?}, and a request about it {next:?}");
+        let dir = Scratch::new();
+        (dir.store()
+            .without_fsync()
+            .put_many(&approved_by_all(n, true)))
+        .unwrap();
+        let store = dir.store().without_fsync();
+        let start = std::time::Instant::now();
+        store.pack().unwrap();
+        println!("{n}: packed in {:?}", start.elapsed());
+    }
+}
+
 #[test]
 fn the_first_list_needs_every_key_of_it() {
     let dir = Scratch::new();

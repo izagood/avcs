@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
 use avcs_core::Value;
@@ -902,7 +903,7 @@ fn an_undo_on_a_line_takes_back_only_what_was_made_there() {
 #[test]
 fn a_text_with_a_salt_has_another_in_each_part() {
     let (_dir, store) = alone();
-    let find = |oid: &str| store.get(oid).ok();
+    let find = |oid: &str| store.get(oid).ok().map(|v| Rc::new(v.into()));
     let salt = |oid: &str| store.get(oid).unwrap().str_field("salt").map(str::to_owned);
     let mut to = Writer::new(&store);
     // The parts are all alike.
