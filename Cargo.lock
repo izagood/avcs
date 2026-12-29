@@ -115,6 +115,7 @@ dependencies = [
  "avcs-objects",
  "avcs-reducer",
  "avcs-store",
+ "getrandom 0.4.4",
  "peak_alloc",
  "serde",
  "serde_json",

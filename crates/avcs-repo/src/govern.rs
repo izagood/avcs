@@ -348,9 +348,12 @@ impl Writer<'_> {
         let mut redactions = Vec::new();
         let blobs = what.blobs.iter().map(|blob| self.store.get(blob));
         let blobs = blobs.collect::<Result<Vec<_>, _>>()?;
-        // A text with a salt is one that could be guessed: its hash must not stay. The parts of a
-        // large one have no salt of their own.
-        let has_salt = blobs.iter().any(|blob| blob.get("salt").is_some());
+        // A text with a salt is one that could be guessed: its hash must not stay. Nor must that of
+        // a part, which has a salt of its own. If that is missing, the text that it is of tells.
+        let mut has_salt = blobs.iter().any(|blob| blob.get("salt").is_some());
+        for whole in &what.broken {
+            has_salt = has_salt || self.store.get(whole)?.get("salt").is_some();
+        }
         for (blob, content) in what.blobs.iter().zip(&blobs) {
             let bytes = bytes_of(content);
             let length = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
