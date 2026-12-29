@@ -1,14 +1,16 @@
 //! Long text that looks random.
 
-use std::ops::Range;
-
-use crate::Why;
 use crate::scan::{Span, is_placeholder, run, run_back};
+use crate::{Why, forms};
 
 /// The least length of a value that is found without a name.
 const LEAST: usize = 20;
 /// The least length of one that has the name of a secret.
 const LEAST_NAMED: usize = 16;
+/// The least length of one that has such a name and nothing else around it.
+const LEAST_SHORT: usize = 8;
+/// The most bytes of a name that are read, from its end.
+const MOST_NAME: usize = 64;
 /// Longer ones are files in a text, such as pictures.
 const MOST: usize = 200;
 
@@ -17,37 +19,103 @@ pub fn is_base64(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"+/_-".contains(&b)
 }
 
-/// Add every long value in `text` that looks random, other than what is in `blocks`.
-pub fn find(text: &[u8], blocks: &[Range<usize>], found: &mut Vec<Span>) {
-    let mut blocks = blocks.iter().peekable();
+/// Every value in `text` that looks random, other than what is in an open block. `name` is the
+/// name that the whole text is given to.
+pub fn find<'t>(text: &'t [u8], name: Option<&str>) -> impl Iterator<Item = Span> + 't {
+    // As much of it as is read of a name in the text.
+    let name = name.unwrap_or_default().as_bytes();
+    let is_named = is_secret(&name[name.len().saturating_sub(MOST_NAME)..]);
+    let mut blocks = forms::open_blocks(text).peekable();
     let mut at = 0;
-    while at < text.len() {
-        if !is_base64(text[at]) {
-            at += 1;
-            continue;
+    std::iter::from_fn(move || {
+        while at < text.len() {
+            if !is_base64(text[at]) {
+                at += 1;
+                continue;
+            }
+            let end = run(text, at, is_base64);
+            // A list starts with a dash, and an option with two.
+            let start = run(&text[..end], at, |b| b == b'-');
+            at = end;
+            while blocks.next_if(|block| block.end <= start).is_some() {}
+            if blocks.peek().is_some_and(|block| block.start <= start) {
+                continue;
+            }
+            let span = long(text, start, end, is_named).or_else(|| {
+                let is_short = end - start < LEAST_NAMED;
+                is_short.then(|| short(text, start, is_named))?
+            });
+            if let Some(span) = span {
+                at = span.end;
+                return Some(span);
+            }
         }
-        let end = run(text, at, is_base64);
-        // A list starts with a dash, and an option with two.
-        let start = run(&text[..end], at, |b| b == b'-');
-        at = end;
-        while blocks.next_if(|block| block.end <= start).is_some() {}
-        let is_open = blocks.peek().is_some_and(|block| block.start <= start);
-        if is_open || !(LEAST_NAMED..=MOST).contains(&(end - start)) {
-            continue;
-        }
-        let value = &text[start..end];
-        let why = if is_public(text, start, end) || is_placeholder(value) {
-            continue;
-        } else if is_random(value) {
-            Why::Random
-        } else if is_mixed(value) && has_secret_name(text, start) {
-            Why::Named
-        } else {
-            continue;
-        };
-        let end = run(text, end, |b| b == b'=').min(end + 2);
-        found.push(Span { start, end, why });
+        None
+    })
+}
+
+/// The long value from `start` to `end`, if it looks random.
+fn long(text: &[u8], start: usize, end: usize, is_named: bool) -> Option<Span> {
+    if !(LEAST_NAMED..=MOST).contains(&(end - start)) {
+        return None;
     }
+    let value = &text[start..end];
+    let has_name = || has_secret_name(text, start) || is_named && is_whole(text, start, end);
+    let why = if is_random(value) {
+        Why::Random
+    } else if is_mixed(value, 1) && has_name() {
+        Why::Named
+    } else {
+        return None;
+    };
+    if is_public(text, start, end) || is_placeholder(value) {
+        return None;
+    }
+    let end = run(&text[..text.len().min(end + 2)], end, |b| b == b'=');
+    Some(Span { start, end, why })
+}
+
+/// Whether the value from `start` to `end` is all of `text`, but for one word before it, as in
+/// `Bearer x`.
+fn is_whole(text: &[u8], start: usize, end: usize) -> bool {
+    start <= 32
+        && text.len() - end <= 4
+        && !text[..start].trim_ascii().contains(&b' ')
+        && text[end..].iter().all(|b| b"= \r\n".contains(b))
+}
+
+/// The short value around `at` that is given to the name of a secret. It is in quotes, or the
+/// value of a line `NAME=value`, or all of `text` if that `is_named`.
+fn short(text: &[u8], at: usize, is_named: bool) -> Option<Span> {
+    let is_in = |b: u8| b.is_ascii_graphic() && !b"\"'`\\=<>{}$()[]".contains(&b);
+    let start = run_back(text, at, LEAST_NAMED, is_in);
+    let end = run(&text[..text.len().min(start + LEAST_NAMED)], start, is_in);
+    let value = &text[start..end];
+    let has_digit = value.iter().any(u8::is_ascii_digit);
+    let has_other = value.iter().any(|b| !b.is_ascii_digit());
+    if value.len() < LEAST_SHORT || !has_digit || !has_other {
+        return None;
+    }
+    let after = text[end..].strip_prefix(b"\\").unwrap_or(&text[end..]);
+    let has_name = match text[..start] {
+        [] if end == text.len() => is_named,
+        [.., quote @ (b'"' | b'\'' | b'`')] if after.first() == Some(&quote) => {
+            has_secret_name(text, start)
+        }
+        [.., b'='] if matches!(text[end..], [] | [b'\r' | b'\n', ..]) => {
+            is_line_name(text, start - 1) && has_secret_name(text, start)
+        }
+        _ => false,
+    };
+    let why = Why::Named;
+    (has_name && !is_placeholder(value)).then_some(Span { start, end, why })
+}
+
+/// Whether what ends before `to` is a name at the start of its line.
+fn is_line_name(text: &[u8], to: usize) -> bool {
+    let from = run_back(text, to, 64, |b| b.is_ascii_alphanumeric() || b == b'_');
+    let before = text[..from].strip_suffix(b"export ");
+    from < to && matches!(before.unwrap_or(&text[..from]), [] | [.., b'\n'])
 }
 
 /// What a text is made of.
@@ -145,11 +213,11 @@ fn is_random(value: &[u8]) -> bool {
     }
 }
 
-/// Whether `value` has letters and digits in no order that a person would write.
-pub fn is_mixed(value: &[u8]) -> bool {
+/// Whether `value` has letters and at least so many digits in no order that a person would write.
+pub fn is_mixed(value: &[u8], least_digits: usize) -> bool {
     let mix = Mix::of(value);
     let is_long_hex = mix.is_hex && value.len() >= 32;
-    mix.digits >= 2
+    mix.digits >= least_digits
         && !mix.is_wordy(value.len())
         && mix.lower + mix.upper >= 2
         && mix.others * 8 <= value.len()
@@ -176,31 +244,56 @@ fn is_public(text: &[u8], start: usize, end: usize) -> bool {
         || is_in_lines(text, start, end)
 }
 
-/// Whether the value is one of several lines of base64, as a file in a text is. All but the last
-/// are long.
+/// Whether the value is in one of several lines of base64, as a file in a text is: at least two
+/// long ones, and a last one of any length.
 fn is_in_lines(text: &[u8], start: usize, end: usize) -> bool {
     const LONG: usize = 60;
-    let is_line = |from: usize, to: usize, least: usize| {
-        let line = text[from..to].trim_ascii();
-        let line = line.strip_suffix(b"==").or(line.strip_suffix(b"="));
-        let line = line.unwrap_or(text[from..to].trim_ascii());
-        line.len() >= least && line.iter().all(|b| is_base64(*b))
+    let is_line = |line: &[u8]| {
+        let line = line.trim_ascii();
+        let line = line.strip_suffix(b"=").unwrap_or(line);
+        let line = line.strip_suffix(b"=").unwrap_or(line);
+        // A line that is drawn has no letters.
+        line.iter().all(|b| is_base64(*b)) && line.iter().any(u8::is_ascii_alphanumeric)
     };
+    let is_long = |line: &[u8]| line.trim_ascii().len() >= LONG && is_line(line);
     let from = run_back(text, start, 64, |b| b != b'\n');
     let to = run(&text[..text.len().min(end + 64)], end, |b| b != b'\n');
-    if !is_line(from, to, 1) {
+    if !is_line(&text[from..to]) {
         return false;
     }
-    let after = run(&text[..text.len().min(to + 1 + MOST)], to + 1, |b| {
-        b != b'\n'
-    });
-    let before = run_back(text, from.saturating_sub(1), MOST, |b| b != b'\n');
-    (end - start >= LONG && to < text.len() && is_line(to + 1, after, 4))
-        || (from > 0 && is_line(before, from - 1, LONG))
+    // The line that ends before `to`, and where it starts.
+    let before = |to: usize| {
+        let to = to.saturating_sub(1);
+        let from = run_back(text, to, MOST, |b| b != b'\n');
+        (is_long(&text[from..to]), from)
+    };
+    let (is_after_long, above) = before(from);
+    if is_long(&text[from..to]) {
+        let below = &text[text.len().min(to + 1)..text.len().min(to + 1 + MOST)];
+        is_after_long || is_long(&below[..run(below, 0, |b| b != b'\n')])
+    } else {
+        is_after_long && before(above).0
+    }
 }
 
 /// Whether the value at `start` is given to a name that tells of a secret.
 fn has_secret_name(text: &[u8], start: usize) -> bool {
+    let gap = run_back(text, start, 12, |b| b" \t\"'`:=>\\(".contains(&b));
+    let is_name = |b: u8| b.is_ascii_alphanumeric() || b"_-.".contains(&b);
+    let name = &text[run_back(text, gap, MOST_NAME, is_name)..gap];
+    let is_given = text[gap..start].iter().any(|b| b":=>(".contains(b))
+        || name.to_ascii_lowercase().ends_with(b"bearer");
+    is_given && is_secret(name)
+}
+
+/// The letters and digits of a name, all small.
+fn plain(name: &[u8]) -> String {
+    let name = name.iter().filter(|b| b.is_ascii_alphanumeric());
+    name.map(|b| char::from(b.to_ascii_lowercase())).collect()
+}
+
+/// Whether `name` tells of a secret.
+fn is_secret(name: &[u8]) -> bool {
     const SECRET: &[&str] = &[
         "secret",
         "token",
@@ -218,11 +311,6 @@ fn has_secret_name(text: &[u8], start: usize) -> bool {
         "authkey",
     ];
     const OPEN: &[&str] = &["public", "hash", "digest", "checksum", "keyid"];
-    let gap = run_back(text, start, 12, |b| b" \t\"'`:=>\\(".contains(&b));
-    let is_name = |b: u8| b.is_ascii_alphanumeric() || b"_-.".contains(&b);
-    let from = run_back(text, gap, 64, is_name);
-    let name = text[from..gap].iter().filter(|b| b.is_ascii_alphanumeric());
-    let name: String = name.map(|b| char::from(b.to_ascii_lowercase())).collect();
-    let is_given = text[gap..start].iter().any(|b| b":=>(".contains(b)) || name.ends_with("bearer");
-    is_given && SECRET.iter().any(|w| name.contains(w)) && !OPEN.iter().any(|w| name.contains(w))
+    let name = plain(name);
+    SECRET.iter().any(|w| name.contains(w)) && !OPEN.iter().any(|w| name.contains(w))
 }

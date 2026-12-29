@@ -69,8 +69,8 @@ const FORMS: &[Form] = &[
     Form("age key", "AGE-SECRET-KEY-1", Set::Upper, 58, 58),
 ];
 
-/// Add every key in `text` that has a known form.
-pub fn find(text: &[u8], found: &mut Vec<Span>) {
+/// Every key in `text` that has a known form.
+pub fn find(text: &[u8]) -> impl Iterator<Item = Span> {
     let mut starts = [false; 256];
     for Form(_, first, ..) in FORMS {
         starts[usize::from(first.as_bytes()[0])] = true;
@@ -78,30 +78,75 @@ pub fn find(text: &[u8], found: &mut Vec<Span>) {
     for b in *b"-:es0123456789" {
         starts[usize::from(b)] = true;
     }
+    let mut runs = Runs {
+        text,
+        read: [const { 0..0 }; 4],
+        no_web_token: 0,
+    };
     let mut at = 0;
-    while at < text.len() {
-        if starts[usize::from(text[at])]
-            && let Some(span) = at_byte(text, at)
-        {
-            at = span.end;
-            found.push(span);
-        } else {
+    std::iter::from_fn(move || {
+        while at < text.len() {
+            if starts[usize::from(text[at])]
+                && let Some(span) = at_byte(&mut runs, at)
+            {
+                at = span.end;
+                return Some(span);
+            }
             at += 1;
         }
+        None
+    })
+}
+
+/// A text, with what was already read of it: many keys may start in one run of letters, and none
+/// of them reads it again.
+struct Runs<'t> {
+    text: &'t [u8],
+    /// The last run that was read, for each [`Set`].
+    read: [Range<usize>; 4],
+    /// No signed web token starts before this.
+    no_web_token: usize,
+}
+
+impl Runs<'_> {
+    /// Where the run from `from` of what is in `set` ends.
+    fn end(&mut self, from: usize, set: Set) -> usize {
+        let read = &mut self.read[set as usize];
+        if !read.contains(&from) {
+            *read = from..run(self.text, from, |b| set.has(b));
+        }
+        read.end
+    }
+
+    /// The end of the signed web token at `at`.
+    fn web_token(&mut self, at: usize) -> Option<usize> {
+        if at < self.no_web_token {
+            return None;
+        }
+        let head = self.end(at, Set::Word);
+        // What follows is the same for all that could start in this run.
+        self.no_web_token = head;
+        if head - at < 10 || !self.text[head..].starts_with(b".eyJ") {
+            return None;
+        }
+        let body = self.end(head + 1, Set::Word);
+        if body - head <= 10 || self.text.get(body) != Some(&b'.') {
+            return None;
+        }
+        let end = self.end(body + 1, Set::Word);
+        (end - body > 10).then_some(end)
     }
 }
 
-fn at_byte(text: &[u8], at: usize) -> Option<Span> {
-    // Nothing here is longer, other than what looks further by itself.
-    let whole = text;
-    let text = &text[..text.len().min(at + 4 * ANY)];
+fn at_byte(runs: &mut Runs<'_>, at: usize) -> Option<Span> {
+    let text = runs.text;
     let rest = &text[at..];
     let key = |kind, start, end| {
         let why = Why::Key(kind);
         Some(Span { start, end, why })
     };
     if rest.starts_with(b"-----BEGIN ") {
-        return key("private key", at, private_block(whole, at)?);
+        return key("private key", at, private_block(text, at)?);
     }
     if rest.starts_with(b"://") {
         return password(text, at + 3);
@@ -114,7 +159,7 @@ fn at_byte(text: &[u8], at: usize) -> Option<Span> {
             continue;
         }
         let from = at + first.len();
-        let end = run(text, from, |b| set.has(b));
+        let end = runs.end(from, *set);
         // In another alphabet it would go on: then it is something else.
         let goes_on = text.get(end).is_some_and(u8::is_ascii_alphanumeric);
         if (*least..=*most).contains(&(end - from)) && !goes_on && !is_placeholder(&text[at..end]) {
@@ -122,24 +167,18 @@ fn at_byte(text: &[u8], at: usize) -> Option<Span> {
         }
     }
     if rest.starts_with(b"sk-") {
-        let end = run(&text[..text.len().min(at + ANY + 4)], at, |b| {
-            Set::Word.has(b)
-        });
+        let end = runs.end(at, Set::Word);
         let value = &text[at + 3..end];
-        let is_key = (20..=ANY).contains(&value.len()) && is_mixed(value);
+        let is_key = (20..=ANY).contains(&value.len()) && is_mixed(value, 2);
         return key("API key", at, end).filter(|_| is_key && !is_placeholder(value));
     }
     if rest.starts_with(b"eyJ") {
-        let part = |from| Some(run(text, from, |b| Set::Word.has(b))).filter(|to| to - from >= 10);
-        let head = part(at)?;
-        let body = part(head + 1).filter(|_| text[head..].starts_with(b".eyJ"))?;
-        let end = part(body + 1).filter(|_| text[body] == b'.')?;
-        return key("signed web token", at, end);
+        return key("signed web token", at, runs.web_token(at)?);
     }
     if rest[0].is_ascii_digit() {
-        let from = run(text, at, |b| b.is_ascii_digit());
+        let from = run(&text[..text.len().min(at + 11)], at, |b| b.is_ascii_digit());
         if (8..=10).contains(&(from - at)) && text[from..].starts_with(b":AA") {
-            let end = run(text, from + 1, |b| Set::Word.has(b));
+            let end = runs.end(from + 1, Set::Word);
             return key("Telegram token", at, end).filter(|_| end - from == 36);
         }
     }
@@ -176,6 +215,9 @@ fn private_block(text: &[u8], at: usize) -> Option<usize> {
 /// The words between the dashes of the line at `at`.
 fn label(text: &[u8], at: usize) -> Option<Range<usize>> {
     let from = at + 5;
+    if !text[at..].starts_with(b"-----") {
+        return None;
+    }
     let end = run(text, from, |b| {
         b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' '
     });
@@ -183,32 +225,37 @@ fn label(text: &[u8], at: usize) -> Option<Range<usize>> {
     is_label.then_some(from..end)
 }
 
-/// The bodies of blocks such as certificates and public keys, which look random and are open.
-pub fn open_blocks(text: &[u8]) -> Vec<Range<usize>> {
-    let mut blocks = Vec::new();
+/// The bodies of blocks such as certificates and public keys, which look random and are open. A
+/// block ends at the line that names its end, and without one it is none.
+pub fn open_blocks(text: &[u8]) -> impl Iterator<Item = Range<usize>> {
     let mut at = 0;
-    while let Some(next) = text[at..].iter().position(|b| *b == b'-') {
-        at += next;
-        if !text[at..].starts_with(b"-----BEGIN ") {
-            at = run(text, at, |b| b == b'-');
-            continue;
+    std::iter::from_fn(move || {
+        while let Some(next) = text[at..].iter().position(|b| *b == b'-') {
+            at += next;
+            if !text[at..].starts_with(b"-----BEGIN ") {
+                at = run(text, at, |b| b == b'-');
+                continue;
+            }
+            let Some(first) = label(text, at) else {
+                at += 11;
+                continue;
+            };
+            let end = run(text, first.end + 5, |b| {
+                b.is_ascii_alphanumeric() || b.is_ascii_whitespace() || b"+/_=\\\"',".contains(&b)
+            });
+            at = end;
+            let last = label(text, end).map(|last| &text[last]);
+            let kind = text[first.clone()].strip_prefix(b"BEGIN ");
+            let is_whole = kind.is_some() && last.and_then(|l| l.strip_prefix(b"END ")) == kind;
+            let is_private = text[first.clone()]
+                .windows(7)
+                .any(|part| part == b"PRIVATE");
+            if is_whole && !is_private {
+                return Some(first.end..end);
+            }
         }
-        let Some(label) = label(text, at) else {
-            at += 11;
-            continue;
-        };
-        let is_private = text[label.clone()]
-            .windows(7)
-            .any(|part| part == b"PRIVATE");
-        let end = run(text, label.end + 5, |b| {
-            is_base64(b) || b.is_ascii_whitespace() || b"=\\\"',".contains(&b)
-        });
-        if !is_private {
-            blocks.push(label.end..end);
-        }
-        at = end;
-    }
-    blocks
+        None
+    })
 }
 
 /// The password of the URL whose part after `://` is at `from`.

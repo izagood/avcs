@@ -3,7 +3,10 @@
 //! Every key here is made up, and put together while the test runs.
 
 use avcs_core::Value;
-use avcs_secrets::{Found, HIDDEN, NoReason, Pass, Why, hide, in_bytes, in_record, not_passed};
+use avcs_secrets::{
+    BadReason, Finds, Found, HIDDEN, MOST_TOLD, Part, Pass, Why, hide, in_bytes, in_record,
+    left_in_bytes, left_in_record,
+};
 
 /// `len` characters of `alphabet` in no order, always the same for one `seed`.
 fn made(seed: u64, alphabet: &[u8], len: usize) -> String {
@@ -25,16 +28,19 @@ fn token() -> String {
     ["gh", "p_", &made(1, ALNUM, 36)].concat()
 }
 
+fn told(text: &str) -> Vec<Found> {
+    let found = in_bytes(text.as_bytes());
+    assert_eq!(found.more, 0);
+    found.told
+}
+
 fn why(text: &str) -> Vec<Why> {
-    in_bytes(text.as_bytes())
-        .iter()
-        .map(|one| one.why)
-        .collect()
+    told(text).iter().map(|one| one.why).collect()
 }
 
 #[track_caller]
 fn is_key(text: &str, value: &str) {
-    let found = in_bytes(text.as_bytes());
+    let found = told(text);
     let [one] = &found[..] else {
         panic!("{} found", found.len());
     };
@@ -245,7 +251,7 @@ fn mail_addresses_are_found() {
 #[test]
 fn the_place_is_told() {
     let text = format!("one\ntwo {}\nthree {}\n", token(), "010-2345-6789");
-    let found = in_bytes(text.as_bytes());
+    let found = told(&text);
     let told: Vec<String> = found.iter().map(ToString::to_string).collect();
     assert_eq!(
         told,
@@ -266,7 +272,7 @@ fn utf_16_is_read() {
     ] {
         let units = text.encode_utf16().flat_map(of);
         let bytes: Vec<u8> = mark.into_iter().chain(units).collect();
-        let found = in_bytes(&bytes);
+        let found = in_bytes(&bytes).told;
         assert_eq!(found.len(), 1);
         let place = &found[0].place;
         assert_eq!((place.line, place.start, place.len), (2, 8, 80));
@@ -274,13 +280,13 @@ fn utf_16_is_read() {
 }
 
 fn record(json: &str) -> Vec<Found> {
-    in_record(&Value::from_json(json).unwrap())
+    in_record(&Value::from_json(json).unwrap()).told
 }
 
-fn fields(found: &[Found]) -> Vec<(&str, bool)> {
+fn fields(found: &[Found]) -> Vec<(&str, Part)> {
     found
         .iter()
-        .map(|one| (one.place.field.as_deref().unwrap(), one.place.is_name))
+        .map(|one| (one.place.field.as_deref().unwrap(), one.place.part))
         .collect()
 }
 
@@ -288,18 +294,24 @@ fn fields(found: &[Found]) -> Vec<(&str, bool)> {
 fn a_record_is_looked_at_whole() {
     let key = token();
     let known = record(&format!(r#"{{"type":"intent","title":"use {key}"}}"#));
-    assert_eq!(fields(&known), [("title", false)]);
+    assert_eq!(fields(&known), [("title", Part::Value)]);
     let value = record(&format!(
         r#"{{"type":"operation","body":{{"x":[1,{{"y":"{key}"}}]}}}}"#
     ));
-    assert_eq!(fields(&value), [("body.x[1].y", false)]);
+    assert_eq!(fields(&value), [("body.x[1].y", Part::Value)]);
     let name = record(&format!(
         r#"{{"type":"operation","body":{{"a {key}":{{"b":"010-2345-6789"}}}}}}"#
     ));
     let hidden = format!("body.a {HIDDEN}");
     let below = format!("{hidden}.b");
-    assert_eq!(fields(&name), [(&hidden[..], true), (&below[..], false)]);
-    assert_eq!(fields(&record(r#"{"x":821023456789}"#)), [("x", false)]);
+    assert_eq!(
+        fields(&name),
+        [(&hidden[..], Part::Name), (&below[..], Part::Value)]
+    );
+    assert_eq!(
+        fields(&record(r#"{"x":821023456789}"#)),
+        [("x", Part::Value)]
+    );
 }
 
 #[test]
@@ -308,7 +320,7 @@ fn the_file_in_a_record_is_looked_at() {
     let found = record(&format!(
         r#"{{"type":"blob","encoding":"base64","data":"{data}"}}"#
     ));
-    assert_eq!(fields(&found), [("data", false)]);
+    assert_eq!(fields(&found), [("data", Part::File)]);
     assert_eq!((found[0].place.line, found[0].place.start), (2, 4));
 }
 
@@ -323,16 +335,16 @@ fn the_signatures_and_hashes_of_a_record_are_not_found() {
     // The same text in another field, and another text in this one, are.
     assert_eq!(
         fields(&record(&format!(r#"{{"x":"{sig}"}}"#))),
-        [("x", false)]
+        [("x", Part::Value)]
     );
     let other = made(41, ALNUM, 40);
     assert_eq!(
         fields(&record(&format!(r#"{{"sig":"{other}"}}"#))),
-        [("sig", false)]
+        [("sig", Part::Value)]
     );
     assert_eq!(
         fields(&record(&format!(r#"{{"sig":"{}"}}"#, token()))),
-        [("sig", false)]
+        [("sig", Part::Value)]
     );
 }
 
@@ -342,20 +354,213 @@ fn a_deep_record_takes_no_stack() {
     for _ in 0..2_000 {
         value = Value::Arr(vec![value]);
     }
-    assert_eq!(in_record(&value).len(), 1);
+    assert_eq!(in_record(&value).told.len(), 1);
 }
 
 #[test]
 fn a_pass_is_for_one_value_in_one_file() {
     let (one, other) = (token(), ["gh", "p_", &made(50, ALNUM, 36)].concat());
-    let found = in_bytes(format!("{one}\n{other}\n{one}").as_bytes());
-    assert_eq!(Pass::new("a.txt", &found[0], " \n"), Err(NoReason));
+    let text = format!("{one}\n{other}\n{one}");
+    let found = told(&text);
     let pass = Pass::new("a.txt", &found[0], "only in a test").unwrap();
     assert_eq!((pass.file(), pass.reason()), ("a.txt", "only in a test"));
-    let left = not_passed("a.txt", found.clone(), std::slice::from_ref(&pass));
-    assert_eq!(left.len(), 1);
-    assert_eq!(left[0].place.line, 2);
-    assert_eq!(not_passed("b.txt", found, &[pass]).len(), 3);
+    let passes = [pass];
+    let left = left_in_bytes("a.txt", text.as_bytes(), &passes);
+    assert_eq!((left.told.len(), left.more), (1, 0));
+    assert_eq!(left.told[0].place.line, 2);
+    assert_eq!(
+        left_in_bytes("b.txt", text.as_bytes(), &passes).told.len(),
+        3
+    );
+    let value = Value::from_json(&format!(r#"{{"a":"{one}","b":"{other}"}}"#)).unwrap();
+    let left = left_in_record("a.txt", &value, &passes);
+    assert_eq!(fields(&left.told), [("b", Part::Value)]);
+    assert_eq!(left_in_record("b.txt", &value, &passes).told.len(), 2);
+}
+
+#[test]
+fn a_reason_holds_no_value() {
+    let hex = made(51, HEX, 32);
+    let short = format!("{}7", made(52, ALNUM, 8));
+    let text = format!("token = '{hex}'\npassword = '{short}'");
+    let found = told(&text);
+    assert_eq!(found.len(), 2);
+    let new = |found: &Found, reason: &str| Pass::new("a", found, reason).map(|_| ());
+    assert_eq!(new(&found[0], " \n"), Err(BadReason::Empty));
+    // The value itself, which would not be found without its name.
+    assert_eq!(why(&format!("{hex} is made up")), []);
+    for (found, value) in [(&found[0], &hex), (&found[1], &short)] {
+        let reason = format!("x{value} is made up");
+        assert_eq!(new(found, &reason), Err(BadReason::HasSecret));
+    }
+    // Another one.
+    let reason = format!("not like {}", token());
+    assert_eq!(new(&found[0], &reason), Err(BadReason::HasSecret));
+    assert_eq!(
+        new(&found[0], "ask jane@corp.io"),
+        Err(BadReason::HasSecret)
+    );
+    assert_eq!(new(&found[0], "made up"), Ok(()));
+    // In UTF-16 as well.
+    let units = text.encode_utf16().flat_map(u16::to_le_bytes);
+    let bytes: Vec<u8> = [0xff, 0xfe].into_iter().chain(units).collect();
+    let wide = in_bytes(&bytes).told;
+    assert_eq!(new(&wide[1], &short), Err(BadReason::HasSecret));
+}
+
+#[test]
+fn what_follows_an_open_block_is_looked_at() {
+    let dashes = "-".repeat(5);
+    let hex = made(60, HEX, 64);
+    for kind in ["CERTIFICATE", "PUBLIC KEY"] {
+        let first = format!("{dashes}BEGIN {kind}{dashes}");
+        let last = format!("{dashes}END {kind}{dashes}");
+        let body = format!("{}\n{}", made(61, ALNUM, 64), made(62, ALNUM, 40));
+        for text in [
+            format!("{first}\n{body}\n{last}\nAPI_KEY={hex}\n"),
+            format!("{first}\n{body}\n{last}\nAPI_KEY=\"{hex}\"\n"),
+        ] {
+            assert_eq!(why(&text), [Why::Named]);
+        }
+        let value = made(63, ALNUM, 40);
+        assert_eq!(
+            why(&format!("{first}\n{body}\n{last}\n{value}")),
+            [Why::Random]
+        );
+        // Without its end it is no block.
+        assert_eq!(why(&format!("{first}\n{value}\n")), [Why::Random]);
+        assert_eq!(
+            why(&format!("{first}\n{value}\n{dashes}END OTHER{dashes}\n")),
+            [Why::Random]
+        );
+    }
+}
+
+#[test]
+fn only_several_long_lines_are_a_file_in_a_text() {
+    let (long, other) = (made(64, ALNUM, 64), made(65, ALNUM, 64));
+    assert_eq!(why(&format!("{long}\nword\n")), [Why::Random]);
+    assert_eq!(why(&format!("word\n{long}\n")), [Why::Random]);
+    let short = made(66, ALNUM, 40);
+    for rule in ["-", "_", "/"] {
+        let rule = rule.repeat(64);
+        assert_eq!(why(&format!("{rule}\n{short}\n{rule}\n")), [Why::Random]);
+        assert_eq!(why(&format!("{rule}\n{rule}\n{long}\n")), [Why::Random]);
+    }
+    assert_eq!(why(&format!("{long}\n{short}\n")).len(), 2);
+    assert_eq!(why(&format!("{long}\n{other}\n{short}\n")), []);
+}
+
+#[test]
+fn a_short_value_with_a_name_is_found() {
+    let made = |len| format!("{}7", made(67, ALNUM, len - 1));
+    for len in [8, 12, 15] {
+        let value = made(len);
+        for text in [
+            format!("password = \"{value}\""),
+            format!("{{\"api_key\":\"{value}\"}}"),
+            format!("{{\\\"api_key\\\":\\\"{value}\\\"}}"),
+            format!("token: '{value}'"),
+            format!("A=1\nAPI_KEY={value}\nB=2"),
+            format!("export API_KEY={value}\r\n"),
+        ] {
+            let found = told(&text);
+            assert_eq!(found.len(), 1, "{len}");
+            assert_eq!((found[0].why, found[0].place.len), (Why::Named, len));
+        }
+        for text in [
+            format!("name = \"{value}\""),
+            format!("password = {value}"),
+            format!("f(1, token={value})"),
+            format!("tokenHash = \"{value}\""),
+            value,
+        ] {
+            assert_eq!(why(&text), []);
+        }
+    }
+    let value = ["p@ss", "w0rd!"].concat();
+    assert_eq!(why(&format!("password = '{value}'")), [Why::Named]);
+    for value in ["7654321", "password", "123456789", "${PASS_1}", "example1"] {
+        assert_eq!(why(&format!("password = '{value}'")), [], "{value}");
+    }
+    // From 16 on, one digit is enough.
+    let value = ["qXvRtLpZ", "kWmB7nHs"].concat();
+    assert_eq!(why(&format!("token = {value}")), [Why::Named]);
+}
+
+#[test]
+fn the_name_of_a_field_is_the_name_of_its_value() {
+    let hex = made(68, HEX, 64);
+    let short = format!("{}7", made(69, ALNUM, 11));
+    for value in [&hex, &short, &format!("Bearer {hex}")] {
+        let found = record(&format!(r#"{{"body":{{"api_key":"{value}"}}}}"#));
+        assert_eq!(fields(&found), [("body.api_key", Part::Value)]);
+        assert_eq!(found[0].why, Why::Named);
+        let found = record(&format!(r#"{{"tokens":["{value}"]}}"#));
+        assert_eq!(fields(&found), [("tokens[0]", Part::Value)]);
+    }
+    for name in ["title", "tokenHash"] {
+        assert_eq!(record(&format!(r#"{{"{name}":"{hex}"}}"#)), []);
+        assert_eq!(record(&format!(r#"{{"{name}":"{short}"}}"#)), []);
+    }
+    // It is the name of the whole value, and not of all that the value talks about.
+    let text = format!(r#"{{"token":"was made by the change {hex}"}}"#);
+    assert_eq!(record(&text), []);
+}
+
+#[test]
+fn a_file_in_a_record_that_is_no_base64_is_looked_at_as_it_is() {
+    let blob = |data: &str| {
+        record(&format!(
+            r#"{{"type":"blob","encoding":"base64","data":"{data}"}}"#
+        ))
+    };
+    let found = blob(&format!("key {}", token()));
+    assert_eq!(fields(&found), [("data", Part::Value)]);
+    assert_eq!(found[0].place.start, 4);
+    // This one can be read as base64 too.
+    let id = ["AK", "IA", &made(2, UPPER, 16)].concat();
+    assert_eq!(fields(&blob(&id)), [("data", Part::Value)]);
+    let bytes: Vec<u8> = (0..60).map(|n| (n * 37 + 11) as u8).collect();
+    assert_eq!(blob(&avcs_core::base64::encode(&bytes)), []);
+}
+
+#[test]
+fn only_the_first_finds_are_told() {
+    let text = "a@b.co\n".repeat(MOST_TOLD + 7);
+    let found = in_bytes(text.as_bytes());
+    assert_eq!((found.told.len(), found.more), (MOST_TOLD, 7));
+    assert_eq!(found.told[MOST_TOLD - 1].place.line, MOST_TOLD);
+    // What passes takes no room.
+    let pass = Pass::new("a", &found.told[0], "made up").unwrap();
+    let passes = [pass];
+    assert!(left_in_bytes("a", text.as_bytes(), &passes).is_empty());
+    let text = format!("{text}{}", token());
+    let left = left_in_bytes("a", text.as_bytes(), &passes);
+    assert_eq!((left.told.len(), left.more), (1, 0));
+    assert_eq!(left.told[0].place.line, MOST_TOLD + 8);
+}
+
+#[test]
+fn a_long_path_is_told_in_part() {
+    let of = |finds: &Finds| -> usize {
+        let fields = finds.told.iter().map(|one| one.place.field.as_ref());
+        fields.map(|field| field.unwrap().len()).max().unwrap()
+    };
+    let items = vec![Value::Str("a@b.co".into()); MOST_TOLD + 7];
+    let name = "한".repeat(50_000);
+    let long = Value::Obj([(name, Value::Arr(items))].into_iter().collect());
+    let found = in_record(&long);
+    assert_eq!((found.told.len(), found.more), (MOST_TOLD, 7));
+    assert!(of(&found) < 1100);
+    let field = found.told[3].place.field.as_deref().unwrap();
+    assert!(field.starts_with("한한") && field.ends_with("한[3]"));
+
+    let mut deep = Value::Str("a@b.co".into());
+    for _ in 0..2_000 {
+        deep = Value::Obj([("in".to_owned(), deep)].into_iter().collect());
+    }
+    assert!(of(&in_record(&deep)) < 1100);
 }
 
 #[test]
@@ -363,7 +568,7 @@ fn no_value_is_shown() {
     let key = token();
     let text = format!("dir/{key}/010-2345-6789.txt");
     assert_eq!(hide(&text), format!("dir/{HIDDEN}/{HIDDEN}.txt"));
-    let mut found = in_bytes(text.as_bytes());
+    let mut found = told(&text);
     found.extend(record(&format!(r#"{{"{key}":"{key}"}}"#)));
     let pass = Pass::new("a", &found[0], "a test").unwrap();
     let shown = format!("{found:?} {pass:?} {} {}", found[0], found[2]);
@@ -393,6 +598,11 @@ fn a_hostile_text_takes_no_longer_than_its_length() {
         "\n".into(),
         "-".into(),
         "0-".into(),
+        "-sk-".into(),
+        "-ghs_".into(),
+        "-eyJaaaaaaaa.eyJaaaaaaaa".into(),
+        "password='a1".into(),
+        format!("{dashes}BEGIN CERTIFICATE{dashes}\n"),
     ];
     for part in texts {
         let text = part.repeat((1 << 18) / part.len());
@@ -400,4 +610,16 @@ fn a_hostile_text_takes_no_longer_than_its_length() {
         in_bytes(text.as_bytes());
         assert!(start.elapsed().as_secs() < 20, "{part}");
     }
+}
+
+#[test]
+fn no_run_of_letters_is_read_again_for_each_start_in_it() {
+    let text = "-eyJ".repeat(1 << 22);
+    let start = std::time::Instant::now();
+    assert!(in_bytes(text.as_bytes()).is_empty());
+    // Nor is the name of a field for each item in it.
+    let items = Value::Arr(vec![Value::Str("x".into()); 100_000]);
+    let value = Value::Obj([("n".repeat(1 << 20), items)].into_iter().collect());
+    assert!(in_record(&value).is_empty());
+    assert!(start.elapsed().as_secs() < 20);
 }
