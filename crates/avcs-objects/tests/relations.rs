@@ -908,6 +908,29 @@ fn a_key_that_stays_and_the_place_do_not_change() {
 }
 
 #[test]
+fn a_new_key_does_not_have_the_id_of_another() {
+    let store = Store::default();
+    let service_key = service(SERVICE, "e");
+    let first = store.first(&service_key);
+    for (request, new) in [
+        (store.change(&first, &[A, C], &service_key), C),
+        (store.recover(&first, &[C, D], &service_key), D),
+    ] {
+        store.right(&request);
+        // That of a key that is not in the new list any more.
+        let mut wrong = request.clone();
+        let params = map(&mut wrong).get_mut("params").unwrap();
+        let Some(Value::Arr(keys)) = map(params).get_mut("keys") else {
+            panic!("no keys");
+        };
+        let is_new = |key: &&mut Value| key.str_field("publicKey") == Some(&public(new));
+        let key = keys.iter_mut().find(is_new).unwrap();
+        map(key).insert("id".to_owned(), sha256_hex(public(B)).into());
+        store.wrong(&wrong, "has the id of another");
+    }
+}
+
+#[test]
 fn a_repository_moves_with_the_keys_of_the_list_that_it_leaves() {
     let store = Store::default();
     let first = store.first("");

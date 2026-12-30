@@ -3,8 +3,9 @@
 //! This looks at what only the chain can tell: that each commit follows the one before, that it is
 //! signed by the key that the server has then, and that the records that it refers to are those of
 //! this repository, and that the computers that signed the changes and what was said about them may
-//! write then. It does not look at what comes out of the changes, at who signed the operations in
-//! them, or at how long a computer has to wait before it follows a new key or a new list of owners.
+//! write then, as those that signed the operations in the changes. It does not look at what comes out
+//! of the changes, or at how long a computer has to wait before it follows a new key or a new list of
+//! owners.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::mem::take;
@@ -14,8 +15,9 @@ use avcs_core::value::Map;
 use avcs_core::{Value, compute_digest, compute_oid};
 
 use crate::grants::{By, Grants};
-use crate::record::{RecordError, Rule, not_here};
+use crate::record::{RecordError, Rule, check_for_change, not_here, ops_digest};
 use crate::relations::{accepted_commit, check_relations, release_fits};
+use crate::signature::check_older_signature;
 use crate::verify::{
     Find, Record, check_signed, fields, is_null, items, look_up, oid_in, text, verify_record,
 };
@@ -584,6 +586,7 @@ impl Chain {
             if !self.refers_to_commit(change, base) {
                 return wrong(format!("{oid} began with a commit that is not before this"));
             }
+            self.check_ops(oid, change, time, find)?;
         }
         // The change that a record is about, which has to be one of these.
         let about = |oid: &str, found: &Map| match text(found, "changeOid") {
@@ -631,6 +634,54 @@ impl Chain {
         match is_of_this && has_passed {
             true => Ok(changes),
             false => wrong("testRun is not a test of all of this that passed"),
+        }
+    }
+
+    /// The operations of the change `of`: that they are those that it means, and that computers that
+    /// may write signed them.
+    ///
+    /// The oid of an operation says nothing about who signed it. So a copy with a signature that does
+    /// not count is only that: another copy can have one that does.
+    fn check_ops(&self, of: &str, change: &Map, time: &str, find: Find) -> Checked {
+        let oids = items(change, "ops").iter().filter_map(Value::as_str);
+        let found: Vec<_> = oids.map(|oid| (oid, find(oid))).collect();
+        let missing = found.iter().filter(|(_, found)| found.is_none());
+        let missing: Vec<String> = missing.map(|(oid, _)| (*oid).to_owned()).collect();
+        if !missing.is_empty() {
+            return Err(Stop::Missing(missing));
+        }
+        let mut digests = Vec::new();
+        for (oid, found) in &found {
+            let Some(found) = found else { continue };
+            let copy = |why: String| Stop::Copy {
+                oid: (*oid).to_owned(),
+                why,
+            };
+            let map = fields(found).map_err(|e| copy(e.to_string()))?;
+            let digest = found.digest("operation").map_err(|e| copy(e.to_string()))?;
+            let digits = oid.strip_prefix("operation_");
+            let is_it = digits.is_some_and(|digits| digest.starts_with(digits))
+                && map.get("oid").is_none_or(|its| its.as_str() == Some(oid));
+            if !is_it {
+                return Err(copy("it is another object".to_owned()));
+            }
+            let key = check_older_signature(map, oid).map_err(|e| copy(e.to_string()))?;
+            if !self.grants.may(key, "write", time) {
+                return Err(match is_null(change, "proposalOid") {
+                    true => copy("its key may not write".to_owned()),
+                    // Those of a proposal may be signed by who made that.
+                    false => Stop::Newer(vec!["proposalOid".to_owned()]),
+                });
+            }
+            check_for_change(found).map_err(|e| match its_own(e) {
+                Stop::Wrong(why) => Stop::Wrong(format!("{oid} in {of}: {why}")),
+                stop => stop,
+            })?;
+            digests.push(digest);
+        }
+        match text(change, "opsDigest") == Some(&ops_digest(digests.iter().map(String::as_str))) {
+            true => Ok(()),
+            false => wrong(format!("opsDigest of {of} is not that of its operations")),
         }
     }
 

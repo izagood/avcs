@@ -118,6 +118,12 @@ impl Grants {
         if of.is_some_and(|(_, of)| !can.is_subset(&of.can)) {
             return wrong(format!("{oid} gives more than who made it has"));
         }
+        // That holds for its own computer, too. All times are written the same way.
+        if let Some(end) = of.and_then(|(_, of)| of.expires_at.as_deref())
+            && expires_at.as_deref().is_none_or(|its| its > end)
+        {
+            return wrong(format!("{oid} gives more time than who made it has"));
+        }
         let before = self.0.get(key);
         if is_null(grant, "replaces") {
             if before.is_some() {
@@ -150,17 +156,8 @@ impl Grants {
         if text(grant, "replaces") != before.grants.last().map(String::as_str) {
             return wrong(format!("{oid} does not replace the last grant of its key"));
         }
-        if by == key {
-            // It may do less, or for a shorter time. That it may not do more was looked at.
-            let is_longer = match (&before.expires_at, &expires_at) {
-                (Some(before), Some(after)) => after > before,
-                (Some(_), None) => true,
-                (None, _) => false,
-            };
-            if is_longer {
-                return wrong(format!("{oid} gives its own computer more time"));
-            }
-        } else if !self.is_under(key, by) {
+        // It may do less itself, or for a shorter time. That it may not do more was looked at.
+        if by != key && !self.is_under(key, by) {
             return wrong(format!(
                 "{oid} changes a computer that is not under who made it"
             ));

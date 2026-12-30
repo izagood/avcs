@@ -8,7 +8,7 @@ use avcs_core::identity::{public_key_from_private, sign_message};
 use avcs_core::value::Map;
 use avcs_core::{Value, base64, compute_digest, compute_oid, sha256_hex};
 use avcs_objects::chain::{Chain, Known, Older, Stop};
-use avcs_objects::record::{Rule, signed_text};
+use avcs_objects::record::{Rule, ops_digest, signed_text};
 use avcs_objects::signature::{Inner, inner_text};
 
 const COMPUTER: u8 = 1;
@@ -115,6 +115,37 @@ fn unsigned(text: &str, named: &[&Value]) -> Value {
     value
 }
 
+/// An operation that the computer `by` signed, as the older kinds are signed.
+fn operation(by: u8, purpose: &str) -> Value {
+    let text = format!(
+        r#"{{"type":"operation","sessionOid":"session_$x","intentOid":"intent_$x","actor":{{"kind":"ai_agent","id":"ai:a"}},
+        "target":{{"entityKind":"file","entityId":"a"}},"body":{{"kind":"delete_file","path":"a"}},"causalDeps":[],
+        "declaredPurpose":"{purpose}","lamport":1,"salt":"$x",{TIME}}}"#
+    );
+    signed_as_older(unsigned(&text, &[]), by)
+}
+
+/// `value` with a right `sig` over its oid.
+fn signed_as_older(mut value: Value, by: u8) -> Value {
+    let oid = oid_of(&value);
+    *at(&mut value, "sig") = Value::Obj(Map::new());
+    *at(&mut value, "sig.keyId") = public(by).into();
+    *at(&mut value, "sig.alg") = "ed25519".into();
+    *at(&mut value, "sig.sig") = sign(by, &oid);
+    value
+}
+
+/// The `ops` and the `opsDigest` of a change with these.
+fn ops_of(operations: &[&Value]) -> (String, String) {
+    let oids: Vec<_> = operations
+        .iter()
+        .map(|o| format!("\"{}\"", oid_of(o)))
+        .collect();
+    let digests: Vec<_> = operations.iter().map(|o| digest_of(o)).collect();
+    let digest = ops_digest(digests.iter().map(String::as_str));
+    (format!("[{}]", oids.join(",")), digest)
+}
+
 #[derive(Default)]
 struct Store(RefCell<BTreeMap<String, Value>>);
 
@@ -198,8 +229,13 @@ impl Store {
             true => NEW,
             false => SERVER,
         };
+        // Signed by who made the change.
+        let of = also.iter().find(|(path, _)| *path == "change.by");
+        let of = (1..=9).find(|byte| of.is_some_and(|(_, key)| *key == quoted(&public(*byte))));
+        let operation = self.put(operation(of.unwrap_or(COMPUTER), "p"));
+        let (ops, ops_digest) = ops_of(&[&operation]);
         let text = format!(
-            r##"{{"type":"change","view":"main","baseCommit":"{before}","ops":["operation_$x"],"opsDigest":"#x",
+            r##"{{"type":"change","view":"main","baseCommit":"{before}","ops":{ops},"opsDigest":"{ops_digest}",
             "resultTree":"tree_$x","resultDigest":"#x","intentOid":"intent_$x","intentDigest":"#x",
             "sessionOid":"session_$x","sessionDigest":"#x","moves":[],"deletes":[],"by":"KEY1",
             "nonce":"$x","repoId":"$x",{TIME}}}"##
@@ -1442,6 +1478,263 @@ fn a_computer_changes_itself_only_to_do_less() {
     let more = on.change(COMPUTER, &less, MOST, "");
     on.ok(&[&more]);
     assert_eq!(on.writers(), [COMPUTER, A]);
+}
+
+#[test]
+fn nobody_gives_more_time_than_they_have() {
+    let mut on = Computers::new();
+    let until = |day: u8| format!(r#""expiresAt":"2026-12-{day}T00:00:00.000Z","#);
+    let a = on.grant(COMPUTER, A, MOST, None, &until(30));
+    on.ok(&[&a]);
+    for also in [String::new(), until(31)] {
+        let wrong = on.grant(A, B, MOST, Some(&a), &also);
+        on.wrong(&[&wrong], "more time");
+    }
+    let b = on.grant(A, B, MOST, Some(&a), &until(30));
+    on.ok(&[&b]);
+    // Also not to one that is under it.
+    for also in [String::new(), until(31)] {
+        let wrong = on.change(A, &b, MOST, &also);
+        on.wrong(&[&wrong], "more time");
+    }
+    let shorter = on.change(A, &b, MOST, &until(29));
+    on.ok(&[&shorter]);
+
+    // Whoever has no end gives one or none, and what is let in stays when that changes.
+    let c = on.grant(COMPUTER, C, MOST, None, "");
+    let d = on.grant(C, D, MOST, Some(&c), "");
+    let ends = on.change(COMPUTER, &c, MOST, &until(30));
+    on.ok(&[&c, &d, &ends]);
+    let late = ("commit.createdAt", r#""2026-12-31T00:00:00.000Z""#);
+    for (of, may) in [(C, false), (D, true)] {
+        let by = quoted(&public(of));
+        let also = [("change.by", &*by), ("verification.by", &*by), late];
+        let commit = on.store.commit(&on.last, &on.key, &[], &also);
+        let found = on.store.next(&mut on.chain.clone(), &commit);
+        assert_eq!(found.is_ok(), may, "{found:?}");
+    }
+}
+
+#[test]
+fn an_older_grant_as_the_parent_gives_what_its_computer_has_now() {
+    let mut on = Computers::new();
+    let a = on.grant(COMPUTER, A, MOST, None, "");
+    let less = on.change(COMPUTER, &a, r#"["invite","read"]"#, "");
+    on.ok(&[&a, &less]);
+    let more = on.grant(A, B, MOST, Some(&a), "");
+    on.wrong(&[&more], "gives more");
+    let right = on.grant(A, B, r#"["read"]"#, Some(&a), "");
+    on.ok(&[&right]);
+}
+
+#[test]
+fn who_is_under_one_that_is_kept_is_kept_only_by_name() {
+    for (keep, stay) in [
+        (vec![C], vec![COMPUTER, A, C]),
+        (vec![C, D], vec![COMPUTER, A, C, D]),
+    ] {
+        let mut on = Computers::new();
+        let [_, _, c] = on.row();
+        let d = on.grant(C, D, MOST, Some(&c), "");
+        on.ok(&[&d]);
+        let mut keep: Vec<_> = keep.into_iter().map(|of| quoted(&public(of))).collect();
+        keep.sort();
+        let keep = format!(r#""keep":[{}],"#, keep.join(","));
+        let end = on.revoke(A, "below", r#"{"keys":["KEY7"]}"#, &keep);
+        on.ok(&[&end]);
+        assert_eq!(on.writers(), stay);
+        if stay.contains(&D) {
+            // Both are right under who ended the other.
+            let wrong = on.end(C, "below", D);
+            on.wrong(&[&wrong], "not under who made it");
+            let right = on.end(A, "below", D);
+            on.ok(&[&right]);
+        }
+    }
+}
+
+/// `commit` with a change that has these operations instead.
+fn with_ops(store: &Store, commit: &Value, operations: &[&Value], also: &[(&str, Value)]) -> Value {
+    let (ops, digest) = ops_of(operations);
+    let ops = Value::from_json(&ops).unwrap();
+    let fields = [("ops", ops), ("opsDigest", digest.into())];
+    let change = store.of(commit, "changes.0");
+    let change = edited(&change, &[&fields, also].concat(), COMPUTER);
+    let verified = store.of(commit, "verifications.0");
+    let mut refs = at(&mut verified.clone(), "refs").clone();
+    map(&mut refs).insert(oid_of(&change), digest_of(&change).into());
+    let its = [("changeOid", oid_of(&change).into()), ("refs", refs)];
+    let verified = edited(&verified, &its, COMPUTER);
+    store.with_changes(commit, &[&change], &[&verified])
+}
+
+#[track_caller]
+fn assert_copy(found: Result<(), Stop>, of: &Value, part: &str) {
+    assert!(
+        matches!(&found, Err(Stop::Copy { oid, why }) if *oid == oid_of(of) && why.contains(part)),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn only_who_may_write_then_signs_operations() {
+    let mut on = Computers::new();
+    let a = on.grant(COMPUTER, A, MOST, None, "");
+    let b = on.grant(COMPUTER, B, r#"["read"]"#, None, "");
+    let empty = on.store.commit(&on.last, &on.key, &[&a, &b], &[]);
+    let [one, two] = ["one", "two"].map(|purpose| on.store.put(operation(COMPUTER, purpose)));
+    let commit = with_ops(&on.store, &empty, &[&one, &two], &[]);
+    // One that is not in, and one that may only read. Another copy can be by one that may write.
+    for by in [C, B] {
+        on.store.add(&signed_as_older(two.clone(), by));
+        let found = on.store.next(&mut on.chain, &commit);
+        assert_copy(found, &two, "may not write");
+    }
+    // From this commit on.
+    on.store.add(&signed_as_older(two.clone(), A));
+    assert_eq!(on.store.next(&mut on.chain.clone(), &commit), Ok(()));
+    on.store.add(&two);
+    assert_eq!(on.store.next(&mut on.chain, &commit), Ok(()));
+    on.last = commit;
+
+    // And not any more in the one that ends it.
+    let end = on.end(COMPUTER, "below", A);
+    let its = on.store.put(operation(A, "three"));
+    for (auth, may) in [(vec![&end], false), (vec![], true)] {
+        let commit = on.store.commit(&on.last, &on.key, &auth, &[]);
+        let commit = with_ops(&on.store, &commit, &[&its], &[]);
+        let found = on.store.next(&mut on.chain.clone(), &commit);
+        match may {
+            true => assert_eq!(found, Ok(())),
+            false => assert_copy(found, &its, "may not write"),
+        }
+    }
+}
+
+#[test]
+fn a_copy_of_an_operation_is_signed_with_the_key_that_it_has() {
+    let (store, key, first, mut chain) = begun();
+    let its = store.put(operation(COMPUTER, "one"));
+    let commit = store.commit(&first, &key, &[], &[]);
+    let commit = with_ops(&store, &commit, &[&its], &[]);
+    let edit = |path: &str, to: Value| {
+        let mut copy = its.clone();
+        *at(&mut copy, path) = to;
+        copy
+    };
+    let oid = oid_of(&its);
+    let mut unsigned = its.clone();
+    map(&mut unsigned).remove("sig");
+    for (copy, why) in [
+        (unsigned, "sig is not an object"),
+        (edit("sig.keyId", "ai:a".into()), "not a public key"),
+        (
+            edit("sig.keyId", private(COMPUTER).into()),
+            "not a public key",
+        ),
+        (edit("sig.keyId", public(OTHER).into()), "not the signature"),
+        (edit("sig.alg", "ES256".into()), "alg is not"),
+        (edit("sig.sig", sign(COMPUTER, "x")), "not the signature"),
+        (edit("oid", other_hash(&oid).into()), "another object"),
+        (operation(COMPUTER, "two"), "another object"),
+    ] {
+        store.0.borrow_mut().insert(oid.clone(), copy);
+        assert_copy(store.next(&mut chain, &commit), &its, why);
+    }
+    store.0.borrow_mut().remove(&oid);
+    let missing = Err(Stop::Missing(vec![oid]));
+    assert_eq!(store.next(&mut chain, &commit), missing);
+    store.add(&its);
+    assert_eq!(store.next(&mut chain, &commit), Ok(()));
+}
+
+#[test]
+fn a_change_has_the_operations_that_it_says() {
+    let (store, key, first, mut chain) = begun();
+    let [one, two] = ["one", "two"].map(|purpose| store.put(operation(COMPUTER, purpose)));
+    let base = store.commit(&first, &key, &[], &[]);
+    let (_, digest) = ops_of(&[&two, &one]);
+    let wrong = with_ops(
+        &store,
+        &base,
+        &[&one, &two],
+        &[("opsDigest", digest.into())],
+    );
+    assert_wrong_as(store.next(&mut chain, &wrong), "opsDigest of");
+
+    let edit = |path: &str, to: Value| {
+        let mut other = one.clone();
+        *at(&mut other, path) = to;
+        store.put(signed_as_older(other, COMPUTER))
+    };
+    let private = edit("private", Value::Bool(true));
+    let wrong = with_ops(&store, &base, &[&private], &[]);
+    assert_wrong_as(store.next(&mut chain, &wrong), "private");
+    // Only if it is signed right it says that a newer version is needed.
+    let newer = edit("must", Value::Arr(vec!["x".into()]));
+    let commit = with_ops(&store, &base, &[&newer], &[]);
+    let found = store.next(&mut chain, &commit);
+    assert_eq!(found, Err(Stop::Newer(vec!["x".into()])));
+    store.add(&signed_as_older(newer.clone(), OTHER));
+    assert_copy(store.next(&mut chain, &commit), &newer, "may not write");
+
+    // Those of a proposal can be by who made that, which this version does not look at.
+    let proposal = format!("proposal_{}", id("x"));
+    let refs = store.of(&base, "changes.0").get("refs").unwrap().clone();
+    let mut refs = refs;
+    map(&mut refs).insert(proposal.clone(), sha256_hex("x").into());
+    let of_other = store.put(operation(OTHER, "one"));
+    let also = [("proposalOid", proposal.into()), ("refs", refs)];
+    let commit = with_ops(&store, &base, &[&of_other], &also);
+    let found = store.next(&mut chain, &commit);
+    assert_eq!(found, Err(Stop::Newer(vec!["proposalOid".into()])));
+    assert_eq!(chain.head(), oid_of(&first), "the chain is as it was");
+}
+
+#[test]
+fn what_an_owner_ends_is_looked_at_before_a_newer_version_is_needed() {
+    let mut on = Computers::new();
+    on.row();
+    let list = on.store.list(&[OTHER, ROOT]);
+    let request = |more: &str| {
+        let params = format!(r#"{{"publicKey":"KEY9","can":["read"]{more}}}"#);
+        on.store
+            .request("add_computer", r#"{"repoId":"$x"}"#, Some(&list), &params)
+    };
+    let (ends, only_adds) = (request(r#","endOthers":true"#), request(""));
+    let approved = on.store.approve(&ends, &[OTHER]);
+    let of_another = on.store.approve(&only_adds, &[OTHER]);
+    let mut forged = approved[0].clone();
+    *at(&mut forged, "signature") = sign(ROOT, "x");
+    let forged = [on.store.put(forged)];
+    let revoke = |approvals: &[Value]| {
+        let text = format!(
+            r#"{{"type":"revoke","target":{{"keys":["KEY6"]}},"mode":"owner","approvals":{},"by":null,
+            "serverKeyOid":"{}","nonce":"$x","repoId":"$x",{TIME}}}"#,
+            sorted_oids(approvals),
+            oid_of(&on.key)
+        );
+        let named: Vec<&Value> = approvals.iter().chain([&on.key]).collect();
+        on.store.put(record(&text, &named, SERVER))
+    };
+    let (right, of_another, forged) = (revoke(&approved), revoke(&of_another), revoke(&forged));
+    on.wrong(&[&of_another], "end the others");
+    on.wrong(&[&forged], "signature");
+    let newer = Err(Stop::Newer(vec!["approvals".into()]));
+    assert_eq!(on.try_with(&[&right], &[]), newer);
+
+    // The signature of the `revoke` itself: another copy can have a right one.
+    let end = on.end(COMPUTER, "below", A);
+    for its in [&right, &end] {
+        let commit = on.store.commit(&on.last, &on.key, &[its], &[]);
+        on.store.add(&signed(its.clone(), OTHER));
+        assert_copy(on.store.next(&mut on.chain, &commit), its, "sig is not");
+    }
+    assert_eq!(on.writers(), [COMPUTER, A, B, C], "they are as before");
+    assert_eq!(on.chain.head(), oid_of(&on.last));
+    on.store.add(&end);
+    on.ok(&[&end]);
+    assert_eq!(on.writers(), [COMPUTER]);
 }
 
 #[test]
