@@ -678,6 +678,7 @@ fn copies_are_asked_for_in_the_next_pull_if_one_ends_after_a_membership_came() {
             assert_eq!(pull(&fake, &store).unwrap().replaced, 1, "{has_sync}");
             assert_eq!(store.get(oid(&right)).unwrap(), Value::from(right.clone()));
             // After that it is as before.
+            assert_eq!(store.read_aux("copies-due").unwrap(), None);
             let n = fetched(&fake).len();
             pull(&fake, &store).unwrap();
             assert_eq!(fetched(&fake).len(), n);
