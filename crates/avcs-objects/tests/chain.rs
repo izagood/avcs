@@ -405,32 +405,42 @@ fn what_needs_a_newer_version_stops_only_if_it_is_signed_right() {
     assert_eq!(chain.head(), oid_of(&first));
 }
 
+impl Store {
+    /// The announcement of the key `NEW` after the record `prev`, by the server with `key`.
+    fn announce(&self, prev: &Value, key: &Value) -> Value {
+        let text = format!(
+            r#"{{"type":"server_key","step":"announce","prev":"{}","publicKey":"KEY5","uses":["commit","test"],
+            "wait":86400,"serverKeyOid":"{}","by":null,"nonce":"$x","repoId":"$x",{TIME}}}"#,
+            oid_of(prev),
+            oid_of(key)
+        );
+        let mut announce = unsigned(&text, &[prev, key]);
+        let text = inner_text(&announce, Inner::NewKey).unwrap();
+        *at(&mut announce, "newKeySig") = sign(NEW, &text);
+        self.put(signed(announce, SERVER))
+    }
+
+    /// The switch from `key` to the public key `new` after the record `prev` and the commit
+    /// `through`.
+    fn switch(&self, prev: &Value, key: &Value, through: &Value, new: &str) -> Value {
+        let text = format!(
+            r#"{{"type":"server_key","step":"switch","prev":"{}","publicKey":"{new}","uses":["commit","test"],
+            "throughCommit":{{"oid":"{}","digest":"{}"}},"serverKeyOid":"{}","by":null,"nonce":"$x",
+            "repoId":"$x",{TIME}}}"#,
+            oid_of(prev),
+            oid_of(through),
+            digest_of(through),
+            oid_of(key)
+        );
+        self.put(record(&text, &[prev, key, through], SERVER))
+    }
+}
+
 #[test]
 fn a_new_key_signs_from_the_commit_that_switches_to_it() {
     let (store, key, first, chain) = begun();
-    let oid = oid_of(&key);
-    let text = format!(
-        r#"{{"type":"server_key","step":"announce","prev":"{oid}","publicKey":"KEY5","uses":["commit","test"],
-        "wait":86400,"serverKeyOid":"{oid}","by":null,"nonce":"$x","repoId":"$x",{TIME}}}"#
-    );
-    let mut announce = unsigned(&text, &[&key]);
-    let text = inner_text(&announce, Inner::NewKey).unwrap();
-    *at(&mut announce, "newKeySig") = sign(NEW, &text);
-    let announce = signed(announce, SERVER);
-    let switch = |through: &Value, new: &str| {
-        let text = format!(
-            r#"{{"type":"server_key","step":"switch","prev":"{}","publicKey":"{new}","uses":["commit","test"],
-            "throughCommit":{{"oid":"{}","digest":"{}"}},"serverKeyOid":"{oid}","by":null,"nonce":"$x",
-            "repoId":"$x",{TIME}}}"#,
-            oid_of(&announce),
-            oid_of(through),
-            digest_of(through)
-        );
-        let switch = record(&text, &[&announce, &key, through], SERVER);
-        store.add(&switch);
-        switch
-    };
-    store.add(&announce);
+    let announce = store.announce(&key, &key);
+    let switch = |through: &Value, new: &str| store.switch(&announce, &key, through, new);
     let one = store.commit(&first, &key, &[&announce], &[]);
     let mut chain = chain;
     assert_eq!(store.next(&mut chain, &one), Ok(()));
@@ -454,6 +464,127 @@ fn a_new_key_signs_from_the_commit_that_switches_to_it() {
     assert_wrong(store.next(&mut chain, &old));
     let three = store.commit(&two, &right, &[], &[]);
     assert_eq!(store.next(&mut chain, &three), Ok(()));
+}
+
+#[test]
+fn only_what_was_announced_is_withdrawn() {
+    let (store, key, first, mut chain) = begun();
+    let withdraw = |prev: &Value, key: &Value, by: u8| {
+        let text = format!(
+            r#"{{"type":"server_key","step":"withdraw","prev":"{}","serverKeyOid":"{}","by":null,
+            "nonce":"$x","repoId":"$x",{TIME}}}"#,
+            oid_of(prev),
+            oid_of(key)
+        );
+        store.put(record(&text, &[prev, key], by))
+    };
+    let why = "withdraws nothing";
+    let wrong = store.commit(&first, &key, &[&withdraw(&key, &key, SERVER)], &[]);
+    assert_wrong_as(store.next(&mut chain, &wrong), why);
+
+    let announce = store.announce(&key, &key);
+    let one = store.commit(&first, &key, &[&announce], &[]);
+    assert_eq!(store.next(&mut chain, &one), Ok(()));
+    let withdrawn = withdraw(&announce, &key, SERVER);
+    let two = store.commit(&one, &key, &[&withdrawn], &[]);
+    let mut other = chain.clone();
+    assert_eq!(store.next(&mut other, &two), Ok(()));
+    let again = withdraw(&withdrawn, &key, SERVER);
+    let wrong = store.commit(&two, &key, &[&again], &[]);
+    assert_wrong_as(store.next(&mut other, &wrong), why);
+
+    let switch = store.switch(&announce, &key, &one, "KEY5");
+    let two = store.commit(&one, &switch, &[&switch], &[]);
+    assert_eq!(store.next(&mut chain, &two), Ok(()));
+    let late = withdraw(&switch, &switch, NEW);
+    let wrong = store.commit(&two, &switch, &[&late], &[]);
+    assert_wrong_as(store.next(&mut chain, &wrong), why);
+}
+
+/// A chain that switches to a new key, up to the commit before that: the commits, the old key and
+/// the new one.
+fn switching() -> (Store, Chain, [Value; 2], [Value; 2]) {
+    let (store, key, first, mut chain) = begun();
+    let announce = store.announce(&key, &key);
+    let one = store.commit(&first, &key, &[&announce], &[]);
+    assert_eq!(store.next(&mut chain, &one), Ok(()));
+    let switch = store.switch(&announce, &key, &one, "KEY5");
+    (store, chain, [first, one], [key, switch])
+}
+
+#[test]
+fn an_owner_accepts_the_key_that_the_server_had_at_that_commit() {
+    let (store, chain, [first, one], [old, new]) = switching();
+    let why = "accepted with another key";
+    // In the commit that switches, before and after that.
+    let two = |auth: &[&Value]| store.commit(&one, &new, auth, &[]);
+    let by_old = store.accept(&first, &old, &old);
+    let before = two(&[&by_old, &new]);
+    assert_eq!(store.next(&mut chain.clone(), &before), Ok(()));
+    let after = two(&[&new, &by_old]);
+    let found = store.next(&mut chain.clone(), &after);
+    assert_wrong_as(found, "not signed by the key of the server");
+
+    let mut chain = chain;
+    let two = two(&[&new]);
+    assert_eq!(store.next(&mut chain, &two), Ok(()));
+    for (at, accepted, is_right) in [
+        (&first, &old, true),
+        (&one, &old, true),
+        (&first, &new, false),
+        (&one, &new, false),
+        (&two, &new, true),
+        (&two, &old, false),
+    ] {
+        let keys = store.accept(at, accepted, &new);
+        let three = store.commit(&two, &new, &[&keys], &[]);
+        let found = store.next(&mut chain.clone(), &three);
+        match is_right {
+            true => assert_eq!(found, Ok(())),
+            false => assert_wrong_as(found, why),
+        }
+    }
+}
+
+#[test]
+fn the_key_that_the_server_has_then_signs_what_is_in_auth() {
+    let (store, chain, [_, one], [old, new]) = switching();
+    let list = store.list(&[OTHER, ROOT]);
+    let params = r#"{"publicKey":"KEY4","can":["read"],"endOthers":true}"#;
+    let request = store.request("add_computer", r#"{"repoId":"$x"}"#, Some(&list), params);
+    let approvals = store.approve(&request, &[OTHER]);
+    let of_server = |kind: &str, key: &Value, by: u8| {
+        let its = match kind {
+            "grant" => r#""key":"KEY4","can":["read"],"parent":null"#,
+            _ => r#""target":{"keys":["KEY1"]},"mode":"owner""#,
+        };
+        let text = format!(
+            r#"{{"type":"{kind}",{its},"approvals":{},"by":null,"serverKeyOid":"{}","nonce":"$x",
+            "repoId":"$x",{TIME}}}"#,
+            sorted_oids(&approvals),
+            oid_of(key)
+        );
+        let named: Vec<&Value> = approvals.iter().chain([key]).collect();
+        store.put(record(&text, &named, by))
+    };
+    let why = "another key than that of the server signed";
+    for kind in ["grant", "revoke"] {
+        let by_old = of_server(kind, &old, SERVER);
+        let by_new = of_server(kind, &new, NEW);
+        for (auth, is_right) in [
+            ([&by_old, &new], true),
+            ([&new, &by_old], false),
+            ([&by_new, &new], false),
+            ([&new, &by_new], true),
+        ] {
+            let two = store.commit(&one, &new, &auth, &[]);
+            let found = store.next(&mut chain.clone(), &two);
+            match is_right {
+                true => assert_eq!(found, Ok(()), "{kind}"),
+                false => assert_wrong_as(found, why),
+            }
+        }
+    }
 }
 
 #[test]
@@ -900,7 +1031,27 @@ impl Store {
             .chain([list, key])
             .chain(named.iter().copied())
             .collect();
-        self.put(record(&text, &all, SERVER))
+        let by = match key.str_field("publicKey") == Some(&public(NEW)) {
+            true => NEW,
+            false => SERVER,
+        };
+        self.put(record(&text, &all, by))
+    }
+
+    /// The first keys of the owner, who accepted the repository at the commit `at` with the key
+    /// `accepted`. The server signed them with `key`.
+    fn accept(&self, at: &Value, accepted: &Value, key: &Value) -> Value {
+        let list = self.list(&[OTHER, ROOT]);
+        let params = format!(
+            r#"{{"commit":{{"oid":"{}","digest":"{}"}},"serverKeyOid":"{}","computers":[]}}"#,
+            oid_of(at),
+            digest_of(at),
+            oid_of(accepted)
+        );
+        let mut request = self.request("accept", r#"{"repoId":"$x"}"#, Some(&list), &params);
+        map(self::at(&mut request, "refs")).insert(oid_of(at), digest_of(at).into());
+        let approvals = self.approve(&self.put(request), &[OTHER]);
+        self.owner_keys((None, key), (&list, &[OTHER, ROOT]), &approvals, "", &[])
     }
 }
 
@@ -939,7 +1090,7 @@ fn an_owner_goes_back_only_to_the_list_that_was_left() {
     // Those that were accepted with another key of a server.
     let elsewhere = accept(&format!("server_key_{}", id("other")));
     let wrong = store.commit(&first, &key, &[&elsewhere], &[]);
-    assert_wrong_as(store.next(&mut chain, &wrong), "serverKeyOid is not that");
+    assert_wrong_as(store.next(&mut chain, &wrong), "accepted with another key");
     let begin = accept(&key_oid);
     let one = store.commit(&first, &key, &[&begin], &[]);
     assert_eq!(store.next(&mut chain, &one), Ok(()));

@@ -138,6 +138,8 @@ fn refers_to(map: &Map, oid: &str, digest: Option<&str>) -> bool {
 struct Place {
     seq: i64,
     digest: String,
+    /// The record with the key that the server signed it with.
+    server_key: String,
 }
 
 /// The first commits of a repository up to one of them, which all are right.
@@ -302,7 +304,13 @@ impl Chain {
             match kind {
                 "server_key" => self.follow_key(oid, its, find)?,
                 "owner_keys" => self.follow_owner(oid, its, find)?,
-                _ => check_relations(&found, find).map_err(its_own)?,
+                _ => {
+                    // One that a computer signed has none.
+                    if !is_null(its, "serverKeyOid") {
+                        self.check_signer(oid, its)?;
+                    }
+                    check_relations(&found, find).map_err(its_own)?;
+                }
             }
         }
         // After auth: the first commit by a new key has that in its own.
@@ -314,8 +322,15 @@ impl Chain {
         let seq = map.get("seq").and_then(Value::as_int).unwrap_or_default();
         self.head = oid_of(commit)?;
         self.head_digest.clone_from(&digest);
-        self.commits
-            .insert(self.head.clone(), Place { seq, digest });
+        let server_key = self.server_key.clone();
+        self.commits.insert(
+            self.head.clone(),
+            Place {
+                seq,
+                digest,
+                server_key,
+            },
+        );
         self.auth.extend(new);
         self.changes.extend(changes);
         Ok(())
@@ -351,13 +366,26 @@ impl Chain {
         if !is_null(key, "serverKeyOid") && text(key, "serverKeyOid") != Some(&self.server_key) {
             return wrong(format!("{oid} is not signed by the key of the server"));
         }
+        // The last key if that was only announced.
+        let announced = || {
+            let last = look_up(key, &self.last_key, "server_key", find).map_err(its_own)?;
+            let is_it = last.str_field("step") == Some("announce");
+            Ok(is_it.then_some(last))
+        };
         match step {
-            "announce" | "withdraw" => {}
+            "announce" => {}
+            "withdraw" => {
+                if announced()?.is_none() {
+                    return wrong(format!("{oid} withdraws nothing that was announced"));
+                }
+            }
             "switch" => {
-                let last = look_up(key, &self.last_key, "server_key", find).map_err(its_own)?;
-                let last = fields(&last).map_err(its_own)?;
-                let same = |name| last.get(name) == key.get(name);
-                if text(last, "step") != Some("announce") || !same("publicKey") || !same("uses") {
+                let last = announced()?;
+                let same = |name| {
+                    last.as_ref()
+                        .is_some_and(|last| last.get(name) == key.get(name))
+                };
+                if !same("publicKey") || !same("uses") {
                     return wrong(format!("{oid} is not what was announced"));
                 }
                 let through = key.get("throughCommit");
@@ -397,10 +425,19 @@ impl Chain {
         fits.map_err(its_own)?;
         if self.owner_keys.is_none() {
             // Later ones follow these, and what they were approved for says no commit.
-            let (request, at) = accepted_commit(keys, find).map_err(its_own)?;
-            if !self.refers_to_commit(fields(&request).map_err(its_own)?, &at) {
+            let accepted = accepted_commit(keys, find).map_err(its_own)?;
+            let request = fields(&accepted.request).map_err(its_own)?;
+            let place = self.commits.get(&accepted.commit);
+            let Some(place) = place.filter(|_| self.refers_to_commit(request, &accepted.commit))
+            else {
                 return wrong(format!(
                     "{oid} was accepted at a commit that is not before this"
+                ));
+            };
+            // The server can have another key since then.
+            if place.server_key != accepted.server_key {
+                return wrong(format!(
+                    "{oid} was accepted with another key than that of the server at that commit"
                 ));
             }
         }
