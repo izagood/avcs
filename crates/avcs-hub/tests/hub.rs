@@ -616,16 +616,20 @@ fn a_hub_that_names_all_is_asked_again_for_intents_and_sessions_when_members_cam
             let store = g.store(&dir);
             store.put(&g.member().into()).unwrap();
             store.put(&here.clone().into()).unwrap();
-            let there = Arc::new(Mutex::new(vec![g.member(), right.clone()]));
+            let there = Arc::new(Mutex::new(vec![g.member(), here.clone()]));
             let objects = there.clone();
             let fake = Fake::new(move |asked| match asked.path.starts_with("/sync") {
                 true => Some((404, "", "{}".into())),
                 false => holding(objects.lock().unwrap().clone())(asked),
             });
+            // It was never asked by these members.
             for _ in 0..2 {
                 assert_eq!(pull(&fake, &store).unwrap().replaced, 0);
+                assert_eq!(fetched(&fake).len(), 1);
             }
-            assert!(fetched(&fake).is_empty());
+            there.lock().unwrap()[1] = right.clone();
+            assert_eq!(pull(&fake, &store).unwrap().replaced, 0);
+            assert_eq!(fetched(&fake).len(), 1);
             // One that is damaged is asked for each time.
             let hex = oid(&here).rsplit_once('_').unwrap().1;
             let shard = store.root().join("objects").join(&hex[..2]);
@@ -633,7 +637,7 @@ fn a_hub_that_names_all_is_asked_again_for_intents_and_sessions_when_members_cam
             let raw = std::fs::read(&file).unwrap();
             std::fs::write(&file, [0xff]).unwrap();
             assert_eq!(pull(&fake, &store).unwrap().replaced, 1);
-            assert_eq!(fetched(&fake).len(), 1);
+            assert_eq!(fetched(&fake).len(), 2);
             std::fs::write(&file, raw).unwrap();
 
             let member = membership("human:b", &other, "proposer", Some(&g.root));
@@ -678,10 +682,212 @@ fn copies_are_asked_for_in_the_next_pull_if_one_ends_after_a_membership_came() {
             assert_eq!(pull(&fake, &store).unwrap().replaced, 1, "{has_sync}");
             assert_eq!(store.get(oid(&right)).unwrap(), Value::from(right.clone()));
             // After that it is as before.
-            assert_eq!(store.read_aux("copies-due").unwrap(), None);
             let n = fetched(&fake).len();
             pull(&fake, &store).unwrap();
             assert_eq!(fetched(&fake).len(), n);
+        }
+    }
+}
+
+/// A hub that names what was stored after a place, or all it has if not `has_sync`.
+struct Log {
+    fake: Fake,
+    objects: Arc<Mutex<Vec<Json>>>,
+    /// From which request on it fails, counting only those for objects.
+    fails_from: Arc<Mutex<Option<usize>>>,
+}
+
+impl Log {
+    fn new(has_sync: bool, objects: Vec<Json>) -> Self {
+        let objects = Arc::new(Mutex::new(objects));
+        let fails_from = Arc::new(Mutex::new(None));
+        let (there, fails) = (objects.clone(), fails_from.clone());
+        let fake = Fake::new(move |asked| {
+            let there = there.lock().unwrap().clone();
+            if let Some(since) = asked.path.strip_prefix("/sync?since=") {
+                let since: usize = since.parse().unwrap();
+                return match has_sync {
+                    true => ok(json!({ "oids": oids(&there[since..]), "cursor": there.len() })),
+                    false => Some((404, "", "{}".into())),
+                };
+            }
+            if asked.path == "/objects/fetch"
+                && let Some(left) = fails.lock().unwrap().as_mut()
+            {
+                if *left == 0 {
+                    return Some((400, "", "{}".into()));
+                }
+                *left -= 1;
+            }
+            holding(there)(asked)
+        });
+        Self {
+            fake,
+            objects,
+            fails_from,
+        }
+    }
+
+    fn add(&self, obj: Json) {
+        self.objects.lock().unwrap().push(obj);
+    }
+
+    /// Pull one object at a time, and end when the hub has given `n`.
+    fn pull_only(&self, n: usize, store: &ObjectStore) {
+        *self.fails_from.lock().unwrap() = Some(n);
+        let options = PullOptions {
+            at_once: 1,
+            ..PullOptions::default()
+        };
+        self.fake.hub(None).pull(store, &options).unwrap_err();
+        *self.fails_from.lock().unwrap() = None;
+    }
+}
+
+/// Copies with the signature of an unknown key, and the same with that of `key`.
+fn copies(key: &Keypair) -> Vec<[Json; 2]> {
+    let other = generate_keypair().unwrap();
+    let op = operation("a", &blob("content"), json!({}));
+    let op = [&other, key].map(|key| {
+        let mut op = op.clone();
+        op.as_object_mut().unwrap().remove("oid");
+        object(op, Some(("human:a", key)))
+    });
+    let older = older_copies(key).map(|[_, unknown, right]| [unknown, right]);
+    older.into_iter().chain([op]).collect()
+}
+
+#[test]
+fn a_hub_is_asked_for_better_copies_however_the_members_changed() {
+    let g = Governed::new();
+    let bare = membership("human:a", &g.admin, "admin", None);
+    for [unknown, right] in copies(&g.admin) {
+        for has_sync in [true, false] {
+            for way in [
+                "a root signed",
+                "another hub",
+                "put here",
+                "another store",
+                "cut off",
+            ] {
+                let what = format!("{way}, {has_sync}, {}", oid(&right));
+                let (dir, from) = (Dir::new(), Dir::new());
+                let store = g.store(&dir);
+                store.put(&unknown.clone().into()).unwrap();
+                let hub = Log::new(has_sync, vec![right.clone()]);
+                if way == "a root signed" {
+                    hub.add(bare.clone());
+                }
+                pull(&hub.fake, &store).unwrap();
+                let kept = store.get(oid(&right)).unwrap();
+                assert_eq!(kept, Value::from(unknown.clone()), "{what}");
+
+                match way {
+                    // The hub does not name it anew.
+                    "a root signed" => hub.objects.lock().unwrap()[1] = g.member(),
+                    "another hub" => {
+                        hub.add(g.member());
+                        hub.pull_only(1, &store);
+                        let second = Log::new(has_sync, vec![g.member()]);
+                        pull(&second.fake, &store).unwrap();
+                    }
+                    "put here" => drop(store.put(&g.member().into()).unwrap()),
+                    "another store" => {
+                        let other = from.store();
+                        other.put(&g.member().into()).unwrap();
+                        assert_eq!(pull_from_store(&store, &other).unwrap().copied, 1);
+                    }
+                    _ => {
+                        hub.add(g.member());
+                        hub.pull_only(1, &store);
+                    }
+                }
+                store.get(oid(&bare)).unwrap();
+                let kept = store.get(oid(&right)).unwrap();
+                assert_eq!(kept, Value::from(unknown.clone()), "{what}");
+
+                pull(&hub.fake, &store).unwrap();
+                let kept = store.get(oid(&right)).unwrap();
+                assert_eq!(kept, Value::from(right.clone()), "{what}");
+                let n = fetched(&hub.fake).len();
+                pull(&hub.fake, &store).unwrap();
+                assert_eq!(fetched(&hub.fake).len(), n, "{what}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_hub_is_asked_for_better_copies_once_a_root_is_trusted() {
+    let g = Governed::new();
+    let [bare_intent, bare_session] = older_copies(&g.admin).map(|[none, _, right]| [none, right]);
+    let all = copies(&g.admin)
+        .into_iter()
+        .chain([bare_intent, bare_session]);
+    for [here, right] in all {
+        for has_sync in [true, false] {
+            // Also if the hub was asked by the same members before, and then the root was not
+            // trusted for a while.
+            for was_trusted in [true, false] {
+                let dir = Dir::new();
+                let hub = Log::new(has_sync, vec![g.member()]);
+                if was_trusted {
+                    pull(&hub.fake, &g.store(&dir)).unwrap();
+                }
+                let store = dir.store();
+                store.put(&here.clone().into()).unwrap();
+                hub.add(right.clone());
+                pull(&hub.fake, &store).unwrap();
+                let kept = store.get(oid(&right)).unwrap();
+                assert_eq!(kept, Value::from(here.clone()));
+
+                let store = g.store(&dir);
+                pull(&hub.fake, &store).unwrap();
+                let kept = store.get(oid(&right)).unwrap();
+                assert_eq!(kept, Value::from(right.clone()), "{has_sync} {was_trusted}");
+                let n = fetched(&hub.fake).len();
+                pull(&hub.fake, &store).unwrap();
+                assert_eq!(fetched(&hub.fake).len(), n);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_member_that_comes_while_a_hub_is_asked_counts_for_the_next_pull() {
+    let g = Governed::new();
+    let first = generate_keypair().unwrap();
+    let first = membership("human:b", &first, "admin", Some(&g.root));
+    for [unknown, right] in copies(&g.admin) {
+        for has_sync in [true, false] {
+            let dir = Dir::new();
+            let store = g.store(&dir);
+            for obj in [&unknown, &first] {
+                store.put(&obj.clone().into()).unwrap();
+            }
+            let (here, member, last) = (g.store(&dir), g.member(), oid(&right).to_owned());
+            let (there, done) = (vec![right.clone()], AtomicUsize::new(0));
+            let fake = Fake::new(move |asked| {
+                if asked.path.starts_with("/sync") && !has_sync {
+                    return Some((404, "", "{}".into()));
+                }
+                if asked.path.starts_with("/sync") && !asked.path.ends_with("=0") {
+                    return ok(json!({ "oids": [], "cursor": 1 }));
+                }
+                let is_last = asked.path == "/objects/fetch" && asked.body.contains(&last);
+                if is_last && done.fetch_add(1, Ordering::Relaxed) == 0 {
+                    // Another command stores it, and this time the hub leaves out the copy.
+                    here.put(&member.clone().into()).unwrap();
+                    return ok(json!({ "objects": [], "truncated": false }));
+                }
+                holding(there.clone())(asked)
+            });
+            pull(&fake, &store).unwrap();
+            let kept = store.get(oid(&right)).unwrap();
+            assert_eq!(kept, Value::from(unknown.clone()));
+            pull(&fake, &store).unwrap();
+            let kept = store.get(oid(&right)).unwrap();
+            assert_eq!(kept, Value::from(right.clone()), "{has_sync}");
         }
     }
 }

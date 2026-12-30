@@ -6,7 +6,7 @@ use avcs_core::{CoreError, Value, assert_interop_safe, base64, compute_oid};
 use avcs_objects::{AnyObject, Operation};
 use avcs_reducer::keys_of;
 use avcs_store::lock::LockOptions;
-use avcs_store::membership::{Admins, Governance};
+use avcs_store::membership::{Admins, Governance, Roster};
 use avcs_store::redaction::{Redactions, apply_redactions};
 use avcs_store::{Listed, ObjectStore, Refusal, StoreError, is_used_to_check};
 use serde::Deserialize;
@@ -23,8 +23,8 @@ const CURSORS: &str = "sync-cursors.json";
 const PENDING: &str = "hub-pending.json";
 /// Is there while redactions may wait to be applied.
 const DUE: &str = "redactions-due";
-/// Is there from when a membership came until the copies were asked for that it may have a say in.
-const COPIES_DUE: &str = "copies-due";
+/// The [members](Roster::digest) by whom each hub was last asked for better copies, by address.
+const ASKED_BY: &str = "hub-members.json";
 /// If more is missing, the hub is read from the same place again instead.
 const MOST_PENDING: usize = 10_000;
 /// How many oids are kept in mind to bring waiting records into order, for all of them together.
@@ -102,8 +102,8 @@ impl Hub {
     ///
     /// Give the store its root keys first; see [`ObjectStore::with_roots`]. An object that is here
     /// already is asked for again if the copy here has no signature that counts: a membership, a
-    /// redaction, or another object that the hub names anew or whose author became a member just
-    /// now.
+    /// redaction, or another object that the hub names anew. All others without one are asked for
+    /// when the members are not those of the last time this hub was asked, however that came about.
     ///
     /// Redactions are applied only if everything was read without an error, and the place up to
     /// which the hub was read is kept only after that. So after an error, pull again, and until it
@@ -130,18 +130,42 @@ impl Hub {
         // Until the redactions are applied, what they evict may be here.
         store.write_aux(DUE, b"")?;
         let mut fetch = Fetch::new(self, store, batch, options.at_once);
-        // An earlier pull may have ended between the two.
-        fetch.members_came = store.read_aux(COPIES_DUE)?.is_some();
+        let new: HashSet<String> = wanted.iter().cloned().collect();
         fetch.get_all(wanted)?;
         // Of what is here already, only the copy is in question, so nothing is missing without it.
         let mut lacking = std::mem::take(&mut fetch.lacking);
+        let mut roster = Roster::load(store).map_err(HubError::Redactions)?;
         let mut again: BTreeSet<String> = options.again.iter().cloned().collect();
-        let named_all = cursor.is_none();
-        let uncounted = uncounted(store, held, named_all, fetch.members_came);
-        again.extend(uncounted.map_err(HubError::Redactions)?);
+        if roster.admins().governance == Governance::Rooted {
+            // These come first, as they decide which copies of the others count.
+            again.extend(roster.admins().unverified.iter().cloned());
+        }
         again.retain(|oid| is_oid(oid));
+        fetch.members_came = false;
         fetch.get_all(again.into_iter().collect())?;
-        store.remove_aux(COPIES_DUE)?;
+        if fetch.members_came {
+            roster = Roster::load(store).map_err(HubError::Redactions)?;
+        }
+        // Without a root nobody can tell which copy is the better one.
+        let is_rooted = roster.admins().governance == Governance::Rooted;
+        let members = is_rooted.then(|| roster.digest());
+        let asked_by = asked_by(store, base)?;
+        if is_rooted {
+            let look = Look {
+                held: held.into_iter().collect(),
+                new,
+                named_all: cursor.is_none(),
+                was_asked: asked_by.is_some(),
+                members_changed: asked_by != members,
+            };
+            let uncounted = uncounted(store, roster.admins(), &look);
+            fetch.get_all(uncounted.map_err(HubError::Redactions)?)?;
+        }
+        // Only now, so that a pull that ends before this leaves it to the next one. If the members
+        // changed since they were read, they differ from these the next time.
+        if asked_by != members {
+            keep_asked_by(store, base, members)?;
+        }
         for oid in fetch.waiting.keys() {
             if !store.has(oid)? {
                 lacking.insert(oid.clone());
@@ -434,43 +458,70 @@ pub(crate) fn landed(store: &ObjectStore) -> Result<BTreeSet<String>, StoreError
     })
 }
 
-/// Of the objects that are here, those whose copy does not count. `held` are the ones the hub names
-/// anew, or all it has if `named_all`. If memberships came, others may have a better copy on the hub
-/// by now, too.
-fn uncounted(
-    store: &ObjectStore,
-    held: Vec<String>,
+/// Where to look for copies that do not count.
+struct Look {
+    /// What was here before the pull, of what the hub names anew or of all it has.
+    held: HashSet<String>,
+    /// What was not here. So the copy that is here now is that of the hub.
+    new: HashSet<String>,
+    /// Whether the hub names all it has each time.
     named_all: bool,
-    members_came: bool,
-) -> Result<Vec<String>, StoreError> {
-    let admins = Admins::load(store)?;
-    let mut again = admins.unverified.clone();
-    if admins.governance != Governance::Rooted {
-        // Without a root nobody can tell which copy is the better one.
-        return Ok(Vec::new());
-    }
-    let named: HashSet<String> = held.into_iter().collect();
-    let look = match members_came {
+    /// Whether the hub was asked before, by any members.
+    was_asked: bool,
+    /// Whether it was not asked by the members of now.
+    members_changed: bool,
+}
+
+/// Of the objects that are here, those whose copy does not count by `admins`, and of which the hub
+/// may have a better one. Memberships are not among them.
+fn uncounted(store: &ObjectStore, admins: &Admins, look: &Look) -> Result<Vec<String>, StoreError> {
+    let mut again = Vec::new();
+    let oids = match look.members_changed {
         true => store.list_oids(None)?,
-        false => named.iter().cloned().collect(),
+        false => look.held.iter().cloned().collect(),
     };
-    for oid in look {
+    for oid in oids {
         let counts_unsigned = MAY_BE_SIGNED.contains(&type_of(&oid));
-        if counts_unsigned || SIGNED.contains(&type_of(&oid)) {
-            match store.get(&oid) {
-                Ok(obj) if admins.is_settled(&oid, &obj) => {}
-                // Any signature would have taken the place of none, so the hub had none either.
-                Ok(obj) if counts_unsigned && obj.get("sig").is_none() && !named.contains(&oid) => {
-                }
-                // The hub names it each time, which does not tell of a better copy.
-                Ok(_) if counts_unsigned && named_all && !members_came => {}
-                Ok(_) | Err(StoreError::Corrupt { .. }) => again.push(oid),
-                Err(StoreError::NotFound(_)) => {}
-                Err(e) => return Err(e),
-            }
+        if look.new.contains(&oid) || !counts_unsigned && !SIGNED.contains(&type_of(&oid)) {
+            continue;
+        }
+        match store.get(&oid) {
+            Ok(obj) if admins.is_settled(&oid, &obj) => {}
+            // Any signature would have taken the place of none, so the hub had none either.
+            Ok(obj)
+                if counts_unsigned
+                    && look.was_asked
+                    && obj.get("sig").is_none()
+                    && !look.held.contains(&oid) => {}
+            // The hub names it each time, which does not tell of a better copy.
+            Ok(_) if counts_unsigned && look.named_all && !look.members_changed => {}
+            Ok(_) | Err(StoreError::Corrupt { .. }) => again.push(oid),
+            Err(StoreError::NotFound(_)) => {}
+            Err(e) => return Err(e),
         }
     }
     Ok(again)
+}
+
+/// By which members the hub at `base` was last asked for better copies.
+fn asked_by(store: &ObjectStore, base: &str) -> Result<Option<String>, StoreError> {
+    let all = kept(store, ASKED_BY)?;
+    Ok(all.get(base).and_then(Json::as_str).map(str::to_owned))
+}
+
+/// Keep that, or that it is not known.
+fn keep_asked_by(
+    store: &ObjectStore,
+    base: &str,
+    members: Option<String>,
+) -> Result<(), StoreError> {
+    let _alone = store.lock("hub-cursors", &LockOptions::default())?;
+    let mut all = kept(store, ASKED_BY)?;
+    match members {
+        Some(members) => all.insert(base.into(), members.into()),
+        None => all.remove(base),
+    };
+    store.write_aux(ASKED_BY, Json::Object(all).to_string().as_bytes())
 }
 
 /// A file of the store that keeps something for each hub. One that cannot be read counts as empty:
@@ -534,8 +585,7 @@ struct Fetch<'a> {
     /// Whether the hub gives many at once.
     batch: bool,
     at_once: usize,
-    /// Whether a membership came that was not here, in this pull or in one that did not get to ask
-    /// for other copies after that.
+    /// Whether a membership came that was not here, or a better copy of one.
     members_came: bool,
     /// The records that came since the last time [`get_all`](Self::get_all) asked, and that others
     /// are checked with.
@@ -829,10 +879,7 @@ impl<'a> Fetch<'a> {
             self.came.replaced += usize::from(put.replaced);
             let kind = type_of(&put.oid);
             let is_new = put.replaced || !put.existed;
-            if kind == "membership" && is_new && !self.members_came {
-                self.store.write_aux(COPIES_DUE, b"")?;
-                self.members_came = true;
-            }
+            self.members_came |= kind == "membership" && is_new;
             if is_used_to_check(kind) && is_new {
                 self.keys_came.insert(put.oid.clone());
                 self.key_replaced |= put.replaced;
