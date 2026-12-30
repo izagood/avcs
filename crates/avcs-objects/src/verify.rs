@@ -144,7 +144,7 @@ pub(crate) fn look_up(
         return invalid(format!("refs does not have {oid}"));
     };
     let Some(found) = find(oid) else {
-        return Err(RecordError::Missing(oid.to_owned()));
+        return Err(RecordError::Missing(vec![oid.to_owned()]));
     };
     match found.digest(kind)? == digest {
         true => Ok(found),

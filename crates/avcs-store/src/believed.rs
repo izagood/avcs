@@ -85,7 +85,7 @@ impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Self::Wrong(reason) => f.write_str(reason),
-            Self::Missing(oid) => RecordError::Missing(oid.clone()).fmt(f),
+            Self::Missing(oid) => RecordError::Missing(vec![oid.clone()]).fmt(f),
             Self::Newer(names) => RecordError::Newer(names.clone()).fmt(f),
         }
     }
@@ -298,10 +298,12 @@ impl ObjectStore {
                 self.believe(hash);
                 return Ok(Ok(Verdict::Right));
             }
-            Err(RecordError::Missing(key)) if !known.settled.contains_key(key) => {
-                return Ok(Err(key.clone()));
+            Err(RecordError::Missing(keys)) => {
+                if let Some(key) = keys.iter().find(|key| !known.settled.contains_key(*key)) {
+                    return Ok(Err(key.clone()));
+                }
+                keys.iter().find_map(|key| known.unsure.get(key).cloned())
             }
-            Err(RecordError::Missing(key)) => known.unsure.get(key).cloned(),
             Err(RecordError::Newer(names)) => Some(names.clone()),
             Err(_) => None,
         };
@@ -309,8 +311,13 @@ impl ObjectStore {
             // One that is signed right is kept for the version that knows the rest of it.
             (Some(_), _) if matches!(check_signed(copy, &find), Ok(true)) => Verdict::Right,
             (Some(names), _) => Verdict::Unsure(names),
-            (None, Err(RecordError::Missing(key))) => Verdict::Not(Refusal::Missing(key)),
-            (None, Err(e)) => Verdict::Not(Refusal::Wrong(e.to_string())),
+            (None, Err(e)) => Verdict::Not(match e {
+                // The first is enough: the others are asked for once that is here.
+                RecordError::Missing(ref keys) if !keys.is_empty() => {
+                    Refusal::Missing(keys[0].clone())
+                }
+                e => Refusal::Wrong(e.to_string()),
+            }),
             (None, Ok(())) => Verdict::Right,
         };
         known.copies.insert(hash, verdict.clone());

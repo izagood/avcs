@@ -389,7 +389,7 @@ fn a_first_list_is_what_every_key_of_it_registered() {
     // One that is not here is missing, and not wrong.
     let gone = oid_of(&request);
     store.0.borrow_mut().remove(&gone);
-    assert_eq!(store.check(&list), Err(RecordError::Missing(gone)));
+    assert_eq!(store.check(&list), Err(RecordError::Missing(vec![gone])));
 }
 
 #[test]
@@ -700,7 +700,7 @@ fn what_was_said_with_a_request_is_here_and_has_a_salt() {
     let gone = oid_of(&salted);
     store.0.borrow_mut().remove(&gone);
     let found = store.check(&request(&salted));
-    assert_eq!(found, Err(RecordError::Missing(gone)));
+    assert_eq!(found, Err(RecordError::Missing(vec![gone])));
 
     // So has each part of a long one.
     let long = |part: &Value| {
@@ -717,7 +717,15 @@ fn what_was_said_with_a_request_is_here_and_has_a_salt() {
     store.right(&whole);
     store.0.borrow_mut().remove(&oid_of(&part));
     let found = store.check(&whole);
-    assert_eq!(found, Err(RecordError::Missing(oid_of(&part))));
+    assert_eq!(found, Err(RecordError::Missing(vec![oid_of(&part)])));
+
+    // What stands in for the text is not one without a salt.
+    let mark = r#"{"type":"blob","data":"","encoding":"base64","redacted":true}"#;
+    let mark = Value::from_json(mark).unwrap();
+    let gone = oid_of(&salted);
+    store.0.borrow_mut().insert(gone.clone(), mark);
+    let found = store.check(&request(&salted));
+    assert_eq!(found, Err(RecordError::Missing(vec![gone])));
 
     // It is not sent to everybody who gets the list, or was erased.
     let change = store.change(&first, &[A, B], "");

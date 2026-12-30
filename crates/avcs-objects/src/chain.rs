@@ -12,7 +12,7 @@ use std::rc::Rc;
 use avcs_core::value::Map;
 use avcs_core::{Value, compute_digest, compute_oid};
 
-use crate::record::RecordError;
+use crate::record::{RecordError, not_here};
 use crate::relations::{accepted_commit, check_relations, release_fits};
 use crate::verify::{
     Find, Record, check_signed, fields, is_null, items, look_up, oid_in, text, verify_record,
@@ -61,9 +61,9 @@ pub enum Stop {
         /// What is wrong.
         why: String,
     },
-    /// This record is not here yet.
-    #[error("{0} is not here")]
-    Missing(String),
+    /// These records, at least one, are not here yet.
+    #[error("{}", not_here(.0))]
+    Missing(Vec<String>),
     /// A newer version of avcs is needed from this commit on.
     #[error("a newer avcs is needed for {}", .0.join(", "))]
     Newer(Vec<String>),
@@ -84,7 +84,7 @@ fn wrong<T>(why: impl Into<String>) -> Result<T, Stop> {
 /// What is wrong with what a commit itself says.
 fn its_own(e: RecordError) -> Stop {
     match e {
-        RecordError::Missing(oid) => Stop::Missing(oid),
+        RecordError::Missing(oids) => Stop::Missing(oids),
         RecordError::Newer(names) => Stop::Newer(names),
         e => Stop::Wrong(e.to_string()),
     }
@@ -101,7 +101,7 @@ fn check_copy(record: &Value, find: Find) -> Checked {
     let map = fields(record).map_err(its_own)?;
     match check_signed(record, find) {
         Ok(_) => Ok(()),
-        Err(RecordError::Missing(oid)) => Err(Stop::Missing(oid)),
+        Err(RecordError::Missing(oids)) => Err(Stop::Missing(oids)),
         // The record with the key needs a newer version. If it is signed right itself, so does this.
         Err(RecordError::Newer(names)) => {
             let (name, kind) = match text(map, "type") {

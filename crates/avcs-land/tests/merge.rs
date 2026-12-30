@@ -10,6 +10,7 @@ use avcs_land::{
     MOST_LINKS, MOST_PATH_BYTES, MOST_TEXT_BYTES, Outcome, Records, Region, Removed, Returned,
     Step, build_blob,
 };
+use avcs_objects::record::MOST_PARTS;
 use avcs_objects::tree::{EntryKind, EntryMode, TreeEntry, TreeRef, build_tree};
 
 #[derive(Default)]
@@ -1206,6 +1207,42 @@ fn a_file_is_so_large_and_no_more() {
         let outcome = batch.add(&change, &[NONE]).unwrap();
         assert!(is_invalid(&outcome), "{outcome:?}");
         assert_eq!(batch.root(), &head, "the batch is as it was");
+    }
+}
+
+#[test]
+fn a_file_has_so_many_parts_and_no_more() {
+    let s = Store::default();
+    let part = build_blob(b"x").unwrap().records.remove(0);
+    s.add([part.clone()]);
+    let digest = build_blob(&vec![b'x'; MOST_PARTS]).unwrap().digest;
+    let gone = part.0.replace(|c: char| c.is_ascii_digit(), "0");
+    assert_ne!(gone, part.0);
+    let within = s.in_parts(&[(&part.0, MOST_PARTS)], digest.clone());
+    let folders = Folders::new(&s);
+    assert_eq!(folders.content(&within).unwrap().len(), MOST_PARTS);
+    let base = [("f", s.file("f"))];
+    let edit = s.change(&base, &[("f", within)], NONE);
+    assert_eq!(merge(&s, &base, &[NONE], &edit).0, Outcome::Merged);
+    // Whether the parts are there or not, as none is looked for.
+    for oid in [&part.0, &gone] {
+        let beyond = s.in_parts(&[(oid, MOST_PARTS + 1)], digest.clone());
+        let found = folders.content(&beyond);
+        assert!(matches!(found, Err(LandError::TooLarge(oid)) if oid == beyond.oid));
+        // Nor may a commit have it that is there already, even if its parts were removed.
+        let first = Commit {
+            merge_version: MERGE_VERSION.into(),
+            root: s.folder(&[("f", beyond.clone())]),
+            step: NONE,
+            merged: paths(&[]),
+        };
+        let mut removed = Removed::default();
+        removed.blobs.insert(gone.clone());
+        let found = folders.check_first_commit(&first, &removed).unwrap();
+        assert!(matches!(found, Checked::Wrong(_)), "{found:?}");
+        let edit = s.change(&base, &[("f", beyond)], NONE);
+        let (outcome, ..) = merge(&s, &base, &[NONE], &edit);
+        assert!(is_invalid(&outcome), "{outcome:?}");
     }
 }
 

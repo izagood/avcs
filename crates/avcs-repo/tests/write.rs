@@ -916,7 +916,7 @@ fn a_text_with_a_salt_has_another_in_each_part() {
     let mut salts = Vec::new();
     for (oid, text) in oids.iter().zip(texts) {
         let blob = store.get(oid).unwrap();
-        check_salt(&blob, &find).unwrap();
+        check_salt(oid, &find).unwrap();
         salts.push(salt(oid).unwrap());
         let content = match blob.get("chunks") {
             Some(_) => {
@@ -936,8 +936,7 @@ fn a_text_with_a_salt_has_another_in_each_part() {
     salts.sort();
     salts.dedup();
     assert_eq!(salts.len(), count);
-    let [one, other] = [0, 1].map(|at| store.get(&oids[at]).unwrap());
-    check_masked(&one, &other, &find).unwrap();
+    check_masked(&oids[0], &oids[1], &find).unwrap();
 
     // The content of a file has none, and its oid follows from it.
     assert_eq!(plain, oid_of_content(&long).unwrap());

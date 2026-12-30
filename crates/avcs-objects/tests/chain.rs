@@ -380,7 +380,7 @@ fn a_wrong_copy_says_nothing_about_the_commit() {
         let found = store.next(&mut chain, &one);
         assert!(matches!(found, Err(Stop::Copy { oid: its, .. }) if its == oid));
         store.0.borrow_mut().remove(&oid);
-        assert_eq!(store.next(&mut chain, &one), Err(Stop::Missing(oid)));
+        assert_eq!(store.next(&mut chain, &one), Err(Stop::Missing(vec![oid])));
         store.add(&right);
     }
     let found = store.next(&mut chain, &signed(one.clone(), OTHER));
@@ -1021,6 +1021,6 @@ fn an_owner_goes_back_only_to_the_list_that_was_left() {
     let three = store.commit(&two, &key, &[&keys], &[]);
     assert_eq!(
         store.next(&mut chain, &three),
-        Err(Stop::Missing(oid_of(&right)))
+        Err(Stop::Missing(vec![oid_of(&right)]))
     );
 }

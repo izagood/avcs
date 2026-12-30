@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+use avcs_objects::record::MOST_PARTS;
 use avcs_objects::tree::{EntryKind, TreeRef};
 
 use crate::{
@@ -146,7 +147,9 @@ impl Folders<'_> {
             match self.content(file) {
                 Ok(_) => {}
                 Err(LandError::TooLarge(_)) => {
-                    return wrong(format!("{path:?} has more than {MOST_CONTENT} bytes"));
+                    return wrong(format!(
+                        "{path:?} has more than {MOST_CONTENT} bytes or {MOST_PARTS} parts"
+                    ));
                 }
                 Err(e) if removed.explains(&e, file) => {}
                 Err(e) => return Err(e),

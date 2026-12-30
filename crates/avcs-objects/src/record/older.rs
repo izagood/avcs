@@ -2,10 +2,12 @@
 //!
 //! None of it holds for an object that no change refers to: those stay as they are.
 
+use std::rc::Rc;
+
 use avcs_core::compute_oid;
 
 use super::*;
-use crate::verify::Find;
+use crate::verify::{Find, Record};
 
 const TEXTS: Shape = List(&Text(LONG));
 const ACTOR: Shape = Obj(&[
@@ -220,62 +222,116 @@ fn intent_rules(map: &Map) -> Checked {
     }
 }
 
-/// Check that `blob`, a text that a record refers to by its oid only, has a `salt`. If it is stored
-/// in parts, each of them has one of its own, which neither `blob` nor another part has.
+/// How many parts a content has at most: as many as the largest one has. A part that is there more
+/// than once counts each time.
+pub const MOST_PARTS: usize = 16_384;
+
+const SAME_SALT: &str = "two parts of the text, or it and a part, have the same salt";
+const SALT_OF_ORIGINAL: &str = "the masked text has a salt of the original";
+
+/// Check that the blob at `oid`, a text that a record refers to by its oid only, has a `salt`. If it
+/// is stored in parts, each of them has one of its own, which neither the text nor another part has.
 ///
-/// `find` gives the parts. One that is not here, or of which only something else is here, such as
-/// the mark of its eviction, is [`Missing`](RecordError::Missing): that is no text without a salt.
-pub fn check_salt(blob: &Value, find: Find) -> Checked {
-    Salts::of(blob, find)?.all().map(drop)
+/// `find` gives the text and its parts. All of those that are not here, or of which only something
+/// else is here, such as the mark of an eviction, are [`Missing`](RecordError::Missing): that is no
+/// text without a salt. If the text itself is, nothing is known of its parts.
+pub fn check_salt(oid: &str, find: Find) -> Checked {
+    is_all_here(Text::at(oid, find)?.salts(find)?.missing)
 }
 
-/// Check that `masked`, a copy of the text `original` without its secrets, has salts of its own: no
-/// salt of it or of its parts is one of the original or of its parts. The original needs them, too.
-pub fn check_masked(original: &Value, masked: &Value, find: Find) -> Checked {
-    let (original, masked) = (Salts::of(original, find)?, Salts::of(masked, find)?);
+/// Check that the blob at `masked`, a copy of the text at `original` without its secrets, has salts
+/// of its own: no salt of it or of its parts is one of the original or of its parts. The original
+/// needs them, too. What is not here is told for both, as in [`check_salt`].
+pub fn check_masked(original: &str, masked: &str, find: Find) -> Checked {
+    let (original, masked) = (Text::at(original, find)?, Text::at(masked, find)?);
+    // The same oid has the same salt, whether the blob is here or not.
+    if !original.oids().is_disjoint(&masked.oids()) {
+        return invalid(SALT_OF_ORIGINAL);
+    }
+    let (original, mut masked) = (original.salts(find)?, masked.salts(find)?);
     // That holds whatever else is not here.
     if !original.known.is_disjoint(&masked.known) {
-        return invalid("the masked text has a salt of the original");
+        return invalid(SALT_OF_ORIGINAL);
     }
-    original.all()?;
-    masked.all().map(drop)
+    let mut missing = original.missing;
+    missing.append(&mut masked.missing);
+    is_all_here(missing)
 }
 
-/// The salts of a text and of its parts.
+fn is_all_here(missing: Vec<String>) -> Checked {
+    match missing.is_empty() {
+        true => Ok(()),
+        false => Err(RecordError::Missing(missing)),
+    }
+}
+
+/// The blob at `oid`, if what is here is that.
+fn find_blob(oid: &str, find: Find) -> Option<Rc<Record>> {
+    find(oid).filter(|blob| is_of(blob, oid))
+}
+
+/// What a text says itself. None of its parts was looked for yet.
+struct Text<'o> {
+    oid: &'o str,
+    /// None if the text is not here.
+    salt: Option<String>,
+    parts: Vec<String>,
+}
+
+/// The salts of a text and of its parts, and the oids of those that are not here.
 struct Salts {
     known: BTreeSet<String>,
-    /// The first part that is not here.
-    missing: Option<String>,
+    missing: Vec<String>,
 }
 
-impl Salts {
-    fn of(blob: &Value, find: Find) -> Result<Self, RecordError> {
-        let mut found = Self {
-            known: BTreeSet::from([salt_of(blob)?.to_owned()]),
-            missing: None,
+impl<'o> Text<'o> {
+    fn at(oid: &'o str, find: Find) -> Result<Self, RecordError> {
+        let mut text = Self {
+            oid,
+            salt: None,
+            parts: Vec::new(),
         };
-        for oid in parts_of(blob)? {
-            let part = find(oid).filter(|part| is_of(part, oid));
-            let Some(part) = part else {
-                found.missing.get_or_insert_with(|| oid.to_owned());
+        if kind_of(oid) != Some("blob") {
+            return invalid("not the oid of a blob");
+        }
+        if let Some(blob) = find_blob(oid, find) {
+            text.salt = Some(salt_of(&blob)?.to_owned());
+            text.parts = parts_of(&blob)?.into_iter().map(str::to_owned).collect();
+            if text.oids().len() != 1 + text.parts.len() {
+                return invalid(SAME_SALT);
+            }
+        }
+        Ok(text)
+    }
+
+    /// The oids of the text and of its parts.
+    fn oids(&self) -> BTreeSet<&str> {
+        let parts = self.parts.iter().map(String::as_str);
+        parts.chain([self.oid]).collect()
+    }
+
+    fn salts(self, find: Find) -> Result<Salts, RecordError> {
+        let mut found = Salts {
+            known: BTreeSet::new(),
+            missing: Vec::new(),
+        };
+        match self.salt {
+            Some(salt) => _ = found.known.insert(salt),
+            None => found.missing.push(self.oid.to_owned()),
+        }
+        for oid in self.parts {
+            let Some(part) = find_blob(&oid, find) else {
+                found.missing.push(oid);
                 continue;
             };
             if !parts_of(&part)?.is_empty() {
                 return invalid("a part of the text has parts itself");
             }
             if !found.known.insert(salt_of(&part)?.to_owned()) {
-                return invalid("two parts of the text, or it and a part, have the same salt");
+                return invalid(SAME_SALT);
             }
         }
         Ok(found)
-    }
-
-    /// The salts, if every part is here.
-    fn all(self) -> Result<BTreeSet<String>, RecordError> {
-        match self.missing {
-            Some(oid) => Err(RecordError::Missing(oid)),
-            None => Ok(self.known),
-        }
     }
 }
 
@@ -292,6 +348,9 @@ fn parts_of(blob: &Value) -> Result<Vec<&str>, RecordError> {
     let is_in_parts = blob.get("chunked") == Some(&Value::Bool(true));
     match blob.get("chunks") {
         None if !is_in_parts => Ok(Vec::new()),
+        Some(Value::Arr(parts)) if parts.len() > MOST_PARTS => {
+            invalid(format!("a text has more than {MOST_PARTS} parts"))
+        }
         Some(Value::Arr(parts)) if is_in_parts && !parts.is_empty() => {
             let oids = parts.iter().map(Value::as_str);
             let oids = oids.map(|oid| oid.filter(|oid| kind_of(oid) == Some("blob")));

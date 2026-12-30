@@ -1,5 +1,6 @@
 //! The kinds that a change refers to, rule by rule, and `spec/record-vectors.json`.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -7,6 +8,7 @@ use avcs_core::value::Map;
 use avcs_core::{Value, canonicalize, compute_digest, compute_oid};
 use avcs_objects::AnyObject;
 use avcs_objects::record::*;
+use avcs_objects::verify::Record;
 
 /// The records of the fixed examples, by name.
 fn vectors() -> Vec<Value> {
@@ -77,7 +79,7 @@ fn the_fixed_examples_have_their_oids() {
         let digest = compute_digest(kind, map).unwrap();
         assert_eq!(Some(digest.as_str()), v.str_field("digest"));
         let found = match kind {
-            "blob" => check_salt(record, &|_| None),
+            "blob" => check_salt(&oid, &|_| Some(Rc::new(record.clone().into()))),
             "owner_list" => check_record(record),
             _ => check_for_change(record),
         };
@@ -259,8 +261,23 @@ fn an_intent_and_a_session_tell_where_they_are_from() {
 
 #[test]
 fn a_text_has_a_salt_and_its_masked_copy_another() {
-    let check_salt = |blob: &Value| check_salt(blob, &|_| None);
-    let check_masked = |a: &Value, b: &Value| check_masked(a, b, &|_| None);
+    let texts = |blobs: &[&Value]| {
+        let of = |blob: &&Value| {
+            let kind = blob.str_field("type").unwrap();
+            let oid = compute_oid(kind, blob.as_obj().unwrap()).unwrap();
+            (oid, (*blob).clone())
+        };
+        let oids: Vec<String> = blobs.iter().map(|blob| of(blob).0).collect();
+        (Texts(blobs.iter().map(of).collect()), oids)
+    };
+    let check_salt = |blob: &Value| {
+        let (texts, oids) = texts(&[blob]);
+        texts.check(&oids[0])
+    };
+    let check_masked = |a: &Value, b: &Value| {
+        let (texts, oids) = texts(&[a, b]);
+        texts.check_masked(&oids[0], &oids[1])
+    };
     let words = example("words with a salt");
     let masked = example("the same words with another salt");
     assert_eq!(check_masked(&words, &masked), Ok(()));
@@ -309,15 +326,34 @@ impl Texts {
         self.of_parts(salt, &parts.iter().map(String::as_str).collect::<Vec<_>>())
     }
 
+    fn find(&self, oid: &str) -> Option<Rc<Record>> {
+        self.0.get(oid).cloned().map(|v| Rc::new(v.into()))
+    }
+
     fn check(&self, oid: &str) -> Result<(), RecordError> {
-        check_salt(&self.0[oid], &|oid| {
-            self.0.get(oid).cloned().map(|v| Rc::new(v.into()))
-        })
+        check_salt(oid, &|oid| self.find(oid))
     }
 
     fn check_masked(&self, original: &str, masked: &str) -> Result<(), RecordError> {
-        let find = |oid: &str| self.0.get(oid).cloned().map(|v| Rc::new(v.into()));
-        check_masked(&self.0[original], &self.0[masked], &find)
+        check_masked(original, masked, &|oid| self.find(oid))
+    }
+
+    /// As `check` if `masked` is none, and which blobs were looked for.
+    fn looks_for(
+        &self,
+        text: &str,
+        masked: Option<&str>,
+    ) -> (Result<(), RecordError>, Vec<String>) {
+        let asked = RefCell::new(Vec::new());
+        let find = |oid: &str| {
+            asked.borrow_mut().push(oid.to_owned());
+            self.find(oid)
+        };
+        let found = match masked {
+            Some(masked) => check_masked(text, masked, &find),
+            None => check_salt(text, &find),
+        };
+        (found, asked.into_inner())
     }
 }
 
@@ -375,7 +411,7 @@ fn a_part_that_is_not_here_is_not_one_without_a_salt() {
     let text = texts.text(1, &[2, 3, 4]);
     let masked = texts.text(5, &[6, 7]);
     let part = texts.part(3, "YQ==");
-    let missing = Err(RecordError::Missing(part.clone()));
+    let missing = Err(RecordError::Missing(vec![part.clone()]));
     let whole = texts.0.remove(&part).unwrap();
     assert_eq!(texts.check(&text), missing);
     assert_eq!(texts.check_masked(&text, &masked), missing);
@@ -397,6 +433,112 @@ fn a_part_that_is_not_here_is_not_one_without_a_salt() {
     is_invalid(texts.check(&worse), "not a blob with a salt");
     let copy = texts.text(5, &[2]);
     is_invalid(texts.check_masked(&text, &copy), "a salt of the original");
+}
+
+#[test]
+fn all_that_is_not_here_is_told() {
+    let mut texts = Texts::default();
+    let text = texts.text(1, &[2, 3, 4]);
+    let masked = texts.text(5, &[6, 7]);
+    let [two, four, six] = [2, 4, 6].map(|salt| texts.part(salt, "YQ=="));
+    let missing = |oids: &[&String]| {
+        let oids = oids.iter().map(|oid| (*oid).clone()).collect();
+        Err(RecordError::Missing(oids))
+    };
+    for oid in [&two, &four, &six] {
+        texts.0.remove(oid);
+    }
+    assert_eq!(texts.check(&text), missing(&[&two, &four]));
+    let both = missing(&[&two, &four, &six]);
+    assert_eq!(texts.check_masked(&text, &masked), both);
+    let told = both.unwrap_err().to_string();
+    assert_eq!(told, format!("{two} and 2 more are not here"));
+    let one = texts.check(&masked).unwrap_err().to_string();
+    assert_eq!(one, format!("{six} is not here"));
+
+    // So is the text itself, whatever is here in its place.
+    let whole = texts.0.remove(&text).unwrap();
+    let mark = r#"{"type":"blob","data":"","encoding":"base64","redacted":true}"#;
+    for other in [
+        None,
+        Some(Value::from_json(mark).unwrap()),
+        Some(with(&whole, "salt", None)),
+        Some(operation()),
+        Some(Value::Null),
+    ] {
+        match other {
+            Some(other) => _ = texts.0.insert(text.clone(), other),
+            None => assert!(!texts.0.contains_key(&text)),
+        }
+        assert_eq!(texts.check(&text), missing(&[&text]));
+        let both = missing(&[&text, &six]);
+        assert_eq!(texts.check_masked(&text, &masked), both);
+        let both = missing(&[&six, &text]);
+        assert_eq!(texts.check_masked(&masked, &text), both);
+    }
+    // What is wrong with the other one is told all the same.
+    let bare = texts.text(8, &[0]);
+    is_invalid(texts.check_masked(&text, &bare), "not a blob with a salt");
+    is_invalid(texts.check_masked(&bare, &text), "not a blob with a salt");
+    // What is no oid of a blob does not come later.
+    let operation = format!("operation_{}", "0".repeat(32));
+    is_invalid(texts.check(&operation), "not the oid of a blob");
+}
+
+#[test]
+fn the_same_oid_is_the_same_salt_before_anything_is_looked_for() {
+    let mut texts = Texts::default();
+    let [gone, other, third] = [2, 3, 4].map(|salt| texts.part(salt, "YQ=="));
+    let twice = texts.of_parts(1, &[&gone, &other, &gone]);
+    let text = texts.of_parts(1, &[&gone, &other]);
+    let masked = texts.of_parts(5, &[&third, &gone]);
+    for is_here in [true, false] {
+        if !is_here {
+            for oid in [&gone, &other, &third] {
+                texts.0.remove(oid);
+            }
+        }
+        let (found, asked) = texts.looks_for(&twice, None);
+        is_invalid(found, "the same salt");
+        assert_eq!(asked, [twice.as_str()]);
+        for (a, b) in [(&text, &masked), (&masked, &text)] {
+            let (found, asked) = texts.looks_for(a, Some(b));
+            is_invalid(found, "a salt of the original");
+            assert_eq!(asked, [a.as_str(), b]);
+        }
+    }
+    // It is its own copy, or has the original as a part.
+    let whole = texts.of_parts(6, &[&text]);
+    texts.0.remove(&text);
+    for (a, b) in [(&text, &text), (&text, &whole), (&whole, &text)] {
+        is_invalid(texts.check_masked(a, b), "a salt of the original");
+    }
+}
+
+#[test]
+fn a_text_has_so_many_parts_and_no_more() {
+    let mut texts = Texts::default();
+    let oids: Vec<String> = (0..=MOST_PARTS).map(|n| format!("blob_{n:032x}")).collect();
+    let oids: Vec<&str> = oids.iter().map(String::as_str).collect();
+    let within = texts.of_parts(1, &oids[..MOST_PARTS]);
+    let beyond = texts.of_parts(1, &oids);
+    let same = texts.of_parts(1, &vec![oids[0]; MOST_PARTS + 1]);
+    let masked = texts.part(2, "YQ==");
+    match texts.check(&within) {
+        Err(RecordError::Missing(missing)) => assert_eq!(missing, oids[..MOST_PARTS]),
+        found => panic!("{found:?}"),
+    }
+    for text in [&beyond, &same] {
+        let (found, asked) = texts.looks_for(text, None);
+        is_invalid(found, "more than 16384 parts");
+        assert_eq!(asked, [text.as_str()]);
+        is_invalid(texts.check_masked(text, &masked), "more than 16384 parts");
+        is_invalid(texts.check_masked(&masked, text), "more than 16384 parts");
+    }
+    // With all of them here.
+    let salts: Vec<u32> = (2..).take(MOST_PARTS).collect();
+    let text = texts.text(1, &salts);
+    assert_eq!(texts.check(&text), Ok(()));
 }
 
 #[test]
