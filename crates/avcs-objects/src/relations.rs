@@ -202,13 +202,7 @@ fn asked_once_or_transfer(map: &Map, find: Find) -> Result<Asked, RecordError> {
 /// it does not go everywhere that the approvals go, and can be erased.
 fn said_fits(map: &Map, find: Find) -> Checked {
     if let Some(oid) = text(map, "saidOid") {
-        let Some(blob) = find(oid) else {
-            return Err(RecordError::Missing(oid.to_owned()));
-        };
-        check_salt(&blob, find)?;
-        if avcs_core::compute_oid("blob", fields(&blob)?)? != oid {
-            return invalid("what was said is another blob");
-        }
+        check_salt(oid, find)?;
     }
     Ok(())
 }

@@ -24,7 +24,7 @@ use avcs_core::{CoreError, Value, base64, compute_digest, sha256_hex};
 
 use crate::tree::check_name;
 
-pub use older::{check_for_change, check_masked, check_salt};
+pub use older::{MOST_PARTS, check_for_change, check_masked, check_salt};
 pub use server::hidden;
 
 /// Why a record is not used.
@@ -38,12 +38,21 @@ pub enum RecordError {
     /// [`check_signed`](crate::verify::check_signed).
     #[error("a newer avcs is needed for {}", .0.join(", "))]
     Newer(Vec<String>),
-    /// The record with this oid is needed to tell, and is not here.
-    #[error("{0} is not here")]
-    Missing(String),
+    /// The records with these oids, at least one, are needed to tell, and are not here.
+    #[error("{}", not_here(.0))]
+    Missing(Vec<String>),
     /// It has no canonical form.
     #[error(transparent)]
     Core(#[from] CoreError),
+}
+
+/// Says that the records with these oids are missing. There can be thousands.
+pub(crate) fn not_here(oids: &[String]) -> String {
+    match oids {
+        [] => "a record is not here".to_owned(),
+        [oid] => format!("{oid} is not here"),
+        [oid, others @ ..] => format!("{oid} and {} more are not here", others.len()),
+    }
 }
 
 type Checked = Result<(), RecordError>;

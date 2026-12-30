@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use avcs_core::sha256_hex;
+use avcs_objects::record::MOST_PARTS;
 use avcs_objects::tree::{EntryKind, EntryMode, TreeRef};
 
 use crate::step::Steps;
@@ -292,7 +293,7 @@ impl<'f, 'r> Batch<'f, 'r> {
     pub fn add(&mut self, change: &Change, since: &[Step]) -> Result<Outcome, LandError> {
         match self.try_add(change, since) {
             Err(LandError::TooLarge(oid)) => {
-                let why = format!("{oid} has more than {MOST_CONTENT} bytes");
+                let why = format!("{oid} has more than {MOST_CONTENT} bytes or {MOST_PARTS} parts");
                 Ok(Outcome::Returned(Returned::InvalidTree(why)))
             }
             done => done,

@@ -246,7 +246,7 @@ fn a_record_by_a_server_needs_the_one_with_its_key() {
     let right = returned(&store, &key);
     assert_eq!(
         store.verify(&right),
-        Err(RecordError::Missing(oid_of(&key)))
+        Err(RecordError::Missing(vec![oid_of(&key)]))
     );
     store.add(&key);
     assert_eq!(store.verify(&right), Ok(()));
@@ -380,12 +380,12 @@ fn an_approval_is_by_a_key_of_the_list_that_the_request_names() {
     let approval = store.approval(&request, OWNER[0]);
     assert_eq!(
         store.verify(&approval),
-        Err(RecordError::Missing(oid_of(&request)))
+        Err(RecordError::Missing(vec![oid_of(&request)]))
     );
     store.add(&request);
     assert_eq!(
         store.verify(&approval),
-        Err(RecordError::Missing(oid_of(&list)))
+        Err(RecordError::Missing(vec![oid_of(&list)]))
     );
     store.add(&list);
     assert_eq!(store.verify(&approval), Ok(()));

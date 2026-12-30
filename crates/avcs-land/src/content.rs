@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use avcs_core::{Value, base64, compute_oid, sha256_hex};
+use avcs_objects::record::MOST_PARTS;
 use avcs_objects::tree::LONGEST_TARGET;
 
 use crate::{File, Folders, LandError};
@@ -67,11 +68,14 @@ pub fn build_blob(content: &[u8]) -> Result<BuiltBlob, LandError> {
     })
 }
 
-/// The oids of the parts of `blob`.
+/// The oids of the parts of `blob`. None of them is read if there are too many.
 fn parts_of(oid: &str, blob: &Value) -> Result<Vec<String>, LandError> {
     let damaged = || LandError::Damaged(oid.to_owned());
     match blob.get("chunks") {
         None => Ok(Vec::new()),
+        Some(Value::Arr(parts)) if parts.len() > MOST_PARTS => {
+            Err(LandError::TooLarge(oid.to_owned()))
+        }
         Some(Value::Arr(parts)) => parts
             .iter()
             .map(|part| part.as_str().map(str::to_owned).ok_or_else(damaged))
@@ -133,8 +137,8 @@ impl Folders<'_> {
             }
         };
         let blob = self.blob(&file.oid)?;
-        let mut content = data(&file.oid, &blob)?;
         let oids = parts_of(&file.oid, &blob)?;
+        let mut content = data(&file.oid, &blob)?;
         let mut parts: HashMap<&String, Vec<u8>> = HashMap::new();
         let mut length = content.len();
         for oid in &oids {

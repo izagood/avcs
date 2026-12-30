@@ -25,7 +25,8 @@ pub enum LandError {
     /// What is stored is not what its oid or its hash says.
     #[error("{0} has other content")]
     Damaged(String),
-    /// A content is larger than [`MOST_CONTENT`](crate::MOST_CONTENT).
+    /// A content is larger than [`MOST_CONTENT`](crate::MOST_CONTENT), or has more parts than
+    /// [`MOST_PARTS`](avcs_objects::record::MOST_PARTS).
     #[error("{0} is too large")]
     TooLarge(String),
     /// The change does not say what it did between its two folders.
