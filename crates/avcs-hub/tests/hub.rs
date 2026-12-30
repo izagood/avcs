@@ -607,6 +607,86 @@ fn intents_and_sessions_are_asked_for_again_when_their_signer_becomes_a_member()
 }
 
 #[test]
+fn a_hub_that_names_all_is_asked_again_for_intents_and_sessions_when_members_came() {
+    let g = Governed::new();
+    let other = generate_keypair().unwrap();
+    for [none, unknown, right] in older_copies(&g.admin) {
+        for here in [none, unknown] {
+            let dir = Dir::new();
+            let store = g.store(&dir);
+            store.put(&g.member().into()).unwrap();
+            store.put(&here.clone().into()).unwrap();
+            let there = Arc::new(Mutex::new(vec![g.member(), right.clone()]));
+            let objects = there.clone();
+            let fake = Fake::new(move |asked| match asked.path.starts_with("/sync") {
+                true => Some((404, "", "{}".into())),
+                false => holding(objects.lock().unwrap().clone())(asked),
+            });
+            for _ in 0..2 {
+                assert_eq!(pull(&fake, &store).unwrap().replaced, 0);
+            }
+            assert!(fetched(&fake).is_empty());
+            // One that is damaged is asked for each time.
+            let hex = oid(&here).rsplit_once('_').unwrap().1;
+            let shard = store.root().join("objects").join(&hex[..2]);
+            let file = shard.join(format!("{}.json", oid(&here)));
+            let raw = std::fs::read(&file).unwrap();
+            std::fs::write(&file, [0xff]).unwrap();
+            assert_eq!(pull(&fake, &store).unwrap().replaced, 1);
+            assert_eq!(fetched(&fake).len(), 1);
+            std::fs::write(&file, raw).unwrap();
+
+            let member = membership("human:b", &other, "proposer", Some(&g.root));
+            there.lock().unwrap().push(member);
+            let done = pull(&fake, &store).unwrap();
+            assert_eq!((done.pulled, done.replaced), (1, 1));
+            assert_eq!(store.get(oid(&right)).unwrap(), Value::from(right.clone()));
+        }
+    }
+}
+
+#[test]
+fn copies_are_asked_for_in_the_next_pull_if_one_ends_after_a_membership_came() {
+    let g = Governed::new();
+    for [_, unknown, right] in older_copies(&g.admin) {
+        for has_sync in [true, false] {
+            let dir = Dir::new();
+            let store = g.store(&dir);
+            store.put(&unknown.clone().into()).unwrap();
+            let base = holding(vec![g.member(), right.clone()]);
+            let (member, last) = (g.member(), oid(&right).to_owned());
+            let fails = Arc::new(Mutex::new(true));
+            let failing = fails.clone();
+            let fake = Fake::new(move |asked| {
+                if asked.path.starts_with("/sync") {
+                    return match has_sync {
+                        true => ok(json!({ "oids": [member["oid"]], "cursor": 2 })),
+                        false => Some((404, "", "{}".into())),
+                    };
+                }
+                let is_last = asked.path == "/objects/fetch" && asked.body.contains(&last);
+                match is_last && *failing.lock().unwrap() {
+                    true => Some((400, "", "{}".into())),
+                    false => base(asked),
+                }
+            });
+            pull(&fake, &store).unwrap_err();
+            store.get(oid(&g.member())).unwrap();
+            // Another command in between applies the redactions.
+            avcs_hub::apply_due(&store).unwrap();
+            *fails.lock().unwrap() = false;
+            assert_eq!(pull(&fake, &store).unwrap().replaced, 1, "{has_sync}");
+            assert_eq!(store.get(oid(&right)).unwrap(), Value::from(right.clone()));
+            // After that it is as before.
+            assert_eq!(store.read_aux("copies-due").unwrap(), None);
+            let n = fetched(&fake).len();
+            pull(&fake, &store).unwrap();
+            assert_eq!(fetched(&fake).len(), n);
+        }
+    }
+}
+
+#[test]
 fn a_signed_intent_or_session_is_taken_from_a_store_for_one_that_is_not() {
     let g = Governed::new();
     for [none, unknown, right] in older_copies(&g.admin) {
@@ -1130,6 +1210,175 @@ fn what_others_are_checked_with_is_asked_for_first() {
         .map(|oid| oid.rsplit_once('_').unwrap().0)
         .collect();
     assert_eq!(kinds, ["membership", "server_key", "blob", "redaction"]);
+}
+
+/// What a hub that keeps to the order of a request answers: at most `most` objects at once.
+fn in_order(objects: Vec<Json>, most: usize) -> impl Fn(&Asked) -> Said + Send + Sync {
+    let by_oid: HashMap<String, Json> = objects
+        .iter()
+        .map(|object| (oid(object).to_owned(), object.clone()))
+        .collect();
+    let base = holding(objects);
+    move |asked| {
+        if !asked.is("POST /objects/fetch") {
+            return base(asked);
+        }
+        let wanted: Vec<String> = serde_json::from_value(asked.json()["oids"].clone()).unwrap();
+        let given: Vec<&Json> = wanted.iter().take(most).map(|oid| &by_oid[oid]).collect();
+        ok(json!({ "objects": given, "truncated": wanted.len() > most }))
+    }
+}
+
+/// Lists of the keys of owners, each after the one before it, with what approved it: `n` after the
+/// first one.
+fn row_of_lists(n: usize) -> Vec<Json> {
+    let id = &sha256_hex("id")[..32];
+    let scope = json!({ "serverId": id, "account": id });
+    let mut owners = [(); 2].map(|()| generate_keypair().unwrap());
+    owners.sort_by(|a, b| a.public_key.cmp(&b.public_key));
+    let keys = owners.each_ref().map(|key| {
+        json!({
+            "id": sha256_hex(&key.public_key), "kind": "backup", "alg": "Ed25519",
+            "publicKey": key.public_key,
+        })
+    });
+    // With its oid, and the hashes of what it names.
+    let record = |mut record: Json, named: &[&Json]| {
+        let refs = named.iter().map(|named| {
+            let value = Value::from((*named).clone());
+            let kind = value.str_field("type").unwrap();
+            let digest = compute_digest(kind, value.as_obj().unwrap()).unwrap();
+            (oid(named).to_owned(), json!(digest))
+        });
+        if !named.is_empty() {
+            record["refs"] = Json::Object(refs.collect());
+        }
+        record["oid"] = json!(oid_of(&record));
+        record
+    };
+    let mut all: Vec<Json> = Vec::new();
+    for seq in 0..=n {
+        let prev = all.last().cloned();
+        let before: Vec<&Json> = prev.iter().collect();
+        let prev_oid = prev.as_ref().map(oid);
+        let mut params = json!({ "keys": keys });
+        if prev.is_none() {
+            params["place"] = json!("separate");
+        }
+        let asked = json!({
+            "type": "owner_request", "scope": scope, "params": params, "listOid": prev_oid,
+            "kind": if prev.is_none() { "register" } else { "owner_keys" },
+            "nonce": id, "createdAt": "2026-12-29T00:00:00.000Z", "by": null,
+        });
+        let asked = record(asked, &before);
+        let digest = {
+            let value = Value::from(asked.clone());
+            compute_digest("owner_request", value.as_obj().unwrap()).unwrap()
+        };
+        let text = format!("avcs/2:owner_approval:https://a.example:{digest}");
+        // The first one takes all of them.
+        let by = &owners[..if prev.is_none() { 2 } else { 1 }];
+        let mut approvals: Vec<Json> = by
+            .iter()
+            .map(|key| {
+                let approval = json!({
+                    "type": "owner_approval", "requestOid": oid(&asked), "requestDigest": digest,
+                    "keyId": sha256_hex(&key.public_key), "alg": "Ed25519",
+                    "origin": "https://a.example",
+                    "signature": sign_message(&key.private_key, &text).unwrap(),
+                });
+                record(approval, &[&asked])
+            })
+            .collect();
+        approvals.sort_by(|a, b| oid(a).cmp(oid(b)));
+        let list = json!({
+            "type": "owner_list", "scope": scope, "seq": seq, "prev": prev_oid, "keys": keys,
+            "place": "separate", "approvals": oids(&approvals),
+        });
+        let named: Vec<&Json> = approvals.iter().chain(&prev).collect();
+        let list = record(list, &named);
+        all.push(asked);
+        all.extend(approvals);
+        all.push(list);
+    }
+    all
+}
+
+#[test]
+fn a_long_row_of_lists_of_owners_comes_in_one_pull() {
+    let row = row_of_lists(100);
+    let mut all = row.clone();
+    all.sort_by(|a, b| oid(a).cmp(oid(b)));
+    let fake = Fake::new(in_order(all, 100));
+    let dir = Dir::new();
+    let store = dir.store().without_fsync();
+    let done = pull(&fake, &store).unwrap();
+    assert_eq!((done.pulled, done.unchecked.count), (row.len(), 0));
+    assert!(done.unusable.is_empty() && done.missing.is_empty());
+    for record in &row {
+        store.get(oid(record)).unwrap();
+    }
+}
+
+#[test]
+fn what_is_checked_with_many_keys_is_asked_for_once() {
+    let key = generate_keypair().unwrap();
+    let mut keys = vec![server_key(None, &key)];
+    while keys.len() < 20 {
+        keys.push(server_key(keys.last(), &key));
+    }
+    let id = &sha256_hex("id")[..32];
+    // One that each of the keys signed.
+    let signed: Vec<Json> = keys
+        .iter()
+        .map(|by| {
+            let value = Value::from(by.clone());
+            let digest = compute_digest("server_key", value.as_obj().unwrap()).unwrap();
+            let change = "2".repeat(64);
+            let change_oid = format!("change_{}", &change[..32]);
+            let record = json!({
+                "type": "test_change", "changeOid": change_oid, "matchedBy": ["tests/"],
+                "items": [{
+                    "path": "t", "kind": "deleted", "before": oid(&blob("a")), "after": null,
+                }],
+                "serverKeyOid": oid(by), "by": null, "repoId": id,
+                "refs": { oid(by): digest, change_oid: change },
+                "createdAt": "2026-12-29T00:00:00.000Z",
+            });
+            signed_record(record, &key)
+        })
+        .collect();
+    let mut all = [&keys[..], &signed].concat();
+    all.sort_by(|a, b| oid(a).cmp(oid(b)));
+    // In one request, in many, and without any for many objects.
+    for (at_once, batch) in [(100, true), (8, true), (100, false)] {
+        let by_path: HashMap<String, Json> = all
+            .iter()
+            .map(|object| (format!("/objects/{}", oid(object)), object.clone()))
+            .collect();
+        let base = in_order(all.clone(), at_once);
+        let fake = Fake::new(move |asked| match by_path.get(&asked.path) {
+            Some(object) => ok(object.clone()),
+            None if asked.path == "/version" => ok(json!({ "batch": batch })),
+            None => base(asked),
+        });
+        let dir = Dir::new();
+        let options = PullOptions {
+            at_once,
+            ..PullOptions::default()
+        };
+        let store = dir.store().without_fsync();
+        let done = fake.hub(None).pull(&store, &options).unwrap();
+        assert_eq!((done.pulled, done.unchecked.count), (all.len(), 0));
+        let one = fake.asked().into_iter().filter_map(|asked| {
+            let oid = asked.path.strip_prefix("/objects/")?;
+            (oid != "fetch").then(|| oid.to_owned())
+        });
+        let asked = [fetched(&fake).concat(), one.collect()].concat();
+        let times = |object: &Json| asked.iter().filter(|asked| *asked == oid(object)).count();
+        assert!(signed.iter().all(|record| times(record) == 1), "{at_once}");
+        assert!(keys.iter().all(|record| times(record) <= 2), "{at_once}");
+    }
 }
 
 #[test]
