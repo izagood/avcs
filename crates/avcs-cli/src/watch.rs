@@ -31,8 +31,16 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// How soon it is noticed that the person wants to stop.
 const NOTICE: Duration = Duration::from_millis(50);
 
-/// An actor, the line that they work on, and the id of the conversation if it is known.
-type By = (String, String, Option<String>);
+/// Whose operations are looked at together.
+#[derive(PartialEq)]
+struct By {
+    actor: String,
+    /// The name that is shown, if any.
+    name: Option<String>,
+    line: String,
+    /// The id of the conversation, if it is known.
+    conversation: Option<String>,
+}
 
 /// Whether the person wants to stop.
 struct Stop(Arc<AtomicBool>);
@@ -241,7 +249,7 @@ impl Watcher<'_> {
         let fresh = log.get(self.inspected..).unwrap_or_default();
         self.inspected = log.len();
 
-        // By actor and line, in the order in which they came: the last operation on each key.
+        // By who did it and line, in the order in which they came: the last operation on each key.
         let mut groups: Vec<(By, HashMap<String, &str>)> = Vec::new();
         for oid in fresh.iter().filter(|oid| oid.starts_with("operation_")) {
             // One that cannot be read is told of by the commands that need it.
@@ -261,7 +269,12 @@ impl Watcher<'_> {
                 Some(id.to_owned())
             });
             let line = op.line.unwrap_or_else(|| "main".to_owned());
-            let by = (op.actor.id, line, conversation);
+            let by = By {
+                actor: op.actor.id,
+                name: op.actor.name,
+                line,
+                conversation,
+            };
             let at = groups.iter().position(|(known, _)| *known == by);
             let at = at.unwrap_or_else(|| {
                 groups.push((by, HashMap::new()));
@@ -272,12 +285,14 @@ impl Watcher<'_> {
                 .extend(keys.into_iter().map(|key| (key, oid.as_str())));
         }
 
-        for ((actor, line, conversation), op_by_key) in groups {
+        for (by, op_by_key) in groups {
+            let actor = &by.actor;
             let asked = Concern {
                 keys: op_by_key.keys().cloned().collect(),
-                actor: Some(&actor),
-                conversation: conversation.as_deref(),
-                line: Some(&line),
+                actor: Some(actor),
+                name: by.name.as_deref(),
+                conversation: by.conversation.as_deref(),
+                line: Some(&by.line),
                 ..Concern::default()
             };
             for warning in contention(self.store, &asked)? {
@@ -303,7 +318,7 @@ impl Watcher<'_> {
                 let mut seen = BTreeSet::new();
                 let others = warning.theirs.iter();
                 let mut others: Vec<String> = others
-                    .map(|t| who(&t.actor, t.other_conversation))
+                    .map(|t| who(&t.actor, t.other_name.as_deref(), t.other_conversation))
                     .collect();
                 others.retain(|other| seen.insert(other.clone()));
                 self.output.say(format!(

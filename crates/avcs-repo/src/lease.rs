@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use avcs_core::Value;
-use avcs_objects::{Decision, Lease, Operation, RoleName};
+use avcs_objects::{Actor, Decision, Lease, Operation, RoleName};
 use avcs_reducer::{cmp_utf16, keys_of};
 use avcs_store::ObjectStore;
 use avcs_store::lock::LockOptions;
@@ -29,6 +29,10 @@ pub struct LeaseConflict {
     /// It is held under the same name, but in another conversation.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub other_conversation: bool,
+    /// The agent that did it, if it has no key of its own and shares that of whoever asks, who goes by
+    /// another name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub other_name: Option<String>,
     /// The lease.
     pub lease_oid: String,
 }
@@ -87,8 +91,8 @@ impl Writer<'_> {
     /// in the way. Then nothing is written, and those are returned. Two leases can be in force for
     /// the same if both are `shared`.
     ///
-    /// Somebody else is also who has the same name, if the sessions of the two leases are known to be
-    /// of different conversations.
+    /// Somebody else is also who has the same id, if the sessions of the two leases are known to be
+    /// of different conversations, or if both are agents that only gave a name and these differ.
     ///
     /// What was put here before is [flushed](Self::flush) first, and so is the lease.
     pub fn lease(
@@ -102,27 +106,29 @@ impl Writer<'_> {
         lease.acquired_at = self.now();
         lease.expires_at = iso(self.time() + ttl);
         let mut conflicts = Vec::new();
-        let mut conversations = Conversations::new(Source::new(self.store));
-        let conversation = conversations.of(&lease.session_oid)?;
+        let mut all = Conversations::new(Source::new(self.store));
+        let mut me = Me {
+            conversation: all.of(&lease.session_oid)?,
+            actor: Some(lease.actor.id.clone()),
+            name: shown(&lease.actor).map(str::to_owned),
+            all,
+        };
         for (oid, held) in in_force(Source::new(self.store), &lease.acquired_at)? {
             let is_exclusive = lease.mode == "exclusive" || held.mode == "exclusive";
-            let is_namesake = held.actor.id == lease.actor.id;
-            if !is_exclusive
-                || (is_namesake
-                    && may_be_same(
-                        conversation.as_deref(),
-                        conversations.of(&held.session_oid)?.as_deref(),
-                    ))
-            {
+            if !is_exclusive {
                 continue;
             }
+            let Some(other) = me.other(&held.actor, &held.session_oid)? else {
+                continue;
+            };
             for scope in &lease.write_scopes {
                 for theirs in &held.write_scopes {
                     if scopes_overlap(scope, theirs) {
                         conflicts.push(LeaseConflict {
                             scope: scope.clone(),
                             held_by: held.actor.id.clone(),
-                            other_conversation: is_namesake,
+                            other_conversation: other.conversation,
+                            other_name: other.name.clone(),
                             lease_oid: oid.clone(),
                         });
                     }
@@ -152,6 +158,10 @@ pub struct Concern<'a> {
     /// Who is not somebody else; the actor of the session if it is left out. If there is no
     /// session either, everybody is somebody else.
     pub actor: Option<&'a str>,
+    /// The name that the actor gave besides, if they are an agent without a key; that of the session if
+    /// it is left out and the actor is the same. What was done under another such name is of somebody
+    /// else.
+    pub name: Option<&'a str>,
     /// The id of the conversation that the actor works in; that of the session if it is left out. What
     /// is known to be of another one is of somebody else, whatever its actor is called.
     pub conversation: Option<&'a str>,
@@ -184,6 +194,10 @@ pub struct Rival {
     /// It is by the same name, but from another conversation.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub other_conversation: bool,
+    /// The agent that did it, if it has no key of its own and shares that of whoever asks, who goes by
+    /// another name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub other_name: Option<String>,
     /// Its place in the order of operations.
     pub lamport: i64,
     /// What it says it is for.
@@ -204,6 +218,10 @@ pub struct LeaseHolder {
     /// It is held under the same name, but in another conversation.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub other_conversation: bool,
+    /// The agent that did it, if it has no key of its own and shares that of whoever asks, who goes by
+    /// another name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub other_name: Option<String>,
     /// The lease.
     pub lease_oid: String,
     /// The first of its scopes that overlaps.
@@ -220,6 +238,7 @@ pub fn contention(store: &ObjectStore, asked: &Concern) -> Result<Vec<Warning>, 
     let store = Source::new(store);
     let mut me = Me {
         actor: asked.actor.map(str::to_owned),
+        name: asked.name.filter(|name| is_agent(name)).map(str::to_owned),
         conversation: asked.conversation.map(str::to_owned),
         all: Conversations::new(store),
     };
@@ -227,6 +246,10 @@ pub fn contention(store: &ObjectStore, asked: &Concern) -> Result<Vec<Warning>, 
     let mut mine: Vec<String> = Vec::new();
     if let Some(session) = asked.session {
         let read: avcs_objects::Session = read_typed(store, session, "session")?;
+        let is_same = asked.actor.is_none_or(|id| id == read.actor.id);
+        if is_same && me.name.is_none() {
+            me.name = shown(&read.actor).map(str::to_owned);
+        }
         me.actor = me.actor.or(Some(read.actor.id));
         if me.conversation.is_none() {
             me.conversation = me.all.of(session)?;
@@ -237,7 +260,7 @@ pub fn contention(store: &ObjectStore, asked: &Concern) -> Result<Vec<Warning>, 
         (None, true) if !keys.is_empty() => {
             for key in &keys {
                 for (oid, op) in on_key(store, key, &mut known)? {
-                    if me.is(&op.actor.id, &op.session_oid)? {
+                    if me.other(&op.actor, &op.session_oid)?.is_none() {
                         mine.push(oid);
                     }
                 }
@@ -251,7 +274,7 @@ pub fn contention(store: &ObjectStore, asked: &Concern) -> Result<Vec<Warning>, 
                 };
                 let is_mine = match session {
                     Some(session) => op.session_oid == session,
-                    None => me.is(&op.actor.id, &op.session_oid)?,
+                    None => me.other(&op.actor, &op.session_oid)?.is_none(),
                 };
                 if is_mine {
                     keys.extend(keys_of(&op).unwrap_or_default());
@@ -275,10 +298,10 @@ pub fn contention(store: &ObjectStore, asked: &Concern) -> Result<Vec<Warning>, 
             let on = op.line.as_deref().unwrap_or("main");
             op.private != Some(true) && (asked.across_lines || on == line)
         });
-        let mut theirs = HashSet::new();
+        let mut theirs = HashMap::new();
         for (oid, op) in &ops {
-            if !me.is(&op.actor.id, &op.session_oid)? {
-                theirs.insert(oid.clone());
+            if let Some(other) = me.other(&op.actor, &op.session_oid)? {
+                theirs.insert(oid.clone(), other);
             }
         }
         found.push((key, ops, theirs));
@@ -286,7 +309,7 @@ pub fn contention(store: &ObjectStore, asked: &Concern) -> Result<Vec<Warning>, 
     // Looking at what everything was built on takes long, so it is done once, and only if somebody
     // else is there at all.
     let all = || found.iter().flat_map(|(_, ops, _)| ops);
-    let mut others = found.iter().flat_map(|(_, _, theirs)| theirs);
+    let mut others = found.iter().flat_map(|(_, _, theirs)| theirs.keys());
     let mut seen = HashSet::new();
     if others.any(|oid| !rejected.contains(oid)) {
         let built_on = all().flat_map(|(_, op)| op.causal_deps.iter().cloned());
@@ -299,37 +322,41 @@ pub fn contention(store: &ObjectStore, asked: &Concern) -> Result<Vec<Warning>, 
     }
     let mut leases = Vec::new();
     for (oid, lease) in in_force(store, &iso(std::time::SystemTime::now()))? {
-        if !me.is(&lease.actor.id, &lease.session_oid)? {
-            leases.push((oid, lease));
+        if let Some(other) = me.other(&lease.actor, &lease.session_oid)? {
+            leases.push((oid, lease, other));
         }
     }
-    let is_namesake = |actor: &String| Some(actor) == me.actor.as_ref();
 
     let mut warnings = Vec::new();
-    for (key, mut ops, theirs) in found {
+    for (key, mut ops, mut others) in found {
         ops.retain(|(oid, _)| {
-            theirs.contains(oid) && !seen.contains(oid) && !rejected.contains(oid)
+            others.contains_key(oid) && !seen.contains(oid) && !rejected.contains(oid)
         });
         ops.sort_by(|(a, x), (b, y)| (x.lamport, a).cmp(&(y.lamport, b)));
-        let theirs = ops.into_iter().map(|(oid, op)| Rival {
-            op: oid,
-            other_conversation: is_namesake(&op.actor.id),
-            actor: op.actor.id,
-            lamport: op.lamport,
-            purpose: op.declared_purpose,
-            created_at: op.created_at,
-            line: asked
-                .across_lines
-                .then(|| op.line.unwrap_or_else(|| "main".into())),
+        let theirs = ops.into_iter().map(|(oid, op)| {
+            let other = others.remove(&oid).unwrap_or_default();
+            Rival {
+                op: oid,
+                other_conversation: other.conversation,
+                other_name: other.name,
+                actor: op.actor.id,
+                lamport: op.lamport,
+                purpose: op.declared_purpose,
+                created_at: op.created_at,
+                line: asked
+                    .across_lines
+                    .then(|| op.line.unwrap_or_else(|| "main".into())),
+            }
         });
-        let holders = leases.iter().filter_map(|(oid, lease)| {
+        let holders = leases.iter().filter_map(|(oid, lease, other)| {
             let scope = lease
                 .write_scopes
                 .iter()
                 .find(|s| scopes_overlap(&key, s))?;
             Some(LeaseHolder {
                 actor: lease.actor.id.clone(),
-                other_conversation: is_namesake(&lease.actor.id),
+                other_conversation: other.conversation,
+                other_name: other.name.clone(),
                 lease_oid: oid.clone(),
                 scope: scope.clone(),
                 expires_at: lease.expires_at.clone(),
@@ -350,24 +377,48 @@ pub fn contention(store: &ObjectStore, asked: &Concern) -> Result<Vec<Warning>, 
 /// Whoever asks what others do.
 struct Me<'s> {
     actor: Option<String>,
+    /// What they are called, if they are an agent that writes with the key of the computer.
+    name: Option<String>,
     conversation: Option<String>,
     all: Conversations<'s>,
 }
 
+/// What tells somebody else from me who has the same id. Neither is set if the id differs.
+#[derive(Debug, Default)]
+struct Other {
+    conversation: bool,
+    name: Option<String>,
+}
+
 impl Me<'_> {
-    /// Whether what `actor` did in `session` is mine: the name is the same, and the conversation too
-    /// unless it is not known of one of the two.
-    fn is(&mut self, actor: &str, session: &str) -> Result<bool, RepoError> {
-        if self.actor.as_deref() != Some(actor) {
-            return Ok(false);
+    /// Who else did what `actor` did in `session`, or `None` if it is mine: the id is the same, and so
+    /// are the conversation and the name that is shown, each unless it is not known of one of the two.
+    fn other(&mut self, actor: &Actor, session: &str) -> Result<Option<Other>, RepoError> {
+        if self.actor.as_deref() != Some(&*actor.id) {
+            return Ok(Some(Other::default()));
         }
-        // Without one there is nothing to compare, so no session has to be read.
-        if self.conversation.is_none() {
-            return Ok(true);
-        }
-        let theirs = self.all.of(session)?;
-        Ok(may_be_same(self.conversation.as_deref(), theirs.as_deref()))
+        let name = shown(actor).filter(|name| self.name.as_deref().is_some_and(|me| me != *name));
+        // Without a conversation there is nothing to compare, so no session has to be read.
+        let conversation = match &self.conversation {
+            Some(mine) => !may_be_same(Some(mine), self.all.of(session)?.as_deref()),
+            None => false,
+        };
+        Ok((conversation || name.is_some()).then(|| Other {
+            conversation,
+            name: name.map(str::to_owned),
+        }))
     }
+}
+
+/// The name that `actor` is shown under, if it is that of an agent. The command line may have put that
+/// of a person there, which tells nothing about who worked on it.
+fn shown(actor: &Actor) -> Option<&str> {
+    actor.name.as_deref().filter(|name| is_agent(name))
+}
+
+/// Whether `name` is one that only agents have.
+fn is_agent(name: &str) -> bool {
+    name.starts_with("ai:") || name.starts_with("ai_agent:")
 }
 
 /// The operations that the index has for `key`, with their oids. `known` are those read before.

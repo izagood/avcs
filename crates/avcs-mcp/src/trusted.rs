@@ -360,13 +360,28 @@ fn some(ops: &[String]) -> String {
 }
 
 impl Repo<'_> {
-    /// Tell which of `warnings` are about another conversation of whoever asked.
+    /// Tell which of `warnings` are about another conversation of whoever asked, or about another agent
+    /// that writes with the same key.
     pub fn note_namesakes(&mut self, warnings: &[Warning]) {
         let ops = warnings.iter().flat_map(|w| &w.theirs);
         let ops = ops.filter(|op| op.other_conversation).map(|op| &*op.actor);
         let leases = warnings.iter().flat_map(|w| &w.lease_holders);
         let leases = leases.filter(|l| l.other_conversation).map(|l| &*l.actor);
         self.note_other_conversation(ops.chain(leases));
+        let ops = warnings.iter().flat_map(|w| &w.theirs);
+        let leases = warnings.iter().flat_map(|w| &w.lease_holders);
+        let mut names = (ops.map(|op| &op.other_name)).chain(leases.map(|l| &l.other_name));
+        self.note_other_name(names.find_map(|name| name.as_deref()));
+    }
+
+    /// Tell that `name` stands for another agent, if there is one.
+    pub fn note_other_name(&mut self, name: Option<&str>) {
+        if let Some(name) = name {
+            self.notes.push(format!(
+                "what has an otherName is of another agent on the same key (such as {name}), and not of \
+                 this one"
+            ));
+        }
     }
 
     /// Tell that `names`, all the same one, stand for another conversation than this one.

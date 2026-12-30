@@ -465,7 +465,7 @@ pub fn tell_contention(store: &ObjectStore, scope: &Scope, done: &Captured, outp
         for op in &warning.theirs {
             output.note(format!(
                 "contention on {file} — {} has live concurrent work on line '{}' ({}: {}). Not blocking; coordinate before you land.",
-                who(&op.actor, op.other_conversation),
+                who(&op.actor, op.other_name.as_deref(), op.other_conversation),
                 op.line.as_deref().unwrap_or("main"),
                 op.op.get(..16).unwrap_or(&op.op),
                 op.purpose
@@ -474,7 +474,7 @@ pub fn tell_contention(store: &ObjectStore, scope: &Scope, done: &Captured, outp
         for lease in &warning.lease_holders {
             output.note(format!(
                 "contention on {file} — {} holds a lease over '{}' until {}. Not blocking; coordinate before you land.",
-                who(&lease.actor, lease.other_conversation),
+                who(&lease.actor, lease.other_name.as_deref(), lease.other_conversation),
                 lease.scope,
                 lease.expires_at
             ));
@@ -482,11 +482,13 @@ pub fn tell_contention(store: &ObjectStore, scope: &Scope, done: &Captured, outp
     }
 }
 
-/// How to call `actor`, who may only be somebody else in that they work in another conversation.
-pub fn who(actor: &str, other_conversation: bool) -> String {
-    match other_conversation {
-        true => format!("another conversation with the same name ({actor})"),
-        false => actor.to_owned(),
+/// How to call `actor`, who may only be somebody else in that they gave another name or work in another
+/// conversation.
+pub fn who(actor: &str, other_name: Option<&str>, other_conversation: bool) -> String {
+    match (other_name, other_conversation) {
+        (Some(name), _) => format!("{name} ({actor})"),
+        (None, true) => format!("another conversation with the same name ({actor})"),
+        (None, false) => actor.to_owned(),
     }
 }
 

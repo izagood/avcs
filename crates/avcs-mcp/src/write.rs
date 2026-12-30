@@ -94,6 +94,7 @@ pub fn call(host: &dyn Host, repo: &mut Repo, name: &str, i: &Json) -> Result<Js
             let concern = Concern {
                 keys: vec![format!("file:{}", string(&i["path"]))],
                 actor: Some(&by.actor.id),
+                name: by.actor.name.as_deref(),
                 conversation: conversation.as_deref(),
                 line: i["line"].as_str(),
                 ..Concern::default()
@@ -116,7 +117,9 @@ pub fn call(host: &dyn Host, repo: &mut Repo, name: &str, i: &Json) -> Result<Js
                          was written: name the actor who takes it over"
                     ));
                 }
-                if !trusted::is_governed(store)? && !trusted::is_signed_here(host, store, &op)? {
+                // It stays by whoever wrote it: nobody else signs it unless they are named. If there
+                // are members, it is an error below if there is no key for that name.
+                if trusted::is_governed(store)? || !trusted::is_signed_here(host, store, &op)? {
                     let why = format!(
                         "{source} is not signed with a key of {} on this device: to sign the port, name \
                          in `actor` the agent who does it",
@@ -329,6 +332,7 @@ fn lease(host: &dyn Host, repo: &mut Repo, i: &Json) -> Result<Json, Failure> {
         Err(conflicts) => {
             let namesakes = conflicts.iter().filter(|c| c.other_conversation);
             repo.note_other_conversation(namesakes.map(|c| &*c.held_by));
+            repo.note_other_name(conflicts.iter().find_map(|c| c.other_name.as_deref()));
             json!({ "granted": false, "conflicts": to_json(&conflicts)? })
         }
     })

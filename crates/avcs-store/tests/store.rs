@@ -3490,6 +3490,25 @@ fn waiters_that_reclaim_the_same_lock_all_get_it_in_the_end() {
 }
 
 #[test]
+fn whoever_makes_a_key_slowly_keeps_the_lock_on_it() {
+    let t = Scratch::new();
+    let ks = Keystore::new(&t.0);
+    let held = ks.lock().unwrap();
+    // Without the heartbeat the lock would be taken over after 3 of these seconds.
+    let (ks, start) = (&ks, Instant::now());
+    std::thread::scope(|s| {
+        let next = s.spawn(move || {
+            let _next = ks.lock().unwrap();
+            start.elapsed()
+        });
+        std::thread::sleep(Duration::from_millis(4500));
+        assert!(held.is_held());
+        drop(held);
+        assert!(next.join().unwrap() >= Duration::from_millis(4500));
+    });
+}
+
+#[test]
 fn a_heartbeat_keeps_a_long_held_lock_alive() {
     let t = Scratch::new();
     // A busy machine may delay the heartbeat, by far less than `stale`.

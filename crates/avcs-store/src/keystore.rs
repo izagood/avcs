@@ -193,12 +193,13 @@ impl Keystore {
         Ok(key.is_some_and(|key| key.is_automatic(actor_id)))
     }
 
-    /// Hold the lock on making a key by itself, so that only one is made. That takes no time, so one
-    /// that is a few seconds old was left by a process that was killed. Whoever comes next waits until
-    /// then, and not until it gives up.
+    /// Hold the lock on making a key by itself, so that only one is made. Whoever holds it says so
+    /// every second, so one that is a few seconds old was left by a process that was killed. Whoever
+    /// comes next waits until then, and not until it gives up.
     pub fn lock(&self) -> Result<LockGuard, StoreError> {
         let options = LockOptions {
             stale: Duration::from_secs(3),
+            heartbeat: Some(Duration::from_secs(1)),
             ..LockOptions::default()
         };
         acquire(&self.home.join("locks"), "key", &options)

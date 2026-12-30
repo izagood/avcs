@@ -82,13 +82,16 @@ pub fn call(host: &dyn Host, repo: &mut Repo, name: &str, i: &Json) -> Result<Js
         }
         "avcs.contention.check" => {
             let actor = i["actor"].as_str().filter(|id| !id.is_empty());
-            let actor = actor.map(|id| trusted::called(host, &repo.store, id));
+            let given = actor;
+            let actor = given.map(|id| trusted::called(host, &repo.store, id));
             let actor = actor.transpose()?;
             let session = i["sessionOid"].as_str();
             let concern = Concern {
                 keys: strings(&i["keys"]),
                 session,
                 actor: actor.as_deref(),
+                // An agent without a key here has written with that of the computer.
+                name: given.filter(|id| actor.as_deref() != Some(*id)),
                 // Without a session, the one that asks.
                 conversation: match session {
                     None => Some(&repo.conversation.id),
