@@ -8,7 +8,9 @@ const LEAST: usize = 20;
 /// The least length of one that has the name of a secret.
 const LEAST_NAMED: usize = 16;
 /// The least length of one that has such a name and nothing else around it.
-const LEAST_SHORT: usize = 8;
+const LEAST_WHOLE: usize = 8;
+/// The most length of one that has such a name and signs in it.
+const MOST_WHOLE: usize = 64;
 /// The most bytes of a name that are read, from its end.
 const MOST_NAME: usize = 64;
 /// Longer ones are files in a text, such as pictures.
@@ -27,6 +29,8 @@ pub fn find<'t>(text: &'t [u8], name: Option<&str>) -> impl Iterator<Item = Span
     let is_named = is_secret(&name[name.len().saturating_sub(MOST_NAME)..]);
     let mut blocks = forms::open_blocks(text).peekable();
     let mut at = 0;
+    // Where the last whole values that were looked at end: many runs may be in one.
+    let (mut word_to, mut quoted_to) = (0, 0);
     std::iter::from_fn(move || {
         while at < text.len() {
             if !is_base64(text[at]) {
@@ -41,11 +45,16 @@ pub fn find<'t>(text: &'t [u8], name: Option<&str>) -> impl Iterator<Item = Span
             if blocks.peek().is_some_and(|block| block.start <= start) {
                 continue;
             }
-            let span = long(text, start, end, is_named).or_else(|| {
-                let is_short = end - start < LEAST_NAMED;
-                is_short.then(|| short(text, start, is_named))?
-            });
-            if let Some(span) = span {
+            let mut span = None;
+            if start < end && start >= word_to {
+                word_to = run(text, end, is_in_word);
+                span = whole(text, start, word_to, is_in_word, is_named);
+            }
+            if span.is_none() && start < end && start >= quoted_to {
+                quoted_to = run(text, end, is_in_quotes);
+                span = whole(text, start, quoted_to, is_in_quotes, is_named);
+            }
+            if let Some(span) = span.or_else(|| long(text, start, end, is_named)) {
                 at = span.end;
                 return Some(span);
             }
@@ -84,16 +93,35 @@ fn is_whole(text: &[u8], start: usize, end: usize) -> bool {
         && text[end..].iter().all(|b| b"= \r\n".contains(b))
 }
 
-/// The short value around `at` that is given to the name of a secret. It is in quotes, or the
-/// value of a line `NAME=value`, or all of `text` if that `is_named`.
-fn short(text: &[u8], at: usize, is_named: bool) -> Option<Span> {
-    let is_in = |b: u8| b.is_ascii_graphic() && !b"\"'`\\=<>{}$()[]".contains(&b);
-    let start = run_back(text, at, LEAST_NAMED, is_in);
-    let end = run(&text[..text.len().min(start + LEAST_NAMED)], start, is_in);
+/// Whether `b` can be in a value that is found as a whole, wherever it stands.
+fn is_in_word(b: u8) -> bool {
+    is_in_quotes(b) && !b"=<>{}$()[]".contains(&b)
+}
+
+/// Whether `b` can be in one that has quotes around it, or nothing.
+fn is_in_quotes(b: u8) -> bool {
+    b.is_ascii_graphic() && !b"\"'`\\".contains(&b)
+}
+
+/// The value around `at` that ends at `end`, is made of what `is_in` holds for and is given to the
+/// name of a secret. It is in quotes, or the value of a line `NAME=value`, or all of `text` if that
+/// `is_named`.
+fn whole(
+    text: &[u8],
+    at: usize,
+    end: usize,
+    is_in: fn(u8) -> bool,
+    is_named: bool,
+) -> Option<Span> {
+    let start = run_back(text, at, MOST_WHOLE + 1, is_in);
     let value = &text[start..end];
-    let has_digit = value.iter().any(u8::is_ascii_digit);
-    let has_other = value.iter().any(|b| !b.is_ascii_digit());
-    if value.len() < LEAST_SHORT || !has_digit || !has_other {
+    // Without signs, a longer one is for `long` to tell.
+    let has_signs = || run(value, run(value, 0, is_base64), |b| b == b'=') < value.len();
+    if !(LEAST_WHOLE..=MOST_WHOLE).contains(&value.len())
+        || !value.iter().any(u8::is_ascii_digit)
+        || value.iter().all(u8::is_ascii_digit)
+        || value.len() >= LEAST_NAMED && !has_signs()
+    {
         return None;
     }
     let after = text[end..].strip_prefix(b"\\").unwrap_or(&text[end..]);
@@ -102,20 +130,66 @@ fn short(text: &[u8], at: usize, is_named: bool) -> Option<Span> {
         [.., quote @ (b'"' | b'\'' | b'`')] if after.first() == Some(&quote) => {
             has_secret_name(text, start)
         }
-        [.., b'='] if matches!(text[end..], [] | [b'\r' | b'\n', ..]) => {
+        [.., b'='] if is_line_end(text, end) => {
             is_line_name(text, start - 1) && has_secret_name(text, start)
         }
         _ => false,
     };
+    // An address is no secret, and the password in one is found by its form, as keys are.
+    let is_other = || {
+        value.windows(3).any(|part| part == b"://")
+            || is_open_text(value)
+            || is_put_together(value)
+            || is_placeholder(value)
+            || forms::find(value).next().is_some()
+    };
     let why = Why::Named;
-    (has_name && !is_placeholder(value)).then_some(Span { start, end, why })
+    (has_name && !is_other()).then_some(Span { start, end, why })
 }
 
-/// Whether what ends before `to` is a name at the start of its line.
+/// Whether a program puts something in the place of `value`, or of a part of it: a variable, or
+/// names in brackets.
+fn is_put_together(value: &[u8]) -> bool {
+    let is_name = |b: u8| b.is_ascii_alphanumeric() || b"_-.,:".contains(&b);
+    let is_pair = |at: usize| {
+        let close = match value[at] {
+            b'{' => b'}',
+            b'(' => b')',
+            b'[' => b']',
+            b'<' => b'>',
+            _ => return false,
+        };
+        value.get(run(value, at + 1, is_name)) == Some(&close)
+    };
+    value.starts_with(b"$") || (0..value.len()).any(is_pair)
+}
+
+/// Whether nothing but blanks and a comment follows in the line from `from`.
+fn is_line_end(text: &[u8], from: usize) -> bool {
+    let to = run(text, from, is_blank);
+    match text[to..] {
+        [] | [b'\r' | b'\n', ..] => true,
+        [b'#', ..] => to > from,
+        _ => false,
+    }
+}
+
+fn is_blank(b: u8) -> bool {
+    b == b' ' || b == b'\t'
+}
+
+/// Whether what ends before `to` is a name at the start of its line, or after the word that a
+/// shell, a list or the file of an image has there.
 fn is_line_name(text: &[u8], to: usize) -> bool {
     let from = run_back(text, to, 64, |b| b.is_ascii_alphanumeric() || b == b'_');
-    let before = text[..from].strip_suffix(b"export ");
-    from < to && matches!(before.unwrap_or(&text[..from]), [] | [.., b'\n'])
+    let trimmed = |to| &text[..run_back(text, to, to, is_blank)];
+    let mut before = trimmed(from);
+    if before.len() < from {
+        let words = [&b"export"[..], b"ENV", b"-"];
+        let word = words.iter().find_map(|word| before.strip_suffix(*word));
+        before = word.map_or(before, |rest| trimmed(rest.len()));
+    }
+    from < to && matches!(before, [] | [.., b'\n'] | b"\xef\xbb\xbf")
 }
 
 /// What a text is made of.
@@ -225,8 +299,11 @@ pub fn is_mixed(value: &[u8], least_digits: usize) -> bool {
         && mix.changes_in(25, value.len())
 }
 
-/// Whether what is around the value tells that it may be read by anybody.
-fn is_public(text: &[u8], start: usize, end: usize) -> bool {
+/// What stands before a hash or a file in a text.
+const BEFORE_OPEN: &[&[u8]] = &[b"h1:", b"base64,", b"sha256:", b"sha512:", b"SHA256:"];
+
+/// Whether `value` starts as what may be read by anybody.
+fn is_open_text(value: &[u8]) -> bool {
     const FIRST: &[&[u8]] = &[
         b"sha1-",
         b"sha256-",
@@ -237,10 +314,16 @@ fn is_public(text: &[u8], start: usize, end: usize) -> bool {
         b"AAAAC3NzaC1",
         b"AAAAE2VjZHNh",
     ];
-    const BEFORE: &[&[u8]] = &[b"h1:", b"base64,", b"sha256:", b"sha512:", b"SHA256:"];
-    let value = &text[start..end];
-    FIRST.iter().any(|first| value.starts_with(first))
-        || BEFORE.iter().any(|before| text[..start].ends_with(before))
+    let mut firsts = FIRST.iter().chain(BEFORE_OPEN);
+    firsts.any(|first| value.starts_with(first))
+}
+
+/// Whether what is around the value tells that it may be read by anybody.
+fn is_public(text: &[u8], start: usize, end: usize) -> bool {
+    is_open_text(&text[start..end])
+        || BEFORE_OPEN
+            .iter()
+            .any(|before| text[..start].ends_with(before))
         || is_in_lines(text, start, end)
 }
 

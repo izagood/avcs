@@ -489,6 +489,169 @@ fn a_short_value_with_a_name_is_found() {
 }
 
 #[test]
+fn a_value_with_signs_and_a_name_is_found_whole() {
+    let signs = b"abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#%^&*,.:;?|~";
+    // A sign and a digit are always in it, and one part of it is long by itself.
+    let made = |len: usize| format!("7!{}", made(70, signs, len - 2));
+    let parts = [&self::made(71, ALNUM, 24), "!", &self::made(72, ALNUM, 9)].concat();
+    for value in [made(8), made(16), made(18), made(40), made(64), parts] {
+        for (n, text) in [
+            format!("password = \"{value}\""),
+            format!("{{\\\"password\\\":\\\"{value}\\\"}}"),
+            format!("A=1\nPASSWORD={value}\nB=2"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let found = told(text);
+            assert_eq!(found.len(), 1, "{n} of {}", value.len());
+            assert_eq!(found[0].why, Why::Named);
+            let at = found[0].place.start..found[0].place.start + found[0].place.len;
+            assert!(text[at] == *value, "another part was found");
+        }
+        let found = record(&format!(r#"{{"body":{{"password":"{value}"}}}}"#));
+        assert_eq!(fields(&found), [("body.password", Part::Value)]);
+        assert_eq!(found[0].place.len, value.len());
+    }
+    let value = made(18);
+    for text in [
+        format!("title = \"{value}\""),
+        format!("password = \"{}\"", made(65)),
+        format!("password = \"{}!\"", "x".repeat(17)),
+        "token_url: \"https://login.host.io/v2/token\"".into(),
+        format!("token = \"sha256:{}\"", self::made(73, HEX, 40)),
+        "password = \"your-password.123\"".into(),
+        "token_kind = \"userProfileSettings2\"".into(),
+    ] {
+        assert_eq!(why(&text), [], "{text}");
+    }
+    let url = r#"{"token_url":"https://login.host.io/v2/token"}"#;
+    assert_eq!(record(url), []);
+    // A key in such a value is still told as a key, and so is what else is in it.
+    let text = format!("token = \"v1.{}\"", token());
+    assert!(matches!(why(&text)[..], [Why::Key(_)]));
+    let id = ["AK", "IA", &self::made(2, UPPER, 16)].concat();
+    let text = format!("token = \"{id}.{}\"", self::made(71, ALNUM, 24));
+    assert!(matches!(why(&text)[..], [Why::Key(_), Why::Random]));
+}
+
+#[test]
+fn a_value_in_quotes_may_have_any_sign() {
+    let of = |signs: &str| ["7", &made(79, ALNUM, 8), signs, &made(80, ALNUM, 7)].concat();
+    for signs in ["$", "(", "]", "}{", "<", "=", "&=)", "#$%"] {
+        let value = of(signs);
+        let found = told(&format!("password: '{value}'"));
+        assert_eq!(found.len(), 1, "{signs}");
+        assert_eq!(
+            (found[0].why, found[0].place.len),
+            (Why::Named, value.len())
+        );
+        let found = record(&format!(r#"{{"password":"{value}"}}"#));
+        assert_eq!(fields(&found), [("password", Part::Value)], "{signs}");
+    }
+    // A program puts these together.
+    for text in [
+        "${A_1}.b.c",
+        "$PASS_1.b",
+        "a1.{name}",
+        "get(1).x.y",
+        "<the-1st.one>",
+        "a.b[12]",
+    ] {
+        assert_eq!(why(&format!("password: '{text}'")), [], "{text}");
+    }
+}
+
+#[test]
+fn a_line_that_gives_a_value_has_many_forms() {
+    let short = format!("{}7", made(74, ALNUM, 11));
+    let signs = ["7!", &made(75, ALNUM, 7), "%", &made(76, ALNUM, 8)].concat();
+    for value in [&short, &signs] {
+        let line = format!("API_KEY={value}");
+        for text in [
+            format!("a:\n  {line}\n"),
+            format!("\t{line}"),
+            format!("a:\n  - {line}\n"),
+            format!("- {line}"),
+            format!("FROM x\nENV {line}\n"),
+            format!("  export {line}\n"),
+            format!("\u{feff}{line}\n"),
+            format!("{line}  \nB=2"),
+            format!("{line}\t\r\n"),
+            format!("{line} # what it is for\n"),
+        ] {
+            let found = told(&text);
+            assert_eq!(found.len(), 1, "{}", text.replace(value, HIDDEN));
+            let place = &found[0].place;
+            assert!(text[place.start..place.start + place.len] == *value);
+        }
+        for text in [
+            format!("say {line}"),
+            format!("a\u{feff}{line}"),
+            format!("f(1,{line})"),
+            format!("xENV {line}"),
+            format!("-{line}"),
+            format!("{line} and more"),
+        ] {
+            assert_eq!(why(&text), [], "{}", text.replace(value, HIDDEN));
+        }
+    }
+}
+
+#[test]
+fn what_a_browser_wrote_for_an_approval_is_not_found() {
+    let digest: Vec<u8> = (0..32).map(|n| (n * 37 + 11) as u8).collect();
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let challenge = avcs_core::base64::encode(&digest);
+    let challenge = challenge.replace('+', "-").replace('/', "_");
+    let challenge = challenge.trim_end_matches('=');
+    let client = |kind: &str, challenge: &str, rest: &str| {
+        let json = format!(
+            r#"{{"type":"{kind}","challenge":"{challenge}","origin":"https://a.io"{rest}}}"#
+        );
+        avcs_core::base64::encode(json.as_bytes())
+    };
+    let approval = |kind: &str, name: &str, data: &str| {
+        record(&format!(
+            r#"{{"type":"{kind}","requestDigest":"{hex}","{name}":"{data}"}}"#
+        ))
+    };
+    let good = client("webauthn.get", challenge, r#","crossOrigin":false"#);
+    let place = "clientDataJSON";
+    assert_eq!(approval("owner_approval", place, &good), []);
+    // In another place, or with something else in it, it is as any other text.
+    let secret = made(77, ALNUM, 24);
+    let other = avcs_core::base64::encode(&digest.iter().rev().copied().collect::<Vec<_>>());
+    let other = other.replace('+', "-").replace('/', "_");
+    let wrong = [
+        approval("intent", place, &good),
+        approval("owner_approval", "other", &good),
+        approval("owner_approval", place, &secret),
+        approval(
+            "owner_approval",
+            place,
+            &client("webauthn.create", challenge, ""),
+        ),
+        approval(
+            "owner_approval",
+            place,
+            &client("webauthn.get", other.trim_end_matches('='), ""),
+        ),
+        approval(
+            "owner_approval",
+            place,
+            &client("webauthn.get", challenge, &format!(r#","x":"{secret}""#)),
+        ),
+        record(&format!(
+            r#"{{"type":"owner_approval","requestDigest":"{hex}","in":{{"{place}":"{good}"}}}}"#
+        )),
+    ];
+    for (n, found) in wrong.iter().enumerate() {
+        assert!(!found.is_empty(), "{n}");
+    }
+}
+
+#[test]
 fn the_name_of_a_field_is_the_name_of_its_value() {
     let hex = made(68, HEX, 64);
     let short = format!("{}7", made(69, ALNUM, 11));
@@ -602,6 +765,15 @@ fn a_hostile_text_takes_no_longer_than_its_length() {
         "-ghs_".into(),
         "-eyJaaaaaaaa.eyJaaaaaaaa".into(),
         "password='a1".into(),
+        "password='a1!'".into(),
+        "a!".into(),
+        "a=".into(),
+        "(1{".into(),
+        format!("token='{}1!'", "a(".repeat(30)),
+        "A_TOKEN=a1!a1!a1 ".into(),
+        "\tA_TOKEN=a1!a1!a1\t#\n".into(),
+        format!("token='{}1!'", "example.".repeat(7)),
+        format!("token='{}1!' ", "a.".repeat(30)),
         format!("{dashes}BEGIN CERTIFICATE{dashes}\n"),
     ];
     for part in texts {
