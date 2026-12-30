@@ -1,6 +1,6 @@
 //! Whether a record fits the ones that it refers to.
 //!
-//! [`verify_record`](crate::verify::verify_record) looks at one record and its signatures. This
+//! [`verify_record`] looks at one record and its signatures. This
 //! looks at what has to be the same, or to follow, in the others. It also looks at the parts of the
 //! records of owners that this version does not use yet: that they fit does not mean that they can
 //! be used, which `verify_record` tells.
@@ -19,6 +19,7 @@ use crate::record::{RecordError, check_salt, check_unused_parts};
 use crate::signature::check_signature;
 use crate::verify::{
     ApprovedBy, Find, Record, approved_with, fields, is_null, items, look_up, oid_in, text,
+    verify_record,
 };
 
 type Checked = Result<(), RecordError>;
@@ -415,6 +416,7 @@ fn keys_fit(map: &Map, find: Find) -> Checked {
             return invalid("the first keys are not those that accepted the repository");
         }
         check_repo(map, request)?;
+        same(map, asked.params()?, &["serverKeyOid"], "the request")?;
         return lists_fit(list, None, find);
     }
 
@@ -456,6 +458,52 @@ fn keys_fit(map: &Map, find: Find) -> Checked {
         return invalid("the approvals are not those of the list");
     }
     lists_fit(list, Some(left_oid), find)
+}
+
+/// The request that the first keys of an owner accepted the repository with, and the commit in it.
+pub(crate) fn accepted_commit(map: &Map, find: Find) -> Result<(Rc<Record>, String), RecordError> {
+    let request = asked_once(map, find)?.request;
+    let commit = params(fields(&request)?)?.get("commit");
+    let Some(oid) = commit.and_then(|commit| commit.str_field("oid")) else {
+        return invalid("the request has no commit");
+    };
+    let oid = oid.to_owned();
+    Ok((request, oid))
+}
+
+/// The keys in `map` go back to the list that was left with the ones before them. That nothing came
+/// after those is for the chain to tell. Gives the release.
+pub(crate) fn release_fits(map: &Map, find: Find) -> Result<Rc<Record>, RecordError> {
+    let (list_oid, list) = follow(map, "listOid", "owner_list", find)?;
+    let (_, prev) = follow(map, "prev", "owner_keys", find)?;
+    let (_, found) = follow(map, "releaseOid", "moved", find)?;
+    verify_record(&found, find)?;
+    let release = fields(&found)?;
+    if text(release, "step") != Some("release") {
+        return invalid("releaseOid is not a release");
+    }
+    let (_, moved) = follow(release, "releases", "moved", find)?;
+    verify_record(&moved, find)?;
+    check_relations(&moved, find)?;
+    let moved = fields(&moved)?;
+    for (of, what) in [(release, "the release"), (moved, "the move")] {
+        same(map, of, &["repoId"], what)?;
+    }
+    if is_there(map, "approvals") && !items(map, "approvals").is_empty() {
+        return invalid("a release has no approvals");
+    }
+    same(
+        fields(&prev)?,
+        moved,
+        &["approvals"],
+        "the move that is released",
+    )?;
+    let asked = asked_once(moved, find)?;
+    let left = text(asked.map()?, "listOid").unwrap_or_default();
+    if left != list_oid {
+        lists_fit(fields(&list)?, Some(left), find)?;
+    }
+    Ok(found)
 }
 
 /// The repository of `map` is one of those that go to `to`.
