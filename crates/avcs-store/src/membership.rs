@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use avcs_core::identity::PublicKey;
 use avcs_core::signature::{RecordKey, SignatureBytes};
-use avcs_core::{Value, compute_oid};
+use avcs_core::{Value, compute_oid, sha256_hex};
 use avcs_objects::RoleName;
 
 use crate::{ObjectStore, StoreError};
@@ -380,6 +380,19 @@ impl<'s> Roster<'s> {
     /// was lost, and its key counts again. Do not go by the list then.
     pub fn revocations(&self) -> &[String] {
         &self.effective.revocations
+    }
+
+    /// The SHA-256 of the oids of all memberships with an effect. As long as it is the same, the same
+    /// signatures count.
+    pub fn digest(&self) -> String {
+        let Effective {
+            revocations,
+            appointments,
+        } = &self.effective;
+        let mut oids: Vec<&str> = revocations.iter().map(String::as_str).collect();
+        oids.extend(appointments.iter().map(String::as_str));
+        oids.sort_unstable();
+        sha256_hex(oids.join("\n"))
     }
 
     /// Whether the store has no membership with an effect that this list lacks. Only those that it

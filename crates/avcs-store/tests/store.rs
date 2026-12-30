@@ -2126,6 +2126,26 @@ fn redactions_go_by_the_list_of_members_that_was_read() {
 }
 
 #[test]
+fn the_digest_of_a_list_of_members_changes_with_what_has_an_effect() {
+    let g = Governed::new();
+    let (admin, other) = (keypair(), keypair());
+    let digest = || Roster::load(&g.store).unwrap().digest();
+    let mut seen = vec![digest()];
+    g.member("human:a", &admin, ADMIN, Some(&g.root));
+    seen.push(digest());
+    g.member("human:b", &other, ADMIN, None);
+    g.member("human:a", &admin, REVOKED, Some(&other));
+    assert_eq!(digest(), seen[1]);
+    g.member("human:b", &other, ADMIN, Some(&g.root));
+    seen.push(digest());
+    g.member("human:a", &admin, REVOKED, Some(&g.root));
+    seen.push(digest());
+    assert_eq!(digest(), seen[3]);
+    let different: std::collections::HashSet<_> = seen.iter().collect();
+    assert_eq!(different.len(), seen.len());
+}
+
+#[test]
 fn redactions_wait_for_the_members_to_be_read_again_if_another_came() {
     let revocations: [(&str, bool); 2] = [("new", false), ("signed now", true)];
     for (case, unsigned_first) in revocations {
