@@ -146,7 +146,8 @@ pub fn check_for_change(object: &Value) -> Checked {
         check_oid(name, map)?;
     }
     let known = || EACH.iter().chain(fields);
-    check_must(map, known)?;
+    // No rule is for these kinds.
+    check_must(map, name, known, &[])?;
     let mut walk = Walk {
         is_lenient: true,
         ..Walk::default()

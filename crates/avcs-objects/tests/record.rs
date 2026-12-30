@@ -140,7 +140,7 @@ fn first_commit() -> String {
         "verifications":[],"testRun":null,"testChanges":[],"auth":[{{"oid":"<grant>","kind":"grant"}}],
         "root":{{"founder":"KEY","founderAccount":null,"founderSig":"SIG","serverKeyOid":"<server_key>","legacyRoots":[]}},
         "merged":[],"moves":[],"deletes":[],"mergeVersion":"change3/1",
-        "origin":{{"kind":"empty","ref":null,"legacyTreeHash":null}},"serverKeyOid":"<server_key>","by":null,{END}}}"##
+        "origin":{{"kind":"empty","ref":null,"legacyTreeHash":null,"legacyHead":null}},"serverKeyOid":"<server_key>","by":null,{END}}}"##
     )
 }
 
@@ -441,13 +441,13 @@ fn all() -> Vec<String> {
 
 #[track_caller]
 fn right(text: &str) {
-    let found = check_record(&record(text));
+    let found = check_record(&record(text), &[]);
     assert!(found.is_ok(), "{found:?}: {text}");
 }
 
 #[track_caller]
 fn wrong(text: &str) {
-    let found = check_record(&record(text));
+    let found = check_record(&record(text), &[]);
     assert!(
         matches!(found, Err(RecordError::Invalid(_))),
         "{found:?}: {text}"
@@ -456,7 +456,7 @@ fn wrong(text: &str) {
 
 #[track_caller]
 fn newer(text: &str, names: &[&str]) {
-    let found = check_record(&record(text));
+    let found = check_record(&record(text), &[]);
     let names = names.iter().map(|name| (*name).to_owned()).collect();
     assert_eq!(found, Err(RecordError::Newer(names)), "{text}");
 }
@@ -573,7 +573,7 @@ fn every_record_names_its_repository_signer_and_refs() {
                 Some(to) => set(&mut value, name, to),
                 None => _ = map(&mut value).remove(name),
             }
-            matches!(check_record(&value), Err(RecordError::Invalid(_)))
+            matches!(check_record(&value, &[]), Err(RecordError::Invalid(_)))
         };
         let has_none = [r#""type":"owner_list""#, r#""type":"owner_approval""#];
         let names = match text.contains(r#""type":"owner_request""#) {
@@ -631,21 +631,21 @@ fn every_record_names_its_repository_signer_and_refs() {
                 }
                 let mut value = whole.clone();
                 set(&mut value, "refs", Value::Obj(less));
-                assert!(check_record(&value).is_err(), "{oid}: {text}");
+                assert!(check_record(&value, &[]).is_err(), "{oid}: {text}");
             }
         }
         let mut more = refs.clone();
         more.insert(oid("tree"), digest("tree").into());
         let mut value = whole.clone();
         set(&mut value, "refs", Value::Obj(more));
-        assert!(check_record(&value).is_err());
+        assert!(check_record(&value, &[]).is_err());
         // The oid that is written in it.
         let own = avcs_core::compute_oid(whole.str_field("type").unwrap(), whole.as_obj().unwrap());
         let mut value = whole.clone();
         set(&mut value, "oid", own.unwrap().into());
-        assert!(check_record(&value).is_ok());
+        assert!(check_record(&value, &[]).is_ok());
         set(&mut value, "oid", oid("change").into());
-        assert!(check_record(&value).is_err());
+        assert!(check_record(&value, &[]).is_err());
         assert!(put("oid", Some(Value::Null)), "{text}");
         assert!(put("refs", Some(Value::Obj(Map::new()))), "{text}");
     }
@@ -659,10 +659,10 @@ fn another_oid_is_wrong_whatever_must_says() {
         let own = avcs_core::compute_oid(&kind, value.as_obj().unwrap()).unwrap();
         set(&mut value, "oid", own.into());
         let newer = Err(RecordError::Newer(vec!["x".to_owned()]));
-        assert_eq!(check_record(&value), newer, "{text}");
+        assert_eq!(check_record(&value, &[]), newer, "{text}");
         for other in [oid(&kind).into(), Value::Num(5.0)] {
             set(&mut value, "oid", other);
-            let found = check_record(&value);
+            let found = check_record(&value, &[]);
             assert!(
                 matches!(found, Err(RecordError::Invalid(_))),
                 "{found:?}: {text}"
@@ -680,7 +680,7 @@ fn refs_names_kinds_and_in_a_returned_only_what_it_refers_to() {
             let mut refs = refs.cloned().unwrap_or_default();
             refs.insert(oid(kind), digest(kind).into());
             set(&mut value, "refs", Value::Obj(refs));
-            check_record(&value)
+            check_record(&value, &[])
         };
         let is_closed = text.contains(r#""type":"returned""#);
         for kind in ["new-kind_2", "proposal"] {
@@ -708,7 +708,7 @@ fn a_key_is_written_in_one_way() {
     ] {
         let mut value = record(&change());
         set(&mut value, "by", key.into());
-        assert!(check_record(&value).is_err());
+        assert!(check_record(&value, &[]).is_err());
     }
 }
 
@@ -1157,7 +1157,7 @@ fn a_key_of_p256_is_written_in_one_way() {
             panic!("no keys")
         };
         set(&mut keys[1], "publicKey", pem.into());
-        check_record(&value)
+        check_record(&value, &[])
     };
     assert_eq!(with_key(P256), Ok(()));
     let line = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEaxfR8uEsQkf4vOblY6RA8ncDfYEt";
@@ -1250,15 +1250,18 @@ fn a_list_of_keys_has_approvals_and_no_signature() {
     oids.sort();
     let both = |oids: &[String]| Value::Arr(oids.iter().cloned().map(Value::from).collect());
     set(&mut value, "approvals", both(&oids));
-    assert!(matches!(check_record(&value), Err(RecordError::Invalid(_))));
+    assert!(matches!(
+        check_record(&value, &[]),
+        Err(RecordError::Invalid(_))
+    ));
     let Some(Value::Obj(refs)) = map(&mut value).get_mut("refs") else {
         panic!("no refs")
     };
     refs.insert(other, digest("other").into());
-    assert_eq!(check_record(&value), Ok(()));
+    assert_eq!(check_record(&value, &[]), Ok(()));
     oids.reverse();
     set(&mut value, "approvals", both(&oids));
-    assert!(check_record(&value).is_err());
+    assert!(check_record(&value, &[]).is_err());
 }
 
 #[test]
@@ -1403,6 +1406,7 @@ fn there_is_one_way_to_say_nothing() {
         (first_commit(), r#""testRun":null,"#),
         (first_commit(), r#""founderAccount":null,"#),
         (first_commit(), r#""ref":null,"#),
+        (first_commit(), r#","legacyHead":null"#),
         (first_commit(), r#","legacyRoots":[]"#),
         (local_commit(), r#""founderSig":null,"#),
         (test_change(), r#","after":null"#),
@@ -1716,7 +1720,7 @@ fn what_is_hidden_need_not_be_here_or_of_a_kind_that_can_be() {
     assert_eq!(hidden(&value), ours);
     let refs = [(ours[3].clone(), format!("{id}{}", "1".repeat(32)).into())];
     set(&mut value, "refs", Value::Obj(refs.into_iter().collect()));
-    assert_eq!(check_record(&value), Ok(()));
+    assert_eq!(check_record(&value, &[]), Ok(()));
     for odd in [
         "blob_1",
         "blob",
@@ -1808,7 +1812,7 @@ fn a_request_has_what_its_kind_has_and_nothing_else() {
                 .unwrap();
             if own != params && !(own.contains(&params) || params.contains(&own)) {
                 let text = with(&text, &format!("{{{own}}}"), &format!("{{{params}}}"));
-                let found = check_record(&record(&text));
+                let found = check_record(&record(&text), &[]);
                 assert!(found.is_err(), "{kind} with what is for {other}");
             }
         }
@@ -2025,7 +2029,7 @@ fn a_recovery_with_another_oid_is_wrong_and_not_newer() {
     let mut value = record(&text);
     let other = format!("owner_recovery_{}", &digest("another")[..32]);
     set(&mut value, "oid", other.into());
-    let found = check_record(&value);
+    let found = check_record(&value, &[]);
     assert!(matches!(found, Err(RecordError::Invalid(_))), "{found:?}");
 }
 
@@ -2035,8 +2039,11 @@ fn nothing_is_twice_among_the_roots_and_the_changes_of_tests() {
         let field = format!(r#""legacyRoots":[{of}]"#);
         with(&first_commit(), r#""legacyRoots":[]"#, &field)
     };
-    right(&roots(r#""KEY""#));
-    wrong(&roots(r#""KEY","KEY""#));
+    let rules = &[Rule::LegacyHead];
+    let named = |of: &str| record(&plus(&roots(of), r#""must":["rule:legacy_head/1"]"#));
+    assert_eq!(check_record(&named(r#""KEY""#), rules), Ok(()));
+    let twice = check_record(&named(r#""KEY","KEY""#), rules);
+    assert!(matches!(twice, Err(RecordError::Invalid(_))), "{twice:?}");
     let one = r#"["<test_change>"]"#;
     wrong(&with(
         &commit(),
@@ -2066,5 +2073,111 @@ fn the_name_of_a_file_of_tests_stays_as_it_is() {
             panic!("no reasons");
         };
         assert_eq!(reasons[0].str_field("path"), Some(name));
+    }
+}
+
+/// The first commit of a repository that was there before it had commits. It goes on from the
+/// checkpoint `head`, and has these older roots, and names the rule for that.
+fn commit_after_older(tree: &str, head: &str, roots: &str) -> String {
+    let origin = r#""legacyTreeHash":null,"legacyHead":null"#;
+    let text = with(
+        &first_commit(),
+        origin,
+        &format!(r#""legacyTreeHash":{tree},"legacyHead":{head}"#),
+    );
+    let text = with(
+        &text,
+        r#""legacyRoots":[]"#,
+        &format!(r#""legacyRoots":[{roots}]"#),
+    );
+    plus(&text, r#""must":["rule:legacy_head/1"]"#)
+}
+
+const FOLLOWS: &[Rule] = &[Rule::LegacyHead];
+
+/// Whether `value` is refused, by one that follows the rule and by one that does not.
+#[track_caller]
+fn wrong_for_all(value: &Value) {
+    for rules in [FOLLOWS, &[]] {
+        let found = check_record(value, rules);
+        assert!(
+            matches!(found, Err(RecordError::Invalid(_))),
+            "{rules:?}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn the_first_commit_after_older_records_names_the_rule_for_that() {
+    let head = format!(r#""{}""#, oid("checkpoint"));
+    for (tree, head, roots) in [
+        (r##""#x""##, head.as_str(), r#""KEY""#),
+        (r##""#x""##, &head, ""),
+        // It had no checkpoint.
+        (r##""#x""##, "null", r#""KEY""#),
+        (r##""#x""##, "null", ""),
+        ("null", "null", r#""KEY""#),
+    ] {
+        let text = commit_after_older(tree, head, roots);
+        assert_eq!(check_record(&record(&text), FOLLOWS), Ok(()), "{text}");
+        newer(&text, &["rule:legacy_head/1"]);
+        // Another rule, or another version of this, is not this one.
+        for name in ["rule:legacy_head/2", "rule:x/1"] {
+            let other = record(&with(&text, "rule:legacy_head/1", name));
+            let names = vec![name.to_owned()];
+            assert_eq!(
+                check_record(&other, FOLLOWS),
+                Err(RecordError::Newer(names))
+            );
+        }
+        let must = r#""must":["rule:legacy_head/1"],"#;
+        wrong_for_all(&record(&with(&text, must, "")));
+        wrong_for_all(&record(&with(&text, must, r#""must":["origin"],"#)));
+    }
+}
+
+#[test]
+fn an_older_head_is_a_checkpoint_with_the_hash_of_its_files() {
+    let head = format!(r#""{}""#, oid("checkpoint"));
+    let text = commit_after_older(r##""#x""##, &head, "");
+    let refused = |text: &str| {
+        let found = check_record(&record(text), FOLLOWS);
+        assert!(
+            matches!(found, Err(RecordError::Invalid(_))),
+            "{found:?}: {text}"
+        );
+    };
+    refused(&with(&text, &format!(r#","legacyHead":{head}"#), ""));
+    for other in [r#""""#, r#""x""#, r#""<commit>""#, "1"] {
+        refused(&with(&text, &head, other));
+    }
+    for roots in ["", r#""KEY""#] {
+        refused(&commit_after_older("null", &head, roots));
+    }
+    // There is nothing older here that would take the rule.
+    let field = format!(r#""legacyHead":{head}"#);
+    let text = with(&first_commit(), r#""legacyHead":null"#, &field);
+    wrong_for_all(&record(&text));
+}
+
+#[test]
+fn an_older_head_is_not_in_refs() {
+    let head = format!(r#""{}""#, oid("checkpoint"));
+    let mut value = record(&commit_after_older(r##""#x""##, &head, ""));
+    assert_eq!(check_record(&value, FOLLOWS), Ok(()));
+    let mut refs = value.get("refs").and_then(Value::as_obj).unwrap().clone();
+    refs.insert(oid("checkpoint"), digest("checkpoint").into());
+    set(&mut value, "refs", Value::Obj(refs));
+    let found = check_record(&value, FOLLOWS);
+    assert!(matches!(found, Err(RecordError::Invalid(_))), "{found:?}");
+}
+
+#[test]
+fn a_rule_is_for_one_kind() {
+    for text in all() {
+        let text = plus(&text, r#""must":["rule:legacy_head/1"]"#);
+        let found = check_record(&record(&text), FOLLOWS);
+        let is_for_it = text.contains(r#""type":"commit""#);
+        assert_eq!(found.is_ok(), is_for_it, "{found:?}: {text}");
     }
 }

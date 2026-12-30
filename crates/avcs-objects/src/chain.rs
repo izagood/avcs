@@ -12,7 +12,7 @@ use std::rc::Rc;
 use avcs_core::value::Map;
 use avcs_core::{Value, compute_digest, compute_oid};
 
-use crate::record::{RecordError, not_here};
+use crate::record::{RecordError, Rule, not_here};
 use crate::relations::{accepted_commit, check_relations, release_fits};
 use crate::verify::{
     Find, Record, check_signed, fields, is_null, items, look_up, oid_in, text, verify_record,
@@ -45,6 +45,8 @@ pub struct Known {
     pub own_key: Option<String>,
     /// What it has from before.
     pub older: Older,
+    /// The rules that it follows itself. For others that a commit names, it needs a newer version.
+    pub rules: Vec<Rule>,
 }
 
 /// Why a chain does not go on. What came before stays right.
@@ -122,9 +124,9 @@ fn check_copy(record: &Value, find: Find) -> Checked {
 
 /// Check a record that the chain leads to. Only if its signature is right it says anything about
 /// the commit.
-fn check(record: &Value, find: Find) -> Checked {
+fn check(record: &Value, find: Find, rules: &[Rule]) -> Checked {
     check_copy(record, find)?;
-    verify_record(record, find).map_err(its_own)
+    verify_record(record, find, rules).map_err(its_own)
 }
 
 /// Whether `map` has the hash `digest` for `oid` in its `refs`.
@@ -146,6 +148,8 @@ pub struct Chain {
     repo_id: String,
     view: String,
     founder: String,
+    /// As in [`Known`].
+    rules: Vec<Rule>,
     commits: HashMap<String, Place>,
     head: String,
     head_digest: String,
@@ -163,7 +167,7 @@ pub struct Chain {
 impl Chain {
     /// Begin with the first commit, which came from a server.
     pub fn begin(commit: &Value, find: Find, known: &Known) -> Result<Self, Stop> {
-        check(commit, find)?;
+        check(commit, find, &known.rules)?;
         let map = fields(commit).map_err(its_own)?;
         let Some(root) = map.get("root").and_then(Value::as_obj) else {
             return wrong("not the first commit");
@@ -178,6 +182,7 @@ impl Chain {
             repo_id: of("repoId"),
             view: of("view"),
             founder: text(root, "founder").unwrap_or_default().to_owned(),
+            rules: known.rules.clone(),
             commits: HashMap::new(),
             head: String::new(),
             head_digest: String::new(),
@@ -233,7 +238,7 @@ impl Chain {
 
     /// Go on with the next commit. If it stops, the chain is as it was.
     pub fn next(&mut self, commit: &Value, find: Find) -> Checked {
-        check(commit, find)?;
+        check(commit, find, &self.rules)?;
         let map = fields(commit).map_err(its_own)?;
         if text(map, "repoId") != Some(&self.repo_id) || text(map, "view") != Some(&self.view) {
             return wrong("it is of another repository or view");
@@ -280,7 +285,7 @@ impl Chain {
             }
             found => found.map_err(its_own)?,
         };
-        check(&found, find)?;
+        check(&found, find, &self.rules)?;
         match found.str_field("repoId") == Some(&self.repo_id) {
             true => Ok(found),
             false => wrong(format!("{oid} is of another repository")),

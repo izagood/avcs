@@ -55,6 +55,35 @@ pub(crate) fn not_here(oids: &[String]) -> String {
     }
 }
 
+/// A rule that a record names in `must`, as `rule:name/version`.
+///
+/// This crate looks only at what the record itself says. The rest of a rule is for whoever uses the
+/// record, so they always have to say which rules they follow. Name one only where all that it asks
+/// of that place is done: for the others the record is [newer](RecordError::Newer).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rule {
+    /// The first commit of a repository that was there before it had commits says in
+    /// `origin.legacyHead` which checkpoint it goes on from, and that is compared with the one that
+    /// is known here.
+    LegacyHead,
+}
+
+impl Rule {
+    /// How `must` names it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::LegacyHead => "rule:legacy_head/1",
+        }
+    }
+
+    /// The kind of the records that it is for.
+    const fn kind(self) -> &'static str {
+        match self {
+            Self::LegacyHead => "commit",
+        }
+    }
+}
+
 type Checked = Result<(), RecordError>;
 
 fn invalid<T>(reason: impl Into<String>) -> Result<T, RecordError> {
@@ -363,6 +392,7 @@ const COMMIT_FIELDS: &[Field] = &[
             Field("kind", One(&["git", "avcs", "local", "empty"]), REQUIRED),
             Field("ref", OrNull(&Text(LONG)), REQUIRED),
             Field("legacyTreeHash", OrNull(&Text(LONG)), REQUIRED),
+            Field("legacyHead", OrNull(&Oid(&["checkpoint"])), REQUIRED),
         ]),
         OPTIONAL,
     ),
@@ -652,8 +682,16 @@ pub fn known_kinds() -> impl Iterator<Item = &'static str> {
     KINDS.iter().map(|kind| kind.name)
 }
 
-/// The kinds that `refs` does not name: other fields have their whole hash, or none.
-const NOT_IN_REFS: &[&str] = &["tree", "operation", "intent", "session", "blob"];
+/// The kinds that `refs` does not name: other fields have their whole hash, or none. For the
+/// checkpoint in `origin.legacyHead`, `legacyTreeHash` has that of its files.
+const NOT_IN_REFS: &[&str] = &[
+    "tree",
+    "operation",
+    "intent",
+    "session",
+    "blob",
+    "checkpoint",
+];
 
 fn is_hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -914,14 +952,15 @@ fn is_known_value(shape: &Shape, value: &str) -> bool {
     }
 }
 
-/// Look at `must` before anything else is made of the record.
-fn check_must<'f, I>(map: &Map, known: impl Fn() -> I) -> Checked
+/// Look at `must` before anything else is made of the record, of the kind `kind`.
+fn check_must<'f, I>(map: &Map, kind: &str, known: impl Fn() -> I, rules: &[Rule]) -> Checked
 where
     I: Iterator<Item = &'f Field>,
 {
     let is_known = |name: &str| {
         if name.starts_with("rule:") {
-            return false;
+            let mut rules = rules.iter().filter(|rule| rule.kind() == kind);
+            return rules.any(|rule| rule.name() == name);
         }
         match name.split_once('=') {
             Some((path, value)) => {
@@ -954,18 +993,19 @@ where
 /// Check the fields of `record`, one of the [`known_kinds`]. Its signature, and what it refers to,
 /// are not looked at.
 ///
-/// What this version does not use yet is [newer](RecordError::Newer), right or wrong.
-pub fn check_record(record: &Value) -> Checked {
-    check(record, true)
+/// What this version does not use yet is [newer](RecordError::Newer), right or wrong, and so is what
+/// follows a [`Rule`] that is not among `rules`.
+pub fn check_record(record: &Value, rules: &[Rule]) -> Checked {
+    check(record, true, rules)
 }
 
 /// As [`check_record`], and also checks the parts of the records of owners that this version does
-/// not use yet. That they are right does not mean that they can be used.
+/// not use yet. That they are right does not mean that they can be used. No [`Rule`] is for them.
 pub fn check_unused_parts(record: &Value) -> Checked {
-    check(record, false)
+    check(record, false, &[])
 }
 
-fn check(record: &Value, only_used: bool) -> Checked {
+fn check(record: &Value, only_used: bool, rules: &[Rule]) -> Checked {
     let Some(map) = record.as_obj() else {
         return invalid("not an object");
     };
@@ -995,7 +1035,7 @@ fn check(record: &Value, only_used: bool) -> Checked {
             .filter(is_own)
             .chain(own.into_iter().flatten())
     };
-    check_must(map, known)?;
+    check_must(map, name, known, rules)?;
     if only_used {
         owner::check_used(name, map)?;
     }
@@ -1150,6 +1190,19 @@ fn commit_rules(map: &Map) -> Checked {
     }
     if is_local && (text(root, "founder") != text(map, "by") || !is_null(root, "founderAccount")) {
         return invalid("without a server the founder signs, and has no account");
+    }
+    let Some(origin) = map.get("origin").and_then(Value::as_obj) else {
+        return Ok(());
+    };
+    let has_older_files = !is_null(origin, "legacyTreeHash");
+    if !has_older_files && !is_null(origin, "legacyHead") {
+        return invalid("origin.legacyHead without a legacyTreeHash");
+    }
+    // Whoever knows the rule and whoever does not have to say the same of a record without it.
+    let rule = Rule::LegacyHead.name();
+    let has_rule = list(map, "must").iter().any(|is| is.as_str() == Some(rule));
+    if (has_older_files || !list(root, "legacyRoots").is_empty()) && !has_rule {
+        return invalid(format!("must does not have {rule}"));
     }
     Ok(())
 }

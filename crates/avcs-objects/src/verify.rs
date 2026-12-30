@@ -11,7 +11,7 @@ use std::rc::Rc;
 use avcs_core::value::Map;
 use avcs_core::{Value, compute_digest};
 
-use crate::record::{RecordError, check_oid, check_record, check_signer, kind_of};
+use crate::record::{RecordError, Rule, check_oid, check_record, check_signer, kind_of};
 use crate::signature::{Approved, Inner, check_approval, check_inner, check_signature};
 
 type Checked = Result<(), RecordError>;
@@ -29,7 +29,8 @@ pub struct Record {
     value: Value,
     /// Its hash as a record of the kind that it says it is.
     digest: OnceCell<Result<String, RecordError>>,
-    /// What [`check_record`] says of it.
+    /// What [`check_record`] says of it. Only records with keys, and what owners ask for, are looked
+    /// at so, and no [`Rule`] is for those.
     checked: OnceCell<Checked>,
     /// The keys that it has as an `owner_list`.
     keys: OnceCell<OwnerKeys>,
@@ -69,7 +70,7 @@ impl Record {
 
     fn check(&self) -> Checked {
         self.checked
-            .get_or_init(|| check_record(&self.value))
+            .get_or_init(|| check_record(&self.value, &[]))
             .clone()
     }
 
@@ -254,11 +255,13 @@ pub fn check_signed(record: &Value, find: Find) -> Result<bool, RecordError> {
 ///
 /// That an `owner_list` is right only means that it looks right by itself. Whether the owner
 /// approved it, [`check_relations`](crate::relations::check_relations) tells.
-pub fn verify_record(record: &Value, find: Find) -> Checked {
+///
+/// `rules` are those that the caller follows. See [`Rule`].
+pub fn verify_record(record: &Value, find: Find, rules: &[Rule]) -> Checked {
     let map = fields(record)?;
     let kind = text(map, "type").unwrap_or_default();
     check_signed(record, find)?;
-    check_record(record)?;
+    check_record(record, rules)?;
 
     match kind {
         "server_key" => {

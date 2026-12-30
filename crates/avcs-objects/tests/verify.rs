@@ -81,9 +81,8 @@ impl Store {
     }
 
     fn verify(&self, value: &Value) -> Result<(), RecordError> {
-        verify_record(value, &|oid| {
-            self.0.borrow().get(oid).cloned().map(|v| Rc::new(v.into()))
-        })
+        let find = |oid: &str| self.0.borrow().get(oid).cloned().map(|v| Rc::new(v.into()));
+        verify_record(value, &find, &[])
     }
 
     #[track_caller]
@@ -319,7 +318,7 @@ fn the_older_root_the_founder_and_the_runner_sign_too() {
             "auth":[{{"oid":"{oid}","kind":"server_key"}}],
             "root":{{"founder":"KEY1","founderAccount":null,"serverKeyOid":"{oid}","legacyRoots":[]}},
             "merged":[],"moves":[],"deletes":[],"mergeVersion":"change3/1",
-            "origin":{{"kind":"empty","ref":null,"legacyTreeHash":null}},"serverKeyOid":"{oid}","by":null,
+            "origin":{{"kind":"empty","ref":null,"legacyTreeHash":null,"legacyHead":null}},"serverKeyOid":"{oid}","by":null,
             "repoId":"$32","createdAt":"2026-12-29T00:00:00.000Z"}}"##,
             oid = oid_of(&first)
         );

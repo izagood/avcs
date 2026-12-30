@@ -80,7 +80,7 @@ fn the_fixed_examples_have_their_oids() {
         assert_eq!(Some(digest.as_str()), v.str_field("digest"));
         let found = match kind {
             "blob" => check_salt(&oid, &|_| Some(Rc::new(record.clone().into()))),
-            "owner_list" => check_record(record),
+            "owner_list" => check_record(record, &[]),
             _ => check_for_change(record),
         };
         assert_eq!(found, Ok(()), "{canonical}");
