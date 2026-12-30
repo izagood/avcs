@@ -471,13 +471,13 @@ pub(crate) fn release_fits(map: &Map, find: Find) -> Result<Rc<Record>, RecordEr
     let (list_oid, list) = follow(map, "listOid", "owner_list", find)?;
     let (_, prev) = follow(map, "prev", "owner_keys", find)?;
     let (_, found) = follow(map, "releaseOid", "moved", find)?;
-    verify_record(&found, find)?;
+    verify_record(&found, find, &[])?;
     let release = fields(&found)?;
     if text(release, "step") != Some("release") {
         return invalid("releaseOid is not a release");
     }
     let (_, moved) = follow(release, "releases", "moved", find)?;
-    verify_record(&moved, find)?;
+    verify_record(&moved, find, &[])?;
     check_relations(&moved, find)?;
     let moved = fields(&moved)?;
     for (of, what) in [(release, "the release"), (moved, "the move")] {

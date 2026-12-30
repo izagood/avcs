@@ -61,8 +61,11 @@ fn needs_of(copy: &Value) -> Vec<String> {
 }
 
 /// Check `copy` with the records that `find` gives, which were checked themselves.
+///
+/// To keep a commit is not to follow it, so no rule is followed here. One that names a rule is kept
+/// as what needs a newer version is.
 fn check(copy: &Value, find: Find) -> Result<(), RecordError> {
-    verify_record(copy, find)?;
+    verify_record(copy, find, &[])?;
     match copy.str_field("type") {
         Some("owner_list") => check_relations(copy, find),
         _ => Ok(()),

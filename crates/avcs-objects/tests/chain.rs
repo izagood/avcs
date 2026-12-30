@@ -8,7 +8,7 @@ use avcs_core::identity::{public_key_from_private, sign_message};
 use avcs_core::value::Map;
 use avcs_core::{Value, base64, compute_digest, compute_oid, sha256_hex};
 use avcs_objects::chain::{Chain, Known, Older, Stop};
-use avcs_objects::record::signed_text;
+use avcs_objects::record::{Rule, signed_text};
 use avcs_objects::signature::{Inner, inner_text};
 
 const COMPUTER: u8 = 1;
@@ -110,6 +110,7 @@ const NEW_HERE: Known = Known {
     roots: Vec::new(),
     own_key: None,
     older: Older::None,
+    rules: Vec::new(),
 };
 
 /// A first key, signed by an older root if there is one.
@@ -128,7 +129,7 @@ fn first_key(root: Option<u8>) -> Value {
     signed(key, SERVER)
 }
 
-/// The first commit, with that key and these older roots.
+/// The first commit, with that key and these older roots. If there are any, it names the rule for that.
 fn first_commit(key: &Value, roots: &[u8]) -> Value {
     let oid = oid_of(key);
     let mut roots: Vec<String> = roots.iter().map(|root| public(*root)).collect();
@@ -139,10 +140,13 @@ fn first_commit(key: &Value, roots: &[u8]) -> Value {
         "auth":[{{"oid":"{oid}","kind":"server_key"}}],
         "root":{{"founder":"KEY1","founderAccount":null,"serverKeyOid":"{oid}","legacyRoots":[]}},
         "merged":[],"moves":[],"deletes":[],"mergeVersion":"change3/1",
-        "origin":{{"kind":"empty","ref":null,"legacyTreeHash":null}},"serverKeyOid":"{oid}","by":null,
+        "origin":{{"kind":"empty","ref":null,"legacyTreeHash":null,"legacyHead":null}},"serverKeyOid":"{oid}","by":null,
         "repoId":"$x",{TIME}}}"##
     );
     let mut value = unsigned(&text, &[key]);
+    if !roots.is_empty() {
+        *at(&mut value, "must") = Value::Arr(vec![Rule::LegacyHead.name().into()]);
+    }
     *at(&mut value, "root.legacyRoots") = Value::Arr(roots.into_iter().map(Value::from).collect());
     let text = inner_text(&value, Inner::Founder).unwrap();
     *at(&mut value, "root.founderSig") = sign(COMPUTER, &text);
@@ -468,8 +472,12 @@ fn an_older_root_signs_the_first_key_if_there_was_one() {
         ..NEW_HERE
     };
     let begin = |key, roots: &[u8], known: &Known| {
+        let known = Known {
+            rules: vec![Rule::LegacyHead],
+            ..known.clone()
+        };
         store
-            .begin(&first_commit(key, roots), known)
+            .begin(&first_commit(key, roots), &known)
             .map(|chain| chain.head().to_owned())
     };
     for known in [NEW_HERE, trusts(&[ROOT])] {
@@ -500,6 +508,37 @@ fn an_older_root_signs_the_first_key_if_there_was_one() {
             Err(Stop::OtherRoot)
         );
         assert!(begin(&by_root, &[ROOT], &known).is_ok());
+    }
+}
+
+#[test]
+fn who_does_not_follow_the_rule_for_an_older_head_stops_at_the_first_commit() {
+    let store = Store::default();
+    let key = first_key(Some(ROOT));
+    store.add(&key);
+    let mut first = first_commit(&key, &[ROOT]);
+    let checkpoint = format!("checkpoint_{}", id("x"));
+    *at(&mut first, "origin.legacyHead") = checkpoint.into();
+    *at(&mut first, "origin.legacyTreeHash") = sha256_hex("x").into();
+    let text = inner_text(&first, Inner::Founder).unwrap();
+    *at(&mut first, "root.founderSig") = sign(COMPUTER, &text);
+    let first = signed(first, SERVER);
+
+    // One that used the repository before, and a new copy.
+    let used = Known {
+        roots: vec![public(ROOT)],
+        older: Older::Some,
+        ..NEW_HERE
+    };
+    for known in [used, NEW_HERE] {
+        let found = store.begin(&first, &known).map(drop);
+        let rule = Rule::LegacyHead.name().to_owned();
+        assert_eq!(found, Err(Stop::Newer(vec![rule])));
+        let follows = Known {
+            rules: vec![Rule::LegacyHead],
+            ..known
+        };
+        assert_eq!(store.begin(&first, &follows).map(drop), Ok(()));
     }
 }
 
