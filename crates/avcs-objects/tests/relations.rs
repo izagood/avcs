@@ -596,7 +596,8 @@ fn a_repository_follows_the_list_of_its_owner() {
         "serverKeyOid",
         &format!("\"server_key_{}\"", id("other")),
     );
-    store.wrong(&other_key, "serverKeyOid is not that");
+    // The server can have another key since the commit that was accepted, which the chain tells.
+    store.right(&other_key);
     let registered = store.approvals(&first)[..1].to_vec();
     let wrong = store.owner_keys(None, &first, &registered, None);
     store.wrong(&wrong, "not those that accepted");

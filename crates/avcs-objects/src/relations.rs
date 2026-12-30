@@ -6,8 +6,9 @@
 //! be used, which `verify_record` tells.
 //!
 //! What only the chain of commits or the time can tell is not looked at: whether a list is the one
-//! that a repository follows now, whether a request was used before, which computers there are, and
-//! how long to wait. Where nothing can be said without that, the record needs a newer version.
+//! that a repository follows now, whether a request was used before, which computers there are, which
+//! key the server had at a commit, and how long to wait. Where nothing can be said without that, the
+//! record needs a newer version.
 
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -410,7 +411,7 @@ fn keys_fit(map: &Map, find: Find) -> Checked {
             return invalid("the first keys are not those that accepted the repository");
         }
         check_repo(map, request)?;
-        same(map, asked.params()?, &["serverKeyOid"], "the request")?;
+        // Which key the server had at the commit in the request, only the chain tells.
         return lists_fit(list, None, find);
     }
 
@@ -454,15 +455,31 @@ fn keys_fit(map: &Map, find: Find) -> Checked {
     lists_fit(list, Some(left_oid), find)
 }
 
-/// The request that the first keys of an owner accepted the repository with, and the commit in it.
-pub(crate) fn accepted_commit(map: &Map, find: Find) -> Result<(Rc<Record>, String), RecordError> {
+/// What the first keys of an owner accepted the repository with.
+pub(crate) struct Accepted {
+    pub(crate) request: Rc<Record>,
+    /// The commit in it.
+    pub(crate) commit: String,
+    /// The record with the key of the server in it, which is the one at that commit.
+    pub(crate) server_key: String,
+}
+
+/// What the first keys of an owner, in `map`, accepted the repository with.
+pub(crate) fn accepted_commit(map: &Map, find: Find) -> Result<Accepted, RecordError> {
     let request = asked_once(map, find)?.request;
-    let commit = params(fields(&request)?)?.get("commit");
-    let Some(oid) = commit.and_then(|commit| commit.str_field("oid")) else {
+    let params = params(fields(&request)?)?;
+    let commit = params
+        .get("commit")
+        .and_then(|commit| commit.str_field("oid"));
+    let Some(commit) = commit.map(str::to_owned) else {
         return invalid("the request has no commit");
     };
-    let oid = oid.to_owned();
-    Ok((request, oid))
+    let server_key = oid_in(params, "serverKeyOid", "server_key")?.to_owned();
+    Ok(Accepted {
+        request,
+        commit,
+        server_key,
+    })
 }
 
 /// The keys in `map` go back to the list that was left with the ones before them. That nothing came
