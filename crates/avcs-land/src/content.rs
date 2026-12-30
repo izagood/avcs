@@ -86,7 +86,8 @@ impl Folders<'_> {
         let blob = self.record(oid)?;
         let blob = blob.ok_or_else(|| LandError::Missing(oid.to_owned()))?;
         let is_it = match blob.as_obj() {
-            Some(map) => compute_oid("blob", map)? == oid,
+            // What has no canonical form has no oid either.
+            Some(map) => compute_oid("blob", map).is_ok_and(|its| its == oid),
             None => false,
         };
         match is_it {

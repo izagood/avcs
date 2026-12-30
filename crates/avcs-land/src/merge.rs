@@ -2,11 +2,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use avcs_objects::tree::{EntryKind, TreeRef};
+use avcs_core::sha256_hex;
+use avcs_objects::tree::{EntryKind, EntryMode, TreeRef};
 
 use crate::step::Steps;
 use crate::text::{MOST_TEXT_BYTES, Region, as_text, merge_lines};
-use crate::{File, Folders, LandError, MOST_CONTENT, Step, build_blob};
+use crate::{Fault, File, Folders, LandError, MOST_CONTENT, Step, build_blob};
 
 /// What is merged.
 #[derive(Debug, Clone)]
@@ -43,6 +44,14 @@ impl Removed {
         }
         let parts = folders.parts(file)?;
         Ok(parts.iter().any(|part| self.blobs.contains(part)))
+    }
+
+    /// Whether `file` could not be read for `why` because it is one of them.
+    pub(crate) fn explains(&self, why: &LandError, file: &File) -> bool {
+        match why {
+            LandError::Missing(oid) => self.has_one(file) || self.blobs.contains(oid),
+            _ => false,
+        }
     }
 }
 
@@ -129,6 +138,10 @@ pub struct Batch<'f, 'r> {
     /// What each change did to the folder that it found.
     steps: Vec<Step>,
     merged: BTreeSet<String>,
+    /// The oids that stand for contents that could not be told.
+    unread: BTreeSet<String>,
+    /// Where files are gone or replaced that had such a content.
+    unsure: BTreeSet<String>,
 }
 
 /// A change that is being merged.
@@ -144,6 +157,8 @@ struct Work {
     placed: BTreeMap<String, (File, bool)>,
     step: Step,
     merged: BTreeSet<String>,
+    unread: BTreeSet<String>,
+    unsure: BTreeSet<String>,
 }
 
 impl Work {
@@ -169,6 +184,32 @@ enum Content {
     Lines(File),
     Clash(ConflictKind, Vec<Region>),
     Removed,
+    /// The lines were merged before, and what came out cannot be told any more. The file stands for
+    /// it.
+    Unread(File),
+    /// It is this one if the commit is right, but that it did not clash cannot be told any more.
+    Unsure(File),
+}
+
+/// What reading gave. If it is not `of_change`, but was let in before, what is wrong with it is not
+/// the fault of the change.
+fn blamed<T>(of_change: bool, read: Result<T, LandError>) -> Result<T, LandError> {
+    read.map_err(|e| match e.fault() {
+        Fault::Change if !of_change => LandError::Stored(e.to_string()),
+        _ => e,
+    })
+}
+
+/// A file that stands for what comes out if the lines of these are merged.
+fn unread(files: [&File; 3]) -> File {
+    let from = files.map(|file| format!("{} {}", file.oid, file.digest));
+    let digest = sha256_hex(from.join("\n"));
+    File {
+        kind: EntryKind::File,
+        mode: EntryMode::Normal,
+        oid: format!("blob_{}", &digest[..32]),
+        digest,
+    }
 }
 
 impl<'f, 'r> Batch<'f, 'r> {
@@ -183,12 +224,18 @@ impl<'f, 'r> Batch<'f, 'r> {
             root: head.clone(),
             steps: Vec::new(),
             merged: BTreeSet::new(),
+            unread: BTreeSet::new(),
+            unsure: BTreeSet::new(),
         }
     }
 
     /// As [`new`](Self::new), for the changes of a commit that is there already. What was removed
     /// since then does not speak against them, and only the contents are read whose lines are
-    /// merged.
+    /// merged. Whether the others are there and are what their hashes say is not looked at:
+    /// [`check_commit`](Folders::check_commit) does both.
+    ///
+    /// If one that is needed was removed, another file stands for what came out, so that
+    /// [`root`](Self::root) is not the folder of the commit.
     pub fn again(folders: &'f Folders<'r>, head: &TreeRef, removed: &'f Removed) -> Self {
         Self {
             is_new: false,
@@ -199,6 +246,16 @@ impl<'f, 'r> Batch<'f, 'r> {
     /// The folder with all that was merged.
     pub fn root(&self) -> &TreeRef {
         &self.root
+    }
+
+    /// Whether `file` stands for a content that could not be told.
+    pub(crate) fn is_unread(&self, file: &File) -> bool {
+        self.unread.contains(&file.oid)
+    }
+
+    /// Where files are gone or replaced whose content could not be told.
+    pub(crate) fn unsure(&self) -> &BTreeSet<String> {
+        &self.unsure
     }
 
     /// The files whose lines were merged.
@@ -249,13 +306,12 @@ impl<'f, 'r> Batch<'f, 'r> {
             (&change.result, true),
             (&self.root, false),
         ] {
-            let why = match folders.summary(root)? {
-                Err(why) => Some(why),
-                Ok(all) if is_of_change => {
-                    folders.wrong_link(root, &all.links, self.removed, true)?
-                }
-                Ok(_) => None,
+            let look = || match folders.summary(root)? {
+                Err(why) => Ok(Some(why)),
+                Ok(all) if is_of_change => folders.wrong_link(root, &all.links, self.removed, true),
+                Ok(_) => Ok(None),
             };
+            let why = blamed(root == &change.result, look())?;
             if let Some(why) = why {
                 return Ok(Outcome::Returned(Returned::InvalidTree(why)));
             }
@@ -346,10 +402,14 @@ impl<'f, 'r> Batch<'f, 'r> {
         let (at, theirs, to, ours) = match (theirs, ours) {
             (None, None) => return Ok(()),
             (Some((at, theirs)), None) => {
-                let kind = match (at != path, theirs == base) {
+                let is_unsure = self.is_unread(&theirs) && theirs.mode == base.mode;
+                let kind = match (at != path, theirs == base || is_unsure) {
                     (true, _) => ConflictKind::MoveDelete,
                     (false, false) => ConflictKind::EditDelete,
                     (false, true) => {
+                        if is_unsure {
+                            work.unsure.insert(at.clone());
+                        }
                         work.taken.insert(at.clone());
                         work.step.deletes.insert(at);
                         return Ok(());
@@ -385,6 +445,15 @@ impl<'f, 'r> Batch<'f, 'r> {
                 work.merged.insert(to.clone());
                 file
             }
+            Content::Unread(file) => {
+                work.merged.insert(to.clone());
+                work.unread.insert(file.oid.clone());
+                file
+            }
+            Content::Unsure(file) => {
+                work.unsure.insert(to.clone());
+                file
+            }
             Content::Clash(kind, regions) => {
                 work.conflict(&at, kind, regions);
                 work.contested.insert(at);
@@ -418,20 +487,29 @@ impl<'f, 'r> Batch<'f, 'r> {
         if theirs.has_content_of(base) {
             return Ok(Content::Same(ours.clone()));
         }
+        let is_link = |file: &File| file.kind == EntryKind::Link;
+        if self.is_unread(theirs) && is_link(ours) && !is_link(base) {
+            return Ok(Content::Unsure(ours.clone()));
+        }
         let all = [base, theirs, ours];
-        if all.iter().any(|file| file.kind == EntryKind::Link) {
+        if all.into_iter().any(is_link) {
             return Ok(Content::Clash(ConflictKind::Link, Vec::new()));
         }
-        for file in all {
-            if self.is_new && self.removed.has(file, self.folders)? {
+        let mut contents = [None, None, None];
+        for (content, file) in contents.iter_mut().zip(all) {
+            if self.is_unread(file) {
+                return Ok(Content::Unread(unread(all)));
+            }
+            if self.is_new && blamed(file == ours, self.removed.has(file, self.folders))? {
                 return Ok(Content::Removed);
             }
+            *content = match self.folders.content_up_to(file, MOST_TEXT_BYTES) {
+                Err(e) if !self.is_new && self.removed.explains(&e, file) => {
+                    return Ok(Content::Unread(unread(all)));
+                }
+                read => blamed(file == ours, read)?,
+            };
         }
-        let contents = [
-            self.folders.content_up_to(base, MOST_TEXT_BYTES)?,
-            self.folders.content_up_to(theirs, MOST_TEXT_BYTES)?,
-            self.folders.content_up_to(ours, MOST_TEXT_BYTES)?,
-        ];
         let texts = contents
             .each_ref()
             .map(|content| as_text(content.as_ref()?));
@@ -481,7 +559,9 @@ impl<'f, 'r> Batch<'f, 'r> {
                     None => true,
                     Some(from) => folders.file(&change.base, &from)?.is_none(),
                 };
-                if !(is_new && is_there_new && there == file) {
+                let is_unread =
+                    self.is_unread(&there) && (there.kind, there.mode) == (file.kind, file.mode);
+                if !(is_new && is_there_new && (there == file || is_unread)) {
                     work.conflict(&path, ConflictKind::AddAdd, Vec::new());
                 }
                 continue;
@@ -504,7 +584,11 @@ impl<'f, 'r> Batch<'f, 'r> {
         }
         let why = match folders.summary(&root)? {
             Err(why) => Some(why),
-            Ok(all) => folders.wrong_link(&root, &all.links, self.removed, false)?,
+            // Those of the change were read before.
+            Ok(all) => {
+                let why = folders.wrong_link(&root, &all.links, self.removed, false);
+                blamed(false, why)?
+            }
         };
         if let Some(why) = why {
             return Ok(Outcome::Returned(Returned::InvalidTree(why)));
@@ -515,6 +599,8 @@ impl<'f, 'r> Batch<'f, 'r> {
             .filter_map(|path| work.step.follow(path).map(str::to_owned))
             .chain(work.merged)
             .collect();
+        self.unread.extend(work.unread);
+        self.unsure.extend(work.unsure);
         self.steps.push(work.step);
         self.root = root;
         Ok(Outcome::Merged)
