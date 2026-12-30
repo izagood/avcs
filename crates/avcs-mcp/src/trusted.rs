@@ -371,16 +371,17 @@ impl Repo<'_> {
         let ops = warnings.iter().flat_map(|w| &w.theirs);
         let leases = warnings.iter().flat_map(|w| &w.lease_holders);
         let mut names = (ops.map(|op| &op.other_name)).chain(leases.map(|l| &l.other_name));
-        self.note_other_name(names.find_map(|name| name.as_deref()));
+        self.note_other_name(names.any(Option::is_some));
     }
 
-    /// Tell that `name` stands for another agent, if there is one.
-    pub fn note_other_name(&mut self, name: Option<&str>) {
-        if let Some(name) = name {
-            self.notes.push(format!(
-                "what has an otherName is of another agent on the same key (such as {name}), and not of \
-                 this one"
-            ));
+    /// Tell what an `otherName` stands for, if the answer `has_one`. The name itself is only in the
+    /// answer: somebody else wrote it.
+    pub fn note_other_name(&mut self, has_one: bool) {
+        if has_one {
+            self.notes.push(
+                "what has an otherName is of another agent on the same key, and not of this one"
+                    .into(),
+            );
         }
     }
 

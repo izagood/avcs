@@ -304,7 +304,13 @@ impl Watcher<'_> {
                 }
                 let local = warning.theirs.iter();
                 let local = local
-                    .map(|t| json!({ "op": t.op, "actor": t.actor, "purpose": t.purpose }))
+                    .map(|t| {
+                        let mut op = json!({ "op": t.op, "actor": t.actor, "purpose": t.purpose });
+                        if let Some(name) = &t.other_name {
+                            op["otherName"] = json!(name);
+                        }
+                        op
+                    })
                     .collect::<Vec<_>>();
                 self.emit(
                     "contention",

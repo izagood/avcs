@@ -332,7 +332,7 @@ fn lease(host: &dyn Host, repo: &mut Repo, i: &Json) -> Result<Json, Failure> {
         Err(conflicts) => {
             let namesakes = conflicts.iter().filter(|c| c.other_conversation);
             repo.note_other_conversation(namesakes.map(|c| &*c.held_by));
-            repo.note_other_name(conflicts.iter().find_map(|c| c.other_name.as_deref()));
+            repo.note_other_name(conflicts.iter().any(|c| c.other_name.is_some()));
             json!({ "granted": false, "conflicts": to_json(&conflicts)? })
         }
     })

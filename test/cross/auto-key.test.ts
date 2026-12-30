@@ -521,7 +521,8 @@ test("같은 대화라도 이름을 다르게 준 에이전트의 예약과 작�
     assert.deepEqual([held, refused, again, unnamed].map((r) => r!.value.granted), [true, false, true, true]);
     assert.equal(refused!.value.conflicts[0].otherName, "ai:a");
     assert.equal(refused!.value.conflicts[0].otherConversation, undefined);
-    assert.match(refused!.told, /another agent on the same key \(such as ai:a\)/);
+    assert.match(refused!.told, /another agent on the same key, and not of this one/);
+    assert.doesNotMatch(refused!.told, /ai:a/);
 
     const write = (who: Json, content: string): Json => put({ sessionOid, path, content, warnContention: true, ...who });
     const wrote = await ask(dir, home, [write(a, "1\n"), write(a, "2\n"), write({}, "3\n"), write(b, "4\n")]);
