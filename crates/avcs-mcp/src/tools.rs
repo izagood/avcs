@@ -10,6 +10,7 @@ use serde_json::{Map, Value as Json, json};
 use crate::answer::{Failure, bounded, json as to_json, string, strings, told};
 use crate::context::{self, Asked};
 use crate::query::Repo;
+use crate::trusted;
 use crate::write::{self, WRITING};
 use crate::{Host, surface};
 
@@ -80,14 +81,25 @@ pub fn call(host: &dyn Host, repo: &mut Repo, name: &str, i: &Json) -> Result<Js
             to_json(&all)
         }
         "avcs.contention.check" => {
+            let actor = i["actor"].as_str().filter(|id| !id.is_empty());
+            let actor = actor.map(|id| trusted::called(host, &repo.store, id));
+            let actor = actor.transpose()?;
+            let session = i["sessionOid"].as_str();
             let concern = Concern {
                 keys: strings(&i["keys"]),
-                session: i["sessionOid"].as_str(),
-                actor: i["actor"].as_str(),
+                session,
+                actor: actor.as_deref(),
+                // Without a session, the one that asks.
+                conversation: match session {
+                    None => Some(&repo.conversation.id),
+                    Some(_) => None,
+                },
                 line: i["line"].as_str(),
                 across_lines: i["acrossLines"] == true,
             };
-            to_json(&contention(&repo.store, &concern).map_err(told)?)
+            let warnings = contention(&repo.store, &concern).map_err(told)?;
+            repo.note_namesakes(&warnings);
+            to_json(&warnings)
         }
         "avcs.workspace.list" => {
             let sorted = |names: std::collections::BTreeSet<String>| {

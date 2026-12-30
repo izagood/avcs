@@ -13,6 +13,7 @@ use avcs_store::lock::LockOptions;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use crate::conversation::{Conversations, may_be_same};
 use crate::read::{Source, as_typed, closure, if_present, is_oid_of, read, read_typed};
 use crate::write::{WriteError, Writer, iso};
 use crate::{RepoError, Trust};
@@ -25,6 +26,9 @@ pub struct LeaseConflict {
     pub scope: String,
     /// Who has it.
     pub held_by: String,
+    /// It is held under the same name, but in another conversation.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub other_conversation: bool,
     /// The lease.
     pub lease_oid: String,
 }
@@ -83,6 +87,9 @@ impl Writer<'_> {
     /// in the way. Then nothing is written, and those are returned. Two leases can be in force for
     /// the same if both are `shared`.
     ///
+    /// Somebody else is also who has the same name, if the sessions of the two leases are known to be
+    /// of different conversations.
+    ///
     /// What was put here before is [flushed](Self::flush) first, and so is the lease.
     pub fn lease(
         &mut self,
@@ -95,9 +102,18 @@ impl Writer<'_> {
         lease.acquired_at = self.now();
         lease.expires_at = iso(self.time() + ttl);
         let mut conflicts = Vec::new();
+        let mut conversations = Conversations::new(Source::new(self.store));
+        let conversation = conversations.of(&lease.session_oid)?;
         for (oid, held) in in_force(Source::new(self.store), &lease.acquired_at)? {
             let is_exclusive = lease.mode == "exclusive" || held.mode == "exclusive";
-            if held.actor.id == lease.actor.id || !is_exclusive {
+            let is_namesake = held.actor.id == lease.actor.id;
+            if !is_exclusive
+                || (is_namesake
+                    && may_be_same(
+                        conversation.as_deref(),
+                        conversations.of(&held.session_oid)?.as_deref(),
+                    ))
+            {
                 continue;
             }
             for scope in &lease.write_scopes {
@@ -106,6 +122,7 @@ impl Writer<'_> {
                         conflicts.push(LeaseConflict {
                             scope: scope.clone(),
                             held_by: held.actor.id.clone(),
+                            other_conversation: is_namesake,
                             lease_oid: oid.clone(),
                         });
                     }
@@ -135,6 +152,9 @@ pub struct Concern<'a> {
     /// Who is not somebody else; the actor of the session if it is left out. If there is no
     /// session either, everybody is somebody else.
     pub actor: Option<&'a str>,
+    /// The id of the conversation that the actor works in; that of the session if it is left out. What
+    /// is known to be of another one is of somebody else, whatever its actor is called.
+    pub conversation: Option<&'a str>,
     /// The line to look at, `main` if it is left out.
     pub line: Option<&'a str>,
     /// Look at every line.
@@ -161,6 +181,9 @@ pub struct Rival {
     pub op: String,
     /// Who it says it is by. It may not be signed.
     pub actor: String,
+    /// It is by the same name, but from another conversation.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub other_conversation: bool,
     /// Its place in the order of operations.
     pub lamport: i64,
     /// What it says it is for.
@@ -178,6 +201,9 @@ pub struct Rival {
 pub struct LeaseHolder {
     /// Who has it.
     pub actor: String,
+    /// It is held under the same name, but in another conversation.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub other_conversation: bool,
     /// The lease.
     pub lease_oid: String,
     /// The first of its scopes that overlaps.
@@ -192,33 +218,40 @@ pub struct LeaseHolder {
 /// If the repository has members, only what a reviewer rejected is left out for that.
 pub fn contention(store: &ObjectStore, asked: &Concern) -> Result<Vec<Warning>, RepoError> {
     let store = Source::new(store);
-    let mut me = asked.actor.map(str::to_owned);
+    let mut me = Me {
+        actor: asked.actor.map(str::to_owned),
+        conversation: asked.conversation.map(str::to_owned),
+        all: Conversations::new(store),
+    };
     let mut keys: BTreeSet<String> = asked.keys.iter().cloned().collect();
     let mut mine: Vec<String> = Vec::new();
     if let Some(session) = asked.session {
         let read: avcs_objects::Session = read_typed(store, session, "session")?;
-        me = me.or(Some(read.actor.id));
+        me.actor = me.actor.or(Some(read.actor.id));
+        if me.conversation.is_none() {
+            me.conversation = me.all.of(session)?;
+        }
     }
     let mut known: HashMap<String, Option<Operation>> = HashMap::new();
-    match (asked.session, &me) {
-        (None, Some(me)) if !keys.is_empty() => {
+    match (asked.session, me.actor.is_some()) {
+        (None, true) if !keys.is_empty() => {
             for key in &keys {
-                for op in on_key(store, key, &mut known)? {
-                    if op.1.actor.id == *me {
-                        mine.push(op.0);
+                for (oid, op) in on_key(store, key, &mut known)? {
+                    if me.is(&op.actor.id, &op.session_oid)? {
+                        mine.push(oid);
                     }
                 }
             }
         }
-        (None, None) => (),
-        (session, me) => {
+        (None, false) => (),
+        (session, _) => {
             for oid in store.oids("operation")? {
                 let Some(op) = readable::<Operation>(store, &oid, "operation")? else {
                     continue;
                 };
                 let is_mine = match session {
                     Some(session) => op.session_oid == session,
-                    None => Some(&op.actor.id) == me.as_ref(),
+                    None => me.is(&op.actor.id, &op.session_oid)?,
                 };
                 if is_mine {
                     keys.extend(keys_of(&op).unwrap_or_default());
@@ -233,7 +266,6 @@ pub fn contention(store: &ObjectStore, asked: &Concern) -> Result<Vec<Warning>, 
     let mut keys: Vec<String> = keys.into_iter().collect();
     keys.sort_by(|a, b| cmp_utf16(a, b));
 
-    let is_mine = |op: &Operation| Some(&op.actor.id) == me.as_ref();
     let rejected = rejected(store)?;
     let line = asked.line.unwrap_or("main");
     let mut found = Vec::new();
@@ -243,13 +275,20 @@ pub fn contention(store: &ObjectStore, asked: &Concern) -> Result<Vec<Warning>, 
             let on = op.line.as_deref().unwrap_or("main");
             op.private != Some(true) && (asked.across_lines || on == line)
         });
-        found.push((key, ops));
+        let mut theirs = HashSet::new();
+        for (oid, op) in &ops {
+            if !me.is(&op.actor.id, &op.session_oid)? {
+                theirs.insert(oid.clone());
+            }
+        }
+        found.push((key, ops, theirs));
     }
     // Looking at what everything was built on takes long, so it is done once, and only if somebody
     // else is there at all.
-    let all = || found.iter().flat_map(|(_, ops)| ops);
+    let all = || found.iter().flat_map(|(_, ops, _)| ops);
+    let mut others = found.iter().flat_map(|(_, _, theirs)| theirs);
     let mut seen = HashSet::new();
-    if all().any(|(oid, op)| !is_mine(op) && !rejected.contains(oid)) {
+    if others.any(|oid| !rejected.contains(oid)) {
         let built_on = all().flat_map(|(_, op)| op.causal_deps.iter().cloned());
         seen = closure(
             store,
@@ -258,14 +297,23 @@ pub fn contention(store: &ObjectStore, asked: &Concern) -> Result<Vec<Warning>, 
             &HashSet::new(),
         )?;
     }
-    let leases = in_force(store, &iso(std::time::SystemTime::now()))?;
+    let mut leases = Vec::new();
+    for (oid, lease) in in_force(store, &iso(std::time::SystemTime::now()))? {
+        if !me.is(&lease.actor.id, &lease.session_oid)? {
+            leases.push((oid, lease));
+        }
+    }
+    let is_namesake = |actor: &String| Some(actor) == me.actor.as_ref();
 
     let mut warnings = Vec::new();
-    for (key, mut ops) in found {
-        ops.retain(|(oid, op)| !is_mine(op) && !seen.contains(oid) && !rejected.contains(oid));
+    for (key, mut ops, theirs) in found {
+        ops.retain(|(oid, _)| {
+            theirs.contains(oid) && !seen.contains(oid) && !rejected.contains(oid)
+        });
         ops.sort_by(|(a, x), (b, y)| (x.lamport, a).cmp(&(y.lamport, b)));
         let theirs = ops.into_iter().map(|(oid, op)| Rival {
             op: oid,
+            other_conversation: is_namesake(&op.actor.id),
             actor: op.actor.id,
             lamport: op.lamport,
             purpose: op.declared_purpose,
@@ -274,16 +322,14 @@ pub fn contention(store: &ObjectStore, asked: &Concern) -> Result<Vec<Warning>, 
                 .across_lines
                 .then(|| op.line.unwrap_or_else(|| "main".into())),
         });
-        let holders = leases
-            .iter()
-            .filter(|(_, l)| Some(&l.actor.id) != me.as_ref());
-        let holders = holders.filter_map(|(oid, lease)| {
+        let holders = leases.iter().filter_map(|(oid, lease)| {
             let scope = lease
                 .write_scopes
                 .iter()
                 .find(|s| scopes_overlap(&key, s))?;
             Some(LeaseHolder {
                 actor: lease.actor.id.clone(),
+                other_conversation: is_namesake(&lease.actor.id),
                 lease_oid: oid.clone(),
                 scope: scope.clone(),
                 expires_at: lease.expires_at.clone(),
@@ -299,6 +345,29 @@ pub fn contention(store: &ObjectStore, asked: &Concern) -> Result<Vec<Warning>, 
         }
     }
     Ok(warnings)
+}
+
+/// Whoever asks what others do.
+struct Me<'s> {
+    actor: Option<String>,
+    conversation: Option<String>,
+    all: Conversations<'s>,
+}
+
+impl Me<'_> {
+    /// Whether what `actor` did in `session` is mine: the name is the same, and the conversation too
+    /// unless it is not known of one of the two.
+    fn is(&mut self, actor: &str, session: &str) -> Result<bool, RepoError> {
+        if self.actor.as_deref() != Some(actor) {
+            return Ok(false);
+        }
+        // Without one there is nothing to compare, so no session has to be read.
+        if self.conversation.is_none() {
+            return Ok(true);
+        }
+        let theirs = self.all.of(session)?;
+        Ok(may_be_same(self.conversation.as_deref(), theirs.as_deref()))
+    }
 }
 
 /// The operations that the index has for `key`, with their oids. `known` are those read before.

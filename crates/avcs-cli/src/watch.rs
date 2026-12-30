@@ -22,6 +22,7 @@ use signal_hook::consts::{SIGINT, SIGTERM};
 use crate::Output;
 use crate::error::CliError;
 use crate::hub::{connect, sync_with, url_of};
+use crate::worktree::who;
 
 /// How long the hub waits for news before it answers, and how often one that cannot is asked.
 const ROUND: Duration = Duration::from_secs(30);
@@ -30,8 +31,8 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// How soon it is noticed that the person wants to stop.
 const NOTICE: Duration = Duration::from_millis(50);
 
-/// An actor, and the line that they work on.
-type By = (String, String);
+/// An actor, the line that they work on, and the id of the conversation if it is known.
+type By = (String, String, Option<String>);
 
 /// Whether the person wants to stop.
 struct Stop(Arc<AtomicBool>);
@@ -254,7 +255,13 @@ impl Watcher<'_> {
                 continue;
             }
             let keys = keys_of(&op).unwrap_or_default();
-            let by = (op.actor.id, op.line.unwrap_or_else(|| "main".to_owned()));
+            let session = self.store.get(&op.session_oid).ok();
+            let conversation = session.as_ref().and_then(|session| {
+                let id = session.get("conversation")?.str_field("id")?;
+                Some(id.to_owned())
+            });
+            let line = op.line.unwrap_or_else(|| "main".to_owned());
+            let by = (op.actor.id, line, conversation);
             let at = groups.iter().position(|(known, _)| *known == by);
             let at = at.unwrap_or_else(|| {
                 groups.push((by, HashMap::new()));
@@ -265,10 +272,11 @@ impl Watcher<'_> {
                 .extend(keys.into_iter().map(|key| (key, oid.as_str())));
         }
 
-        for ((actor, line), op_by_key) in groups {
+        for ((actor, line, conversation), op_by_key) in groups {
             let asked = Concern {
                 keys: op_by_key.keys().cloned().collect(),
                 actor: Some(&actor),
+                conversation: conversation.as_deref(),
                 line: Some(&line),
                 ..Concern::default()
             };
@@ -293,9 +301,11 @@ impl Watcher<'_> {
                     }),
                 );
                 let mut seen = BTreeSet::new();
-                let mut others: Vec<&str> =
-                    warning.theirs.iter().map(|t| t.actor.as_str()).collect();
-                others.retain(|actor| seen.insert(*actor));
+                let others = warning.theirs.iter();
+                let mut others: Vec<String> = others
+                    .map(|t| who(&t.actor, t.other_conversation))
+                    .collect();
+                others.retain(|other| seen.insert(other.clone()));
                 self.output.say(format!(
                     "⚠ contention @ {}: {actor}'s op {}… arrived on a key with local work by {}",
                     warning.key,

@@ -251,6 +251,11 @@ called `agent:` and the first 8 digits of the key's fingerprint, and lives with 
 `avcs config actor`: until then a repo without members takes the work unsigned and says so, and one
 with members does not take it. `git commit` goes on in any case, unless a conflict is open.
 
+The tools of `avcs mcp` do the same. An agent that gives a name without a key here writes with the key
+that was made like that, and its own name is kept as the one that is shown. Nothing is signed for a
+person. Agents that share a name still count as different ones in leases and contention warnings, if
+they work in different conversations.
+
 What a person has to stand for (`decide`, `approve` and what changes the rules) is never signed with a
 key that was made like that, unless you name it with `--as`, `AVCS_ACTOR` or `avcs config actor`.
 

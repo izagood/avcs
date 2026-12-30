@@ -27,6 +27,17 @@ use serde_json::Value as Json;
 pub use server::{Options, serve};
 pub use tools::TOOLS;
 
+/// Who an agent writes as that names nobody with a key on this device.
+#[derive(Debug, Clone, Default)]
+pub struct Agent {
+    /// Whose the key is that avcs made on this device by itself.
+    pub id: Option<String>,
+    /// If there is no such key: why, and what to do. `None` if somebody turned that off.
+    pub why_not: Option<String>,
+    /// What whoever asked should know.
+    pub notes: Vec<String>,
+}
+
 /// What the server needs to know about the device it runs on.
 pub trait Host {
     /// The store of the repository at `dir`, ready to be read, with the root keys that this device
@@ -62,6 +73,11 @@ pub trait Host {
 
     /// Who works in this repository, if that is known.
     fn actor(&self, store: &ObjectStore) -> Result<Option<String>, String>;
+
+    /// Who an agent writes as that names nobody with a key on this device. If the device has no key at
+    /// all and `makes`, one is made first and listed in the store, which was
+    /// [opened to be written](Self::open_to_write) then.
+    fn agent(&self, store: &ObjectStore, makes: bool) -> Result<Agent, String>;
 
     /// Whether the key that this device has for `id` is one that avcs made by itself, and `id` the
     /// name that goes with it. No person is behind such a name.

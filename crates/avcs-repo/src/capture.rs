@@ -15,7 +15,7 @@ use crate::read::{Source, check_oid, if_present, read};
 use crate::shared::{SharedPath, shared_paths};
 use crate::worktree::{Id, Record, Tree, UNFINISHED, at, id, is_safe, names};
 use crate::write::oids_of_content;
-use crate::{CheckoutError, RepoError, Trust, WriteError, Writer};
+use crate::{CheckoutError, Conversation, RepoError, Trust, WriteError, Writer};
 
 /// How alike two files have to be for one to be the other under a new name.
 const ALIKE: f64 = 0.5;
@@ -79,6 +79,8 @@ pub struct Capture<'a> {
     pub workspace: Option<&'a str>,
     /// The intent it belongs to. Without it a new one is made of the message.
     pub intent: Option<&'a str>,
+    /// The conversation that it was done in, if that is known.
+    pub conversation: Option<Conversation>,
     /// Go on although it deletes nearly all files and does nothing else.
     pub all_gone: bool,
     /// Leave out a file with a content that was [evicted](evicted), instead of failing. What the view
@@ -439,7 +441,12 @@ impl Writer<'_> {
             Some(intent) => intent.to_owned(),
             None => self.intent(Intent::new(what.message, &what.actor.id))?,
         };
-        let session = self.session(Session::new(&intent, what.actor.clone()))?;
+        let mut session = Session::new(&intent, what.actor.clone());
+        if let Some(conversation) = &what.conversation {
+            let conversation = conversation.to_value();
+            session.extra.insert("conversation".into(), conversation);
+        }
+        let session = self.session(session)?;
         let (mut operations, mut remaining) = (Vec::new(), 0);
         let mut put = |to: &mut Self, mut op: Operation| -> Result<String, CaptureError> {
             (op.session_oid, op.intent_oid) = (session.clone(), intent.clone());

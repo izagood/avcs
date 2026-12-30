@@ -317,6 +317,60 @@ fn a_lease_keeps_others_out_until_it_ends() {
     ask("c", "file:src/x.ts", "exclusive", 61).unwrap();
 }
 
+/// A session of `by`, in the conversation `id` if there is one.
+fn session_in(repo: &Repo, by: &str, id: Option<&str>) -> String {
+    let mut session = Session::new("i", human(by));
+    if let Some(id) = id {
+        let conversation = json!({ "id": id, "tool": "t", "source": "call" }).into();
+        session.extra.insert("conversation".into(), conversation);
+    }
+    let mut to = Writer::new(&repo.store);
+    let session = to.session(session).unwrap();
+    to.flush().unwrap();
+    session
+}
+
+#[test]
+fn another_conversation_of_the_same_name_is_somebody_else() {
+    let start = SystemTime::now();
+    // In which conversations the two are, and whether the second is somebody else.
+    for (one, two, is_other) in [
+        (Some("1"), Some("2"), true),
+        (Some("1"), Some("1"), false),
+        (Some("1"), None, false),
+        (None, Some("2"), false),
+        (None, None, false),
+    ] {
+        let repo = Repo::new();
+        let sessions = [one, two].map(|id| session_in(&repo, "a", id));
+        let ask = |session: &str| {
+            let scopes = vec!["file:a.ts".to_owned()];
+            let lease = Lease::new("i", session, human("a"), scopes);
+            let mut to = Writer::new(&repo.store).at(start);
+            to.lease(lease, Duration::from_secs(60)).unwrap()
+        };
+        ask(&sessions[0]).unwrap();
+        match ask(&sessions[1]) {
+            Ok(_) => assert!(!is_other, "{one:?} {two:?}"),
+            Err(conflicts) => {
+                assert!(is_other, "{one:?} {two:?}");
+                assert_eq!(conflicts.len(), 1);
+                assert!(conflicts[0].other_conversation);
+            }
+        }
+        let asked = Concern {
+            keys: vec!["file:a.ts".into()],
+            session: Some(&sessions[1]),
+            ..Default::default()
+        };
+        let told = contention(&repo.store, &asked).unwrap();
+        assert_eq!(told.len(), usize::from(is_other), "{one:?} {two:?}");
+        for holder in told.iter().flat_map(|w| &w.lease_holders) {
+            assert!(holder.other_conversation);
+        }
+    }
+}
+
 #[test]
 fn scopes_overlap_by_directory_and_by_file() {
     for (a, b, overlap) in [

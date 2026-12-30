@@ -8,15 +8,14 @@ use avcs_objects::{Actor, Operation, OperationStatus, RoleName};
 use avcs_reducer::merge3::diff_hunks;
 use avcs_reducer::{Reduction, cmp_utf16, conflict_id_for};
 use avcs_repo::{
-    Fold, FoldOptions, Trust, blame_lines, entity_history, file_content, fold_view, rules_of,
-    text_lines,
+    Conversation, Fold, FoldOptions, Trust, blame_lines, entity_history, file_content, fold_view,
+    rules_of, text_lines,
 };
 use avcs_store::ObjectStore;
 use avcs_store::membership::{Admins, memberships, role_weight};
 use serde_json::{Map, Value as Json, json};
 
 use crate::answer::{Failure, json as to_json, told};
-use crate::conversation::Conversation;
 
 /// How often something was done and how long it took.
 #[derive(Debug, Default)]
