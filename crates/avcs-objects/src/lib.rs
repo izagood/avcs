@@ -10,6 +10,7 @@
 #![allow(missing_docs)] // see above: one description per field, not two that can drift
 
 pub mod chain;
+mod grants;
 mod new;
 pub mod record;
 pub mod relations;

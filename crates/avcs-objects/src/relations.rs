@@ -462,6 +462,8 @@ pub(crate) struct Accepted {
     pub(crate) commit: String,
     /// The record with the key of the server in it, which is the one at that commit.
     pub(crate) server_key: String,
+    /// The public keys of the computers in it, which are those that were in at that commit.
+    pub(crate) computers: BTreeSet<String>,
 }
 
 /// What the first keys of an owner, in `map`, accepted the repository with.
@@ -475,10 +477,13 @@ pub(crate) fn accepted_commit(map: &Map, find: Find) -> Result<Accepted, RecordE
         return invalid("the request has no commit");
     };
     let server_key = oid_in(params, "serverKeyOid", "server_key")?.to_owned();
+    let computers = items(params, "computers").iter().filter_map(Value::as_str);
+    let computers = computers.map(str::to_owned).collect();
     Ok(Accepted {
         request,
         commit,
         server_key,
+        computers,
     })
 }
 
