@@ -646,6 +646,46 @@ fn a_hub_that_names_all_is_asked_again_for_intents_and_sessions_when_members_cam
 }
 
 #[test]
+fn copies_are_asked_for_in_the_next_pull_if_one_ends_after_a_membership_came() {
+    let g = Governed::new();
+    for [_, unknown, right] in older_copies(&g.admin) {
+        for has_sync in [true, false] {
+            let dir = Dir::new();
+            let store = g.store(&dir);
+            store.put(&unknown.clone().into()).unwrap();
+            let base = holding(vec![g.member(), right.clone()]);
+            let (member, last) = (g.member(), oid(&right).to_owned());
+            let fails = Arc::new(Mutex::new(true));
+            let failing = fails.clone();
+            let fake = Fake::new(move |asked| {
+                if asked.path.starts_with("/sync") {
+                    return match has_sync {
+                        true => ok(json!({ "oids": [member["oid"]], "cursor": 2 })),
+                        false => Some((404, "", "{}".into())),
+                    };
+                }
+                let is_last = asked.path == "/objects/fetch" && asked.body.contains(&last);
+                match is_last && *failing.lock().unwrap() {
+                    true => Some((400, "", "{}".into())),
+                    false => base(asked),
+                }
+            });
+            pull(&fake, &store).unwrap_err();
+            store.get(oid(&g.member())).unwrap();
+            // Another command in between applies the redactions.
+            avcs_hub::apply_due(&store).unwrap();
+            *fails.lock().unwrap() = false;
+            assert_eq!(pull(&fake, &store).unwrap().replaced, 1, "{has_sync}");
+            assert_eq!(store.get(oid(&right)).unwrap(), Value::from(right.clone()));
+            // After that it is as before.
+            let n = fetched(&fake).len();
+            pull(&fake, &store).unwrap();
+            assert_eq!(fetched(&fake).len(), n);
+        }
+    }
+}
+
+#[test]
 fn a_signed_intent_or_session_is_taken_from_a_store_for_one_that_is_not() {
     let g = Governed::new();
     for [none, unknown, right] in older_copies(&g.admin) {

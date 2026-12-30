@@ -23,6 +23,8 @@ const CURSORS: &str = "sync-cursors.json";
 const PENDING: &str = "hub-pending.json";
 /// Is there while redactions may wait to be applied.
 const DUE: &str = "redactions-due";
+/// Is there from when a membership came until the copies were asked for that it may have a say in.
+const COPIES_DUE: &str = "copies-due";
 /// If more is missing, the hub is read from the same place again instead.
 const MOST_PENDING: usize = 10_000;
 /// How many oids are kept in mind to bring waiting records into order, for all of them together.
@@ -128,6 +130,8 @@ impl Hub {
         // Until the redactions are applied, what they evict may be here.
         store.write_aux(DUE, b"")?;
         let mut fetch = Fetch::new(self, store, batch, options.at_once);
+        // An earlier pull may have ended between the two.
+        fetch.members_came = store.read_aux(COPIES_DUE)?.is_some();
         fetch.get_all(wanted)?;
         // Of what is here already, only the copy is in question, so nothing is missing without it.
         let mut lacking = std::mem::take(&mut fetch.lacking);
@@ -137,6 +141,7 @@ impl Hub {
         again.extend(uncounted.map_err(HubError::Redactions)?);
         again.retain(|oid| is_oid(oid));
         fetch.get_all(again.into_iter().collect())?;
+        store.remove_aux(COPIES_DUE)?;
         for oid in fetch.waiting.keys() {
             if !store.has(oid)? {
                 lacking.insert(oid.clone());
@@ -529,7 +534,8 @@ struct Fetch<'a> {
     /// Whether the hub gives many at once.
     batch: bool,
     at_once: usize,
-    /// Whether a membership came that was not here.
+    /// Whether a membership came that was not here, in this pull or in one that did not get to ask
+    /// for other copies after that.
     members_came: bool,
     /// The records that came since the last time [`get_all`](Self::get_all) asked, and that others
     /// are checked with.
@@ -823,7 +829,10 @@ impl<'a> Fetch<'a> {
             self.came.replaced += usize::from(put.replaced);
             let kind = type_of(&put.oid);
             let is_new = put.replaced || !put.existed;
-            self.members_came |= kind == "membership" && is_new;
+            if kind == "membership" && is_new && !self.members_came {
+                self.store.write_aux(COPIES_DUE, b"")?;
+                self.members_came = true;
+            }
             if is_used_to_check(kind) && is_new {
                 self.keys_came.insert(put.oid.clone());
                 self.key_replaced |= put.replaced;
