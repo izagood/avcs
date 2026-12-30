@@ -6,9 +6,13 @@
 mod config;
 mod links;
 mod notes;
+mod shown;
 mod yaml;
 
 pub use config::{
-    CONFIG_PATH, Config, ConfigError, DEFAULT_TIMEOUT, Job, MOST_BYTES, Notes, Pretest, Resources,
+    CONFIG_PATH, Command, Config, ConfigError, DEFAULT_TIMEOUT, Job, MOST_BYTES, Notes, Pretest,
+    Reading, Resources, Unused,
 };
-pub use notes::{Entry, NOTES, Problem, ProblemKind, check_notes};
+pub use notes::{
+    Entry, MOST_NOTE_BYTES, MOST_PROBLEMS, NOTES, Problem, ProblemKind, Problems, check_notes,
+};

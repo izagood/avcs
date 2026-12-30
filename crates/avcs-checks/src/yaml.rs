@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use saphyr_parser::{Event, Parser, ScalarStyle, ScanError, Span};
 
 use crate::config::ConfigError;
+use crate::shown::shown;
 
 /// Maps and lists in each other. The deepest that a config needs is five.
 const MOST_DEPTH: usize = 16;
@@ -47,7 +48,7 @@ impl<'t> Reader<'t> {
     fn next(&mut self) -> Result<(Event<'t>, usize), ConfigError> {
         let wrong = |e: ScanError| ConfigError::At {
             line: e.marker().line(),
-            what: format!("not YAML: {}", e.info()),
+            what: format!("not YAML: {}", shown(e.info())),
         };
         match self.0.next_event() {
             Some(Ok((event, Span { start, .. }))) => Ok((event, start.line())),
@@ -99,7 +100,7 @@ impl<'t> Reader<'t> {
                 return error(line, "a key has to be text");
             };
             if !seen.insert(key.clone()) {
-                return error(line, format!("`{key}` is there twice"));
+                return error(line, format!("`{}` is there twice", shown(&key)));
             }
             let (event, at) = self.next()?;
             let value = self.node(event, at, depth + 1)?;

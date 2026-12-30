@@ -4,11 +4,11 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use avcs_checks::ProblemKind::{self, MergeMarks, MissingTarget, NotText, OutsideTarget};
-use avcs_checks::{Entry, NOTES, Notes, check_notes};
+use avcs_checks::ProblemKind::{self, MergeMarks, MissingTarget, NotText, OutsideTarget, TooLarge};
+use avcs_checks::{Entry, MOST_NOTE_BYTES, NOTES, Notes, Problems, check_notes};
 
-/// What is wrong, as path, line and kind. A content that begins with `->` is a symbolic link.
-fn check_without(skip: &[&str], files: &[(&str, &[u8])]) -> Vec<(String, usize, ProblemKind)> {
+/// A content that begins with `->` is a symbolic link.
+fn problems_without(skip: &[&str], files: &[(&str, &[u8])]) -> Problems {
     let contents: BTreeMap<_, _> = files.iter().copied().collect();
     let entry = |content: &[u8]| match content.strip_prefix(b"->") {
         Some(target) => Entry::Link(String::from_utf8(target.to_vec()).unwrap()),
@@ -21,9 +21,16 @@ fn check_without(skip: &[&str], files: &[(&str, &[u8])]) -> Vec<(String, usize, 
     let options = Notes {
         skip: skip.iter().map(|&s| s.to_owned()).collect(),
     };
-    let read = |path: &str| Ok::<_, ()>(contents[path].to_vec());
-    let problems = check_notes(&entries, &options, read).unwrap();
+    let read = |path: &str| Ok::<_, ()>(Some(contents[path].to_vec()));
+    check_notes(&entries, &options, read).unwrap()
+}
+
+/// What is wrong, as path, line and kind.
+fn check_without(skip: &[&str], files: &[(&str, &[u8])]) -> Vec<(String, usize, ProblemKind)> {
+    let problems = problems_without(skip, files);
+    assert_eq!(problems.more, 0);
     problems
+        .first
         .into_iter()
         .map(|p| (p.path, p.line, p.kind))
         .collect()
@@ -33,8 +40,8 @@ fn check(files: &[(&str, &[u8])]) -> Vec<(String, usize, ProblemKind)> {
     check_without(&[], files)
 }
 
-/// The targets that are wrong in `notes/a.md`, next to a few other files.
-fn wrong_in(text: &str) -> Vec<(usize, ProblemKind)> {
+/// What is wrong in `notes/a.md`, next to a few other files.
+fn problems_in(text: &str) -> Problems {
     let files: &[(&str, &[u8])] = &[
         ("notes/a.md", text.as_bytes()),
         ("notes/b.md", b""),
@@ -51,10 +58,13 @@ fn wrong_in(text: &str) -> Vec<(usize, ProblemKind)> {
         ("loop", b"->loop"),
         ("notes/last", b"->gone.md"),
     ];
-    check(files)
-        .into_iter()
-        .map(|(_, line, kind)| (line, kind))
-        .collect()
+    problems_without(&[], files)
+}
+
+fn wrong_in(text: &str) -> Vec<(usize, ProblemKind)> {
+    let Problems { first, more } = problems_in(text);
+    assert_eq!(more, 0);
+    first.into_iter().map(|p| (p.line, p.kind)).collect()
 }
 
 fn missing(target: &str) -> ProblemKind {
@@ -120,7 +130,7 @@ fn addresses_are_not_looked_for() {
 
 #[test]
 fn links_that_lead_somewhere() {
-    let text = "[1](b.md) [2](./b.md) [3](../top.md) [4](/top.md) [5](in/d.md) [6](in) [7](in/) [8](..)
+    let text = "[1](b.md) [2](./b.md) [3](../top.md) [4](.././top.md) [5](in/d.md) [6](in) [7](in/) [8](..)
 [9](with%20space.md) [10](<with space.md>) [11](메모.md) [12](%EB%A9%94%EB%AA%A8.md) [13](c(1).md)
 [14](b.md#part) [15](b.md?raw=true) [16](b.md \"title\") ![17](../img/x.png) [18](.) [19](../notes/a.md)
 [20](../to-img/x.png) [21](up/x.png) [22](up) [23](last) [24](in/../b.md) [![25](../img/x.png)](b.md)
@@ -159,7 +169,6 @@ fn links_that_lead_nowhere() {
     for target in [
         "../../x.md",
         "../..",
-        "/../x",
         "../away/x",
         "../root/passwd",
         "%2e%2e/%2e%2e/x",
@@ -167,6 +176,96 @@ fn links_that_lead_nowhere() {
         let outside = OutsideTarget(target.to_owned());
         assert_eq!(wrong_in(&format!("[a]({target})")), [(1, outside)]);
     }
+}
+
+#[test]
+fn links_with_a_slash_and_html_are_not_looked_at() {
+    let text = "[a](/no.md) [b](/../x) ![c](/no.png) [d](/%FF) [e](%2Fno.md)
+<img src=\"no.png\"> <a href=\"../../x\">y</a>
+
+<p><a href=\"no.md\">z</a></p>";
+    assert_eq!(wrong_in(text), []);
+}
+
+#[test]
+fn names_of_notes_in_large_letters() {
+    let files: &[(&str, &[u8])] = &[
+        ("A.MD", b"[a](no.md)"),
+        ("A.TXT", b"\xb0\xa1"),
+        ("B.Markdown", b"\n[a](no.md)"),
+        ("C.TXT", b"[a](no.md)"),
+        ("md", b"\xb0\xa1"),
+        ("메md", b"\xb0\xa1"),
+    ];
+    let expected = [
+        ("A.MD".to_owned(), 1, missing("no.md")),
+        ("A.TXT".to_owned(), 1, NotText),
+        ("B.Markdown".to_owned(), 2, missing("no.md")),
+    ];
+    assert_eq!(check(files), expected);
+}
+
+#[test]
+fn a_note_that_is_too_large() {
+    let mut text = vec![b'a'; MOST_NOTE_BYTES - 1];
+    text.push(0);
+    assert_eq!(MOST_NOTE_BYTES, 16 << 20);
+    assert_eq!(check(&[("a.md", &text)]), [("a.md".to_owned(), 1, NotText)]);
+    text.push(b'a');
+    let too_large = [("a.md".to_owned(), 1, TooLarge)];
+    assert_eq!(check(&[("a.md", &text)]), too_large);
+    assert_eq!(check_without(&["a.md"], &[("a.md", &text)]), []);
+    // Whoever reads it may stop before the end.
+    let files = BTreeMap::from([("a.md".to_owned(), Entry::File)]);
+    let problems = check_notes(&files, &Notes::default(), |_| Ok::<_, ()>(None)).unwrap();
+    assert_eq!(problems.first[0].kind, TooLarge);
+}
+
+#[test]
+fn only_the_first_thousand_problems_are_kept() {
+    let of = |n| problems_without(&[], &[("a.md", "[a](no.md)\n".repeat(n).as_bytes())]);
+    let all = of(1000);
+    assert_eq!((all.first.len(), all.more), (1000, 0));
+    let more = of(1001);
+    assert_eq!((more.first, more.more), (all.first, 1));
+    let files: &[(&str, &[u8])] = &[("a.md", &b"[a](b)\n".repeat(999)), ("b.txt", b"\0")];
+    let two = problems_without(&[], &[files[0], files[1], ("c.txt", b"\0")]);
+    assert_eq!((two.first.len(), two.more), (1000, 1));
+    assert_eq!(two.first[999].path, "b.txt");
+}
+
+#[test]
+fn a_problem_is_told_without_acting_on_the_terminal() {
+    let long = "a".repeat(201);
+    let text = format!("[a](<no\u{202e}\u{9b}.md>) [b]({long})");
+    let problems = problems_without(&[], &[("x\u{1b}.md", text.as_bytes())]).first;
+    assert_eq!(
+        problems[0].to_string(),
+        r"x\u001b.md:1: `no\u202e\u009b.md` is not there"
+    );
+    assert_eq!(problems[1].kind, missing(&format!("{}…", &long[1..])));
+    let out = check(&[("a.md", "[a](<../\u{202e}>)".as_bytes())]);
+    assert_eq!(out[0].2, OutsideTarget(r"../\u202e".to_owned()));
+}
+
+#[test]
+fn many_links_through_symbolic_links_with_many_names() {
+    // Each goes down and up 600 times before it leads to the next.
+    let far = "d/../".repeat(600);
+    let links: Vec<_> = (0..39)
+        .map(|n| (format!("l{n}"), format!("->{far}l{}", n + 1)))
+        .collect();
+    let text = "[a](l0/x.md)\n".repeat(10_000);
+    let mut files: Vec<(&str, &[u8])> =
+        vec![("a.md", text.as_bytes()), ("d/x", b""), ("l39/x.md", b"")];
+    files.extend(links.iter().map(|(p, c)| (p.as_str(), c.as_bytes())));
+    let began = Instant::now();
+    assert_eq!(check(&files), []);
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        began.elapsed()
+    );
 }
 
 #[test]
@@ -286,7 +385,7 @@ fn skipped_files_are_not_looked_at_but_are_there() {
 #[test]
 fn a_content_that_cannot_be_read_is_no_problem_of_the_notes() {
     let files = BTreeMap::from([("a.md".to_owned(), Entry::File)]);
-    let read = |_: &str| Err("gone");
+    let read = |_: &str| Err::<Option<Vec<u8>>, _>("gone");
     assert_eq!(check_notes(&files, &Notes::default(), read), Err("gone"));
 }
 
@@ -309,7 +408,7 @@ fn long_notes_take_no_longer_than_they_are() {
     ];
     for text in &texts {
         let one = Instant::now();
-        wrong_in(text);
+        problems_in(text);
         println!("{:?} {:?}", &text[..8], one.elapsed());
     }
     assert!(
