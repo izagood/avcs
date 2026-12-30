@@ -11,6 +11,7 @@ extern crate self as avcs_repo;
 mod blame;
 mod blame_lines;
 mod capture;
+mod conversation;
 mod error;
 mod file;
 mod finalize;
@@ -36,6 +37,7 @@ pub use avcs_store::Listed;
 pub use blame::{Blame, blame, history_of};
 pub use blame_lines::{BlamedLine, blame_lines, blame_lines_until, entity_history, text_lines};
 pub use capture::{Capture, CaptureError, Captured, evicted};
+pub use conversation::{Conversation, ConversationSource};
 pub use error::{Absent, RepoError, SettledShare, Share};
 pub use file::{FileLimits, checkpoint_file, checkpoint_file_until};
 pub use finalize::{

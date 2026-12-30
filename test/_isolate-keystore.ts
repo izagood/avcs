@@ -22,6 +22,8 @@ import { join } from "node:path";
 // Most tests compare with the reference, which writes without a name where there is no key. Those
 // that are about the keys that avcs makes by itself set this to "on".
 process.env.AVCS_AUTO_KEY = "off";
+// The reference does not know of conversations. Whether the tests are run from one must not matter.
+delete process.env.CLAUDE_CODE_SESSION_ID;
 
 let home: string | undefined;
 

@@ -322,6 +322,7 @@ fn run(req: &Json) -> Res<Json> {
                 actor: req["actorId"].as_str(),
                 line: req["line"].as_str(),
                 across_lines: req["acrossLines"] == true,
+                ..Concern::default()
             },
         )?),
         "file" => {

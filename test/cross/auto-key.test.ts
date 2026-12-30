@@ -350,7 +350,11 @@ test("키를 읽을 권한이 없어도 git 커밋을 막지 않고, 열린 충�
 
 type Json = any;
 /** 서버에 차례로 묻고 답을 모은다. */
-async function ask(dir: string, home: string, calls: { name: string; arguments: Json; _meta?: Json }[], more: Env = {}, client = "codex"): Promise<Json[]> {
+async function ask(...how: Parameters<typeof answers>): Promise<Json[]> {
+  return (await answers(...how)).map((answer) => answer.value);
+}
+/** 답마다 값과, 함께 온 알림. */
+async function answers(dir: string, home: string, calls: { name: string; arguments: Json; _meta?: Json }[], more: Env = {}, client = "codex"): Promise<{ value: Json; told: string }[]> {
   const child = spawn(RUST, ["mcp"], { cwd: dir, env: envOf(home, { AVCS_MCP_WATCH_MS: "0", ...more }), stdio: ["pipe", "pipe", "ignore"] });
   const requests = [
     { method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: client, version: "0" } } },
@@ -361,7 +365,8 @@ async function ask(dir: string, home: string, calls: { name: string; arguments: 
   for await (const part of child.stdout.setEncoding("utf8")) out += part;
   return out.trim().split("\n").map((line) => JSON.parse(line)).slice(1).map((answer) => {
     const value = JSON.parse(answer.result.content[0].text);
-    return answer.result.isError ? { error: value.error } : value;
+    const told = answer.result.content.slice(1).flatMap((c: Json) => JSON.parse(c.text).warnings).join("\n");
+    return { value: answer.result.isError ? { error: value.error } : value, told };
   });
 }
 
@@ -412,4 +417,175 @@ test("세션에 대화 번호를 적고, 도구의 인자로 온 번호는 쓰�
   assert.deepEqual([one.tool, one.source, two], ["codex", "made", one]);
   const [other] = await found([start]);
   assert.notEqual(other.id, one.id);
+});
+
+const call = (name: string, args: Json, threadId?: string): Json => ({ name, arguments: args, ...(threadId && { _meta: { threadId } }) });
+const put = (args: Json): Json => call("avcs.operation.propose", { intentOid: "", sessionOid: "", path: "b.txt", content: "b\n", declaredPurpose: "p", ...args });
+
+test("MCP 의 쓰는 도구도 키가 없으면 만들고, 멤버가 없는 저장소에서도 서명한다", async () => {
+  const home = fresh();
+  const dir = await sample(home);
+  const { store } = await Repo.open(dir);
+  const [first, again] = await answers(dir, home, [put({}), put({ path: "c.txt" })]);
+  const id = MADE.exec(first!.told)![1]!;
+  assert.deepEqual(await keysOf(home), [`${id}.json`]);
+  assert.equal(again!.told, "");
+  const signed = async (oid: string): Promise<Json> => {
+    const { actor = undefined, producedBy = actor, sig } = await store.get(oid) as Json;
+    if (sig) {
+      const { privateKey } = JSON.parse(await readFile(join(home, "private", `${sig.keyId}.json`), "utf8"));
+      const pem = createPublicKey(privateKey).export({ type: "spki", format: "pem" }).toString();
+      assert.ok(verifyMessage(pem, oid, sig.sig));
+    }
+    return [producedBy.id, producedBy.name, sig?.keyId];
+  };
+  for (const { value } of [first!, again!]) assert.deepEqual(await signed(value), [id, undefined, id]);
+
+  // 키가 없는 에이전트의 이름은 보여 주기만 한다.
+  const [shown] = await answers(dir, home, [put({ actor: { id: "ai:a" } })]);
+  assert.deepEqual(await signed(shown!.value), [id, "ai:a", id]);
+  assert.match(shown!.told, new RegExp(`no local signing key for ai:a, so this is by ${id}`));
+  const evidence = await ask(dir, home, [call("avcs.evidence.attach", { forOps: [shown!.value], kind: "unit_test", result: "pass", actor: { id: "ai:a" } })]);
+  assert.deepEqual(await signed(evidence[0]), [id, "ai:a", id]);
+  // 키가 있으면 그 이름으로 서명하고, 사람과 CI 는 키를 빌려 쓰지 않는다.
+  provision(home, dir, "ai:a", "human:h");
+  const rest = await answers(dir, home, [put({ actor: { id: "ai:a" } }), put({ actor: { id: "human:h", kind: "human" } }), put({ actor: { id: "human:h" } }), put({ actor: { id: "ci:x", kind: "ci_bot" } })]);
+  assert.deepEqual(await Promise.all(rest.map((r) => signed(r.value))), [["ai:a", undefined, "ai:a"], ["human:h", undefined, undefined], ["human:h", undefined, undefined], ["ci:x", undefined, undefined]]);
+  assert.equal(rest[0]!.told, "");
+  for (const { told } of rest.slice(1)) assert.match(told, /is not signed, and will be left out when it is pushed later/);
+  assert.equal((await keysOf(home)).length, 3);
+});
+
+test("MCP 는 사람의 키만 있는 기기에 키를 더 만들지 않고, 끄면 만들지 않는다", async () => {
+  const home = fresh();
+  const dir = await sample(home);
+  const [off] = await answers(dir, home, [put({})], { AVCS_AUTO_KEY: "off" });
+  assert.equal(off!.told, "");
+  assert.ok(!existsSync(home));
+  provision(home, dir, "human:h");
+  const [asked] = await answers(dir, home, [put({})]);
+  assert.match(asked!.told, /avcs key provision ai:<name>/);
+  assert.deepEqual(await keysOf(home), ["human:h.json"]);
+  assert.deepEqual((await operations(dir)).map((o) => o.sig), [undefined, undefined]);
+});
+
+test("옮긴 작업은 이 기기의 키로 서명한 것일 때만 같은 이름으로 서명한다", async () => {
+  const home = fresh();
+  const dir = await sample(home);
+  await disagree(dir);
+  provision(home, dir, "ai:a");
+  const theirs = (await operations(dir)).find((o) => o.actor.id === "ai:a")!.oid!;
+  const [mine, line] = await ask(dir, home, [put({ actor: { id: "ai:a" } }), call("avcs.line.create", { name: "rel" })]);
+  assert.ok(!line.error, line.error);
+  const port = (opOid: string, more = {}): Json => call("avcs.operation.backport", { sourceOpOid: opOid, targetLine: "rel", ...more });
+  const [own, other, named] = await answers(dir, home, [port(mine), port(theirs), port(theirs, { actor: { id: "ai:a" } })]);
+  const by = new Map((await operations(dir)).map((o) => [o.oid, [o.actor.id, o.sig?.keyId]]));
+  assert.deepEqual([own, other, named].map((a) => by.get(a!.value)), [["ai:a", "ai:a"], ["ai:a", undefined], ["ai:a", "ai:a"]]);
+  assert.match(other!.told, /name in `actor` the agent who does it/);
+});
+
+test("멤버가 있는 저장소에서 이름 없이 옮긴 작업은 쓴 이의 키가 이 기기에 있어야 서명한다", async () => {
+  const [home, elsewhere] = [fresh(), fresh()];
+  const dir = await sample(home);
+  const id = MADE.exec(ok(avcs(["commit", "-m", "m"], dir, home)).err)![1]!;
+  provision(elsewhere, dir, "ai:other");
+  const root = govern(dir, home, [id]);
+  const card = fresh();
+  await writeFile(card, ok(avcs(["key", "show", "ai:other"], dir, elsewhere)).out);
+  ok(avcs(["member", "add", "ai:other", "--role", "proposer", "--root-key", root, "--public-key", card], dir, home));
+  ok(avcs(["root", "add", `${root}.pub`], dir, elsewhere));
+  const [theirs] = await ask(dir, elsewhere, [put({ actor: { id: "ai:other" } })]);
+  assert.equal(typeof theirs, "string", theirs.error);
+  const [mine, line] = await ask(dir, home, [put({ path: "c.txt" }), call("avcs.line.create", { name: "rel" })]);
+  assert.ok(!line.error, line.error);
+  const { store } = await Repo.open(dir);
+  const before = await store.listOids();
+  const port = (opOid: string, more = {}): Json => call("avcs.operation.backport", { sourceOpOid: opOid, targetLine: "rel", ...more });
+  const [bare] = await ask(dir, home, [port(theirs)]);
+  assert.match(bare.error, /no local signing key for ai:other.*name in `actor` the agent/);
+  assert.deepEqual(await store.listOids(), before);
+  const done = await ask(dir, home, [port(theirs, { actor: { id: "ai:x" } }), port(mine)]);
+  const by = new Map((await operations(dir)).map((o) => [o.oid, [o.actor.id, o.sig?.keyId]]));
+  assert.deepEqual(done.map((oid) => by.get(oid)), [[id, id], [id, id]]);
+});
+
+test("같은 대화라도 이름을 다르게 준 에이전트의 예약과 작업은 남의 것이다", async () => {
+  const home = fresh();
+  const dir = await sample(home);
+  const [a, b] = [{ actor: { id: "ai:a" } }, { actor: { id: "ai:b" } }];
+  const [session] = await ask(dir, home, [call("avcs.session.start", { intentOid: "", ...a }, "t")]);
+  // 세션을 비워도 같다.
+  for (const [sessionOid, path] of [[session, "b.txt"], ["", "c.txt"]]) {
+    const lease = (who: Json): Json => call("avcs.lease.request", { sessionOid, intentOid: "", writeScopes: [`file:${path}`], ...who }, "t");
+    const [held, refused, again, unnamed] = await answers(dir, home, [lease(a), lease(b), lease(a), lease({})]);
+    assert.deepEqual([held, refused, again, unnamed].map((r) => r!.value.granted), [true, false, true, true]);
+    assert.equal(refused!.value.conflicts[0].otherName, "ai:a");
+    assert.equal(refused!.value.conflicts[0].otherConversation, undefined);
+    assert.match(refused!.told, /another agent on the same key \(such as ai:a\)/);
+
+    const write = (who: Json, content: string): Json => put({ sessionOid, path, content, warnContention: true, ...who });
+    const wrote = await ask(dir, home, [write(a, "1\n"), write(a, "2\n"), write({}, "3\n"), write(b, "4\n")]);
+    const names = (warnings: Json[]): Json[] => warnings.flatMap((w) => w.theirs.map((t: Json) => t.otherName));
+    assert.deepEqual(wrote.map((w) => names(w.contentionWarnings)), [[], [], [], ["ai:a", "ai:a"]]);
+
+    const check = (more: Json): Json => call("avcs.contention.check", { keys: [`file:${path}`], ...more }, "t");
+    const seen = await ask(dir, home, [check({ actor: "ai:a" }), check({ actor: "ai:b" })]);
+    assert.deepEqual(seen.map(names), [["ai:b"], ["ai:a", "ai:a"]]);
+    assert.deepEqual(seen.map((w) => w.flatMap((k: Json) => k.leaseHolders).length), [0, 2]);
+  }
+});
+
+test("이름이 같아도 다른 대화의 예약과 작업은 남의 것이다", async () => {
+  const home = fresh();
+  const dir = await sample(home);
+  const start = (thread: string): Json => call("avcs.session.start", { intentOid: "" }, thread);
+  const [one, two, same] = await ask(dir, home, [start("t-1"), start("t-2"), start("t-1")]);
+  const lease = (sessionOid: string): Json => call("avcs.lease.request", { sessionOid, intentOid: "", writeScopes: ["file:b.txt"] });
+  const [held, refused, again] = await answers(dir, home, [lease(one), lease(two), lease(same)]);
+  assert.equal(held!.value.granted, true);
+  assert.equal(refused!.value.granted, false);
+  assert.equal(refused!.value.conflicts[0].otherConversation, true);
+  assert.match(refused!.told, /another conversation with the same name \(agent:/);
+  assert.equal(again!.value.granted, true);
+
+  const write = (sessionOid: string, content: string): Json => put({ sessionOid, content, warnContention: true });
+  const [, theirs, mine, unknown] = await answers(dir, home, [write(one, "1\n"), write(two, "2\n"), write(same, "3\n"), write("", "4\n")]);
+  const rivals = (a: Json): Json[] => a.value.contentionWarnings.flatMap((w: Json) => w.theirs);
+  assert.deepEqual(rivals(theirs).map((r) => r.otherConversation), [true]);
+  assert.match(theirs!.told, /another conversation with the same name/);
+  assert.equal(rivals(mine).length, 1);
+  assert.deepEqual(rivals(unknown), []);
+  const id = (await operations(dir))[0]!.actor.id;
+  const check = (thread: string): Json => call("avcs.contention.check", { keys: ["file:b.txt"], actor: id }, thread);
+  const [seen, none] = await ask(dir, home, [check("t-3"), check("t-1")]);
+  assert.equal(seen[0].leaseHolders.length, 2);
+  assert.ok((none[0]?.leaseHolders ?? []).every((l: Json) => l.otherConversation));
+});
+
+test("commit 도 도구가 알려 준 대화 번호를 적고, 같은 이름의 다른 대화를 알린다", async () => {
+  const home = fresh();
+  const dir = await sample(home);
+  const { store } = await Repo.open(dir);
+  const commit = async (text: string, thread: string): Promise<string> => {
+    await writeFile(join(dir, "a.txt"), text);
+    return ok(avcs(["commit", "-m", "m"], dir, home, { CLAUDE_CODE_SESSION_ID: thread })).err;
+  };
+  await commit("1\n", "p-1");
+  const [op] = await operations(dir);
+  assert.deepEqual((await store.get(op!.sessionOid) as Json).conversation, { id: "p-1", tool: "claude-code", source: "process" });
+  const session = (await ask(dir, home, [call("avcs.session.start", { intentOid: "" }, "p-1")]))[0];
+  await ask(dir, home, [call("avcs.lease.request", { sessionOid: session, intentOid: "", writeScopes: ["file:a.txt"] })]);
+  assert.doesNotMatch(await commit("2\n", "p-1"), /another conversation/);
+  assert.doesNotMatch(await commit("3\n", ""), /another conversation/);
+  assert.match(await commit("4\n", "p-2"), /another conversation with the same name \(agent:/);
+});
+
+test("키를 만들다 강제로 꺼져도 다음 commit 이 키를 만들고 서명한다", async () => {
+  const home = fresh();
+  const dir = await sample(home);
+  const lock = join(home, "locks", "key.lock");
+  await mkdir(lock, { recursive: true });
+  await writeFile(join(lock, "owner"), `1:${Date.now()}:0`);
+  const id = MADE.exec(ok(avcs(["commit", "-m", "m"], dir, home)).err)![1]!;
+  assert.deepEqual((await operations(dir)).map((o) => [o.actor.id, o.sig?.keyId]), [[id, id]]);
 });

@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::Command;
 
 use avcs_hub::Submission;
-use avcs_mcp::{Host, Options, serve};
+use avcs_mcp::{Agent, Host, Options, serve};
 use avcs_objects::Actor;
 use avcs_repo::{Signer, Writer};
 use avcs_store::ObjectStore;
@@ -16,7 +16,7 @@ use crate::Output;
 use crate::args::Args;
 use crate::error::CliError;
 use crate::hub::{connect, pull_from, push_to, url_of};
-use crate::keys::Keys;
+use crate::keys::{Keys, Worker};
 use crate::land::{Land, Landing, explain, integrate, try_to_land};
 use crate::open::open_to_write;
 use crate::setup::ignore_caches;
@@ -83,6 +83,30 @@ impl Host for Device {
     fn actor(&self, store: &ObjectStore) -> Result<Option<String>, String> {
         let keys = Keys::of(store).map_err(|e| e.to_string())?;
         keys.worker(None).map_err(|e| e.to_string())
+    }
+
+    fn agent(&self, store: &ObjectStore, makes: bool) -> Result<Agent, String> {
+        let keys = Keys::of(store).map_err(|e| e.to_string())?;
+        if !makes {
+            let id = keys.made().map_err(|e| e.to_string())?;
+            return Ok(Agent {
+                id,
+                ..Agent::default()
+            });
+        }
+        let mut output = Output::default();
+        let worker = keys.agent(&mut output);
+        eprint!("{}", output.err);
+        let (id, why_not) = match worker.map_err(|e| e.to_string())? {
+            Worker::Known(id) => (Some(id), None),
+            Worker::Nobody => (None, None),
+            Worker::Unsure(why) => (None, Some(why.join(" — "))),
+        };
+        Ok(Agent {
+            id,
+            why_not,
+            notes: notes(&output.err),
+        })
     }
 
     fn is_automatic(&self, store: &ObjectStore, id: &str) -> Result<bool, String> {

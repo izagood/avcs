@@ -2,14 +2,15 @@
 //!
 //! What no member vouches for is held back there: it is stored, but no file of a view shows it. So
 //! what a tool writes is signed, or not written at all, and where something of others is held back
-//! the answer says so. In a repository without members everything counts and nothing is signed.
+//! the answer says so. In a repository without members everything counts. What an agent writes is signed
+//! there as well, so that it is known later whose it is, and what cannot be signed is written anyway.
 
 use std::collections::{BTreeSet, HashSet};
 
 use avcs_core::Value;
 use avcs_core::identity::{PublicKey, public_key_from_private};
 use avcs_objects::{Actor, ActorKind, Operation, OperationKind, OperationStatus};
-use avcs_repo::{Fold, FoldOptions, Signer, Trust, Writer, missing_role};
+use avcs_repo::{Fold, FoldOptions, Signer, Trust, Warning, Writer, missing_role};
 use avcs_store::ObjectStore;
 use avcs_store::membership::memberships;
 use serde_json::Value as Json;
@@ -36,17 +37,131 @@ pub fn counts(store: &ObjectStore, oid: &str) -> Result<bool, Failure> {
     Ok(missing_role(store, &op).map_err(told)?.is_none())
 }
 
-/// What `actor` has to sign operations and evidence with, or `None` if nobody has to. It is an error
+/// Who writes, and what they sign with.
+pub struct Author {
+    pub actor: Actor,
+    signer: Option<Signer>,
+    /// Why nobody signs, if whoever asked should know.
+    unsigned: Option<String>,
+}
+
+impl Author {
+    /// Who `said` is, as far as this device can sign for them. `is_named` tells whether the caller gave
+    /// that name.
+    ///
+    /// An agent without a key here writes as the one whose key avcs made on this device, which is made
+    /// now if there is none yet. The name that was given is only shown then. Whoever may be a person
+    /// stays who they are, and nobody signs for them.
+    pub fn of(
+        host: &dyn Host,
+        repo: &mut Repo,
+        said: Actor,
+        is_named: bool,
+    ) -> Result<Self, Failure> {
+        let store = &repo.store;
+        let unsigned = |actor: Actor, why: Option<String>| Self {
+            actor,
+            signer: None,
+            unsigned: why,
+        };
+        let id = said.id.clone();
+        if is_named {
+            let is_made = host.is_automatic(store, &id)?;
+            if said.kind == ActorKind::Human || may_be_person(store, &id, is_made)? {
+                let why = format!(
+                    "{id} is a person or does not say otherwise, and tools do not sign for one"
+                );
+                return Ok(unsigned(said, Some(why)));
+            }
+            if !goes_with(&said) {
+                let why = format!("{id} is not the name of a {}", said.kind.as_str());
+                return Ok(unsigned(said, Some(why)));
+            }
+            if let Some(signer) = host.signer(store, &id)? {
+                return Ok(Self {
+                    actor: said,
+                    signer: Some(signer),
+                    unsigned: None,
+                });
+            }
+            // What CI says counts for more, so it must not become the word of an agent or the other
+            // way round.
+            if is_ci(&id) {
+                let why = format!("there is no local signing key for {id}");
+                return Ok(unsigned(said, Some(why)));
+            }
+        }
+        let agent = host.agent(store, true)?;
+        repo.notes.extend(agent.notes);
+        let Some(own) = agent.id else {
+            return Ok(unsigned(said, agent.why_not));
+        };
+        let signer = host.signer(&repo.store, &own)?;
+        let mut actor = Actor::new(ActorKind::AiAgent, own);
+        actor.model = said.model;
+        if is_named {
+            repo.notes.push(format!(
+                "there is no local signing key for {id}, so this is by {}, and {id} is only the name \
+                 that is shown. Go on with either name",
+                actor.id
+            ));
+            actor.name = Some(id);
+        }
+        Ok(Self {
+            actor,
+            signer,
+            unsigned: None,
+        })
+    }
+
+    /// Whoever wrote something before, who does not sign now.
+    pub fn unsigned(actor: Actor, why: String) -> Self {
+        Self {
+            actor,
+            signer: None,
+            unsigned: Some(why),
+        }
+    }
+
+    /// What to sign operations and evidence with. If the repository has members, it is an error if they
+    /// would not count. If not, tell if nobody signs.
+    pub fn signer(&self, host: &dyn Host, repo: &mut Repo) -> Result<Option<Signer>, Failure> {
+        if is_governed(&repo.store)? {
+            return signer(host, &repo.store, &self.actor).map(Some);
+        }
+        if let Some(why) = &self.unsigned {
+            repo.notes.push(format!(
+                "{why}, so what was written now is not signed, and will be left out when it is pushed \
+                 later"
+            ));
+        }
+        Ok(self.signer.clone())
+    }
+}
+
+/// What the author of an operation is called here: `id`, unless that is an agent without a key on this
+/// device. See [`Author::of`]. Nothing is made.
+pub fn called(host: &dyn Host, store: &ObjectStore, id: &str) -> Result<String, Failure> {
+    let is_made = host.is_automatic(store, id)?;
+    let is_agent = !is_ci(id) && !may_be_person(store, id, is_made)?;
+    // A key that cannot be used is not for this to tell.
+    if is_agent && matches!(host.signer(store, id), Ok(None)) {
+        let own = host.agent(store, false)?.id;
+        return Ok(own.unwrap_or_else(|| id.to_owned()));
+    }
+    Ok(id.to_owned())
+}
+
+/// Whether the name of `actor` is one for its kind. What CI says counts for more than what an agent
+/// does.
+fn goes_with(actor: &Actor) -> bool {
+    actor.kind == ActorKind::AiAgent || (is_ci(&actor.id) && actor.kind == ActorKind::CiBot)
+}
+
+/// What `actor` has to sign operations and evidence with in a repository with members. It is an error
 /// if that would not make them count, or if `actor` may be a person: whoever calls a tool is an
 /// agent, and must not speak for one although this device has the key.
-pub fn signer(
-    host: &dyn Host,
-    store: &ObjectStore,
-    actor: &Actor,
-) -> Result<Option<Signer>, Failure> {
-    if !is_governed(store)? {
-        return Ok(None);
-    }
+fn signer(host: &dyn Host, store: &ObjectStore, actor: &Actor) -> Result<Signer, Failure> {
     let id = &actor.id;
     // A membership only has a name. What the caller says of its kind is not to be relied on.
     let is_made = host.is_automatic(store, id)?;
@@ -58,8 +173,7 @@ pub fn signer(
              avcs made on this device) or for CI (ci:… or ci_bot:…); a person uses the avcs command line"
         ));
     }
-    // What CI says counts for more than what an agent does.
-    if actor.kind != ActorKind::AiAgent && !(is_ci(id) && actor.kind == ActorKind::CiBot) {
+    if !goes_with(actor) {
         return Err(format!(
             "nothing was written: {id} is not the name of a {}",
             actor.kind.as_str()
@@ -88,11 +202,11 @@ pub fn signer(
     let probe = Operation::on_file("", "", actor.clone(), OperationKind::DeleteFile, "a");
     let to = Writer::new(store).signed_by(signer.clone());
     match to.missing_role(probe).map_err(told)? {
-        None => Ok(Some(signer)),
+        None => Ok(signer),
         Some(needs) => Err(format!(
             "nothing was written: it would not count, as the key of {id} on this device does not go \
              with the role of a {} or a higher one here. Whoever runs the repository can make {id} a \
-             member",
+             member, with the public key that `avcs key show {id}` prints",
             needs.as_str()
         )),
     }
@@ -121,6 +235,23 @@ fn may_be_person(store: &ObjectStore, id: &str, is_made: bool) -> Result<bool, F
     };
     let listed: Option<Json> = listed.and_then(|raw| serde_json::from_slice(&raw).ok());
     Ok(listed.is_some_and(|key| key["actorKind"] == "human"))
+}
+
+/// Whether `op` is signed with the key that this device has for whoever it says it is by.
+pub fn is_signed_here(
+    host: &dyn Host,
+    store: &ObjectStore,
+    op: &Operation,
+) -> Result<bool, Failure> {
+    let (Some(oid), Some(sig)) = (&op.oid, &op.sig) else {
+        return Ok(false);
+    };
+    let Some(signer) = host.signer(store, &op.actor.id)? else {
+        return Ok(false);
+    };
+    let key = public_key_from_private(&signer.private_key).map_err(told)?;
+    let key = PublicKey::from_pem(&key).map_err(told)?;
+    Ok(key.verify(oid, &sig.sig))
 }
 
 /// The operations of a view that do not count.
@@ -229,6 +360,40 @@ fn some(ops: &[String]) -> String {
 }
 
 impl Repo<'_> {
+    /// Tell which of `warnings` are about another conversation of whoever asked, or about another agent
+    /// that writes with the same key.
+    pub fn note_namesakes(&mut self, warnings: &[Warning]) {
+        let ops = warnings.iter().flat_map(|w| &w.theirs);
+        let ops = ops.filter(|op| op.other_conversation).map(|op| &*op.actor);
+        let leases = warnings.iter().flat_map(|w| &w.lease_holders);
+        let leases = leases.filter(|l| l.other_conversation).map(|l| &*l.actor);
+        self.note_other_conversation(ops.chain(leases));
+        let ops = warnings.iter().flat_map(|w| &w.theirs);
+        let leases = warnings.iter().flat_map(|w| &w.lease_holders);
+        let mut names = (ops.map(|op| &op.other_name)).chain(leases.map(|l| &l.other_name));
+        self.note_other_name(names.find_map(|name| name.as_deref()));
+    }
+
+    /// Tell that `name` stands for another agent, if there is one.
+    pub fn note_other_name(&mut self, name: Option<&str>) {
+        if let Some(name) = name {
+            self.notes.push(format!(
+                "what has an otherName is of another agent on the same key (such as {name}), and not of \
+                 this one"
+            ));
+        }
+    }
+
+    /// Tell that `names`, all the same one, stand for another conversation than this one.
+    pub fn note_other_conversation<'n>(&mut self, mut names: impl Iterator<Item = &'n str>) {
+        if let Some(name) = names.next() {
+            self.notes.push(format!(
+                "what says otherConversation is of another conversation with the same name ({name}), and \
+                 not of this one"
+            ));
+        }
+    }
+
     /// Tell that the operations `held` of `place` are not among what was asked for.
     pub fn note_held(&mut self, held: &[String], place: &str) {
         if held.is_empty() {

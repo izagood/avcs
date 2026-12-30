@@ -19,7 +19,7 @@ use crate::Host;
 use crate::answer::{Failure, json as to_json, string, strings, told};
 use crate::query::Repo;
 use crate::run;
-use crate::trusted;
+use crate::trusted::{self, Author};
 
 /// The tools that write. The store has to be [opened for it](Host::open_to_write).
 pub const WRITING: [&str; 19] = [
@@ -56,8 +56,7 @@ pub fn call(host: &dyn Host, repo: &mut Repo, name: &str, i: &Json) -> Result<Js
         "avcs.validate.run" => return validate(host, repo, i),
         _ => (),
     }
-    let store = &repo.store;
-    let mut to = Writer::new(store);
+    let mut to;
     let oid = match name {
         "avcs.sync.pull" | "avcs.sync.push" | "avcs.integration.status" => {
             return exchange(host, repo, name, i);
@@ -65,42 +64,52 @@ pub fn call(host: &dyn Host, repo: &mut Repo, name: &str, i: &Json) -> Result<Js
         "avcs.approval.record" => return approve(host, repo, i),
         "avcs.key.provision" => {
             let actor = actor(i)?;
-            let created = host.provision(store, &actor)?;
+            let created = host.provision(&repo.store, &actor)?;
             return Ok(json!({ "keyId": actor.id, "created": created }));
         }
-        "avcs.intent.create" => to.intent(intent(i)?),
+        "avcs.intent.create" => {
+            to = Writer::new(&repo.store);
+            to.intent(intent(i)?)
+        }
         "avcs.session.start" => {
-            let mut session = Session::new(string(&i["intentOid"]), actor(i)?);
+            // Operations are by the same one, so that it can be told whose they are.
+            let by = author(host, repo, &i["actor"])?.actor;
+            let mut session = Session::new(string(&i["intentOid"]), by);
             session.summary = text(&i["summary"]).unwrap_or_default();
-            let conversation = repo.conversation.to_json().into();
+            let conversation = repo.conversation.to_value();
             session.extra.insert("conversation".into(), conversation);
+            to = Writer::new(&repo.store);
             to.session(session)
         }
         "avcs.operation.propose" => {
-            let mut to = writer(store, trusted::signer(host, store, &actor(i)?)?);
-            let oid = propose(&mut to, i)?;
+            let by = author(host, repo, &i["actor"])?;
+            let signer = by.signer(host, repo)?;
+            let mut to = writer(&repo.store, signer);
+            let oid = propose(&mut to, i, by.actor.clone())?;
             to.flush().map_err(told)?;
             if i["warnContention"] != true {
                 return Ok(json!(oid));
             }
-            let actor = actor(i)?;
+            let conversation = conversation_of(&repo.store, &string(&i["sessionOid"]));
             let concern = Concern {
                 keys: vec![format!("file:{}", string(&i["path"]))],
-                actor: Some(&actor.id),
+                actor: Some(&by.actor.id),
+                name: by.actor.name.as_deref(),
+                conversation: conversation.as_deref(),
                 line: i["line"].as_str(),
                 ..Concern::default()
             };
-            let warnings = contention(store, &concern).map_err(told)?;
+            let warnings = contention(&repo.store, &concern).map_err(told)?;
+            repo.note_namesakes(&warnings);
             return Ok(json!({ "oid": oid, "contentionWarnings": to_json(&warnings)? }));
         }
         "avcs.operation.backport" => {
             let source = string(&i["sourceOpOid"]);
             let is_named = !i["actor"].is_null();
             let by = if !is_named {
-                let op: Operation = store
-                    .get(&source)
-                    .and_then(|op| Ok(op.to_typed()?))
-                    .map_err(told)?;
+                let store = &repo.store;
+                let object = store.get(&source).map_err(told)?;
+                let op: Operation = object.to_typed().map_err(told)?;
                 // Whoever has the key must not sign what somebody else wrote under their name.
                 if !trusted::counts(store, &source)? {
                     return Err(format!(
@@ -108,28 +117,40 @@ pub fn call(host: &dyn Host, repo: &mut Repo, name: &str, i: &Json) -> Result<Js
                          was written: name the actor who takes it over"
                     ));
                 }
-                op.actor
+                // It stays by whoever wrote it: nobody else signs it unless they are named. If there
+                // are members, it is an error below if there is no key for that name.
+                if trusted::is_governed(store)? || !trusted::is_signed_here(host, store, &op)? {
+                    let why = format!(
+                        "{source} is not signed with a key of {} on this device: to sign the port, name \
+                         in `actor` the agent who does it",
+                        op.actor.id
+                    );
+                    Author::unsigned(op.actor, why)
+                } else {
+                    Author::of(host, repo, op.actor, true)?
+                }
             } else {
-                actor(i)?
+                author(host, repo, &i["actor"])?
             };
-            let signer = trusted::signer(host, store, &by).map_err(|why| match is_named {
+            let signer = by.signer(host, repo).map_err(|why| match is_named {
                 true => why,
                 false => format!(
                     "{why}. {} wrote {source}: to port it, name in `actor` the agent who does so",
-                    by.id
+                    by.actor.id
                 ),
             })?;
-            to = writer(store, signer);
-            to.port(&source, &string(&i["targetLine"]), by)
+            to = writer(&repo.store, signer);
+            to.port(&source, &string(&i["targetLine"]), by.actor)
         }
         "avcs.evidence.attach" => {
-            let by = actor(i)?;
-            to = writer(store, trusted::signer(host, store, &by)?);
+            let by = author(host, repo, &i["actor"])?;
+            let signer = by.signer(host, repo)?;
+            to = writer(&repo.store, signer);
             let mut evidence = Evidence::new(
                 strings(&i["forOps"]),
                 typed::<EvidenceKind>(&i["kind"])?,
                 typed::<EvidenceResult>(&i["result"])?,
-                by,
+                by.actor,
             );
             evidence.command = text(&i["command"]);
             evidence.detail = text(&i["detail"]);
@@ -137,7 +158,7 @@ pub fn call(host: &dyn Host, repo: &mut Repo, name: &str, i: &Json) -> Result<Js
             to.evidence(evidence)
         }
         "avcs.decision.record" => return decide(host, repo, i),
-        "avcs.lease.request" => return lease(&mut to, i),
+        "avcs.lease.request" => return lease(host, repo, i),
         _ => return Err(format!("unknown tool: {name}")),
     }
     .map_err(told)?;
@@ -229,6 +250,19 @@ fn who(said: &Json) -> Result<Actor, Failure> {
     Ok(actor)
 }
 
+/// Who `said` is, as far as this device can sign for them.
+fn author(host: &dyn Host, repo: &mut Repo, said: &Json) -> Result<Author, Failure> {
+    let is_named = text(&said["id"]).is_some_and(|id| !id.is_empty());
+    Author::of(host, repo, who(said)?, is_named)
+}
+
+/// The id of the conversation that `session` belongs to, if it is here and has one.
+fn conversation_of(store: &ObjectStore, session: &str) -> Option<String> {
+    let session = store.get(session).ok()?;
+    let id = session.get("conversation")?.str_field("id")?;
+    Some(id.to_owned())
+}
+
 fn intent(i: &Json) -> Result<Intent, Failure> {
     let mut intent = Intent::new(string(&i["title"]), string(&i["owner"]));
     if !i["kind"].is_null() {
@@ -254,7 +288,7 @@ fn is_blob(oid: &str) -> bool {
 }
 
 /// Write a file, or an edit of one if it is said what the content was made from.
-fn propose(to: &mut Writer, i: &Json) -> Result<String, Failure> {
+fn propose(to: &mut Writer, i: &Json, by: Actor) -> Result<String, Failure> {
     let content = to.blob(string(&i["content"]).as_bytes()).map_err(told)?;
     let base = match (text(&i["baseBlobOid"]), text(&i["baseText"])) {
         // An empty file has a blob, too.
@@ -270,7 +304,7 @@ fn propose(to: &mut Writer, i: &Json) -> Result<String, Failure> {
         None => OperationKind::PutFile,
     };
     let (session, intent) = (string(&i["sessionOid"]), string(&i["intentOid"]));
-    let mut op = Operation::on_file(session, intent, actor(i)?, kind, string(&i["path"]));
+    let mut op = Operation::on_file(session, intent, by, kind, string(&i["path"]));
     op.body.blob_oid = Some(content);
     op.body.base_blob_oid = base;
     op.declared_purpose = string(&i["declaredPurpose"]);
@@ -283,21 +317,23 @@ fn propose(to: &mut Writer, i: &Json) -> Result<String, Failure> {
     to.operation(op).map_err(told)
 }
 
-fn lease(to: &mut Writer, i: &Json) -> Result<Json, Failure> {
+fn lease(host: &dyn Host, repo: &mut Repo, i: &Json) -> Result<Json, Failure> {
+    let by = author(host, repo, &i["actor"])?.actor;
     let (intent, session) = (string(&i["intentOid"]), string(&i["sessionOid"]));
-    let mut lease = Lease::new(intent, session, actor(i)?, strings(&i["writeScopes"]));
+    let mut lease = Lease::new(intent, session, by, strings(&i["writeScopes"]));
     if let Some(mode) = text(&i["mode"]) {
         lease.mode = mode;
     }
     let ttl = i["ttlMs"].as_f64();
     let ttl = ttl.map(|ms| Duration::from_millis(ms.max(0.0) as u64));
-    let asked = to.lease(lease, ttl.unwrap_or(Writer::LEASE));
+    let asked = Writer::new(&repo.store).lease(lease, ttl.unwrap_or(Writer::LEASE));
     Ok(match asked.map_err(told)? {
         Ok(oid) => json!({ "granted": true, "leaseOid": oid }),
         Err(conflicts) => {
-            let row = |c: &avcs_repo::LeaseConflict| json!({ "scope": c.scope, "heldBy": c.held_by, "leaseOid": c.lease_oid });
-            let conflicts: Vec<Json> = conflicts.iter().map(row).collect();
-            json!({ "granted": false, "conflicts": conflicts })
+            let namesakes = conflicts.iter().filter(|c| c.other_conversation);
+            repo.note_other_conversation(namesakes.map(|c| &*c.held_by));
+            repo.note_other_name(conflicts.iter().find_map(|c| c.other_name.as_deref()));
+            json!({ "granted": false, "conflicts": to_json(&conflicts)? })
         }
     })
 }
@@ -344,10 +380,12 @@ fn validate(host: &dyn Host, repo: &mut Repo, i: &Json) -> Result<Json, Failure>
     let is_governed = trusted::is_governed(&repo.store)?;
     // The reference leaves `ciActor` out of account. Where members count, somebody has to sign.
     let by = match is_governed && !i["ciActor"].is_null() {
-        true => who(&i["ciActor"])?,
-        false => actor(i)?,
+        true => &i["ciActor"],
+        false => &i["actor"],
     };
-    let signer = trusted::signer(host, &repo.store, &by)?;
+    let by = author(host, repo, by)?;
+    let signer = by.signer(host, repo)?;
+    let by = by.actor;
     let ops = strings(&i["ops"]);
     let view = text(&i["view"]).unwrap_or_else(|| "main".to_owned());
     let options = FoldOptions {
@@ -631,7 +669,7 @@ mod tests {
                 "content": "2", "declaredPurpose": "p", "actor": { "id": "ai:a" } });
             let more = base.as_object().unwrap().clone();
             said.as_object_mut().unwrap().extend(more);
-            let oid = propose(&mut to, &said).unwrap();
+            let oid = propose(&mut to, &said, Actor::new(ActorKind::AiAgent, "ai:a")).unwrap();
             to.flush().unwrap();
             let op = store.get(&oid).unwrap();
             let body = op.get("body").unwrap();
@@ -645,7 +683,8 @@ mod tests {
         }
         for base in ["junk", "blob_1", "tree_00000000000000000000000000000000"] {
             let said = json!({ "content": "2", "path": "a", "baseBlobOid": base });
-            assert!(propose(&mut to, &said).is_err(), "{base}");
+            let by = Actor::new(ActorKind::AiAgent, "ai:a");
+            assert!(propose(&mut to, &said, by).is_err(), "{base}");
         }
         drop(to);
         std::fs::remove_dir_all(dir).unwrap();

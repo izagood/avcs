@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use avcs_objects::Actor;
 use avcs_repo::{
-    Capture, CaptureError, Captured, CheckoutError, Concern, Fold, Instead, Linked, Signer,
-    WriteError, Writer, Written, check_out, contention, export, fold_checkpoint, get_view,
+    Capture, CaptureError, Captured, CheckoutError, Concern, Conversation, Fold, Instead, Linked,
+    Signer, WriteError, Writer, Written, check_out, contention, export, fold_checkpoint, get_view,
 };
 use avcs_store::ObjectStore;
 
@@ -242,6 +242,7 @@ impl By {
             line: scope.line.as_deref(),
             workspace: scope.workspace.as_deref(),
             intent: None,
+            conversation: Conversation::of_process(),
             all_gone: false,
             without_evicted: false,
             ignored: &|_| false,
@@ -464,7 +465,7 @@ pub fn tell_contention(store: &ObjectStore, scope: &Scope, done: &Captured, outp
         for op in &warning.theirs {
             output.note(format!(
                 "contention on {file} — {} has live concurrent work on line '{}' ({}: {}). Not blocking; coordinate before you land.",
-                op.actor,
+                who(&op.actor, op.other_name.as_deref(), op.other_conversation),
                 op.line.as_deref().unwrap_or("main"),
                 op.op.get(..16).unwrap_or(&op.op),
                 op.purpose
@@ -473,9 +474,21 @@ pub fn tell_contention(store: &ObjectStore, scope: &Scope, done: &Captured, outp
         for lease in &warning.lease_holders {
             output.note(format!(
                 "contention on {file} — {} holds a lease over '{}' until {}. Not blocking; coordinate before you land.",
-                lease.actor, lease.scope, lease.expires_at
+                who(&lease.actor, lease.other_name.as_deref(), lease.other_conversation),
+                lease.scope,
+                lease.expires_at
             ));
         }
+    }
+}
+
+/// How to call `actor`, who may only be somebody else in that they gave another name or work in another
+/// conversation.
+pub fn who(actor: &str, other_name: Option<&str>, other_conversation: bool) -> String {
+    match (other_name, other_conversation) {
+        (Some(name), _) => format!("{name} ({actor})"),
+        (None, true) => format!("another conversation with the same name ({actor})"),
+        (None, false) => actor.to_owned(),
     }
 }
 

@@ -127,6 +127,11 @@ impl<'s> Keys<'s> {
         if let Some(id) = self.who(named)? {
             return Ok(Some(id));
         }
+        self.made()
+    }
+
+    /// Whose the one key that avcs made by itself is.
+    pub fn made(&self) -> Result<Option<String>, CliError> {
         let mut made = Vec::new();
         for id in listed(&self.machine)? {
             if self.is_automatic(&id)? {
@@ -153,48 +158,14 @@ impl<'s> Keys<'s> {
     ) -> Result<Worker, CliError> {
         let known = self.worker(named)?;
         if let Some(id) = known {
-            // Another store may not list it yet.
-            if self.is_automatic(&id)?
-                && let Some(key) = self.signer(&id)?
-            {
-                self.list_public(&id, "ai_agent", &key.private_key, false, output)?;
-            }
-            return Ok(Worker::Known(id));
+            return self.known(id, output);
         }
         if listed(&self.machine)?.is_empty() {
-            for id in listed(&self.own)? {
-                if let Some(file) = self.in_store(&id)? {
-                    return Err(self.whose(&id, &file, None));
-                }
-            }
-            if !makes_keys(self.store, output)? {
-                return Ok(Worker::Nobody);
-            }
-            match self.create() {
-                Ok(Some((id, path))) => {
-                    output.note(format!(
-                        "this computer had no signing key, so one was made: {id} ({})",
-                        path.display()
-                    ));
-                    output.note_more(
-                        "this computer signs with it from now on. `avcs config actor <id>` sets \
-                         another name for this repo, `avcs config auto-key off` stops making keys",
-                    );
-                }
-                // Another process was first.
-                Ok(None) => (),
-                Err(e) => {
-                    return Ok(Worker::Unsure(vec![
-                        format!("no signing key could be made on this computer: {e}"),
-                        "make one with `avcs key provision <actor-id>`".into(),
-                    ]));
-                }
+            if let Some(why_not) = self.make_first(output)? {
+                return Ok(why_not);
             }
             if let Some(id) = self.worker(None)? {
-                if let Some(key) = self.signer(&id)? {
-                    self.list_public(&id, "ai_agent", &key.private_key, false, output)?;
-                }
-                return Ok(Worker::Known(id));
+                return self.known(id, output);
             }
         }
         let held = listed(&self.machine)?;
@@ -208,6 +179,73 @@ impl<'s> Keys<'s> {
                 held.join(", ")
             ),
         ]))
+    }
+
+    /// Who an agent that names nobody with a key here writes as: whose the one key that avcs made by
+    /// itself is. If this device has no key at all, one is made, unless that is turned off. The key of
+    /// a person is never taken, and none is made next to it: the person's own commands would sign with
+    /// that one from then on.
+    pub fn agent(&self, output: &mut Output) -> Result<Worker, CliError> {
+        if let Some(id) = self.made()? {
+            return self.known(id, output);
+        }
+        if listed(&self.machine)?.is_empty() {
+            if let Some(why_not) = self.make_first(output)? {
+                return Ok(why_not);
+            }
+            if let Some(id) = self.made()? {
+                return self.known(id, output);
+            }
+        }
+        Ok(Worker::Unsure(vec![
+            "none of the signing keys on this computer is for whichever agent works here".into(),
+            "make one for an agent with `avcs key provision ai:<name>`, and give that name in `actor`"
+                .into(),
+        ]))
+    }
+
+    /// `id` works here. If avcs made their key, this store may not list it yet.
+    fn known(&self, id: String, output: &mut Output) -> Result<Worker, CliError> {
+        if self.is_automatic(&id)?
+            && let Some(key) = self.signer(&id)?
+        {
+            self.list_public(&id, "ai_agent", &key.private_key, false, output)?;
+        }
+        Ok(Worker::Known(id))
+    }
+
+    /// Make the first key of this device and tell so. Returns who works here if there is none after
+    /// that.
+    fn make_first(&self, output: &mut Output) -> Result<Option<Worker>, CliError> {
+        for id in listed(&self.own)? {
+            if let Some(file) = self.in_store(&id)? {
+                return Err(self.whose(&id, &file, None));
+            }
+        }
+        if !makes_keys(self.store, output)? {
+            return Ok(Some(Worker::Nobody));
+        }
+        match self.create() {
+            Ok(Some((id, path))) => {
+                output.note(format!(
+                    "this computer had no signing key, so one was made: {id} ({})",
+                    path.display()
+                ));
+                output.note_more(
+                    "this computer signs with it from now on. `avcs config actor <id>` sets \
+                     another name for this repo, `avcs config auto-key off` stops making keys",
+                );
+            }
+            // Another process was first.
+            Ok(None) => (),
+            Err(e) => {
+                return Ok(Some(Worker::Unsure(vec![
+                    format!("no signing key could be made on this computer: {e}"),
+                    "make one with `avcs key provision <actor-id>`".into(),
+                ])));
+            }
+        }
+        Ok(None)
     }
 
     /// Make a key for this device, unless it has one by now.

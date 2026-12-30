@@ -317,6 +317,125 @@ fn a_lease_keeps_others_out_until_it_ends() {
     ask("c", "file:src/x.ts", "exclusive", 61).unwrap();
 }
 
+/// A session of `by`, in the conversation `id` if there is one.
+fn session_in(repo: &Repo, by: &str, id: Option<&str>) -> String {
+    let mut session = Session::new("i", human(by));
+    if let Some(id) = id {
+        let conversation = json!({ "id": id, "tool": "t", "source": "call" }).into();
+        session.extra.insert("conversation".into(), conversation);
+    }
+    let mut to = Writer::new(&repo.store);
+    let session = to.session(session).unwrap();
+    to.flush().unwrap();
+    session
+}
+
+#[test]
+fn another_conversation_of_the_same_name_is_somebody_else() {
+    let start = SystemTime::now();
+    // In which conversations the two are, and whether the second is somebody else.
+    for (one, two, is_other) in [
+        (Some("1"), Some("2"), true),
+        (Some("1"), Some("1"), false),
+        (Some("1"), None, false),
+        (None, Some("2"), false),
+        (None, None, false),
+    ] {
+        let repo = Repo::new();
+        let sessions = [one, two].map(|id| session_in(&repo, "a", id));
+        let ask = |session: &str| {
+            let scopes = vec!["file:a.ts".to_owned()];
+            let lease = Lease::new("i", session, human("a"), scopes);
+            let mut to = Writer::new(&repo.store).at(start);
+            to.lease(lease, Duration::from_secs(60)).unwrap()
+        };
+        ask(&sessions[0]).unwrap();
+        match ask(&sessions[1]) {
+            Ok(_) => assert!(!is_other, "{one:?} {two:?}"),
+            Err(conflicts) => {
+                assert!(is_other, "{one:?} {two:?}");
+                assert_eq!(conflicts.len(), 1);
+                assert!(conflicts[0].other_conversation);
+            }
+        }
+        let asked = Concern {
+            keys: vec!["file:a.ts".into()],
+            session: Some(&sessions[1]),
+            ..Default::default()
+        };
+        let told = contention(&repo.store, &asked).unwrap();
+        assert_eq!(told.len(), usize::from(is_other), "{one:?} {two:?}");
+        for holder in told.iter().flat_map(|w| &w.lease_holders) {
+            assert!(holder.other_conversation);
+        }
+    }
+}
+
+#[test]
+fn another_agent_that_shares_the_key_is_somebody_else() {
+    let start = SystemTime::now();
+    // The names that the two are shown under, and whether the second is somebody else.
+    for (one, two, is_other) in [
+        (Some("ai:a"), Some("ai:b"), true),
+        (Some("ai:a"), Some("ai_agent:a"), true),
+        (Some("ai:a"), Some("ai:a"), false),
+        (Some("ai:a"), None, false),
+        (None, Some("ai:b"), false),
+        // The command line writes the names of people there.
+        (Some("ai:a"), Some("Ann"), false),
+        (Some("Ann"), Some("Bob"), false),
+    ] {
+        for id in [Some("1"), None] {
+            let case = format!("{one:?} {two:?} {id:?}");
+            let repo = Repo::new();
+            let session = session_in(&repo, "agent:1", id);
+            let by = |name: Option<&str>| {
+                let mut actor = Actor::new(ActorKind::AiAgent, "agent:1");
+                actor.name = name.map(str::to_owned);
+                actor
+            };
+            let mut to = Writer::new(&repo.store);
+            let content = to.blob(b"x").unwrap();
+            let kind = OperationKind::PutFile;
+            let mut op = Operation::on_file(&session, "i", by(one), kind, "a.ts");
+            op.body.blob_oid = Some(content);
+            to.operation(op).unwrap();
+            to.flush().unwrap();
+            let ask = |name: Option<&str>| {
+                let lease = Lease::new("i", &session, by(name), vec!["file:a.ts".to_owned()]);
+                let mut to = Writer::new(&repo.store).at(start);
+                to.lease(lease, Duration::from_secs(60)).unwrap()
+            };
+            let expected = one.filter(|_| is_other);
+            ask(one).unwrap();
+            let asked = Concern {
+                keys: vec!["file:a.ts".into()],
+                actor: Some("agent:1"),
+                name: two,
+                conversation: id,
+                ..Default::default()
+            };
+            let told = contention(&repo.store, &asked).unwrap();
+            assert_eq!(told.len(), usize::from(is_other), "{case}");
+            for warning in told {
+                assert_eq!(warning.theirs.len(), 1, "{case}");
+                assert_eq!(warning.theirs[0].other_name.as_deref(), expected);
+                assert!(!warning.theirs[0].other_conversation);
+                assert_eq!(warning.lease_holders.len(), 1, "{case}");
+                assert_eq!(warning.lease_holders[0].other_name.as_deref(), expected);
+            }
+            match ask(two) {
+                Ok(_) => assert!(!is_other, "{case}"),
+                Err(conflicts) => {
+                    assert!(is_other, "{case}");
+                    assert_eq!(conflicts[0].other_name.as_deref(), expected);
+                    assert!(!conflicts[0].other_conversation);
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn scopes_overlap_by_directory_and_by_file() {
     for (a, b, overlap) in [
