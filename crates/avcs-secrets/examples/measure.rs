@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use avcs_secrets::{Why, in_bytes};
+use avcs_core::Value;
+use avcs_secrets::{Why, in_bytes, in_record};
 
 const EACH: usize = 20_000;
 
@@ -86,6 +87,34 @@ fn miss() {
             &mut |m| format!("API_KEY={}\n", m.text(ALNUM, len)),
         );
     }
+    // All signs, in the places where the end of a value is known.
+    let every: Vec<u8> = (b'!'..=b'~').collect();
+    let bare: Vec<u8> = (b'!'..=b'~').filter(|b| !b"\"'`".contains(b)).collect();
+    for len in [12, 18] {
+        tell(&format!("{len} of all signs, in a line"), &mut |m| {
+            format!("PASSWORD={}\n", m.text(&bare, len))
+        });
+        tell(&format!("{len} of all signs, a line in quotes"), &mut |m| {
+            format!("- \"PASSWORD={}\"\n", m.text(&all_signs, len))
+        });
+    }
+    for len in [12, 18] {
+        for (before, after) in [("", ""), ("", "\n"), ("Bearer ", "")] {
+            let what = format!("{len} of all signs, in a field, {before:?} {after:?}");
+            let missed = (0..EACH).filter(|_| {
+                let text = format!("{before}{}{after}", made.text(&every, len));
+                let field = [("password".to_owned(), Value::Str(text))];
+                in_record(&Value::Obj(field.into_iter().collect())).is_empty()
+            });
+            let missed = missed.count();
+            println!("{:6.2}%  {what}", 100.0 * missed as f64 / EACH as f64);
+        }
+    }
+    let mut tell = |what: &str, make: &mut dyn FnMut(&mut Made) -> String| {
+        let missed = (0..EACH).filter(|_| in_bytes(make(&mut made).as_bytes()).is_empty());
+        let missed = missed.count();
+        println!("{:6.2}%  {what}", 100.0 * missed as f64 / EACH as f64);
+    };
     tell("a key with a form (GitHub)", &mut |m| {
         format!("gh{}{}", "p_", m.text(ALNUM, 36))
     });

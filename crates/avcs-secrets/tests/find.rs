@@ -599,6 +599,199 @@ fn a_line_that_gives_a_value_has_many_forms() {
 }
 
 #[test]
+fn the_value_of_a_line_goes_to_its_end() {
+    let of = |signs: &str| ["7", &made(81, ALNUM, 6), signs, &made(82, ALNUM, 6)].concat();
+    for signs in [
+        "=", "$", "(", ")]", "}{", "<", "&=)", "$=", "\"", "'", "`", "\\",
+    ] {
+        for value in [of(signs), format!("{signs}{}", of("!"))] {
+            let is_quote = |c: char| "\"'`".contains(c);
+            if value.starts_with(is_quote) {
+                continue;
+            }
+            for text in [
+                format!("A=1\nPASSWORD={value}\nB=2"),
+                format!("  - DB_PASSWORD={value} # why\r\n"),
+            ] {
+                let found = told(&text);
+                assert_eq!(found.len(), 1, "{signs}");
+                assert_eq!(found[0].why, Why::Named);
+                let at = found[0].place.start..found[0].place.start + found[0].place.len;
+                assert!(text[at] == *value, "another part was found");
+            }
+        }
+    }
+    // Quotes around the value are not a part of it, and blanks are no quotes.
+    let value = of("!");
+    let found = told(&format!("PASSWORD=\"{value}\"\n"));
+    assert_eq!((found.len(), found[0].place.start), (1, 10));
+    assert_eq!(found[0].place.len, value.len());
+    assert_eq!(why(&format!("password = {value} and more")), []);
+    // What is in an open block is none.
+    let dashes = "-".repeat(5);
+    let [first, last] = ["BEGIN", "END"].map(|w| format!("{dashes}{w} PUBLIC KEY{dashes}"));
+    let line = format!("PASSWORD=7{}", made(94, ALNUM, 11));
+    assert_eq!(why(&format!("{first}\n{line}\n{last}\n")), []);
+    assert_eq!(why(&format!("{first}\n{last}\n{line}\n")), [Why::Named]);
+    for value in ["$(cat<a1.txt)", "${A_1:-b.c}", "get(1).x.y", "a1.b=<name>"] {
+        assert_eq!(why(&format!("PASSWORD={value}\n")), [], "{value}");
+    }
+}
+
+#[test]
+fn a_line_may_have_quotes_around_its_name_and_value() {
+    let short = format!("{}7", made(83, ALNUM, 11));
+    let signs = ["7=", &made(84, ALNUM, 7), "$", &made(85, ALNUM, 8)].concat();
+    for value in [&short, &signs] {
+        for quote in ["\"", "'", "`", "\\\""] {
+            let line = format!("{quote}DB_PASSWORD={value}{quote}");
+            for text in [
+                format!("a:\n  - {line}\n"),
+                format!("[{line}, 1]"),
+                line.clone(),
+            ] {
+                let found = told(&text);
+                assert_eq!(found.len(), 1, "{quote}");
+                let place = &found[0].place;
+                assert!(text[place.start..place.start + place.len] == *value);
+            }
+        }
+        for text in [
+            format!("\"DB_PASSWORD={value}'"),
+            format!("\"DB_PASSWORD={value} \""),
+            format!("\"DB_HOST={value}\""),
+            format!("\"say DB_PASSWORD={value}\""),
+        ] {
+            assert_eq!(why(&text), [], "{}", text.replace(value, HIDDEN));
+        }
+    }
+}
+
+#[test]
+fn only_a_variable_or_a_hash_may_start_with_a_dollar() {
+    let rest = made(86, ALNUM, 12);
+    let is_found = |value: &str| {
+        let texts = [
+            format!("password: '{value}'"),
+            format!("PASSWORD={value}\n"),
+            format!("- \"PASSWORD={value}\""),
+        ];
+        let found = texts.map(|text| !why(&text).is_empty());
+        let field = !record(&format!(r#"{{"password":"{value}"}}"#)).is_empty();
+        assert_eq!(found, [field; 3], "{}", value.replace(&rest, HIDDEN));
+        field
+    };
+    for value in [
+        format!("$7{rest}"),
+        format!("$a!{rest}"),
+        format!("$!{rest}"),
+        format!("$${rest}7"),
+        format!("$A7@{rest}"),
+    ] {
+        assert!(is_found(&value), "{}", value.replace(&rest, HIDDEN));
+    }
+    for value in [
+        "$DB_PASSWORD_1",
+        "$PASS_1.b-c",
+        "$PASS_1-old",
+        "$PASS_1:$OTHER",
+        "$HOME/pass.1",
+        "${PASS_1:?no}",
+        "$(pass_1)",
+        "$2b$10$abc.def/1",
+        "$$2y$$10$$abc.d",
+        "$6$salt.1$abc",
+        "$argon2id$v=19$m",
+        "$$pbkdf2-sha256$$1",
+    ] {
+        assert!(!is_found(value), "{value}");
+    }
+}
+
+#[test]
+fn a_value_without_a_digit_is_found_by_its_signs() {
+    const LETTERS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let of = |sign: &str| ["qX", &made(87, LETTERS, 5), sign, &made(88, LETTERS, 5)].concat();
+    let texts = |value: &str| {
+        [
+            format!("password = \"{value}\""),
+            format!("PASSWORD={value}\n"),
+            format!("- 'PASSWORD={value}'"),
+        ]
+    };
+    for sign in "!@#$%^&*".chars() {
+        let value = of(&sign.to_string());
+        for text in texts(&value) {
+            assert_eq!(why(&text), [Why::Named], "{sign}");
+        }
+        let found = record(&format!(r#"{{"password":"{value}"}}"#));
+        assert_eq!(fields(&found), [("password", Part::Value)], "{sign}");
+    }
+    for value in [
+        of("."),
+        of("-"),
+        of(""),
+        of("!").to_lowercase(),
+        of("!").to_uppercase(),
+        "qX!abcd".into(),
+    ] {
+        for text in texts(&value) {
+            assert_eq!(why(&text), []);
+        }
+    }
+}
+
+#[test]
+fn a_field_is_looked_at_without_what_is_around_its_value() {
+    let field = |name: &str, text: &str| {
+        let fields = [(name.to_owned(), Value::Str(text.to_owned()))];
+        in_record(&Value::Obj(fields.into_iter().collect())).told
+    };
+    let of = |signs: &str| ["7", &made(89, ALNUM, 8), signs, &made(90, ALNUM, 7)].concat();
+    let values = [
+        format!("7{}", made(91, ALNUM, 11)),
+        format!("7{}", made(92, ALNUM, 31)),
+        made(93, HEX, 32),
+        of("!"),
+        of("\""),
+        of("'`"),
+        of("\\"),
+        of("\\\"="),
+    ];
+    for value in &values {
+        for (before, after) in [
+            ("", ""),
+            ("", "\n"),
+            ("", "\r\n\r\n  \n"),
+            (" \t\n", " "),
+            ("Bearer ", ""),
+            ("\n Basic  ", "\n"),
+        ] {
+            let text = format!("{before}{value}{after}");
+            let found = field("password", &text);
+            assert_eq!(found.len(), 1, "{before:?} {after:?}");
+            assert!(matches!(found[0].why, Why::Named | Why::Random));
+            let at = found[0].place.start..found[0].place.start + found[0].place.len;
+            assert!(text[at] == *value, "another part was found");
+            // A long one is found whatever its name is.
+            if value.len() < 20 {
+                assert_eq!(field("title", &text), []);
+            }
+        }
+        // It is not the name of all that the value talks about.
+        if value.len() < 20 {
+            assert_eq!(field("password", &format!("it was {value}")), []);
+            assert_eq!(field("password", &format!("{value} it was")), []);
+        }
+    }
+    // What is before the value is looked at as well.
+    let id = ["AK", "IA", &made(2, UPPER, 16)].concat();
+    let found = field("password", &format!("{id} {}", values[0]));
+    assert!(matches!(found[0].why, Why::Key(_)));
+    assert_eq!((found.len(), found[1].why), (2, Why::Named));
+}
+
+#[test]
 fn what_a_browser_wrote_for_an_approval_is_not_found() {
     let digest: Vec<u8> = (0..32).map(|n| (n * 37 + 11) as u8).collect();
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
@@ -772,6 +965,10 @@ fn a_hostile_text_takes_no_longer_than_its_length() {
         format!("token='{}1!'", "a(".repeat(30)),
         "A_TOKEN=a1!a1!a1 ".into(),
         "\tA_TOKEN=a1!a1!a1\t#\n".into(),
+        "\"A_TOKEN=a1!a1!a1".into(),
+        "A_TOKEN=".into(),
+        "\nA_TOKEN=$a".into(),
+        "qX7vRt2LpZ4kWm9BnH ".into(),
         format!("token='{}1!'", "example.".repeat(7)),
         format!("token='{}1!' ", "a.".repeat(30)),
         format!("{dashes}BEGIN CERTIFICATE{dashes}\n"),
@@ -780,6 +977,12 @@ fn a_hostile_text_takes_no_longer_than_its_length() {
         let text = part.repeat((1 << 18) / part.len());
         let start = std::time::Instant::now();
         in_bytes(text.as_bytes());
+        // In a field with the name of a secret as well, between many blanks.
+        let blanks = " ".repeat(1 << 18);
+        let text = Value::Str([&blanks[..], &text, &blanks].concat());
+        in_record(&Value::Obj(
+            [("token".to_owned(), text)].into_iter().collect(),
+        ));
         assert!(start.elapsed().as_secs() < 20, "{part}");
     }
 }

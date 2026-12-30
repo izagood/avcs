@@ -1,5 +1,7 @@
 //! Long text that looks random.
 
+use std::ops::Range;
+
 use crate::scan::{Span, is_placeholder, run, run_back};
 use crate::{Why, forms};
 
@@ -7,9 +9,9 @@ use crate::{Why, forms};
 const LEAST: usize = 20;
 /// The least length of one that has the name of a secret.
 const LEAST_NAMED: usize = 16;
-/// The least length of one that has such a name and nothing else around it.
+/// The least length of one that has such a name and ends where it is known to end.
 const LEAST_WHOLE: usize = 8;
-/// The most length of one that has such a name and signs in it.
+/// The most length of such a one.
 const MOST_WHOLE: usize = 64;
 /// The most bytes of a name that are read, from its end.
 const MOST_NAME: usize = 64;
@@ -29,10 +31,28 @@ pub fn find<'t>(text: &'t [u8], name: Option<&str>) -> impl Iterator<Item = Span
     let is_named = is_secret(&name[name.len().saturating_sub(MOST_NAME)..]);
     let mut blocks = forms::open_blocks(text).peekable();
     let mut at = 0;
-    // Where the last whole values that were looked at end: many runs may be in one.
-    let (mut word_to, mut quoted_to) = (0, 0);
+    let mut field = is_named.then(|| in_field(text)).flatten();
+    // Where the blanks around all of it end and start.
+    let written = is_named.then(|| {
+        let from = text.len() - text.trim_ascii_start().len();
+        from..text.trim_ascii_end().len()
+    });
+    // Where the last value in quotes that was looked at ends: many runs may be in one.
+    let mut quoted_to = 0;
     std::iter::from_fn(move || {
         while at < text.len() {
+            if let Some(span) = field.take_if(|field| field.start <= at) {
+                at = span.end;
+                return Some(span);
+            }
+            if text[at] == b'=' {
+                while blocks.next_if(|block| block.end <= at).is_some() {}
+                let is_open = blocks.peek().is_some_and(|block| block.start <= at);
+                if let Some(span) = in_line(text, at + 1).filter(|_| !is_open) {
+                    at = span.end;
+                    return Some(span);
+                }
+            }
             if !is_base64(text[at]) {
                 at += 1;
                 continue;
@@ -46,15 +66,11 @@ pub fn find<'t>(text: &'t [u8], name: Option<&str>) -> impl Iterator<Item = Span
                 continue;
             }
             let mut span = None;
-            if start < end && start >= word_to {
-                word_to = run(text, end, is_in_word);
-                span = whole(text, start, word_to, is_in_word, is_named);
-            }
-            if span.is_none() && start < end && start >= quoted_to {
+            if start < end && start >= quoted_to {
                 quoted_to = run(text, end, is_in_quotes);
-                span = whole(text, start, quoted_to, is_in_quotes, is_named);
+                span = in_quotes(text, start, quoted_to);
             }
-            if let Some(span) = span.or_else(|| long(text, start, end, is_named)) {
+            if let Some(span) = span.or_else(|| long(text, start, end, written.as_ref())) {
                 at = span.end;
                 return Some(span);
             }
@@ -63,13 +79,16 @@ pub fn find<'t>(text: &'t [u8], name: Option<&str>) -> impl Iterator<Item = Span
     })
 }
 
-/// The long value from `start` to `end`, if it looks random.
-fn long(text: &[u8], start: usize, end: usize, is_named: bool) -> Option<Span> {
+/// The long value from `start` to `end`, if it looks random. `written` is what is in `text` between
+/// the blanks around it, if all of it has the name of a secret.
+fn long(text: &[u8], start: usize, end: usize, written: Option<&Range<usize>>) -> Option<Span> {
     if !(LEAST_NAMED..=MOST).contains(&(end - start)) {
         return None;
     }
     let value = &text[start..end];
-    let has_name = || has_secret_name(text, start) || is_named && is_whole(text, start, end);
+    let has_name = || {
+        has_secret_name(text, start) || written.is_some_and(|all| is_whole(text, start..end, all))
+    };
     let why = if is_random(value) {
         Why::Random
     } else if is_mixed(value, 1) && has_name() {
@@ -84,67 +103,103 @@ fn long(text: &[u8], start: usize, end: usize, is_named: bool) -> Option<Span> {
     Some(Span { start, end, why })
 }
 
-/// Whether the value from `start` to `end` is all of `text`, but for one word before it, as in
+/// Whether `value` is all that is `written` in `text`, but for one word before it, as in
 /// `Bearer x`.
-fn is_whole(text: &[u8], start: usize, end: usize) -> bool {
-    start <= 32
-        && text.len() - end <= 4
-        && !text[..start].trim_ascii().contains(&b' ')
-        && text[end..].iter().all(|b| b"= \r\n".contains(b))
+fn is_whole(text: &[u8], value: Range<usize>, written: &Range<usize>) -> bool {
+    value.start <= written.start + 32
+        && written.end <= value.end + 4
+        && !text[written.start..value.start]
+            .trim_ascii_end()
+            .contains(&b' ')
+        && text[value.end..written.end]
+            .iter()
+            .all(|b| b"= \r\n".contains(b))
 }
 
-/// Whether `b` can be in a value that is found as a whole, wherever it stands.
-fn is_in_word(b: u8) -> bool {
-    is_in_quotes(b) && !b"=<>{}$()[]".contains(&b)
-}
-
-/// Whether `b` can be in one that has quotes around it, or nothing.
+/// Whether `b` can be in a value that has quotes around it.
 fn is_in_quotes(b: u8) -> bool {
     b.is_ascii_graphic() && !b"\"'`\\".contains(&b)
 }
 
-/// The value around `at` that ends at `end`, is made of what `is_in` holds for and is given to the
-/// name of a secret. It is in quotes, or the value of a line `NAME=value`, or all of `text` if that
-/// `is_named`.
-fn whole(
-    text: &[u8],
-    at: usize,
-    end: usize,
-    is_in: fn(u8) -> bool,
-    is_named: bool,
-) -> Option<Span> {
-    let start = run_back(text, at, MOST_WHOLE + 1, is_in);
+/// The value that is all of `text`, but for blanks around it and one word before it. It has the
+/// name of a secret, and any sign may be in it.
+fn in_field(text: &[u8]) -> Option<Span> {
+    let end = text.trim_ascii_end().len();
+    let start = run_back(text, end, MOST_WHOLE + 1, |b| b.is_ascii_graphic());
+    let before = text[..start].trim_ascii();
+    let is_word = before.len() <= 32 && before.iter().all(u8::is_ascii_graphic);
+    is_word.then(|| named(text, start, end)).flatten()
+}
+
+/// The value in quotes around `at` that ends at `end` and is given to the name of a secret.
+fn in_quotes(text: &[u8], at: usize, end: usize) -> Option<Span> {
+    let start = run_back(text, at, MOST_WHOLE + 1, is_in_quotes);
+    let quote = *text[..start].last()?;
+    let is_quoted = b"\"'`".contains(&quote) && closes(text, end, quote);
+    (is_quoted && has_secret_name(text, start))
+        .then(|| named(text, start, end))
+        .flatten()
+}
+
+/// Whether `quote` is at `at`, or is written there as in a text that is in quotes itself.
+fn closes(text: &[u8], at: usize, quote: u8) -> bool {
+    let after = &text[at..];
+    after.strip_prefix(b"\\").unwrap_or(after).first() == Some(&quote)
+}
+
+/// The value from `start` on, after `NAME=` with the name of a secret. It goes to the end of the
+/// line that starts with the name, or to the quote that is before the name as well.
+fn in_line(text: &[u8], start: usize) -> Option<Span> {
+    let to = start - 1;
+    let from = run_back(text, to, MOST_NAME, is_in_name);
+    if from == to {
+        return None;
+    }
+    let near = &text[..text.len().min(start + MOST_WHOLE + 1)];
+    let (end, is_given) = match text[..from] {
+        [.., quote @ (b'"' | b'\'' | b'`')] => {
+            let end = run(near, start, is_in_quotes);
+            (end, closes(text, end, quote))
+        }
+        _ => {
+            let end = run(near, start, |b| b.is_ascii_graphic());
+            // One that starts with a quote is for `in_quotes` to tell.
+            let is_bare = end > start && !b"\"'`".contains(&text[start]);
+            let is_line = is_bare && is_line_start(text, from) && is_line_end(text, end);
+            (end, is_line)
+        }
+    };
+    (is_given && has_secret_name(text, start))
+        .then(|| named(text, start, end))
+        .flatten()
+}
+
+/// The value from `start` to `end`, which has the name of a secret, if it is like one.
+fn named(text: &[u8], start: usize, end: usize) -> Option<Span> {
     let value = &text[start..end];
+    let has = |is: fn(&u8) -> bool| value.iter().any(is);
+    let is_varied = has(u8::is_ascii_digit)
+        || has(u8::is_ascii_uppercase)
+            && has(u8::is_ascii_lowercase)
+            && has(|b| b"!@#$%^&*".contains(b));
     // Without signs, a longer one is for `long` to tell.
     let has_signs = || run(value, run(value, 0, is_base64), |b| b == b'=') < value.len();
     if !(LEAST_WHOLE..=MOST_WHOLE).contains(&value.len())
-        || !value.iter().any(u8::is_ascii_digit)
+        || !is_varied
         || value.iter().all(u8::is_ascii_digit)
         || value.len() >= LEAST_NAMED && !has_signs()
     {
         return None;
     }
-    let after = text[end..].strip_prefix(b"\\").unwrap_or(&text[end..]);
-    let has_name = match text[..start] {
-        [] if end == text.len() => is_named,
-        [.., quote @ (b'"' | b'\'' | b'`')] if after.first() == Some(&quote) => {
-            has_secret_name(text, start)
-        }
-        [.., b'='] if is_line_end(text, end) => {
-            is_line_name(text, start - 1) && has_secret_name(text, start)
-        }
-        _ => false,
-    };
     // An address is no secret, and the password in one is found by its form, as keys are.
-    let is_other = || {
-        value.windows(3).any(|part| part == b"://")
-            || is_open_text(value)
-            || is_put_together(value)
-            || is_placeholder(value)
-            || forms::find(value).next().is_some()
-    };
+    let is_other = value.windows(3).any(|part| part == b"://")
+        || is_open_text(value)
+        || is_put_together(value)
+        || is_password_hash(value)
+        || is_placeholder(value)
+        || forms::find(value).next().is_some();
     let why = Why::Named;
-    (has_name && !is_other()).then_some(Span { start, end, why })
+    (!is_other).then_some(Span { start, end, why })
 }
 
 /// Whether a program puts something in the place of `value`, or of a part of it: a variable, or
@@ -161,7 +216,31 @@ fn is_put_together(value: &[u8]) -> bool {
         };
         value.get(run(value, at + 1, is_name)) == Some(&close)
     };
-    value.starts_with(b"$") || (0..value.len()).any(is_pair)
+    let is_variable = match value {
+        [b'$', b'{' | b'(', ..] => true,
+        [b'$', first, ..] if first.is_ascii_alphabetic() || *first == b'_' => {
+            matches!(
+                value[run(value, 1, is_in_name)..],
+                [] | [b'.' | b'-' | b':' | b'/', ..]
+            )
+        }
+        _ => false,
+    };
+    is_variable || (0..value.len()).any(is_pair)
+}
+
+/// Whether `value` starts as the hash of a password does: with how it was made between two `$`,
+/// which some files have to write twice.
+fn is_password_hash(value: &[u8]) -> bool {
+    const KINDS: &[&[u8]] = &[
+        b"1", b"2", b"2a", b"2b", b"2x", b"2y", b"5", b"6", b"7", b"y", b"gy", b"apr1", b"scrypt",
+    ];
+    let from = run(value, 0, |b| b == b'$');
+    let to = run(value, from, |b| b != b'$');
+    let kind = &value[from..to];
+    from > 0
+        && to < value.len()
+        && (KINDS.contains(&kind) || kind.starts_with(b"argon2") || kind.starts_with(b"pbkdf2"))
 }
 
 /// Whether nothing but blanks and a comment follows in the line from `from`.
@@ -178,10 +257,14 @@ fn is_blank(b: u8) -> bool {
     b == b' ' || b == b'\t'
 }
 
-/// Whether what ends before `to` is a name at the start of its line, or after the word that a
-/// shell, a list or the file of an image has there.
-fn is_line_name(text: &[u8], to: usize) -> bool {
-    let from = run_back(text, to, 64, |b| b.is_ascii_alphanumeric() || b == b'_');
+/// Whether `b` can be in the name of a variable.
+fn is_in_name(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Whether `from` is at the start of its line, or after the word that a shell, a list or the file
+/// of an image has there.
+fn is_line_start(text: &[u8], from: usize) -> bool {
     let trimmed = |to| &text[..run_back(text, to, to, is_blank)];
     let mut before = trimmed(from);
     if before.len() < from {
@@ -189,7 +272,7 @@ fn is_line_name(text: &[u8], to: usize) -> bool {
         let word = words.iter().find_map(|word| before.strip_suffix(*word));
         before = word.map_or(before, |rest| trimmed(rest.len()));
     }
-    from < to && matches!(before, [] | [.., b'\n'] | b"\xef\xbb\xbf")
+    matches!(before, [] | [.., b'\n'] | b"\xef\xbb\xbf")
 }
 
 /// What a text is made of.
