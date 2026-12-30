@@ -6,7 +6,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use crate::notes::NOTES;
+use crate::links::is_folder;
+use crate::notes::{self, NOTES};
+use crate::shown::{is_control, shown};
 use crate::yaml::{self, Entry, Kind, Node, error};
 
 /// Where the config of a repository is.
@@ -16,12 +18,37 @@ pub const MOST_BYTES: usize = 256 * 1024;
 /// How long a job may take if it does not say so itself.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
+// A config that was read once has to be read ever after, so that none of these may become less.
+const MOST_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+const MOST_JOBS: usize = 100;
+/// In all jobs together.
+const MOST_COMMANDS: usize = 1000;
+/// In all jobs together.
+const MOST_NEEDS: usize = 1000;
+/// In one list.
+const MOST_PATHS: usize = 1000;
+/// In `requests`, and in `limits`.
+const MOST_RESOURCES: usize = 20;
+/// In the name of a job, a command, a runner or a resource, and in what is asked of a resource.
+const MOST_NAME_BYTES: usize = 100;
+
+/// Jobs that begin like this are those of avcs.
+const OWN_JOBS: &str = "avcs:";
+/// Variables that begin like this are those of the runner.
+const OWN_VARIABLES: &str = "AVCS_CI_";
+/// What an old config can run on. The first two come with every change.
+const TRIGGERS: [&str; 4] = ["object.push", "proposal", "manual", "schedule"];
+
 /// Why a config cannot be used. No value from the config is in here, only keys and names of jobs.
+/// They are cut where they are long, and what would act on a terminal is written as `\u202e`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ConfigError {
     /// The config has no command and does not use a check of avcs either.
     #[error("{CONFIG_PATH} has no tests")]
     NoTests,
+    /// It is a symbolic link or a folder.
+    #[error("{CONFIG_PATH} has to be a file")]
+    NotFile,
     /// It has more than [`MOST_BYTES`].
     #[error("{CONFIG_PATH} is too large")]
     TooLarge,
@@ -68,6 +95,15 @@ pub struct Resources {
     pub limits: BTreeMap<String, String>,
 }
 
+/// One command of a job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Command {
+    /// What it is called in the results.
+    pub name: Option<String>,
+    /// What a shell gets.
+    pub run: String,
+}
+
 /// Commands that run one after the other in the same place.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Job {
@@ -76,7 +112,7 @@ pub struct Job {
     /// The image of the container.
     pub image: Option<String>,
     /// In their order. There is at least one.
-    pub commands: Vec<String>,
+    pub commands: Vec<Command>,
     /// Jobs that have to pass before.
     pub needs: Vec<String>,
     /// The name of the runners that may take it.
@@ -110,17 +146,35 @@ pub struct Config {
     pub pretest: Pretest,
 }
 
+/// A key of an older avcshub that is still allowed, but says nothing here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unused {
+    /// The first line is 1.
+    pub line: usize,
+    /// `on`, `schedule` or `check`.
+    pub key: &'static str,
+}
+
+/// A config, and what there is to tell about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reading {
+    /// What it says. Nothing in here depends on what is unused.
+    pub config: Config,
+    /// In the order of the lines.
+    pub unused: Vec<Unused>,
+}
+
 fn text(key: &str, node: Node) -> Result<String> {
     match node.kind {
         Kind::Text(text) if !text.contains('\0') => Ok(text),
-        _ => error(node.line, format!("`{key}` has to be text")),
+        _ => error(node.line, format!("`{}` has to be text", shown(key))),
     }
 }
 
 fn map(key: &str, node: Node) -> Result<Vec<Entry>> {
     match node.kind {
         Kind::Map(entries) => Ok(entries),
-        _ => error(node.line, format!("`{key}` has to be a map")),
+        _ => error(node.line, format!("`{}` has to be a map", shown(key))),
     }
 }
 
@@ -133,18 +187,37 @@ fn texts(key: &str, node: Node) -> Result<Vec<(usize, String)>> {
     items.into_iter().map(one).collect()
 }
 
-/// Paths from the top of the repository, at least one.
+/// The name of a `what`.
+fn check_name(what: &str, line: usize, name: &str) -> Result<()> {
+    if name.trim().is_empty() || name.contains(is_control) {
+        return error(line, format!("a {what} has a name that cannot be used"));
+    }
+    if name.len() > MOST_NAME_BYTES {
+        let what = format!("the name of a {what} has more than {MOST_NAME_BYTES} bytes");
+        return error(line, what);
+    }
+    Ok(())
+}
+
+/// Paths from the top of the repository, at least one. Only in `tests` a `*` stands for others.
 fn paths(key: &str, node: Node) -> Result<Vec<String>> {
     let at = node.line;
     let all = texts(key, node)?;
     if all.is_empty() {
         return error(at, format!("`{key}` is empty"));
     }
+    if all.len() > MOST_PATHS {
+        return error(at, format!("`{key}` has more than {MOST_PATHS} paths"));
+    }
     let mut seen = BTreeSet::new();
     for (line, path) in &all {
         let names = path.strip_suffix('/').unwrap_or(path);
         if names.split('/').any(|n| matches!(n, "" | "." | "..")) {
             let what = format!("`{key}` has to have paths from the top of the repository");
+            return error(*line, what);
+        }
+        if key != "tests" && path.contains(['*', '?', '[']) {
+            let what = format!("`{key}` has to name files and folders, without `*`, `?` and `[`");
             return error(*line, what);
         }
         if !seen.insert(names) {
@@ -159,11 +232,34 @@ fn is_variable(name: &str) -> bool {
     name.chars().all(is_part) && !name.starts_with(|c: char| c.is_ascii_digit())
 }
 
-fn pairs(
-    key: &str,
-    node: Node,
-    is_name: impl Fn(&str) -> bool,
-) -> Result<BTreeMap<String, String>> {
+fn env(node: Node) -> Result<BTreeMap<String, String>> {
+    let mut all = BTreeMap::new();
+    for Entry { line, key, value } in map("env", node)? {
+        if key.is_empty() || !is_variable(&key) {
+            return error(line, "`env` has a name that cannot be used");
+        }
+        if key.starts_with(OWN_VARIABLES) {
+            let what = format!("names with {OWN_VARIABLES} are for the runner");
+            return error(line, what);
+        }
+        let value = text(&key, value)?;
+        all.insert(key, value);
+    }
+    Ok(all)
+}
+
+/// `requests` or `limits`. They become arguments of a program, so that none may look like an option.
+fn amounts(key: &str, node: Node) -> Result<BTreeMap<String, String>> {
+    let at = node.line;
+    let is_short = |text: &str| (1..=MOST_NAME_BYTES).contains(&text.len());
+    let is_name = |name: &str| {
+        let is_part = |b: u8| b.is_ascii_alphanumeric() || b"._/-".contains(&b);
+        name.starts_with(|c: char| c.is_ascii_alphanumeric()) && name.bytes().all(is_part)
+    };
+    let is_amount = |text: &str| {
+        let is_part = |b: u8| b.is_ascii_alphanumeric() || b == b'.';
+        text.starts_with(|c: char| c.is_ascii_digit()) && text.bytes().all(is_part)
+    };
     let mut all = BTreeMap::new();
     for Entry {
         line,
@@ -171,17 +267,20 @@ fn pairs(
         value,
     } in map(key, node)?
     {
-        if name.is_empty() || !is_name(&name) {
+        if !is_short(&name) || !is_name(&name) {
             return error(line, format!("`{key}` has a name that cannot be used"));
         }
+        let at = value.line;
         let value = text(&name, value)?;
+        if !is_short(&value) || !is_amount(&value) {
+            return error(at, format!("`{name}` has to look like 2, 0.5 or 512Mi"));
+        }
         all.insert(name, value);
     }
+    if all.len() > MOST_RESOURCES {
+        return error(at, format!("`{key}` has more than {MOST_RESOURCES} names"));
+    }
     Ok(all)
-}
-
-fn env(node: Node) -> Result<BTreeMap<String, String>> {
-    pairs("env", node, is_variable)
 }
 
 fn timeout(node: Node) -> Result<Duration> {
@@ -199,8 +298,9 @@ fn timeout(node: Node) -> Result<Duration> {
         let number: u32 = is_number.then(|| number.parse().ok())??;
         (number > 0).then(|| u64::from(number) * unit)
     };
-    match seconds() {
-        Some(seconds) => Ok(Duration::from_secs(seconds)),
+    match seconds().map(Duration::from_secs) {
+        Some(time) if time > MOST_TIMEOUT => error(line, "`timeout` can be 24h at most"),
+        Some(time) => Ok(time),
         None => error(line, "`timeout` has to look like 90s, 45m or 2h"),
     }
 }
@@ -222,11 +322,9 @@ fn runs_on(node: Node) -> Result<String> {
     let name = match node.kind {
         Kind::List(mut items) if items.len() == 1 => text("runs-on", items.remove(0))?,
         Kind::Text(_) => text("runs-on", node)?,
-        _ => String::new(),
+        _ => return error(line, "`runs-on` has to be the name of one kind of runner"),
     };
-    if name.trim().is_empty() {
-        return error(line, "`runs-on` has to be the name of one kind of runner");
-    }
+    check_name("runner", line, &name)?;
     Ok(name)
 }
 
@@ -234,18 +332,58 @@ fn resources(node: Node) -> Result<Resources> {
     let mut all = Resources::default();
     for Entry { line, key, value } in map("resources", node)? {
         match key.as_str() {
-            "requests" => all.requests = pairs(&key, value, |_| true)?,
-            "limits" => all.limits = pairs(&key, value, |_| true)?,
-            _ => return error(line, format!("`{key}` is not known in `resources`")),
+            "requests" => all.requests = amounts(&key, value)?,
+            "limits" => all.limits = amounts(&key, value)?,
+            _ => {
+                let what = format!("`{}` is not known in `resources`", shown(&key));
+                return error(line, what);
+            }
         }
     }
     Ok(all)
 }
 
+/// A text, or `{name, run}`.
+fn command(node: Node) -> Result<(usize, Command)> {
+    let at = node.line;
+    if !matches!(node.kind, Kind::Map(_)) {
+        let run = text("commands", node)?;
+        return Ok((at, Command { name: None, run }));
+    }
+    let (mut name, mut run) = (None, None);
+    for Entry { line, key, value } in map("commands", node)? {
+        match key.as_str() {
+            "name" => {
+                let said = text("name", value)?;
+                check_name("command", line, &said)?;
+                name = Some(said);
+            }
+            "run" => run = Some(text("run", value)?),
+            _ => {
+                let what = format!("`{}` is not known in a command", shown(&key));
+                return error(line, what);
+            }
+        }
+    }
+    match (name, run) {
+        (Some(name), Some(run)) => {
+            let name = Some(name);
+            Ok((at, Command { name, run }))
+        }
+        _ => error(
+            at,
+            "a command has to be a text, or to have `name` and `run`",
+        ),
+    }
+}
+
 /// The commands of a job. None, if there is nothing in any of them.
-fn commands(node: Node) -> Result<Vec<String>> {
-    let all = texts("commands", node)?;
-    let is_blank = |(_, command): &&(usize, String)| command.trim().is_empty();
+fn commands(node: Node) -> Result<Vec<Command>> {
+    let Kind::List(items) = node.kind else {
+        return error(node.line, "`commands` has to be a list");
+    };
+    let all: Vec<_> = items.into_iter().map(command).collect::<Result<_>>()?;
+    let is_blank = |(_, command): &&(usize, Command)| command.run.trim().is_empty();
     match all.iter().find(is_blank) {
         Some(_) if all.iter().all(|c| is_blank(&c)) => Ok(Vec::new()),
         Some((line, _)) => error(*line, "a command is empty"),
@@ -253,7 +391,24 @@ fn commands(node: Node) -> Result<Vec<String>> {
     }
 }
 
-fn job(name: String, node: Node) -> Result<Job> {
+/// What an old config ran on. One that did not run with every change may well deploy something, and
+/// must not become a test.
+fn check_triggers(node: Node) -> Result<()> {
+    let at = node.line;
+    let all = texts("on", node)?;
+    if let Some((line, _)) = all.iter().find(|(_, t)| !TRIGGERS.contains(&t.as_str())) {
+        let what = format!("`on` can only have {}", TRIGGERS.join(", "));
+        return error(*line, what);
+    }
+    if !all.iter().any(|(_, t)| TRIGGERS[..2].contains(&t.as_str())) {
+        let what =
+            "this config did not run with every change: `on` has neither object.push nor proposal";
+        return error(at, what);
+    }
+    Ok(())
+}
+
+fn job(name: String, node: Node, unused: &mut Vec<Unused>) -> Result<Job> {
     let mut job = Job {
         image: None,
         commands: Vec::new(),
@@ -286,7 +441,24 @@ fn job(name: String, node: Node) -> Result<Job> {
             "inputs" => job.inputs = Some(paths("inputs", value)?),
             "env" => job.env = env(value)?,
             "resources" => job.resources = resources(value)?,
-            _ => return error(line, format!("`{key}` is not known in a job")),
+            "check" => {
+                text("check", value)?;
+                unused.push(Unused { line, key: "check" });
+            }
+            "artifacts" => {
+                return error(line, "`artifacts` is not supported: a test keeps no files");
+            }
+            "environment" => {
+                return error(
+                    line,
+                    "`environment` is not supported: a test does not deploy",
+                );
+            }
+            "k8s" => {
+                let what = "`k8s` is not supported: the runner decides where a job runs";
+                return error(line, what);
+            }
+            _ => return error(line, format!("`{}` is not known in a job", shown(&key))),
         }
     }
     Ok(job)
@@ -301,11 +473,14 @@ fn check_needs(jobs: &[Job], lines: &[usize]) -> Result<()> {
         let mut seen = BTreeSet::new();
         for name in &job.needs {
             let Some(&needed) = at.get(name.as_str()) else {
-                let what = format!("`{}` needs a job that is not there", job.name);
+                let what = format!("`{}` needs a job that is not there", shown(&job.name));
                 return error(lines[n], what);
             };
             if !seen.insert(needed) {
-                return error(lines[n], format!("`{}` needs a job twice", job.name));
+                return error(
+                    lines[n],
+                    format!("`{}` needs a job twice", shown(&job.name)),
+                );
             }
             waiting[needed].push(n);
         }
@@ -321,14 +496,28 @@ fn check_needs(jobs: &[Job], lines: &[usize]) -> Result<()> {
         }
     }
     match waits.iter().position(|&n| n > 0) {
-        Some(n) => error(lines[n], format!("`{}` can never start", jobs[n].name)),
+        Some(n) => error(
+            lines[n],
+            format!("`{}` can never start", shown(&jobs[n].name)),
+        ),
         None => Ok(()),
     }
 }
 
 impl Config {
+    /// Whether there is a config among `files`, which are all files of a folder by their paths. It
+    /// has to be a file, so that this comes before its content is read.
+    pub fn is_in(files: &BTreeMap<String, notes::Entry>) -> Result<bool> {
+        match files.get(CONFIG_PATH) {
+            Some(notes::Entry::File) => Ok(true),
+            Some(notes::Entry::Link(_)) => Err(ConfigError::NotFile),
+            None if is_folder(files, CONFIG_PATH) => Err(ConfigError::NotFile),
+            None => Ok(false),
+        }
+    }
+
     /// Read the content of an `avcs-ci.yml`.
-    pub fn read(content: &[u8]) -> Result<Config> {
+    pub fn read(content: &[u8]) -> Result<Reading> {
         if content.len() > MOST_BYTES {
             return Err(ConfigError::TooLarge);
         }
@@ -347,6 +536,8 @@ impl Config {
         };
         let mut lines = Vec::new();
         let mut skip = None;
+        let mut unused = Vec::new();
+        let (mut commands, mut needs) = (0, 0);
         for Entry { line, key, value } in map(CONFIG_PATH, top)? {
             match key.as_str() {
                 "uses" => {
@@ -359,7 +550,8 @@ impl Config {
                 "notes" => {
                     for Entry { line, key, value } in map("notes", value)? {
                         if key != "skip" {
-                            return error(line, format!("`{key}` is not known in `notes`"));
+                            let what = format!("`{}` is not known in `notes`", shown(&key));
+                            return error(line, what);
                         }
                         skip = Some((line, paths("skip", value)?));
                     }
@@ -367,11 +559,25 @@ impl Config {
                 "jobs" if matches!(value.kind, Kind::Null) => {}
                 "jobs" => {
                     for Entry { line, key, value } in map("jobs", value)? {
-                        if key.trim().is_empty() || key.contains(char::is_control) {
-                            return error(line, "a job has a name that cannot be used");
+                        check_name("job", line, &key)?;
+                        if key.starts_with(OWN_JOBS) {
+                            let what = format!("names with {OWN_JOBS} are for the jobs of avcs");
+                            return error(line, what);
                         }
-                        config.jobs.push(job(key, value)?);
+                        let job = job(key, value, &mut unused)?;
+                        commands += job.commands.len();
+                        needs += job.needs.len();
+                        config.jobs.push(job);
                         lines.push(line);
+                        let too_many = [
+                            (config.jobs.len(), MOST_JOBS, "jobs"),
+                            (commands, MOST_COMMANDS, "commands in all jobs"),
+                            (needs, MOST_NEEDS, "names in the `needs` of all jobs"),
+                        ];
+                        if let Some((_, most, what)) = too_many.iter().find(|(n, most, _)| n > most)
+                        {
+                            return error(line, format!("there are more than {most} {what}"));
+                        }
                     }
                 }
                 "env" => config.env = env(value)?,
@@ -391,7 +597,19 @@ impl Config {
                         _ => return error(line, "`pretest` has to be off, affected or all"),
                     }
                 }
-                _ => return error(line, format!("`{key}` is not known")),
+                "on" => {
+                    check_triggers(value)?;
+                    unused.push(Unused { line, key: "on" });
+                }
+                "schedule" => {
+                    text("schedule", value)?;
+                    unused.push(Unused {
+                        line,
+                        key: "schedule",
+                    });
+                }
+                "zones" => return error(line, "`zones` is not supported yet"),
+                _ => return error(line, format!("`{}` is not known", shown(&key))),
             }
         }
         match (skip, &mut config.notes) {
@@ -408,10 +626,10 @@ impl Config {
         if let Some(n) = empty {
             return error(
                 lines[n],
-                format!("`{}` has no commands", config.jobs[n].name),
+                format!("`{}` has no commands", shown(&config.jobs[n].name)),
             );
         }
         check_needs(&config.jobs, &lines)?;
-        Ok(config)
+        Ok(Reading { config, unused })
     }
 }
