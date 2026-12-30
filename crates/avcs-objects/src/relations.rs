@@ -218,6 +218,18 @@ fn request_fits(map: &Map, find: Find) -> Checked {
         if has_account.is_some() {
             same(map, list, &["scope"], "the list")?;
         }
+        if matches!(kind, "owner_keys" | "recover") {
+            // An approval names its key by the id, so that does not come to mean another key.
+            let mut keys = items(params(map)?, "keys").iter();
+            let is_other = |key: &Value| {
+                items(list, "keys").iter().any(|old| {
+                    old.get("id") == key.get("id") && old.get("publicKey") != key.get("publicKey")
+                })
+            };
+            if keys.any(is_other) {
+                return invalid("a new key has the id of another one in the list");
+            }
+        }
         if kind == "recover" {
             let params = params(map)?;
             if !is_there(list, "recovery") {

@@ -60,7 +60,7 @@ impl Deref for Record {
 
 impl Record {
     /// Its hash as a record of the kind `kind`.
-    fn digest(&self, kind: &str) -> Result<String, RecordError> {
+    pub(crate) fn digest(&self, kind: &str) -> Result<String, RecordError> {
         let compute = || Ok(compute_digest(kind, fields(&self.value)?)?);
         match self.value.str_field("type") == Some(kind) {
             true => self.digest.get_or_init(compute).clone(),

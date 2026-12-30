@@ -106,6 +106,22 @@ pub fn check_signature(record: &Value, signer: &str) -> Checked {
     check(&key, signed_text(kind, map)?.as_bytes(), map, "sig")
 }
 
+/// Check the `sig` of an object of an older kind, which is over its `oid`. Gives the key that made
+/// it: the public key in `keyId`. A name there is not looked up, so it is refused.
+pub(crate) fn check_older_signature<'o>(
+    object: &'o Map,
+    oid: &str,
+) -> Result<&'o str, RecordError> {
+    let sig = inside(object, "sig")?;
+    let pem = text(sig, "keyId")?;
+    let key = machine_key(pem)?;
+    if text(sig, "alg")? != "ed25519" {
+        return invalid("alg is not that of the key");
+    }
+    check(&key, oid.as_bytes(), sig, "sig")?;
+    Ok(pem)
+}
+
 /// A signature inside a record, by another key than that of `sig`, which covers it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Inner {
