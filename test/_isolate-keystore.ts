@@ -19,6 +19,10 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+// Most tests compare with the reference, which writes without a name where there is no key. Those
+// that are about the keys that avcs makes by itself set this to "on".
+process.env.AVCS_AUTO_KEY = "off";
+
 let home: string | undefined;
 
 beforeEach(async () => {

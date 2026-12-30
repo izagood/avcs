@@ -23,7 +23,7 @@ use crate::error::CliError;
 use crate::open::open;
 use crate::plain::word;
 use crate::roots::Roots;
-use crate::setup::{config_of, configured_actor};
+use crate::setup::{config_of, configured_actor, makes_keys};
 
 /// The author of what is committed while nobody is named.
 pub const UNNAMED: &str = "human:cli";
@@ -34,6 +34,15 @@ pub struct Keys<'s> {
     store: &'s ObjectStore,
     own: Keystore,
     machine: Keystore,
+}
+
+/// Who writes.
+pub enum Worker {
+    Known(String),
+    /// Nobody has a key here, and none is to be made.
+    Nobody,
+    /// It cannot be told: why, and what to do.
+    Unsure(Vec<String>),
 }
 
 /// Somebody of whom only the id is known. It says what kind of actor they are.
@@ -55,8 +64,19 @@ fn kind_of(id: &str) -> String {
 fn held(keys: &Keystore, id: &str) -> Result<Option<KeyFile>, CliError> {
     match keys.load(id) {
         Err(StoreError::Invalid(_)) => Ok(None),
-        key => Ok(key?.filter(|key| public_key_from_private(&key.private_key).is_ok())),
+        key => Ok(key
+            .map_err(unread)?
+            .filter(|key| public_key_from_private(&key.private_key).is_ok())),
     }
+}
+
+/// The actors that `keys` has a file for.
+fn listed(keys: &Keystore) -> Result<Vec<String>, CliError> {
+    keys.list().map_err(unread)
+}
+
+fn unread(e: StoreError) -> CliError {
+    CliError::from(e).of_keys()
 }
 
 /// The words of a command that takes the key in `file` as that of `id`.
@@ -77,13 +97,14 @@ impl<'s> Keys<'s> {
 
     /// Every actor that there is a key for, and whether the store itself has one.
     fn all(&self) -> Result<BTreeMap<String, bool>, CliError> {
-        let machine = self.machine.list()?.into_iter().map(|id| (id, false));
-        let own = self.own.list()?.into_iter().map(|id| (id, true));
+        let machine = listed(&self.machine)?.into_iter().map(|id| (id, false));
+        let own = listed(&self.own)?.into_iter().map(|id| (id, true));
         Ok(machine.chain(own).collect())
     }
 
     /// Who works here: `named`, or `$AVCS_ACTOR`, or who the settings say, or whose the only key
-    /// of this device is.
+    /// of this device is. One that avcs made by itself says nothing about a person, so it is only
+    /// taken if somebody named it.
     pub fn who(&self, named: Option<&str>) -> Result<Option<String>, CliError> {
         let set = |id: &String| !id.is_empty();
         let known = named.map(str::to_owned);
@@ -94,23 +115,128 @@ impl<'s> Keys<'s> {
         if let Some(id) = configured_actor(self.store)?.filter(set) {
             return Ok(Some(id));
         }
-        let mut all = self.machine.list()?.into_iter();
-        Ok(all.next().filter(|_| all.next().is_none()))
+        match &listed(&self.machine)?[..] {
+            [id] if !self.is_automatic(id)? => Ok(Some(id.clone())),
+            _ => Ok(None),
+        }
     }
 
-    /// Who wrote what is committed: like [`who`](Self::who), with the name and the address that are
-    /// set for them. If nobody is named and only the store has keys, it is an error: they do not
-    /// sign, and what is written would silently be nobody's.
-    pub fn author(&self, named: Option<&str>) -> Result<Actor, CliError> {
-        let Some(id) = self.who(named)? else {
-            if self.machine.list()?.is_empty() {
-                for id in self.own.list()? {
-                    if let Some(file) = self.in_store(&id)? {
-                        return Err(self.whose(&id, &file, None));
-                    }
+    /// Like [`who`](Self::who), but if that does not tell, the one key that avcs made by itself is taken.
+    /// This is for what goes on under any name, and not for what a person has to stand for.
+    pub fn worker(&self, named: Option<&str>) -> Result<Option<String>, CliError> {
+        if let Some(id) = self.who(named)? {
+            return Ok(Some(id));
+        }
+        let mut made = Vec::new();
+        for id in listed(&self.machine)? {
+            if self.is_automatic(&id)? {
+                made.push(id);
+            }
+        }
+        Ok(made.pop().filter(|_| made.is_empty()))
+    }
+
+    /// Whether avcs made the key of `id` on this device by itself.
+    pub fn is_automatic(&self, id: &str) -> Result<bool, CliError> {
+        match self.machine.is_automatic(id) {
+            Err(StoreError::Invalid(_)) => Ok(false),
+            is => is.map_err(unread),
+        }
+    }
+
+    /// Like [`worker`](Self::worker). If this device has no key at all, one is made, unless that is
+    /// turned off. Only for commands that write.
+    pub fn who_or_create(
+        &self,
+        named: Option<&str>,
+        output: &mut Output,
+    ) -> Result<Worker, CliError> {
+        let known = self.worker(named)?;
+        if let Some(id) = known {
+            // Another store may not list it yet.
+            if self.is_automatic(&id)?
+                && let Some(key) = self.signer(&id)?
+            {
+                self.list_public(&id, "ai_agent", &key.private_key, false, output)?;
+            }
+            return Ok(Worker::Known(id));
+        }
+        if listed(&self.machine)?.is_empty() {
+            for id in listed(&self.own)? {
+                if let Some(file) = self.in_store(&id)? {
+                    return Err(self.whose(&id, &file, None));
                 }
             }
-            return Ok(actor(UNNAMED));
+            if !makes_keys(self.store, output)? {
+                return Ok(Worker::Nobody);
+            }
+            match self.create() {
+                Ok(Some((id, path))) => {
+                    output.note(format!(
+                        "this computer had no signing key, so one was made: {id} ({})",
+                        path.display()
+                    ));
+                    output.note_more(
+                        "this computer signs with it from now on. `avcs config actor <id>` sets \
+                         another name for this repo, `avcs config auto-key off` stops making keys",
+                    );
+                }
+                // Another process was first.
+                Ok(None) => (),
+                Err(e) => {
+                    return Ok(Worker::Unsure(vec![
+                        format!("no signing key could be made on this computer: {e}"),
+                        "make one with `avcs key provision <actor-id>`".into(),
+                    ]));
+                }
+            }
+            if let Some(id) = self.worker(None)? {
+                if let Some(key) = self.signer(&id)? {
+                    self.list_public(&id, "ai_agent", &key.private_key, false, output)?;
+                }
+                return Ok(Worker::Known(id));
+            }
+        }
+        let held = listed(&self.machine)?;
+        Ok(Worker::Unsure(vec![
+            format!(
+                "this computer has {} signing keys, and which one to use here is not set",
+                held.len()
+            ),
+            format!(
+                "choose one with `avcs config actor <id>`, or once with AVCS_ACTOR=<id>: {}",
+                held.join(", ")
+            ),
+        ]))
+    }
+
+    /// Make a key for this device, unless it has one by now.
+    fn create(&self) -> Result<Option<(String, PathBuf)>, CliError> {
+        let lock = self.machine.lock()?;
+        if !listed(&self.machine)?.is_empty() {
+            return Ok(None);
+        }
+        let key = KeyFile::automatic()?;
+        if !lock.is_held() {
+            return Err(CliError::told("another process took over"));
+        }
+        let path = self.machine.save_new(&key)?;
+        Ok(path.map(|path| (key.actor_id, path)))
+    }
+
+    /// Who wrote what is committed, with the name and the address that are set for them. If nobody
+    /// is named and only the store has keys, it is an error: they do not sign, and what is written
+    /// would silently be nobody's. If it cannot be told who works here, also returns why, and what
+    /// to do.
+    pub fn author(
+        &self,
+        named: Option<&str>,
+        output: &mut Output,
+    ) -> Result<(Actor, Vec<String>), CliError> {
+        let id = match self.who_or_create(named, output)? {
+            Worker::Known(id) => id,
+            Worker::Nobody => return Ok((actor(UNNAMED), Vec::new())),
+            Worker::Unsure(why) => return Ok((actor(UNNAMED), why)),
         };
         let config = config_of(self.store)?;
         let set = |variable: &str, key: &str| {
@@ -118,11 +244,12 @@ impl<'s> Keys<'s> {
             let known = known.or_else(|| config.get(key)?.as_str().map(str::to_owned));
             known.filter(|value| !value.is_empty())
         };
-        Ok(Actor {
+        let author = Actor {
             name: set("AVCS_AUTHOR_NAME", "authorName"),
             email: set("AVCS_AUTHOR_EMAIL", "authorEmail"),
             ..actor(&id)
-        })
+        };
+        Ok((author, Vec::new()))
     }
 
     /// What to sign as `id` with: the key that this device holds for them. It is an error if the store
@@ -171,7 +298,7 @@ impl<'s> Keys<'s> {
         if !self.machine.is_taken(id)? || held(&self.machine, id)?.is_some() {
             return Ok(());
         }
-        Err(CliError::Lines(vec![
+        Err(CliError::Signer(vec![
             format!(
                 "{} is there for a key of {id}, but cannot be read as one, and nothing was done",
                 path.display()
@@ -192,7 +319,7 @@ impl<'s> Keys<'s> {
         };
         match fs::symlink_metadata(&file) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            found => found.map_err(CliError::at(&file))?,
+            found => found.map_err(|e| CliError::at(&file)(e).of_keys())?,
         };
         let real = |keys: &Keystore| fs::canonicalize(keys.dir()).ok();
         let is_shared = real(&self.own).is_some_and(|dir| real(&self.machine) == Some(dir));
@@ -253,7 +380,7 @@ impl<'s> Keys<'s> {
                 ));
             }
         }
-        CliError::Lines(lines)
+        CliError::Signer(lines)
     }
 
     /// How to use the key in `file` for this store only, next to the one that this device holds for
@@ -305,6 +432,7 @@ impl<'s> Keys<'s> {
             actor_id: id.to_owned(),
             private_key: private_key.clone(),
             actor_kind: Some(kind.to_owned()),
+            auto: false,
         })?;
         if made.is_none() {
             return Err(CliError::told(format!(
@@ -498,6 +626,8 @@ impl Keys<'_> {
             actor_id: id.to_owned(),
             private_key: private_key.to_owned(),
             actor_kind: Some(kind.clone()),
+            // What a file from elsewhere says of that does not count here.
+            auto: false,
         };
         let path = to.path(id)?;
         // One that cannot even be read is another one.

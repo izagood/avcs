@@ -49,12 +49,13 @@ pub fn signer(
     }
     let id = &actor.id;
     // A membership only has a name. What the caller says of its kind is not to be relied on.
-    let is_person = actor.kind == ActorKind::Human || is_listed_as_person(store, id)?;
-    if is_person || !is_automatic(id) {
+    let is_made = host.is_automatic(store, id)?;
+    let is_person = actor.kind == ActorKind::Human || may_be_person(store, id, is_made)?;
+    if is_person {
         return Err(format!(
             "nothing was written: this repository has members, and {id} is a person or does not say \
-             otherwise. Tools only sign for an agent (ai:… or ai_agent:…) or for CI (ci:… or \
-             ci_bot:…); a person uses the avcs command line"
+             otherwise. Tools only sign for an agent (ai:… or ai_agent:…, or the agent:… of a key that \
+             avcs made on this device) or for CI (ci:… or ci_bot:…); a person uses the avcs command line"
         ));
     }
     // What CI says counts for more than what an agent does.
@@ -77,7 +78,7 @@ pub fn signer(
         .iter()
         .filter(|m| m.root.is_some() && m.key == Some(key));
     for member in same {
-        if is_listed_as_person(store, &member.actor)? {
+        if may_be_person(store, &member.actor, is_made && member.actor == *id)? {
             return Err(format!(
                 "nothing was written: the key of {id} is also that of {}, who may be a person",
                 member.actor
@@ -107,10 +108,11 @@ fn is_ci(id: &str) -> bool {
     id.starts_with("ci:") || id.starts_with("ci_bot:")
 }
 
-/// Whether the store lists the key of `id` as that of a person. Anybody may have written that, so it
-/// is only a reason not to sign.
-fn is_listed_as_person(store: &ObjectStore, id: &str) -> Result<bool, Failure> {
-    if !is_automatic(id) {
+/// Whether `id` is no name of an agent or CI, or the store lists its key as that of a person. Anybody
+/// may have written that, so it is only a reason not to sign. `is_made` says that avcs made the key
+/// of `id` by itself, so that it is the name of an agent.
+fn may_be_person(store: &ObjectStore, id: &str, is_made: bool) -> Result<bool, Failure> {
+    if !is_made && !is_automatic(id) {
         return Ok(true);
     }
     // A name that cannot be that of a file has no key either.

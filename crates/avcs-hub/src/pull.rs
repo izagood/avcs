@@ -25,6 +25,11 @@ const PENDING: &str = "hub-pending.json";
 const DUE: &str = "redactions-due";
 /// If more is missing, the hub is read from the same place again instead.
 const MOST_PENDING: usize = 10_000;
+/// How many oids are kept in mind to bring waiting records into order, for all of them together.
+const MOST_NEEDS: usize = 1_000_000;
+/// How many times as many records may be asked for once more in one pull as were asked for at first.
+/// From a hub that keeps to the order of a request each is once, and again if a key was replaced.
+const MOST_AGAIN: usize = 4;
 /// The set of landed workspaces: a blob with their names.
 pub(crate) const LANDED: &str = "workspaces.landed";
 /// What counts only with the signature of who made it, and may come again with a better one.
@@ -524,8 +529,18 @@ struct Fetch<'a> {
     /// The records that came since the last time [`get_all`](Self::get_all) asked, and that others
     /// are checked with.
     keys_came: HashSet<String>,
+    /// Whether one of those was here already, and now is a better copy. What waits may need it by way
+    /// of others that are here, so it cannot be told which of them that helps.
+    key_replaced: bool,
     /// The records that came before the one that it takes to check them.
     waiting: BTreeMap<String, Waits>,
+    /// How many oids are in the `needs` of those, and how many may be.
+    needs: usize,
+    most_needs: usize,
+    /// How many objects [`get_all`](Self::get_all) was to get, and how many of them it asked for once
+    /// more because they waited.
+    asked: usize,
+    asked_again: usize,
     /// What was asked for and did not come, or not in a form that can be stored.
     lacking: BTreeSet<String>,
     came: Came,
@@ -535,7 +550,8 @@ struct Fetch<'a> {
 struct Waits {
     /// The record that was found to be missing.
     key: String,
-    /// All that it refers to and that it may be checked with.
+    /// All that it refers to and that it may be checked with. Nothing if that is too much to keep:
+    /// then it is asked for without regard to its place.
     needs: Vec<String>,
 }
 
@@ -577,7 +593,12 @@ impl<'a> Fetch<'a> {
             at_once: at_once.max(1),
             members_came: false,
             keys_came: HashSet::new(),
+            key_replaced: false,
             waiting: BTreeMap::new(),
+            needs: 0,
+            most_needs: MOST_NEEDS,
+            asked: 0,
+            asked_again: 0,
             lacking: BTreeSet::new(),
             came: Came::default(),
         }
@@ -586,8 +607,10 @@ impl<'a> Fetch<'a> {
     /// Get `wanted`, and then those again that could not be checked, if what they waited for came.
     ///
     /// Only what came tells what a record needs. So the second time each is asked for after those
-    /// that it needs, and there is a third time only if the hub gives them in another order.
+    /// that it needs, and there is a third time only if the hub gives them in another order. After
+    /// [`MOST_AGAIN`] the rest is left waiting, for the next pull.
     fn get_all(&mut self, mut wanted: Vec<String>) -> Result<(), HubError> {
+        self.asked += wanted.len();
         while !wanted.is_empty() {
             // Memberships decide which copy of the rest is the better one.
             wanted.sort_by_key(|oid| match type_of(oid) {
@@ -597,26 +620,36 @@ impl<'a> Fetch<'a> {
                 _ => 2,
             });
             self.keys_came.clear();
+            self.key_replaced = false;
             self.get(wanted)?;
             wanted = self.ready()?;
+            self.asked_again += wanted.len();
+            if self.asked_again > self.asked.saturating_mul(MOST_AGAIN) {
+                break;
+            }
         }
         Ok(())
     }
 
     /// Those of the waiting records that can be stored now, as far as can be told: what they wait
-    /// for came after them, or is one of these itself. Each comes after those that it needs.
+    /// for came after them, or is one of these itself. If a better copy came of one that was here,
+    /// all of them. Each comes after those that it needs.
     fn ready(&self) -> Result<Vec<String>, HubError> {
-        let mut waiters: HashMap<&str, Vec<&str>> = HashMap::new();
-        for (oid, waits) in &self.waiting {
-            waiters.entry(&waits.key).or_default().push(oid);
-        }
-        let mut came: Vec<&str> = self.keys_came.iter().map(String::as_str).collect();
-        let mut ready = Vec::new();
-        while let Some(key) = came.pop() {
-            // Each waits for one, so none is found twice.
-            let found = waiters.remove(key).unwrap_or_default();
-            ready.extend(found.iter().map(|oid| (*oid).to_owned()));
-            came.extend(found);
+        let mut ready: Vec<String> = Vec::new();
+        if self.key_replaced {
+            ready.extend(self.waiting.keys().cloned());
+        } else {
+            let mut waiters: HashMap<&str, Vec<&str>> = HashMap::new();
+            for (oid, waits) in &self.waiting {
+                waiters.entry(&waits.key).or_default().push(oid);
+            }
+            let mut came: Vec<&str> = self.keys_came.iter().map(String::as_str).collect();
+            while let Some(key) = came.pop() {
+                // Each waits for one, so none is found twice.
+                let found = waiters.remove(key).unwrap_or_default();
+                ready.extend(found.iter().map(|oid| (*oid).to_owned()));
+                came.extend(found);
+            }
         }
         let places = places_of_keys(&ready, |oid| {
             let waits = self.waiting.get(oid);
@@ -736,11 +769,17 @@ impl<'a> Fetch<'a> {
         let puts = self.store.put_many(&good)?;
         let mut index = Vec::new();
         for (obj, put) in good.iter().zip(&puts) {
-            self.waiting.remove(&put.oid);
+            if let Some(waits) = self.waiting.remove(&put.oid) {
+                self.needs -= waits.needs.len();
+            }
             match &put.refused {
                 None => {}
                 Some(Refusal::Missing(key)) => {
-                    let (key, needs) = (key.clone(), keys_in_refs(obj));
+                    let (key, mut needs) = (key.clone(), keys_in_refs(obj));
+                    if self.needs + needs.len() > self.most_needs {
+                        needs = Vec::new();
+                    }
+                    self.needs += needs.len();
                     self.waiting.insert(put.oid.clone(), Waits { key, needs });
                     continue;
                 }
@@ -761,6 +800,7 @@ impl<'a> Fetch<'a> {
             self.members_came |= kind == "membership" && is_new;
             if is_used_to_check(kind) && is_new {
                 self.keys_came.insert(put.oid.clone());
+                self.key_replaced |= put.replaced;
             }
             if kind == "operation" {
                 let lamport = obj.get("lamport").and_then(Value::as_int).unwrap_or(0);
@@ -786,4 +826,80 @@ fn keys(obj: &Value) -> Vec<String> {
         _ => None,
     };
     op.and_then(|op| keys_of(&op).ok()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use avcs_core::compute_digest;
+    use avcs_core::identity::{generate_keypair, sign_message};
+    use avcs_objects::record::signed_text;
+
+    use super::*;
+    use crate::Address;
+
+    /// `n` records with the key of a server, each after the one before it.
+    fn row_of_keys(n: usize) -> Vec<Value> {
+        let key = generate_keypair().unwrap();
+        let (id, commit) = ("a".repeat(32), "1".repeat(64));
+        let mut row: Vec<Value> = Vec::new();
+        while row.len() < n {
+            let mut record = json!({
+                "type": "server_key", "step": "first", "prev": null, "publicKey": key.public_key,
+                "uses": ["commit"], "serverKeyOid": null, "by": null, "nonce": id, "repoId": id,
+                "createdAt": "2026-12-29T00:00:00.000Z",
+            });
+            if let Some(prev) = row.last() {
+                let oid = prev.str_field("oid").unwrap();
+                let digest = compute_digest("server_key", prev.as_obj().unwrap()).unwrap();
+                let through = format!("commit_{}", &commit[..32]);
+                record["step"] = json!("switch");
+                record["prev"] = json!(oid);
+                record["serverKeyOid"] = json!(oid);
+                record["throughCommit"] = json!({ "oid": through, "digest": commit });
+                record["refs"] = json!({ through: commit, oid: digest });
+            }
+            let value = Value::from(record.clone());
+            let text = signed_text("server_key", value.as_obj().unwrap()).unwrap();
+            record["sig"] = json!(sign_message(&key.private_key, &text).unwrap());
+            let value = Value::from(record.clone());
+            let oid = compute_oid("server_key", value.as_obj().unwrap()).unwrap();
+            record["oid"] = json!(oid);
+            row.push(record.into());
+        }
+        row
+    }
+
+    #[test]
+    fn what_waiting_records_need_is_kept_up_to_a_limit() {
+        let dir = std::env::temp_dir().join(format!("avcs-needs-{}", std::process::id()));
+        let store = ObjectStore::new(&dir);
+        store.init().unwrap();
+        let row = row_of_keys(12);
+        let by_oid: HashMap<&str, &Value> = row
+            .iter()
+            .map(|record| (record.str_field("oid").unwrap(), record))
+            .collect();
+        let hub = Hub::new(Address::parse("http://127.0.0.1:1/a/b").unwrap(), None);
+        let mut fetch = Fetch::new(&hub, &store, true, 1);
+        fetch.most_needs = 5;
+        let mut wanted: Vec<String> = by_oid.keys().map(|oid| (*oid).to_owned()).collect();
+        // The last one first.
+        wanted.sort_by_key(|oid| std::cmp::Reverse(row.iter().position(|r| r == by_oid[&**oid])));
+        let mut most = 0;
+        while !wanted.is_empty() {
+            fetch.keys_came.clear();
+            for oid in wanted {
+                let mut open = HashSet::from([oid.clone()]);
+                fetch.take(vec![by_oid[&*oid].clone()], &mut open).unwrap();
+                let kept: usize = fetch.waiting.values().map(|w| w.needs.len()).sum();
+                assert_eq!(kept, fetch.needs);
+                most = most.max(kept);
+            }
+            wanted = fetch.ready().unwrap();
+        }
+        assert_eq!(most, 5);
+        assert_eq!((fetch.came.pulled, fetch.waiting.len()), (row.len(), 0));
+        assert_eq!(fetch.needs, 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

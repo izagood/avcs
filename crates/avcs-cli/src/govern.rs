@@ -418,7 +418,7 @@ pub fn redact(args: &Args, output: &mut Output) -> Result<(), CliError> {
         output.say(format!("  {oid}"));
     }
     output.part("It is gone from this store only. Others lose it when they get the redaction. If it was a secret, replace it: whoever had it still knows it.");
-    output.say("Files in working directories, and what git has, are as they were.");
+    output.say("Files in working directories, and what git has, are as they were. Where a file of the view still holds it, `avcs checkout --force` replaces it, and gives up every change that is not committed.");
     Ok(())
 }
 

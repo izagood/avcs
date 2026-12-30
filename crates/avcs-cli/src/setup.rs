@@ -44,6 +44,9 @@ const IGNORE_COMMITTED: &str = "\
 /// `.avcs/.gitattributes` where the history is committed to git.
 const ATTRIBUTES: &str = "objects/** -diff -merge\noplog -diff\nobjlog -diff\n";
 
+/// Whether keys are made by themselves: `on` or `off`.
+const AUTO_KEY: &str = "autoKey";
+
 type Config = Map<String, Json>;
 
 /// The settings of the repo. What cannot be read counts as none.
@@ -62,6 +65,27 @@ fn setting(store: &ObjectStore, key: &str) -> Result<Option<String>, CliError> {
 /// The actor that is set as the one who works here.
 pub fn configured_actor(store: &ObjectStore) -> Result<Option<String>, CliError> {
     setting(store, "actorId")
+}
+
+/// Whether a key is made by itself where this device has none. It is unless somebody turned it off.
+/// What is neither `on` nor `off` counts as `off`, and is told.
+pub fn makes_keys(store: &ObjectStore, output: &mut Output) -> Result<bool, CliError> {
+    const VARIABLE: &str = "AVCS_AUTO_KEY";
+    let set = std::env::var_os(VARIABLE).filter(|v| !v.is_empty());
+    let (name, set) = match set {
+        Some(set) => (VARIABLE, Some(set.to_string_lossy().into_owned())),
+        None => (AUTO_KEY, setting(store, AUTO_KEY)?),
+    };
+    Ok(match set.as_deref() {
+        None | Some("on") => true,
+        Some("off") => false,
+        Some(other) => {
+            output.note(format!(
+                "{name} has to be on or off, not {other:?}, so no signing key was made"
+            ));
+            false
+        }
+    })
 }
 
 /// Set `key`, or remove it. Fails if the settings cannot be read, as writing would lose the others.
@@ -124,8 +148,9 @@ pub fn config(args: &Args, output: &mut Output) -> Result<(), CliError> {
         Some("actor" | "actorid") => "actorId",
         Some("user.name" | "author.name" | "authorname" | "name") => "authorName",
         Some("user.email" | "author.email" | "authoremail" | "email") => "authorEmail",
+        Some("auto-key" | "autokey") => AUTO_KEY,
         _ => {
-            for key in ["actorId", "authorName", "authorEmail"] {
+            for key in ["actorId", "authorName", "authorEmail", AUTO_KEY] {
                 if let Some(value) = setting(&store, key)? {
                     output.say(format!("{key} = {value}"));
                 }
@@ -141,6 +166,11 @@ pub fn config(args: &Args, output: &mut Output) -> Result<(), CliError> {
         set_config(&store, key, None)?;
         output.say(format!("unset {key}"));
     } else if let Some(value) = args.name(2) {
+        if key == AUTO_KEY && !matches!(value, "on" | "off") {
+            return Err(CliError::told(format!(
+                "auto-key is on or off, not \"{value}\""
+            )));
+        }
         set_config(&store, key, Some(value))?;
         output.say(format!("{key} = {value}"));
     } else if let Some(value) = setting(&store, key)? {

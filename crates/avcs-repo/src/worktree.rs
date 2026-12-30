@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::RepoError;
 use crate::read::{Condition, Contents, Inspection, Source, if_present, read, read_typed};
 use crate::shared::{Linked, SharedPath, link, shared_paths};
-use crate::write::{is_path, oid_of_content};
+use crate::write::{is_path, oid_of_content, oids_of_content};
 
 /// Which files the last checkout wrote, and what was in them. The reference has the same file.
 const RECORD: &str = "projection.json";
@@ -108,6 +108,9 @@ pub struct Written {
     /// Files that the last checkout wrote and are not in this view, but stay because they were
     /// changed since. Tell the user.
     pub kept: Vec<String>,
+    /// Files that still hold a content which a redaction evicted from the store since, and were left
+    /// as they are. With `force` what is in its place is written instead. Tell the user.
+    pub redacted: Vec<String>,
     /// Files of the view that were not written because they are in a shared path. Tell the user.
     pub in_shared: Vec<String>,
     /// The shared paths.
@@ -121,6 +124,9 @@ pub struct Written {
 /// file is stored if it is as the last checkout left it, or if an operation has put this very
 /// content there. Everything else in the directory is left alone, also what is in a shared path. Each
 /// of these is put there if nothing is.
+///
+/// A file may still hold a content that a redaction evicted. It is only replaced if `force` is set,
+/// since it may be the last copy.
 pub fn check_out(
     store: &ObjectStore,
     dir: &Path,
@@ -148,7 +154,7 @@ pub fn check_out(
     to.leaving.clear();
     let shared = std::mem::take(&mut to.shared);
     let mut written = to.write_all()?;
-    let there: HashSet<&String> = written.files.iter().collect();
+    let there: HashSet<&String> = written.files.iter().chain(&written.redacted).collect();
     next.files.retain(|path, _| there.contains(path));
     next.before.clear();
     let absent = [
@@ -329,6 +335,27 @@ impl<'a> Tree<'a> {
         }
     }
 
+    /// Whether a redaction put something else in place of `content`, which [is
+    /// wanted](Self::is_wanted) at `path`. `named` has the blobs that [redactions name](named).
+    pub fn is_redacted(
+        &self,
+        path: &str,
+        content: &[u8],
+        named: &HashSet<String>,
+    ) -> Result<bool, CheckoutError> {
+        let oid = match self.merged(path) {
+            Some(SynthBlob::Merged(_)) => return Ok(false),
+            Some(SynthBlob::Same(oid)) => oid,
+            None => self.oid(path),
+        };
+        // Nothing has to be read again for the other files.
+        if named.is_empty() || !oids_of_content(content)?.iter().any(|o| named.contains(o)) {
+            return Ok(false);
+        }
+        // What is damaged, missing or evicted by an undo cannot be written in place of the file.
+        Ok(self.stored(path, oid).is_ok_and(|there| there != content))
+    }
+
     /// Whether `content` is what `oid` stands for, or was put in place of it, at `path`.
     pub fn is_content(&self, path: &str, oid: &str, content: &[u8]) -> bool {
         // What is not the content of its oid was put in place of it, or cannot be told.
@@ -377,6 +404,21 @@ impl<'a> Tree<'a> {
         }
         Ok(Contents::default().content(source, oid)?)
     }
+}
+
+/// The blobs that a redaction in `store` names, whether it counts or not.
+fn named(store: &ObjectStore) -> Result<HashSet<String>, CheckoutError> {
+    let source = Source::new(store);
+    let mut named = HashSet::new();
+    for oid in source.oids("redaction")? {
+        // What cannot be read has evicted nothing that could be told from damage.
+        if let Ok(Some(redaction)) = if_present(read(source, &oid))
+            && let Some(blob) = redaction.str_field("blobOid")
+        {
+            named.insert(blob.to_owned());
+        }
+    }
+    Ok(named)
 }
 
 struct Target<'a> {
@@ -436,6 +478,7 @@ impl<'a> Target<'a> {
         let is_known: HashSet<&String> = known.into_iter().collect();
         let (first, then): (Vec<&String>, _) = own.into_iter().partition(|p| is_known.contains(p));
         let (mut changed, mut blocked) = (Vec::new(), Vec::new());
+        let named = named(self.tree.store)?;
         for path in first.into_iter().chain(then) {
             if !is_safe(path) {
                 self.written.unsafe_paths.push(path.clone());
@@ -469,10 +512,16 @@ impl<'a> Target<'a> {
             if found.is_file() {
                 let content = fs::read(&full).map_err(at(&full))?;
                 if self.tree.is_wanted(path, &content)? {
-                    self.written.files.push(path.clone());
-                    continue;
-                }
-                if !force
+                    let is_redacted = self.tree.is_redacted(path, &content, &named)?;
+                    if !is_redacted || !force {
+                        let to = match is_redacted {
+                            true => &mut self.written.redacted,
+                            false => &mut self.written.files,
+                        };
+                        to.push(path.clone());
+                        continue;
+                    }
+                } else if !force
                     && !self.is_left(record, path, &content)
                     && !self.is_stored(path, &content)?
                 {
@@ -669,6 +718,7 @@ impl<'a> Target<'a> {
             &mut all.unsafe_paths,
             &mut all.same_place,
             &mut all.kept,
+            &mut all.redacted,
         ] {
             paths.sort();
         }

@@ -1,0 +1,19 @@
+[package]
+name = "avcs-checks"
+description = "AVCS checks: read avcs-ci.yml, and the check for repositories of notes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[dependencies]
+pulldown-cmark = { workspace = true }
+saphyr-parser = { workspace = true }
+thiserror = { workspace = true }

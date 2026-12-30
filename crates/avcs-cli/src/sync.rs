@@ -195,7 +195,7 @@ pub fn git_sync(args: &Args, output: &mut Output) -> Result<(), CliError> {
     let message = message.ok_or_else(|| {
         CliError::told("usage: avcs git-sync -m <message> [--commit] [--author <id>] [--line <line>] [--intent <oid>] [--no-add]")
     })?;
-    let by = By::of(&store, args.needed_value("--author")?)?;
+    let by = By::of(&store, args.needed_value("--author")?, output)?;
     let scope = scope_of(&store, &dir, args.needed_value("--line")?)?;
     let intent = intent_of(args)?;
     let sync = Sync {

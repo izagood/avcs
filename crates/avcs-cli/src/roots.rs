@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use avcs_core::identity::PublicKey;
-use avcs_core::{base64, sha256_hex};
+use avcs_core::sha256_hex;
 use avcs_store::ObjectStore;
 use avcs_store::keystore::config_home;
 
@@ -22,12 +22,9 @@ use crate::error::CliError;
 pub struct Root(pub PublicKey);
 
 impl Root {
-    /// The SHA-256 of the key's DER, in hex: what
-    /// `openssl pkey -pubin -outform DER | shasum -a 256` says.
+    /// See [`PublicKey::fingerprint`].
     pub fn fingerprint(&self) -> String {
-        let pem = self.0.to_pem();
-        let body: String = pem.lines().filter(|l| !l.starts_with('-')).collect();
-        sha256_hex(base64::decode_lenient(&body))
+        self.0.fingerprint()
     }
 }
 
@@ -50,6 +47,10 @@ impl Roots {
     /// The registered roots, the one added last first. A file that is not a key is an error:
     /// going on without it would drop what only that root vouches for.
     pub fn list(&self) -> Result<Vec<Root>, CliError> {
+        self.read().map_err(CliError::of_keys)
+    }
+
+    fn read(&self) -> Result<Vec<Root>, CliError> {
         let entries = match fs::read_dir(&self.dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),

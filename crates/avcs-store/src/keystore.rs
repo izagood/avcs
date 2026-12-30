@@ -7,11 +7,13 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use avcs_core::identity::{PublicKey, generate_keypair, public_key_from_private};
 use serde::{Deserialize, Serialize};
 
 use crate::StoreError;
 use crate::error::AtPath;
 use crate::fsio::{Durability, Staged, is_taken, names, read_opt};
+use crate::lock::{LockGuard, LockOptions, acquire};
 
 /// A key file.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +27,37 @@ pub struct KeyFile {
     /// `human`, `ai_agent` or `ci_bot`; absent in older files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor_kind: Option<String>,
+    /// Whether avcs made this key by itself, as nobody had one here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto: bool,
+}
+
+impl KeyFile {
+    /// A new key for whoever works on this device. Its name is `agent:` and the start of the
+    /// [fingerprint](PublicKey::fingerprint) of its public half.
+    pub fn automatic() -> Result<Self, StoreError> {
+        let pair = generate_keypair()?;
+        Ok(Self {
+            actor_id: automatic_name(&PublicKey::from_pem(&pair.public_key)?),
+            private_key: pair.private_key,
+            actor_kind: Some("ai_agent".into()),
+            auto: true,
+        })
+    }
+
+    /// Whether avcs made this key by itself, and it is called what it has to be called then.
+    fn is_automatic(&self, file: &str) -> bool {
+        let public = || {
+            let pem = public_key_from_private(&self.private_key).ok()?;
+            PublicKey::from_pem(&pem).ok()
+        };
+        let name = |key: PublicKey| automatic_name(&key);
+        self.auto && self.actor_id == file && public().map(name).as_deref() == Some(file)
+    }
+}
+
+fn automatic_name(key: &PublicKey) -> String {
+    format!("agent:{}", &key.fingerprint()[..8])
 }
 
 impl fmt::Debug for KeyFile {
@@ -33,6 +66,7 @@ impl fmt::Debug for KeyFile {
         f.debug_struct("KeyFile")
             .field("actor_id", &self.actor_id)
             .field("actor_kind", &self.actor_kind)
+            .field("auto", &self.auto)
             .finish_non_exhaustive()
     }
 }
@@ -150,6 +184,17 @@ impl Keystore {
         Ok(read_opt(&self.path(actor_id)?)?
             .and_then(|raw| serde_json::from_slice::<KeyFile>(&raw).ok())
             .filter(|k| !k.private_key.is_empty()))
+    }
+
+    /// Whether the key held for `actor_id` is one that avcs made by itself.
+    pub fn is_automatic(&self, actor_id: &str) -> Result<bool, StoreError> {
+        let key = self.load(actor_id)?;
+        Ok(key.is_some_and(|key| key.is_automatic(actor_id)))
+    }
+
+    /// Hold the lock on making a key by itself, so that only one is made.
+    pub fn lock(&self) -> Result<LockGuard, StoreError> {
+        acquire(&self.home.join("locks"), "key", &LockOptions::default())
     }
 
     /// Actor ids this machine can sign as. Never key material.

@@ -9,6 +9,7 @@
 //! from a newer version does not silently drop them.
 #![allow(missing_docs)] // see above: one description per field, not two that can drift
 
+pub mod chain;
 mod new;
 pub mod record;
 pub mod relations;

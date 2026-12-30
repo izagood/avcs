@@ -18,5 +18,6 @@ avcs-objects = { workspace = true }
 avcs-reducer = { workspace = true }
 avcs-repo = { workspace = true }
 avcs-store = { workspace = true }
+getrandom = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
