@@ -68,6 +68,18 @@ fn signed(mut value: Value, by: u8) -> Value {
     value
 }
 
+/// `value` signed by the computer that its `by` names.
+fn signed_by_its(value: Value) -> Value {
+    let by = value.str_field("by").unwrap();
+    let by = (1..=9).find(|byte| public(*byte) == by).unwrap();
+    signed(value, by)
+}
+
+/// The key `key` as it is in JSON.
+fn quoted(key: &str) -> String {
+    format!("\"{}\"", key.replace('\n', "\\n"))
+}
+
 const TIME: &str = r#""createdAt":"2026-12-29T00:00:00.000Z""#;
 
 /// 32 digits that are the same for the same name.
@@ -83,7 +95,7 @@ fn record(text: &str, named: &[&Value], by: u8) -> Value {
 
 fn unsigned(text: &str, named: &[&Value]) -> Value {
     let mut text = text.to_owned();
-    for byte in 1..=5 {
+    for byte in 1..=9 {
         text = text.replace(&format!("KEY{byte}"), &public(byte).replace("\n", "\\n"));
     }
     let text = text.replace("$x", &id("x")).replace("#x", &sha256_hex("x"));
@@ -194,14 +206,16 @@ impl Store {
         );
         let mut change = unsigned(&text, &[prev]);
         put(&mut change, "change.");
-        let change = signed(change, COMPUTER);
+        let change = signed_by_its(change);
         let text = format!(
             r##"{{"type":"verification","changeOid":"{}","verdict":"ok","note":"","testReasons":[],
             "conversation":{{"id":"x","tool":"x","source":"call"}},"salt":"$x","by":"KEY1",
             "repoId":"$x",{TIME}}}"##,
             oid_of(&change)
         );
-        let verification = record(&text, &[&change], COMPUTER);
+        let mut verification = unsigned(&text, &[&change]);
+        put(&mut verification, "verification.");
+        let verification = signed_by_its(verification);
         let text = format!(
             r##"{{"type":"test_run","baseCommit":"{before}","changes":["{}"],"treeOid":"tree_$x","treeDigest":"#x",
             "purpose":"land","scope":"all","result":"pass","jobs":[{{"name":"a","runner":"KEY3","runnerOwner":"server","inputsDigest":null,"reusedFrom":null,"runsOn":null,
@@ -471,6 +485,15 @@ fn a_new_key_signs_from_the_commit_that_switches_to_it() {
 }
 
 #[test]
+fn a_key_that_was_not_announced_is_not_switched_to() {
+    let (store, key, first, mut chain) = begun();
+    // Not even the one that the server has.
+    let switch = store.switch(&key, &key, &first, "KEY2");
+    let one = store.commit(&first, &switch, &[&switch], &[]);
+    assert_wrong_as(store.next(&mut chain, &one), "is not what was announced");
+}
+
+#[test]
 fn only_what_was_announced_is_withdrawn() {
     let (store, key, first, mut chain) = begun();
     let withdraw = |prev: &Value, key: &Value, by: u8| {
@@ -584,7 +607,8 @@ fn the_key_that_the_server_has_then_signs_what_is_in_auth() {
             let two = store.commit(&one, &new, &auth, &[]);
             let found = store.next(&mut chain.clone(), &two);
             match is_right {
-                true => assert_eq!(found, Ok(()), "{kind}"),
+                // The owner approved it, and this version does not follow that.
+                true => assert_eq!(found, Err(Stop::Newer(vec!["approvals".into()])), "{kind}"),
                 false => assert_wrong_as(found, why),
             }
         }
@@ -1080,9 +1104,14 @@ impl Store {
     /// The first keys of the owner, who accepted the repository at the commit `at` with the key
     /// `accepted`. The server signed them with `key`.
     fn accept(&self, at: &Value, accepted: &Value, key: &Value) -> Value {
+        self.accept_with(at, accepted, key, "\"KEY1\"")
+    }
+
+    /// As [`Self::accept`], with the `computers` in it.
+    fn accept_with(&self, at: &Value, accepted: &Value, key: &Value, computers: &str) -> Value {
         let list = self.list(&[OTHER, ROOT]);
         let params = format!(
-            r#"{{"commit":{{"oid":"{}","digest":"{}"}},"serverKeyOid":"{}","computers":[]}}"#,
+            r#"{{"commit":{{"oid":"{}","digest":"{}"}},"serverKeyOid":"{}","computers":[{computers}]}}"#,
             oid_of(at),
             digest_of(at),
             oid_of(accepted)
@@ -1109,7 +1138,7 @@ fn an_owner_goes_back_only_to_the_list_that_was_left() {
     );
     let accept_at = |server_key: &str, (oid, digest): (String, String)| {
         let params = format!(
-            r#"{{"commit":{{"oid":"{oid}","digest":"{digest}"}},"serverKeyOid":"{server_key}","computers":[]}}"#
+            r#"{{"commit":{{"oid":"{oid}","digest":"{digest}"}},"serverKeyOid":"{server_key}","computers":["KEY1"]}}"#
         );
         let mut request = store.request("accept", r#"{"repoId":"$x"}"#, Some(&list), &params);
         map(at(&mut request, "refs")).insert(oid, digest.into());
@@ -1213,4 +1242,475 @@ fn an_owner_goes_back_only_to_the_list_that_was_left() {
         store.next(&mut chain, &three),
         Err(Stop::Missing(vec![oid_of(&right)]))
     );
+}
+
+const A: u8 = 6;
+const B: u8 = 7;
+const C: u8 = 8;
+const D: u8 = 9;
+
+/// A chain to which computers are let in. Each step is a commit of its own.
+struct Computers {
+    store: Store,
+    key: Value,
+    last: Value,
+    chain: Chain,
+    made: u32,
+}
+
+impl Computers {
+    fn new() -> Self {
+        let (store, key, last, chain) = begun();
+        Self {
+            store,
+            key,
+            last,
+            chain,
+            made: 0,
+        }
+    }
+
+    /// A grant by the computer `by` for the key `of`, with `can` and more fields in `also`.
+    fn grant(&mut self, by: u8, of: u8, can: &str, parent: Option<&Value>, also: &str) -> Value {
+        let parent_oid = parent.map_or("null".to_owned(), |its| format!("\"{}\"", oid_of(its)));
+        let text = format!(
+            r#"{{"type":"grant","key":"KEY{of}","can":{can},"parent":{parent_oid},{also}"by":"KEY{by}","serverKeyOid":null"#
+        );
+        self.make(&text, &parent.into_iter().collect::<Vec<_>>(), by)
+    }
+
+    /// As [`Self::grant`], in the place of `before`.
+    fn change(&mut self, by: u8, before: &Value, can: &str, also: &str) -> Value {
+        let key = before.str_field("key").unwrap();
+        let of = (1..=9).find(|byte| public(*byte) == key).unwrap();
+        let parent = before.str_field("parent");
+        let parent_oid = parent.map_or("null".to_owned(), |oid| format!("\"{oid}\""));
+        let text = format!(
+            r#"{{"type":"grant","key":"KEY{of}","can":{can},"parent":{parent_oid},"replaces":"{}",{also}"by":"KEY{by}","serverKeyOid":null"#,
+            oid_of(before)
+        );
+        let parent = parent.map(|oid| self.store.0.borrow()[oid].clone());
+        let named: Vec<&Value> = parent.iter().chain([before]).collect();
+        self.make(&text, &named, by)
+    }
+
+    fn revoke(&mut self, by: u8, mode: &str, target: &str, also: &str) -> Value {
+        let text = format!(
+            r#"{{"type":"revoke","target":{target},"mode":"{mode}",{also}"by":"KEY{by}","serverKeyOid":null"#
+        );
+        self.make(&text, &[], by)
+    }
+
+    fn end(&mut self, by: u8, mode: &str, of: u8) -> Value {
+        self.revoke(by, mode, &format!(r#"{{"keys":["KEY{of}"]}}"#), "")
+    }
+
+    fn make(&mut self, text: &str, named: &[&Value], by: u8) -> Value {
+        self.made += 1;
+        let nonce = id(&self.made.to_string());
+        let text = format!(r#"{text},"nonce":"{nonce}","repoId":"$x",{TIME}}}"#);
+        self.store.put(record(&text, named, by))
+    }
+
+    /// Go on with a commit that has `auth`, and what `also` makes of it.
+    fn try_with(&mut self, auth: &[&Value], also: &[(&str, &str)]) -> Result<(), Stop> {
+        let commit = self.store.commit(&self.last, &self.key, auth, also);
+        self.store.next(&mut self.chain, &commit)?;
+        self.last = commit;
+        Ok(())
+    }
+
+    #[track_caller]
+    fn ok(&mut self, auth: &[&Value]) {
+        assert_eq!(self.try_with(auth, &[]), Ok(()));
+    }
+
+    #[track_caller]
+    fn wrong(&mut self, auth: &[&Value], why: &str) {
+        let found = self.try_with(auth, &[]);
+        assert_wrong_as(found, why);
+        assert_eq!(self.chain.head(), oid_of(&self.last), "it is as it was");
+    }
+
+    /// Let in A under the founder, B under A and C under B. All may do the same.
+    fn row(&mut self) -> [Value; 3] {
+        let a = self.grant(COMPUTER, A, MOST, None, "");
+        let b = self.grant(A, B, MOST, Some(&a), "");
+        let c = self.grant(B, C, MOST, Some(&b), "");
+        self.ok(&[&a, &b, &c]);
+        [a, b, c]
+    }
+
+    /// Whether the computer `of` may write in the next commit.
+    fn writes(&self, of: u8) -> bool {
+        let by = quoted(&public(of));
+        let also = [("change.by", &*by), ("verification.by", &*by)];
+        let commit = self.store.commit(&self.last, &self.key, &[], &also);
+        self.store.next(&mut self.chain.clone(), &commit).is_ok()
+    }
+
+    fn writers(&self) -> Vec<u8> {
+        [COMPUTER, A, B, C, D]
+            .into_iter()
+            .filter(|of| self.writes(*of))
+            .collect()
+    }
+}
+
+const MOST: &str = r#"["invite","read","write"]"#;
+
+#[test]
+fn only_who_may_write_then_signs_changes_and_verifications() {
+    let mut on = Computers::new();
+    let reads = on.grant(COMPUTER, A, r#"["read"]"#, None, "");
+    let by = quoted(&public(A));
+    for path in ["change.by", "verification.by"] {
+        // One that is not in, one that may only read, and one that may write from this commit on.
+        let found = on.try_with(&[], &[(path, &by)]);
+        assert_wrong_as(found, "may not write");
+        let found = on.try_with(&[&reads], &[(path, &by)]);
+        assert_wrong_as(found, "may not write");
+        let mut on = Computers::new();
+        let writes = on.grant(COMPUTER, A, MOST, None, "");
+        assert_eq!(on.try_with(&[&writes], &[(path, &by)]), Ok(()));
+        // And not any more in the commit that ends it.
+        let end = on.end(COMPUTER, "below", A);
+        assert_wrong_as(on.try_with(&[&end], &[(path, &by)]), "may not write");
+    }
+}
+
+#[test]
+fn nobody_gives_more_than_they_have() {
+    let mut on = Computers::new();
+    let a = on.grant(COMPUTER, A, r#"["invite","read"]"#, None, "");
+    let b = on.grant(COMPUTER, B, r#"["read","write"]"#, None, "");
+    let more = on.grant(A, C, r#"["read","write"]"#, Some(&a), "");
+    on.wrong(&[&more], "may not let others in");
+    on.ok(&[&a, &b]);
+    on.wrong(&[&more], "gives more");
+    let no_invite = on.grant(B, C, r#"["read"]"#, Some(&b), "");
+    on.wrong(&[&no_invite], "may not let others in");
+    for (parent, by) in [(None, A), (Some(&b), A), (Some(&a), COMPUTER)] {
+        let elsewhere = on.grant(by, C, r#"["read"]"#, parent, "");
+        on.wrong(&[&elsewhere], "the parent of");
+    }
+    let right = on.grant(A, C, r#"["read"]"#, Some(&a), "");
+    on.ok(&[&right]);
+}
+
+#[test]
+fn a_computer_that_is_in_is_not_let_in_again() {
+    let mut on = Computers::new();
+    let [a, b, _] = on.row();
+    for (by, of, parent) in [(B, A, Some(&b)), (A, A, Some(&a)), (A, COMPUTER, Some(&a))] {
+        let again = on.grant(by, of, MOST, parent, "");
+        on.wrong(&[&again], "is in already");
+    }
+    // Ended and let in anew in one commit, in this order only.
+    let end = on.end(COMPUTER, "single", A);
+    on.wrong(&[&end], "is under who made it");
+    let end = on.end(COMPUTER, "below", A);
+    let anew = on.grant(COMPUTER, A, r#"["read"]"#, None, "");
+    on.wrong(&[&anew, &end], "is in already");
+    on.ok(&[&end, &anew]);
+    assert_eq!(on.writers(), [COMPUTER]);
+    // The grants from before do not count any more.
+    let old = on.grant(A, D, r#"["read"]"#, Some(&a), "");
+    on.wrong(&[&old], "may not let others in");
+}
+
+#[test]
+fn a_computer_changes_itself_only_to_do_less() {
+    let mut on = Computers::new();
+    let until = |day: u8| format!(r#""expiresAt":"2026-12-{day}T00:00:00.000Z","#);
+    let a = on.grant(COMPUTER, A, r#"["read","write"]"#, None, &until(30));
+    on.ok(&[&a]);
+    for (can, also, why) in [
+        (MOST, until(30), "gives more"),
+        (r#"["read"]"#, until(31), "more time"),
+        (r#"["read"]"#, String::new(), "more time"),
+    ] {
+        let wrong = on.change(A, &a, can, &also);
+        on.wrong(&[&wrong], why);
+    }
+    let less = on.change(A, &a, r#"["read"]"#, &until(30));
+    on.ok(&[&less]);
+    assert_eq!(on.writers(), [COMPUTER]);
+    let not_last = on.change(COMPUTER, &a, MOST, "");
+    on.wrong(&[&not_last], "does not replace the last grant");
+    // Who is above it can let it do more.
+    let more = on.change(COMPUTER, &less, MOST, "");
+    on.ok(&[&more]);
+    assert_eq!(on.writers(), [COMPUTER, A]);
+}
+
+#[test]
+fn only_who_is_above_changes_another() {
+    let mut on = Computers::new();
+    let [a, b, _] = on.row();
+    let d = on.grant(COMPUTER, D, MOST, None, "");
+    on.ok(&[&d]);
+    for (by, of) in [(B, &a), (D, &b)] {
+        let wrong = on.change(by, of, r#"["read"]"#, "");
+        on.wrong(&[&wrong], "not under who made it");
+    }
+    // It stays where it was, and those under it too.
+    let changed = on.change(COMPUTER, &b, r#"["read"]"#, "");
+    on.ok(&[&changed]);
+    assert_eq!(on.writers(), [COMPUTER, A, C, D]);
+    let end = on.end(A, "below", B);
+    on.ok(&[&end]);
+    assert_eq!(on.writers(), [COMPUTER, A, D]);
+}
+
+#[test]
+fn an_account_is_not_changed_to_another() {
+    let mut on = Computers::new();
+    let account = |of: &str| format!(r#""account":"{}","#, id(of));
+    let a = on.grant(COMPUTER, A, MOST, None, "");
+    on.ok(&[&a]);
+    let filled = on.change(COMPUTER, &a, MOST, &account("a"));
+    on.ok(&[&filled]);
+    for also in [account("b"), String::new()] {
+        let wrong = on.change(COMPUTER, &filled, MOST, &also);
+        on.wrong(&[&wrong], "another account");
+    }
+}
+
+#[test]
+fn after_its_time_a_computer_is_in_but_may_do_nothing() {
+    let mut on = Computers::new();
+    let over = r#""expiresAt":"2026-12-29T00:00:00.000Z","#;
+    let soon = r#""expiresAt":"2026-12-29T00:00:00.001Z","#;
+    let a = on.grant(COMPUTER, A, MOST, None, over);
+    let b = on.grant(COMPUTER, B, MOST, None, soon);
+    on.ok(&[&a, &b]);
+    assert_eq!(on.writers(), [COMPUTER, B]);
+    let less = on.change(A, &a, r#"["read"]"#, over);
+    on.wrong(&[&less], "may not let others in");
+    let end = on.end(A, "single", A);
+    on.wrong(&[&end], "may not end others");
+    let again = on.grant(COMPUTER, A, MOST, None, "");
+    on.wrong(&[&again], "is in already");
+    // The time is that of the commit, so an older one stays right and a later one is not.
+    let by = quoted(&public(B));
+    let late = ("commit.createdAt", r#""2026-12-29T00:00:01.000Z""#);
+    let found = on.try_with(&[], &[("change.by", &by), late]);
+    assert_wrong_as(found, "may not write");
+}
+
+#[test]
+fn who_is_above_ends_a_computer_and_those_under_it() {
+    let mut on = Computers::new();
+    let [_, b, _] = on.row();
+    let d = on.grant(B, D, MOST, Some(&b), "");
+    on.ok(&[&d]);
+    for (by, mode, of) in [(COMPUTER, "single", B), (C, "below", B), (B, "below", B)] {
+        let wrong = on.end(by, mode, of);
+        on.wrong(&[&wrong], "under who made it");
+    }
+    let keep = |of: u8| format!(r#""keep":["KEY{of}"],"#);
+    for of in [A, B] {
+        let wrong = on.revoke(COMPUTER, "below", r#"{"keys":["KEY7"]}"#, &keep(of));
+        on.wrong(&[&wrong], "keeps one that it would not end");
+    }
+    let end = on.revoke(COMPUTER, "below", r#"{"keys":["KEY7"]}"#, &keep(D));
+    on.ok(&[&end]);
+    assert_eq!(on.writers(), [COMPUTER, A, D]);
+    // What was kept is right under who ended the others.
+    let wrong = on.end(A, "below", D);
+    on.wrong(&[&wrong], "not under who made it");
+    let gone = on.end(COMPUTER, "below", B);
+    on.wrong(&[&gone], "is not in");
+    let all = on.end(COMPUTER, "below", D);
+    on.ok(&[&all]);
+}
+
+#[test]
+fn a_computer_that_is_not_above_ends_only_that_one() {
+    let mut on = Computers::new();
+    let [_, b, _] = on.row();
+    let d = on.grant(COMPUTER, D, r#"["read","write"]"#, None, "");
+    on.ok(&[&d]);
+    let wrong = on.end(D, "single", A);
+    on.wrong(&[&wrong], "may not end others");
+    let end = on.end(C, "single", A);
+    on.ok(&[&end]);
+    assert_eq!(on.writers(), [COMPUTER, B, C, D]);
+    // B came under the founder.
+    let changed = on.change(COMPUTER, &b, r#"["read"]"#, "");
+    on.ok(&[&changed]);
+    // Each may end itself, and the founder can be ended.
+    let itself = on.end(D, "single", D);
+    let founder = on.end(C, "single", COMPUTER);
+    let c_writes = quoted(&public(C));
+    let also = [("change.by", &*c_writes), ("verification.by", &*c_writes)];
+    assert_eq!(on.try_with(&[&itself, &founder], &also), Ok(()));
+    assert_eq!(on.writers(), [C]);
+}
+
+#[test]
+fn a_whole_account_is_ended_only_if_all_accounts_are_known() {
+    let mut on = Computers::new();
+    let account = |of: &str| format!(r#""account":"{}","#, id(of));
+    let target = |keys: &str, of: &str| format!(r#"{{"keys":[{keys}],"account":"{}"}}"#, id(of));
+    let a = on.grant(COMPUTER, A, MOST, None, &account("a"));
+    let b = on.grant(COMPUTER, B, MOST, None, &account("b"));
+    let c = on.grant(B, C, MOST, Some(&b), &account("b"));
+    let of_owner = on.grant(C, D, MOST, Some(&c), &account("x"));
+    on.ok(&[&a, &b, &c, &of_owner]);
+    let mut both = [public(B), public(C)];
+    both.sort();
+    let both = both.map(|key| quoted(&key)).join(",");
+    let end = on.revoke(A, "account", &target(&both, "b"), "");
+    // Nobody owns it yet.
+    on.wrong(&[&end], "not known");
+    let mut are_in = [COMPUTER, A, B, C, D].map(public);
+    are_in.sort();
+    let are_in = are_in.map(|key| quoted(&key)).join(",");
+    let owner = on.store.accept_with(&on.last, &on.key, &on.key, &are_in);
+    on.ok(&[&owner]);
+    for (by, keys, of, why) in [
+        (COMPUTER, "\"KEY7\"", "b", "not known"),
+        (A, "\"KEY6\"", "a", "its own account"),
+        (A, "\"KEY9\"", "x", "that of the owner"),
+        (A, "\"KEY9\"", "b", "of another account"),
+        (A, "\"KEY1\"", "b", "of another account"),
+    ] {
+        let wrong = on.revoke(by, "account", &target(keys, of), "");
+        on.wrong(&[&wrong], why);
+    }
+    on.ok(&[&end]);
+    assert_eq!(on.writers(), [COMPUTER, A, D]);
+    // Both that were above it are gone, so it is under the founder.
+    let last = on.end(COMPUTER, "below", D);
+    on.ok(&[&last]);
+}
+
+#[test]
+fn an_owner_accepts_the_computers_that_were_in_at_that_commit() {
+    let mut on = Computers::new();
+    let over = r#""expiresAt":"2026-12-29T00:00:00.000Z","#;
+    let a = on.grant(COMPUTER, A, MOST, None, over);
+    on.ok(&[&a]);
+    let then = on.last.clone();
+    let b = on.grant(COMPUTER, B, MOST, None, "");
+    let end = on.end(COMPUTER, "below", A);
+    on.ok(&[&b, &end]);
+    let later = on.last.clone();
+    on.ok(&[]);
+    for (at, of, is_right) in [
+        (&then, &[COMPUTER, A][..], true),
+        (&then, &[COMPUTER], false),
+        (&then, &[COMPUTER, A, B], false),
+        (&then, &[COMPUTER, B], false),
+        (&later, &[COMPUTER, B], true),
+        (&later, &[COMPUTER, A], false),
+    ] {
+        let mut keys: Vec<String> = of.iter().map(|of| public(*of)).collect();
+        keys.sort();
+        let keys: Vec<String> = keys.into_iter().map(|key| quoted(&key)).collect();
+        let owner = on.store.accept_with(at, &on.key, &on.key, &keys.join(","));
+        let commit = on.store.commit(&on.last, &on.key, &[&owner], &[]);
+        let found = on.store.next(&mut on.chain.clone(), &commit);
+        match is_right {
+            true => assert_eq!(found, Ok(())),
+            false => assert_wrong_as(found, "accepted with other computers"),
+        }
+    }
+}
+
+#[test]
+fn only_the_first_commit_has_grants_from_before() {
+    let store = Store::default();
+    let key = first_key(Some(ROOT));
+    store.add(&key);
+    let key_oid = oid_of(&key);
+    let grant = |of: u8, by: Option<u8>| {
+        let (by_key, server) = match by {
+            Some(by) => (format!("\"KEY{by}\""), "null".to_owned()),
+            None => ("null".to_owned(), format!("\"{key_oid}\"")),
+        };
+        let text = format!(
+            r#"{{"type":"grant","key":"KEY{of}","can":{MOST},"parent":null,"by":{by_key},"serverKeyOid":{server},
+            "nonce":"$x","repoId":"$x",{TIME}}}"#
+        );
+        let named = match by {
+            Some(_) => vec![],
+            None => vec![&key],
+        };
+        store.put(record(&text, &named, by.unwrap_or(SERVER)))
+    };
+    let first = |grants: &[&Value]| {
+        let mut commit = first_commit(&key, &[ROOT]);
+        for grant in grants {
+            let text = format!(r#"{{"oid":"{}","kind":"grant"}}"#, oid_of(grant));
+            let Value::Arr(auth) = at(&mut commit, "auth") else {
+                panic!("no auth");
+            };
+            auth.push(Value::from_json(&text).unwrap());
+            map(at(&mut commit, "refs")).insert(oid_of(grant), digest_of(grant).into());
+        }
+        let text = inner_text(&commit, Inner::Founder).unwrap();
+        *at(&mut commit, "root.founderSig") = sign(COMPUTER, &text);
+        signed(commit, SERVER)
+    };
+    let known = Known {
+        rules: vec![Rule::LegacyHead],
+        ..NEW_HERE
+    };
+    let (by_server, by_root) = (grant(A, None), grant(B, Some(ROOT)));
+    for (wrong, why) in [
+        (grant(COMPUTER, None), "is in already"),
+        (grant(C, Some(OTHER)), "may not let others in"),
+    ] {
+        let found = store.begin(&first(&[&wrong]), &known).map(drop);
+        assert_wrong_as(found, why);
+    }
+    let begin = first(&[&by_server, &by_root]);
+    let mut chain = store.begin(&begin, &known).unwrap();
+    // They are beside each other, so one does not end the other as one under it.
+    for (late, why) in [
+        (grant(C, None), "no owner approved it"),
+        (grant(C, Some(ROOT)), "may not let others in"),
+    ] {
+        let one = store.commit(&begin, &key, &[&late], &[]);
+        assert_wrong_as(store.next(&mut chain, &one), why);
+    }
+    let end = |mode: &str| {
+        let text = format!(
+            r#"{{"type":"revoke","target":{{"keys":["KEY{B}"]}},"mode":"{mode}","by":"KEY{A}","serverKeyOid":null,
+            "nonce":"$x","repoId":"$x",{TIME}}}"#
+        );
+        record(&text, &[], A)
+    };
+    let one = store.commit(&begin, &key, &[&end("below")], &[]);
+    assert_wrong_as(store.next(&mut chain, &one), "not under who made it");
+    let one = store.commit(&begin, &key, &[&end("single")], &[]);
+    assert_eq!(store.next(&mut chain, &one), Ok(()));
+}
+
+#[test]
+fn a_computer_withdraws_a_key_only_if_it_may_invite() {
+    let (store, key, first, chain) = begun();
+    let announce = store.announce(&key, &key);
+    for (can, is_right) in [(MOST, true), (r#"["read","write"]"#, false)] {
+        let text = format!(
+            r#"{{"type":"grant","key":"KEY{A}","can":{can},"parent":null,"by":"KEY1","serverKeyOid":null,
+            "nonce":"$x","repoId":"$x",{TIME}}}"#
+        );
+        let grant = record(&text, &[], COMPUTER);
+        let text = format!(
+            r#"{{"type":"server_key","step":"withdraw","prev":"{}","serverKeyOid":null,"by":"KEY{A}",
+            "nonce":"$x","repoId":"$x",{TIME}}}"#,
+            oid_of(&announce)
+        );
+        let withdraw = record(&text, &[&announce], A);
+        let one = store.commit(&first, &key, &[&announce, &grant, &withdraw], &[]);
+        let found = store.next(&mut chain.clone(), &one);
+        match is_right {
+            true => assert_eq!(found, Ok(())),
+            false => assert_wrong_as(found, "may not invite"),
+        }
+    }
 }

@@ -2,16 +2,18 @@
 //!
 //! This looks at what only the chain can tell: that each commit follows the one before, that it is
 //! signed by the key that the server has then, and that the records that it refers to are those of
-//! this repository. It does not look at what comes out of the changes, at who may make them, or at
-//! how long a computer has to wait before it follows a new key or a new list of owners.
+//! this repository, and that the computers that signed the changes and what was said about them may
+//! write then. It does not look at what comes out of the changes, at who signed the operations in
+//! them, or at how long a computer has to wait before it follows a new key or a new list of owners.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::mem::take;
 use std::rc::Rc;
 
 use avcs_core::value::Map;
 use avcs_core::{Value, compute_digest, compute_oid};
 
+use crate::grants::{By, Grants};
 use crate::record::{RecordError, Rule, not_here};
 use crate::relations::{accepted_commit, check_relations, release_fits};
 use crate::verify::{
@@ -144,6 +146,14 @@ struct Place {
     server_key: String,
 }
 
+/// The computers that came in or were ended with the `auth` of one commit, by their public keys.
+#[derive(Debug, Clone)]
+struct Turnover {
+    seq: i64,
+    came: Vec<String>,
+    ended: Vec<String>,
+}
+
 /// The first commits of a repository up to one of them, which all are right.
 #[derive(Debug, Clone)]
 pub struct Chain {
@@ -160,6 +170,12 @@ pub struct Chain {
     /// The last record about such a key, which can be one that only announces another.
     last_key: String,
     owner_keys: Option<String>,
+    /// The account of the owner, if it has one.
+    owner_account: Option<String>,
+    /// The computers that are in, and what they may do.
+    grants: Rc<Grants>,
+    /// How that came to be, for whoever asks which were in at a commit. In the order of these.
+    turnovers: Vec<Turnover>,
     /// What was in the `auth` of any of them.
     auth: HashSet<String>,
     /// What was in the `changes` of any of them.
@@ -191,6 +207,12 @@ impl Chain {
             server_key: key_oid.to_owned(),
             last_key: key_oid.to_owned(),
             owner_keys: None,
+            owner_account: None,
+            grants: Rc::new(Grants::of_founder(
+                text(root, "founder").unwrap_or_default(),
+                text(root, "founderAccount"),
+            )),
+            turnovers: Vec::new(),
             auth: HashSet::new(),
             changes: HashSet::new(),
         };
@@ -257,8 +279,10 @@ impl Chain {
         // Not copied for each commit: they become large.
         let commits = take(&mut self.commits);
         let (auth, changes) = (take(&mut self.auth), take(&mut self.changes));
+        let turnovers = take(&mut self.turnovers);
         let mut next = Self {
             commits,
+            turnovers,
             auth,
             changes,
             ..self.clone()
@@ -269,6 +293,7 @@ impl Chain {
             // These change only at the end of a commit that is right.
             Err(_) => {
                 self.commits = next.commits;
+                self.turnovers = next.turnovers;
                 (self.auth, self.changes) = (next.auth, next.changes);
             }
         }
@@ -296,6 +321,8 @@ impl Chain {
 
     fn follow(&mut self, commit: &Value, map: &Map, digest: String, find: Find) -> Checked {
         let mut new = HashSet::new();
+        let before = Rc::clone(&self.grants);
+        let time = text(map, "createdAt").unwrap_or_default();
         for auth in items(map, "auth") {
             let (oid, kind) = (auth.str_field("oid"), auth.str_field("kind"));
             let (Some(oid), Some(kind)) = (oid, kind) else {
@@ -307,7 +334,7 @@ impl Chain {
             let found = self.record(map, oid, kind, find)?;
             let its = fields(&found).map_err(its_own)?;
             match kind {
-                "server_key" => self.follow_key(oid, its, find)?,
+                "server_key" => self.follow_key(oid, its, time, find)?,
                 "owner_keys" => self.follow_owner(oid, its, find)?,
                 _ => {
                     // One that a computer signed has none.
@@ -315,6 +342,7 @@ impl Chain {
                         self.check_signer(oid, its)?;
                     }
                     check_relations(&found, find).map_err(its_own)?;
+                    self.follow_grant(oid, kind, its, map)?;
                 }
             }
         }
@@ -323,7 +351,7 @@ impl Chain {
             return wrong("another key than that of the server signed it");
         }
         self.check_use(map, "commit", find)?;
-        let changes = self.check_changes(map, find)?;
+        let changes = self.check_changes(map, time, find)?;
         let seq = map.get("seq").and_then(Value::as_int).unwrap_or_default();
         self.head = oid_of(commit)?;
         self.head_digest.clone_from(&digest);
@@ -338,7 +366,71 @@ impl Chain {
         );
         self.auth.extend(new);
         self.changes.extend(changes);
+        // The founder comes in with the first one.
+        let old = match self.turnovers.is_empty() {
+            true => BTreeSet::new(),
+            false => before.keys(),
+        };
+        let now = self.grants.keys();
+        let only = |of: &BTreeSet<&str>, not: &BTreeSet<&str>| -> Vec<String> {
+            of.difference(not).map(|key| (*key).to_owned()).collect()
+        };
+        if self.turnovers.is_empty() || !Rc::ptr_eq(&before, &self.grants) {
+            let (came, ended) = (only(&now, &old), only(&old, &now));
+            self.turnovers.push(Turnover { seq, came, ended });
+        }
         Ok(())
+    }
+
+    /// The public keys of the computers that were in at the commit with this `seq`, also of those
+    /// whose time was over.
+    fn computers_at(&self, seq: i64) -> BTreeSet<&str> {
+        let mut are_in = BTreeSet::new();
+        for turnover in self.turnovers.iter().take_while(|its| its.seq <= seq) {
+            for key in &turnover.ended {
+                are_in.remove(key.as_str());
+            }
+            are_in.extend(turnover.came.iter().map(String::as_str));
+        }
+        are_in
+    }
+
+    /// A `grant` or a `revoke`, which fits what it refers to, in the `auth` of `commit`.
+    fn follow_grant(&mut self, oid: &str, kind: &str, its: &Map, commit: &Map) -> Checked {
+        if !is_null(its, "approvals") {
+            // More has to be looked at than whether the owner approved it.
+            return Err(Stop::Newer(vec!["approvals".to_owned()]));
+        }
+        let time = text(commit, "createdAt").unwrap_or_default();
+        let root = commit.get("root").and_then(Value::as_obj);
+        let older = root.map_or(&[][..], |root| items(root, "legacyRoots"));
+        let by = match text(its, "by") {
+            Some(by) if !older.iter().any(|root| root.as_str() == Some(by)) => By::Computer(by),
+            None if root.is_none() => {
+                return wrong(format!("{oid} is by the server, and no owner approved it"));
+            }
+            _ => By::Before,
+        };
+        let grants = Rc::make_mut(&mut self.grants);
+        match (kind, by) {
+            ("grant", by) => grants.grant(oid, its, by, time),
+            (_, By::Computer(by)) => {
+                grants.revoke(oid, its, by, self.owner_account.as_deref(), time)
+            }
+            (_, By::Before) => Err(format!("{oid} ends a computer before there are any")),
+        }
+        .map_err(Stop::Wrong)
+    }
+
+    /// Whether the computer that signed `found` may do `what` in a commit that was made at `time`.
+    fn check_may(&self, oid: &str, found: &Map, what: &str, time: &str) -> Checked {
+        match self
+            .grants
+            .may(text(found, "by").unwrap_or_default(), what, time)
+        {
+            true => Ok(()),
+            false => wrong(format!("{oid} is by a computer that may not {what} then")),
+        }
     }
 
     /// Whether the key of the server, which `map` is signed with, is for a `what`.
@@ -357,7 +449,7 @@ impl Chain {
         refers_to(map, oid, place.map(|place| place.digest.as_str()))
     }
 
-    fn follow_key(&mut self, oid: &str, key: &Map, find: Find) -> Checked {
+    fn follow_key(&mut self, oid: &str, key: &Map, time: &str, find: Find) -> Checked {
         let step = text(key, "step").unwrap_or_default();
         if step == "first" {
             return match oid == self.server_key && self.commits.is_empty() {
@@ -370,6 +462,10 @@ impl Chain {
         }
         if !is_null(key, "serverKeyOid") && text(key, "serverKeyOid") != Some(&self.server_key) {
             return wrong(format!("{oid} is not signed by the key of the server"));
+        }
+        // Of these only a withdraw can be by a computer.
+        if !is_null(key, "by") {
+            self.check_may(oid, key, "invite", time)?;
         }
         // The last key if that was only announced.
         let announced = || {
@@ -445,14 +541,27 @@ impl Chain {
                     "{oid} was accepted with another key than that of the server at that commit"
                 ));
             }
+            // Those that came since then do not matter: the owner sees them as they come.
+            let its: BTreeSet<&str> = accepted.computers.iter().map(String::as_str).collect();
+            if its != self.computers_at(place.seq) {
+                return wrong(format!(
+                    "{oid} was accepted with other computers than were in at that commit"
+                ));
+            }
         }
+        let list_oid = oid_in(keys, "listOid", "owner_list").map_err(its_own)?;
+        let list = look_up(keys, list_oid, "owner_list", find).map_err(its_own)?;
+        let account = list
+            .get("scope")
+            .and_then(|scope| scope.str_field("account"));
+        self.owner_account = account.map(str::to_owned);
         self.owner_keys = Some(oid.to_owned());
         Ok(())
     }
 
     /// The changes, what was said about them, and that they were tested together. Gives the oids of
     /// the changes.
-    fn check_changes(&self, map: &Map, find: Find) -> Result<HashSet<String>, Stop> {
+    fn check_changes(&self, map: &Map, time: &str, find: Find) -> Result<HashSet<String>, Stop> {
         let oids = |name| items(map, name).iter().filter_map(Value::as_str);
         let refs = map.get("refs").and_then(Value::as_obj);
         // Whether `of` and the commit mean the same record.
@@ -467,6 +576,7 @@ impl Chain {
             }
             let found = self.record(map, oid, "change", find)?;
             let change = fields(&found).map_err(its_own)?;
+            self.check_may(oid, change, "write", time)?;
             if text(change, "view") != Some(&self.view) {
                 return wrong(format!("{oid} is for another view"));
             }
@@ -486,6 +596,7 @@ impl Chain {
         for oid in oids("verifications") {
             let found = self.record(map, oid, "verification", find)?;
             let found = fields(&found).map_err(its_own)?;
+            self.check_may(oid, found, "write", time)?;
             let of = about(oid, found)?;
             if text(found, "verdict") == Some("ok") {
                 verified.insert(of);

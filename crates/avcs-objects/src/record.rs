@@ -475,7 +475,8 @@ const GIT_IMPORT_FIELDS: &[Field] = &[
     Field("nonce", Hex32, REQUIRED),
 ];
 
-const CAN: &[&str] = &[
+/// All that a computer can be let do.
+pub(crate) const CAN: &[&str] = &[
     "read",
     "write",
     "invite",
