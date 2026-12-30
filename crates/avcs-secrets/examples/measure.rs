@@ -40,6 +40,7 @@ fn miss() {
     const BASE64: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/";
     const SIGNS: &[u8] =
         b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#%^&*_-+";
+    let all_signs: Vec<u8> = (b'!'..=b'~').filter(|b| !b"\"'`\\".contains(b)).collect();
     let mut made = Made(0x5eed_5eed_5eed_5eed);
     let mut tell = |what: &str, make: &mut dyn FnMut(&mut Made) -> String| {
         let missed = (0..EACH).filter(|_| in_bytes(make(&mut made).as_bytes()).is_empty());
@@ -73,9 +74,12 @@ fn miss() {
             format!("api_key = \"{}\"", m.text(b"0123456789abcdef", len))
         });
     }
-    for len in [8, 12, 15] {
+    for len in [8, 12, 15, 18, 24, 32, 64] {
         tell(&format!("{len} of base62 and signs, named"), &mut |m| {
             format!("password = \"{}\"", m.text(SIGNS, len))
+        });
+        tell(&format!("{len} of all signs but quotes, named"), &mut |m| {
+            format!("password = \"{}\"", m.text(&all_signs, len))
         });
         tell(
             &format!("{len} of base62, named in a line of its own"),

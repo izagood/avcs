@@ -4,7 +4,7 @@ use std::cell::OnceCell;
 
 use avcs_core::{Value, base64};
 
-use crate::{Finds, Part, Pass, Search, Text, Why, hide};
+use crate::{Finds, Part, Pass, Search, Text, Why, hide, scan};
 
 /// The most bytes of the path of a field that are told.
 const MOST_PATH: usize = 1000;
@@ -122,7 +122,10 @@ fn in_value(search: &mut Search<'_>, record: &Value, path: &[Step<'_>], value: &
         ..Text::new(text.as_bytes(), Part::Value)
     };
     // Base64 always looks random, and hardly ever has the form of a key.
-    let is_open = is_open(name, text);
+    let is_client_data = matches!(path, [Step::Field("clientDataJSON", _)])
+        && record.str_field("type") == Some("owner_approval")
+        && is_open_client_data(record, text);
+    let is_open = is_open(name, text) || is_client_data;
     search.text(&whole, &field, |why| match why {
         Why::Random | Why::Named => !is_written_well && !is_open,
         _ => true,
@@ -169,4 +172,30 @@ fn shortened(text: &str) -> String {
 fn is_open(name: &str, text: &str) -> bool {
     let is_named = name == "sig" || name == "signature" || name.ends_with("Sig");
     is_named && base64::decode(text).is_some_and(|bytes| matches!(bytes.len(), 64 | 70..=72))
+}
+
+/// Whether `text` is what a browser wrote for the approval of a request with a passkey: it is about
+/// the `requestDigest` of `record`, and nothing else is found in it.
+fn is_open_client_data(record: &Value, text: &str) -> bool {
+    let json = base64::decode(text).and_then(|bytes| String::from_utf8(bytes).ok());
+    let Some(json) = json else {
+        return false;
+    };
+    let Ok(client) = Value::from_json(&json) else {
+        return false;
+    };
+    let Some(challenge) = client.str_field("challenge") else {
+        return false;
+    };
+    let digest = base64::decode(&format!(
+        "{}=",
+        challenge.replace('-', "+").replace('_', "/")
+    ));
+    let digest = digest.map(|bytes| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
+    digest.as_ref().is_some_and(|digest| digest.len() == 64)
+        && digest.as_deref() == record.str_field("requestDigest")
+        && client.str_field("type") == Some("webauthn.get")
+        && scan::spans(json.replace(challenge, "").as_bytes(), None)
+            .next()
+            .is_none()
 }
