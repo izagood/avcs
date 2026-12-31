@@ -421,6 +421,115 @@ fn an_answer_that_is_cut_short_is_continued() {
 }
 
 /// A root, an admin that it appointed, and a blob that the admin redacted.
+/// How a hub was asked, in order: what for, and with what kind of credential.
+fn credentials(fake: &Fake) -> Vec<(String, String)> {
+    let asked = fake.asked().into_iter().map(|asked| {
+        let sent = asked.headers.get("authorization").map(String::as_str);
+        let kind = sent.unwrap_or("none").split(' ').next().unwrap();
+        let path = asked.path.split('?').next().unwrap();
+        (format!("{} {path}", asked.method), kind.to_owned())
+    });
+    asked.collect()
+}
+
+/// A hub that takes only these kinds of credentials.
+fn taking(kinds: &'static [&'static str]) -> Fake {
+    let good = holding(vec![blob("a")]);
+    Fake::new(move |asked| {
+        let sent = asked.headers.get("authorization").map(String::as_str);
+        let kind = sent.unwrap_or("none").split(' ').next().unwrap();
+        match kinds.contains(&kind) {
+            true => good(asked),
+            false => Some((401, "", r#"{"error":"who"}"#.into())),
+        }
+    })
+}
+
+#[test]
+fn a_read_is_signed_if_the_hub_does_not_take_the_token() {
+    let key = generate_keypair().unwrap().private_key;
+    let signer = || Some(Signer::new("agent:a", key.clone()).unwrap());
+    let options = PullOptions::default();
+    let both = |fake: &Fake| {
+        let hub = fake.hub(signer()).with_token(Some("t-1"));
+        hub.preferring_token()
+    };
+
+    // The token does, so nothing that reads is signed.
+    let fake = taking(&["Bearer", "AVCS-Sig"]);
+    both(&fake).pull(&Dir::new().store(), &options).unwrap();
+    assert!(credentials(&fake).iter().all(|(_, kind)| kind == "Bearer"));
+
+    // Only the signature does: each request is made once with either.
+    let fake = taking(&["AVCS-Sig"]);
+    let dir = Dir::new();
+    let store = dir.store();
+    assert_eq!(both(&fake).pull(&store, &options).unwrap().pulled, 1);
+    let asked = credentials(&fake);
+    assert!(asked.iter().any(|(what, _)| what == "POST /objects/fetch"));
+    for pair in asked.chunks(2) {
+        let [(first, token), (second, signature)] = pair else {
+            panic!("{asked:?}");
+        };
+        assert_eq!(first, second);
+        assert_eq!((token.as_str(), signature.as_str()), ("Bearer", "AVCS-Sig"));
+    }
+    // What writes never has the token.
+    store.put(&blob("b").into()).unwrap();
+    both(&fake).push(&store, &PushOptions::default()).unwrap();
+    let mut asked = credentials(&fake).into_iter();
+    assert!(asked.all(|(what, kind)| what != "POST /objects/batch" || kind == "AVCS-Sig"));
+
+    // Neither does, or there is no key to sign with: the hub is not asked any further.
+    let get = |kind: &str| ("GET /version".to_owned(), kind.to_owned());
+    let version = |fake: &Fake| {
+        let mut asked = credentials(fake);
+        asked.retain(|(what, _)| what == "GET /version");
+        asked
+    };
+    let refused = |hub: Hub| {
+        let e = hub.pull(&Dir::new().store(), &options).unwrap_err();
+        assert!(matches!(e, HubError::Status { status: 401, .. }), "{e}");
+    };
+    let fake = taking(&[]);
+    refused(both(&fake));
+    assert_eq!(version(&fake), [get("Bearer"), get("AVCS-Sig")]);
+    let fake = taking(&["AVCS-Sig"]);
+    refused(fake.hub(None).with_token(Some("t-1")));
+    assert!(credentials(&fake).iter().all(|(_, kind)| kind == "Bearer"));
+    assert_eq!(version(&fake), [get("Bearer")]);
+    // Any other failure is not about who asks.
+    for status in [400, 403, 404, 500] {
+        let fake = Fake::new(move |_| Some((status, "", "{}".into())));
+        let done = both(&fake).pull(&Dir::new().store(), &options);
+        done.unwrap_err();
+        assert!(credentials(&fake).iter().all(|(_, kind)| kind == "Bearer"));
+    }
+}
+
+#[test]
+fn a_read_stays_signed_when_the_hub_is_busy_after_it_refused_the_token() {
+    let key = generate_keypair().unwrap().private_key;
+    let turns = Mutex::new(VecDeque::from([
+        Some((401, "", "{}".into())),
+        Some((429, "retry-after: 0\r\n", "{}".into())),
+    ]));
+    let good = holding(Vec::new());
+    let fake = Fake::new(move |asked| match asked.path.as_str() {
+        "/version" => {
+            let turn = turns.lock().unwrap().pop_front();
+            turn.unwrap_or_else(|| good(asked))
+        }
+        _ => good(asked),
+    });
+    let hub = fake.hub(Some(Signer::new("agent:a", key).unwrap()));
+    let hub = hub.with_token(Some("t-1")).preferring_token();
+    let dir = Dir::new();
+    hub.pull(&dir.store(), &PullOptions::default()).unwrap();
+    let kinds: Vec<String> = credentials(&fake).into_iter().map(|(_, k)| k).collect();
+    assert_eq!(kinds[..4], ["Bearer", "AVCS-Sig", "AVCS-Sig", "Bearer"]);
+}
+
 struct Governed {
     root: Keypair,
     admin: Keypair,
@@ -889,6 +998,78 @@ fn a_member_that_comes_while_a_hub_is_asked_counts_for_the_next_pull() {
             let kept = store.get(oid(&right)).unwrap();
             assert_eq!(kept, Value::from(right.clone()), "{has_sync}");
         }
+    }
+}
+
+#[test]
+fn a_copy_that_something_else_stored_during_a_pull_is_asked_for_again() {
+    let g = Governed::new();
+    let last = blob("last");
+    for [unknown, right] in copies(&g.admin) {
+        for has_sync in [true, false] {
+            let dir = Dir::new();
+            let store = g.store(&dir);
+            let (here, member) = (g.store(&dir), g.member());
+            let (wanted, second) = (oid(&right).to_owned(), oid(&last).to_owned());
+            let base = holding(vec![right.clone(), last.clone()]);
+            let copy = unknown.clone();
+            let fake = Fake::new(move |asked| {
+                if asked.path.starts_with("/sync") {
+                    return match (has_sync, asked.path.ends_with("=0")) {
+                        (true, true) => base(asked),
+                        (true, false) => ok(json!({ "oids": [], "cursor": 2 })),
+                        (false, _) => Some((404, "", "{}".into())),
+                    };
+                }
+                if asked.path == "/objects/fetch" {
+                    // Another command stores these before the answer is here.
+                    let other = match &asked.body {
+                        body if body.contains(&wanted) => Some(&copy),
+                        body if body.contains(&second) => Some(&member),
+                        _ => None,
+                    };
+                    if let Some(obj) = other {
+                        here.put(&obj.clone().into()).unwrap();
+                    }
+                }
+                base(asked)
+            });
+            let options = PullOptions {
+                at_once: 1,
+                ..PullOptions::default()
+            };
+            let done = fake.hub(None).pull(&store, &options).unwrap();
+            assert_eq!((done.pulled, done.replaced), (1, 1), "{has_sync}");
+            let kept = store.get(oid(&right)).unwrap();
+            assert_eq!(kept, Value::from(right.clone()), "{has_sync}");
+            // What this pull stored itself is not asked for twice, nor is any of it later.
+            let asked = fetched(&fake);
+            let times = |oid: &str| asked.iter().flatten().filter(|o| *o == oid).count();
+            assert_eq!((times(oid(&right)), times(oid(&last))), (2, 1));
+            fake.hub(None).pull(&store, &options).unwrap();
+            assert_eq!(fetched(&fake).len(), asked.len());
+        }
+    }
+}
+
+#[test]
+fn a_copy_that_a_pull_stored_for_another_is_not_asked_for_again() {
+    let g = Governed::new();
+    for [none, unknown, _] in older_copies(&g.admin) {
+        let dir = Dir::new();
+        let (store, here) = (g.store(&dir), g.store(&dir));
+        store.put(&g.member().into()).unwrap();
+        let base = holding(vec![unknown.clone()]);
+        let fake = Fake::new(move |asked| {
+            if asked.path == "/objects/fetch" {
+                here.put(&none.clone().into()).unwrap();
+            }
+            base(asked)
+        });
+        // Its signature does not count, but the hub has no other.
+        assert_eq!(pull(&fake, &store).unwrap().replaced, 1);
+        assert_eq!(fetched(&fake), [[oid(&unknown).to_owned()]]);
+        assert_eq!(store.get(oid(&unknown)).unwrap(), Value::from(unknown));
     }
 }
 

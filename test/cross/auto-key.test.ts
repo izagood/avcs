@@ -151,11 +151,13 @@ test("토큰이 있으면 저절로 만든 키로는 읽지 않는다", async ()
   await Repo.init(hubDir);
   const hub = await startHub({ repoDir: hubDir, port: 0, gated: false });
   let seen: { does: string; how: string }[] = [];
+  let takesTokens = true;
   const between = createServer(async (request, response) => {
     const parts: Buffer[] = [];
     for await (const part of request) parts.push(part as Buffer);
     const reads = request.method === "GET" || request.url!.endsWith("/objects/fetch");
     seen.push({ does: reads ? "read" : "write", how: (request.headers.authorization ?? "none").split(" ")[0]! });
+    if (!takesTokens && request.headers.authorization?.startsWith("Bearer ")) return void response.writeHead(401, { "content-type": "application/json" }).end("{}");
     const answer = await fetch(new URL(request.url!, hub.url), { method: request.method!, headers: { "content-type": "application/json" }, ...(parts.length > 0 && { body: Buffer.concat(parts) }) });
     response.writeHead(answer.status, { "content-type": "application/json" }).end(Buffer.from(await answer.arrayBuffer()));
   });
@@ -178,6 +180,13 @@ test("토큰이 있으면 저절로 만든 키로는 읽지 않는다", async ()
     assert.deepEqual(await how(["pull", url], token), ["read Bearer"]);
     assert.deepEqual(await how(["push", url], token), ["read Bearer", "write AVCS-Sig"]);
     assert.deepEqual(await how(["clone", url, fresh()], token), ["read Bearer"]);
+    // 서버가 토큰을 받지 않으면 읽기도 그 키로 한 번 더 묻는다.
+    takesTokens = false;
+    assert.deepEqual(await how(["pull", url], token), ["read AVCS-Sig", "read Bearer"]);
+    await writeFile(join(dir, "a.txt"), "2\n");
+    ok(avcs(["commit", "-m", "m"], dir, home));
+    assert.deepEqual(await how(["push", url], token), ["read AVCS-Sig", "read Bearer", "write AVCS-Sig"]);
+    takesTokens = true;
     // 토큰이 없으면 그 키로, 저절로 만든 키가 아니면 토큰이 있어도 키로 읽는다.
     assert.deepEqual(await how(["pull", url], { AVCS_HUB_TOKEN: "" }), ["read AVCS-Sig"]);
     const person = fresh();
