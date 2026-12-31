@@ -1,0 +1,1 @@
+{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":["avcs_objects","avcs_reducer","base64","getrandom","httpdate","rustls","serde","thiserror","ureq"]}

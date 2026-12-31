@@ -12,7 +12,7 @@ use std::time::Duration;
 use avcs_core::identity::{Keypair, PublicKey, generate_keypair, sign_message, verify_message};
 use avcs_core::{Value, compute_digest, compute_oid, sha256_hex};
 use avcs_hub::{
-    Address, Hub, HubError, PullOptions, Pulled, PushOptions, Retry, Signer, apply_due,
+    Address, Hub, HubError, Origin, PullOptions, Pulled, PushOptions, Retry, Signer, apply_due,
     pull_from_store,
 };
 use avcs_objects::record::signed_text;
@@ -206,6 +206,13 @@ fn oids(objects: &[Json]) -> Vec<&str> {
     objects.iter().map(oid).collect()
 }
 
+/// The field `name` of the signature of a request.
+fn signed_field(asked: &Asked, name: &str) -> String {
+    let header = &asked.headers["authorization"];
+    let (_, rest) = header.split_once(&format!(" {name}=\"")).unwrap();
+    rest.split_once('"').unwrap().0.to_owned()
+}
+
 /// What a hub with these objects answers.
 fn holding(objects: Vec<Json>) -> impl Fn(&Asked) -> Said + Send + Sync {
     move |asked| {
@@ -268,11 +275,7 @@ fn every_attempt_is_signed_anew() {
     assert_eq!(pushed.unwrap().pushed, 1);
 
     let asked = fake.asked();
-    let field = |asked: &Asked, name: &str| {
-        let header = &asked.headers["authorization"];
-        let (_, rest) = header.split_once(&format!(" {name}=\"")).unwrap();
-        rest.split_once('"').unwrap().0.to_owned()
-    };
+    let field = signed_field;
     let mut nonces: Vec<String> = asked.iter().map(|a| field(a, "nonce")).collect();
     nonces.sort();
     nonces.dedup();
@@ -1968,4 +1971,276 @@ fn a_record_from_a_store_whose_key_is_wrong_here_is_told_of() {
     assert_eq!((done.pulled, done.replaced), (1, 1));
     assert!(done.unchecked.is_empty());
     assert!(store.get(oid(&last)).is_ok());
+}
+
+/// A signer, and the key that its signatures are checked with.
+fn person() -> (Signer, PublicKey) {
+    let key = generate_keypair().unwrap();
+    let signer = Signer::new("human:a", key.private_key).unwrap();
+    (signer, PublicKey::from_pem(&key.public_key).unwrap())
+}
+
+fn origin_of(url: &str) -> Origin {
+    Address::parse(url).unwrap().origin().clone()
+}
+
+/// A hub that sends whoever asks for one of `paths` to `to`.
+fn pointing(status: u16, paths: &'static [&'static str], to: &str) -> Fake {
+    let base = holding(vec![blob("a")]);
+    let location: &'static str = format!("location: {to}\r\nretry-after: 0\r\n").leak();
+    Fake::new(move |asked| {
+        let path = asked.path.split('?').next().unwrap();
+        match paths.contains(&path) || paths.is_empty() {
+            true => Some((status, location, "{}".into())),
+            false => base(asked),
+        }
+    })
+}
+
+#[test]
+fn every_signature_names_the_server_that_was_connected_to() {
+    let (signer, key) = person();
+    let fake = Fake::new(holding(vec![blob("a")]));
+    let port = fake.url.rsplit(':').next().unwrap().to_owned();
+    for (url, origin) in [
+        (fake.url.clone(), fake.url.replace("/a/b", "")),
+        // The same place, but written in other ways.
+        (
+            format!("http://127.0.0.1:0{port}/"),
+            fake.url.replace("/a/b", ""),
+        ),
+        (
+            format!("http://LocalHost:{port}"),
+            format!("http://localhost:{}", port.replace("/a/b", "")),
+        ),
+    ] {
+        let before = fake.asked().len();
+        let hub = Hub::new(Address::parse(&url).unwrap(), Some(signer.clone()));
+        let (from, to) = (Dir::new(), Dir::new());
+        from.store().put(&blob("b").into()).unwrap();
+        hub.pull(&to.store(), &PullOptions::default()).unwrap();
+        hub.push(&from.store(), &PushOptions::default()).unwrap();
+        hub.events(3, Duration::ZERO).unwrap_err();
+        let asked = &fake.asked()[before..];
+        assert!(asked.iter().any(|a| a.is("POST /objects/batch")));
+        assert!(asked.iter().any(|a| a.path.contains('?')));
+        for asked in asked {
+            assert_eq!(signed_field(asked, "origin"), origin, "{url}");
+            assert_eq!(format!("http://{}", asked.headers["host"]), origin);
+            let at = asked.path.find('?').unwrap_or(asked.path.len());
+            let (path, query) = asked.path.split_at(at);
+            let [ts, nonce] = ["ts", "nonce"].map(|name| signed_field(asked, name));
+            let hash = sha256_hex(&asked.body);
+            let method = &asked.method;
+            let text = format!(
+                "avcs-request/1\n{origin}\n/a/b\n{method}\n{path}\n{query}\n{ts}\n{nonce}\n{hash}"
+            );
+            assert!(key.verify(&text, &signed_field(asked, "osig")), "{text}");
+        }
+    }
+}
+
+#[test]
+fn what_a_hub_says_does_not_change_the_server_that_is_signed_for() {
+    let (signer, _) = person();
+    let said = r#"{"error":"no","code":"wrong_origin","origin":"https://other"}"#;
+    let wrong = Fake::new(move |_| Some((401, "", said.into())));
+    let hub = wrong.hub(Some(signer.clone()));
+    let origin = origin_of(&wrong.url);
+    for n in 1..3 {
+        let e = hub.has_events().unwrap_err();
+        assert!(e.is_final() && matches!(e, HubError::WrongOrigin { .. }));
+        assert!(e.to_string().contains(origin.as_str()), "{e}");
+        assert!(!e.to_string().contains("other"), "{e}");
+        assert_eq!(wrong.asked().len(), n);
+    }
+    // One that only does not take the signature.
+    let said = r#"{"error":"use https://other"}"#;
+    let refusing = Fake::new(move |_| Some((401, "", said.into())));
+    let hub = refusing.hub(Some(signer));
+    hub.pull(&Dir::new().store(), &PullOptions::default())
+        .unwrap_err();
+    let _ = hub.has_events();
+    assert!(refusing.asked().len() > 2);
+    for (fake, asked) in [&wrong, &refusing]
+        .iter()
+        .flat_map(|f| f.asked().into_iter().map(move |a| (f, a)))
+    {
+        assert_eq!(
+            signed_field(&asked, "origin"),
+            origin_of(&fake.url).as_str()
+        );
+        assert!(!signed_field(&asked, "osig").is_empty());
+    }
+}
+
+#[test]
+fn a_token_is_sent_to_its_own_server_only() {
+    let (signer, _) = person();
+    let read = |hub: &Hub| hub.pull(&Dir::new().store(), &PullOptions::default());
+    let kinds = |fake: &Fake| {
+        let mut kinds: Vec<_> = credentials(fake)
+            .into_iter()
+            .map(|(_, kind)| kind)
+            .collect();
+        kinds.dedup();
+        kinds
+    };
+    let same = |url: &str| url.replace("/a/b", "").replace("http", "HTTP");
+    let fake = taking(&["Bearer"]);
+    let origin = Origin::parse(&same(&fake.url)).unwrap();
+    let hub = fake.hub(None).with_token_for(Some("t-1"), Some(&origin));
+    assert_eq!(hub.token_is_for(), None);
+    read(&hub).unwrap();
+    assert_eq!(kinds(&fake), ["Bearer"]);
+
+    // Another scheme, port or host is another server.
+    let others: [fn(&str) -> String; 3] = [
+        |url| url.replace("http:", "https:"),
+        |url| {
+            let (rest, last) = url.split_at(url.len() - 1);
+            format!("{rest}{}", if last == "1" { "2" } else { "1" })
+        },
+        |url| url.replace("127.0.0.1", "localhost"),
+    ];
+    for other in others {
+        let another = |fake: &Fake| Origin::parse(&other(origin_of(&fake.url).as_str())).unwrap();
+        let hub_of = |fake: &Fake, signer| {
+            let hub = fake.hub(signer);
+            hub.with_token_for(Some("t-1"), Some(&another(fake)))
+        };
+        let open = taking(&["none", "AVCS-Sig"]);
+        let hub = hub_of(&open, None);
+        assert_eq!(hub.token_is_for(), Some(&another(&open)));
+        read(&hub).unwrap();
+        assert_eq!(kinds(&open), ["none"]);
+        // A key that avcs made by itself signs from the start.
+        let open = taking(&["none", "AVCS-Sig"]);
+        let hub = hub_of(&open, Some(signer.clone())).preferring_token();
+        assert!(!hub.reads_with_token());
+        read(&hub).unwrap();
+        assert_eq!(kinds(&open), ["AVCS-Sig"]);
+
+        let closed = taking(&["Bearer"]);
+        let e = read(&hub_of(&closed, None)).unwrap_err();
+        assert!(e.is_final() && matches!(e, HubError::TokenForAnother { .. }));
+        let said = e.to_string();
+        for part in [
+            "who",
+            origin_of(&closed.url).as_str(),
+            another(&closed).as_str(),
+        ] {
+            assert!(said.contains(part), "{said}");
+        }
+        assert_eq!(kinds(&closed), ["none"]);
+        assert_eq!(closed.asked().len(), 1);
+    }
+    // Without a token there is nothing to tell of.
+    let elsewhere = Origin::parse("https://h").unwrap();
+    let hub = fake.hub(None).with_token_for(None, Some(&elsewhere));
+    assert_eq!(hub.token_is_for(), None);
+    let hub = fake.hub(None).with_token_for(Some("t-1"), None);
+    assert!(hub.reads_with_token());
+}
+
+#[test]
+fn a_hub_that_points_elsewhere_is_not_followed_or_asked_again() {
+    let (signer, _) = person();
+    let other = Fake::new(holding(Vec::new()));
+    let to = other.url.replace("http://", "http://u:p@");
+    let origin = origin_of(&other.url);
+    let is_moved = |e: HubError, status: u16| {
+        let said = e.to_string();
+        assert!(
+            said.contains(origin.as_str()) && !said.contains("u:p"),
+            "{said}"
+        );
+        assert!(e.is_final(), "{said}");
+        assert!(
+            matches!(e, HubError::Moved { status: s, .. } if s == status),
+            "{said}"
+        );
+    };
+    for status in [301, 302, 303, 307, 308] {
+        for signer in [None, Some(signer.clone())] {
+            let fake = pointing(status, &[], &to);
+            let hub = fake.hub(signer).with_token(Some("t-1"));
+            let read = hub.pull(&Dir::new().store(), &PullOptions::default());
+            is_moved(read.unwrap_err(), status);
+            assert_eq!(fake.asked().len(), 1);
+            is_moved(hub.has_queue().unwrap_err(), status);
+            assert_eq!(fake.asked().len(), 2);
+        }
+        let dir = Dir::new();
+        dir.store().put(&blob("b").into()).unwrap();
+        for path in [&["/version"], &["/objects/batch"]] {
+            let fake = pointing(status, path, &to);
+            let hub = fake.hub(Some(signer.clone()));
+            is_moved(
+                hub.push(&dir.store(), &PushOptions::default()).unwrap_err(),
+                status,
+            );
+            let asked = fake.asked();
+            assert!(asked.last().unwrap().path == path[0]);
+            assert_eq!(asked.iter().filter(|a| a.path == path[0]).count(), 1);
+        }
+    }
+    assert_eq!(other.asked().len(), 0);
+    // Other answers that are neither good nor a failure say nothing of that kind.
+    let fake = pointing(300, &[], &to);
+    let e = fake
+        .hub(None)
+        .pull(&Dir::new().store(), &PullOptions::default());
+    assert!(!e.unwrap_err().is_final());
+    // A hub that does not say where.
+    let fake = Fake::new(|_| Some((302, "", String::new())));
+    let e = fake.hub(None).has_events().unwrap_err();
+    assert!(matches!(&e, HubError::Moved { to: None, .. }), "{e}");
+}
+
+#[test]
+fn a_push_ends_if_the_landed_workspaces_are_wanted_elsewhere() {
+    let fake = pointing(307, &["/landed"], "https://there");
+    let dir = Dir::new();
+    let store = dir.store();
+    let oid = store.put(&blob(r#"["w"]"#).into()).unwrap();
+    store.set_ref("workspaces.landed", &oid).unwrap();
+    let e = fake.hub(None).push(&store, &PushOptions::default());
+    assert!(e.unwrap_err().is_final());
+}
+
+#[test]
+fn what_a_hub_refuses_for_its_address_does_not_count_as_sent() {
+    let (signer, _) = person();
+    let base = holding(Vec::new());
+    let fake = Fake::new(move |asked| match asked.method == "POST" {
+        true => Some((401, "", r#"{"error":"no","code":"wrong_origin"}"#.into())),
+        false => base(asked),
+    });
+    let dir = Dir::new();
+    let store = dir.store();
+    let blob = blob("b");
+    store.put(&blob.clone().into()).unwrap();
+    store.put(&operation("b", &blob, json!({})).into()).unwrap();
+    let e = fake.hub(Some(signer)).push(&store, &PushOptions::default());
+    assert!(matches!(e.unwrap_err(), HubError::WrongOrigin { .. }));
+    let sent = store.read_aux("pushed-ops.json").unwrap();
+    let sent = sent
+        .map(|raw| String::from_utf8(raw).unwrap())
+        .unwrap_or_default();
+    assert!(!sent.contains("operation_"), "{sent}");
+}
+
+#[test]
+fn a_hub_is_described_without_its_token() {
+    let (signer, _) = person();
+    let hub = Hub::new(Address::parse("https://h/a/b").unwrap(), Some(signer));
+    let hub = hub.with_token(Some("secret-1")).preferring_token();
+    for text in [format!("{hub:?}"), format!("{hub:#?}")] {
+        assert!(
+            !text.contains("secret-1") && !text.contains("PRIVATE"),
+            "{text}"
+        );
+        assert!(text.contains("https://h/a/b"), "{text}");
+    }
 }

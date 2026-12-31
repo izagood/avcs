@@ -288,15 +288,26 @@ captured read credential cannot be replayed as a write. That is the right defaul
 poor fit for an ephemeral reader. So a *read* also accepts a bearer token:
 
 ```bash
-AVCS_HUB_TOKEN=… avcs clone https://your.server/acme/web .
+export AVCS_HUB_TOKEN=…
+export AVCS_HUB_TOKEN_ORIGIN=https://your.server   # the server the token is for
+avcs clone https://your.server/acme/web .
 ```
 
-The token is read-only by construction: the write path takes no token parameter at all, so
-a leaked variable can clone but can never push, finalize, or rewrite policy. A signing key that
+Set `AVCS_HUB_TOKEN_ORIGIN` wherever you set the token: avcs then sends the token to that server only.
+It is `https://host` or `https://host:port`, with nothing after it. For any other server avcs goes on
+as if there were no token and says so. A value that it cannot read stops the command before anything
+is sent. It is read from the environment only, never from a repo.
+
+avcs sends the token only when it reads; what writes is always signed. What the token itself may do is
+up to the server that issued it, so use one that can only read: on avcshub, one made with
+`maxRole: reader`. A signing key that
 you made or imported wins over the token, so a signed reader is never silently downgraded. One that
 avcs made by itself does not, as the server may not know it: with a token it only signs what writes,
 and a read for which the server answers the token with `401`. If the server takes that signature, the
 same command signs what it reads after that at once.
+
+avcs does not follow redirects. If a server points to another address, the command stops and shows
+which server that is; if it is the right one, use that address instead.
 The token's format, lifetime and scope belong to the server — see [docs/26](docs/26-hub-protocol.md).
 
 ### Run a server (avcs-server)

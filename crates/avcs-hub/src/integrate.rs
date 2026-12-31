@@ -22,9 +22,13 @@ pub struct Submission<'a> {
 
 impl Hub {
     /// Whether this hub has a queue, so that [`integrate`](Self::integrate) can be asked of it. One
-    /// that has none, or does not say, only has [`finalize`](Self::finalize).
-    pub fn has_queue(&self) -> bool {
-        self.abilities().is_ok_and(|a| a.integrate)
+    /// that has none, or does not say, only has [`finalize`](Self::finalize). Fails only if nothing
+    /// more is to be asked of it.
+    pub fn has_queue(&self) -> Result<bool, HubError> {
+        match self.abilities() {
+            Err(e) if e.is_final() => Err(e),
+            said => Ok(said.is_ok_and(|a| a.integrate)),
+        }
     }
 
     /// `POST /integrate`: the answer of the queue, whose `verdict` is always there. A hub that only
