@@ -168,7 +168,8 @@ test("redirect 를 따라가지 않고 첫 번째에서 멈춘다", async () => 
   let reached = 0;
   const other = createServer((_, response) => (reached++, void response.end("{}")));
   const there = await listen(other);
-  const pointing = createServer((_, response) => (asked++, void response.writeHead(status, { location: `${there.replace("//", "//user:hidden@")}/x` }).end()));
+  let knows = false;
+  const pointing = createServer((request, response) => knows && request.url === "/version" ? void response.end('{"events":true}') : (asked++, void response.writeHead(status, { location: `${there.replace("//", "//user:hidden@")}/x` }).end()));
   const url = await listen(pointing);
   try {
     ok(await avcs(["remote", "add", "origin", url], dir, home));
@@ -186,6 +187,10 @@ test("redirect 를 따라가지 않고 첫 번째에서 멈춘다", async () => 
     for (status of [301, 302, 303, 307, 308]) await stops(["push", url]);
     // 지켜보기도 다시 묻지 않고 끝난다.
     for (const args of [["sync"], ["sync", "--watch"], ["land", "-m", "m"], ["submit"]]) await stops(args);
+    // 지켜보는 도중에 받아도 그렇다.
+    knows = true;
+    await stops(["sync", "--watch"]);
+    knows = false;
     for (const name of ["avcs.sync.pull", "avcs.sync.push"]) {
       asked = 0;
       assert.ok((await tool(name, dir, home)).includes(`: ${status}: the hub points to ${there},`), name);
