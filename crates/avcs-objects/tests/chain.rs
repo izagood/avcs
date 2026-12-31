@@ -1986,6 +1986,32 @@ fn a_computer_that_is_not_above_ends_only_that_one() {
 }
 
 #[test]
+fn who_may_not_invite_any_more_ends_only_itself() {
+    let mut on = Computers::new();
+    let [_, b, _] = on.row();
+    let less = on.change(COMPUTER, &b, r#"["read","write"]"#, "");
+    on.ok(&[&less]);
+    // Not C, which it let in when it still might.
+    for mode in ["below", "single"] {
+        let wrong = on.end(B, mode, C);
+        on.wrong(&[&wrong], "may not end others");
+    }
+    let with_c = on.end(B, "below", B);
+    on.wrong(&[&with_c], "not under who made it");
+    assert_eq!(on.writers(), [COMPUTER, A, B, C]);
+
+    let itself = on.end(B, "single", B);
+    on.ok(&[&itself]);
+    assert_eq!(on.writers(), [COMPUTER, A, C]);
+    // C came under A, which was above B.
+    let not_below = on.end(A, "single", C);
+    on.wrong(&[&not_below], "is under who made it");
+    let end = on.end(A, "below", C);
+    on.ok(&[&end]);
+    assert_eq!(on.writers(), [COMPUTER, A]);
+}
+
+#[test]
 fn a_whole_account_is_ended_only_if_all_accounts_are_known() {
     let mut on = Computers::new();
     let account = |of: &str| format!(r#""account":"{}","#, id(of));
@@ -2056,41 +2082,46 @@ fn an_owner_accepts_the_computers_that_were_in_at_that_commit() {
     }
 }
 
+/// A grant from before the repository had commits, by the older root `by` or else by the server.
+fn grant_from_before(store: &Store, key: &Value, of: u8, by: Option<u8>) -> Value {
+    let (by_key, server) = match by {
+        Some(by) => (format!("\"KEY{by}\""), "null".to_owned()),
+        None => ("null".to_owned(), format!("\"{}\"", oid_of(key))),
+    };
+    let text = format!(
+        r#"{{"type":"grant","key":"KEY{of}","can":{MOST},"parent":null,"by":{by_key},"serverKeyOid":{server},
+        "nonce":"$x","repoId":"$x",{TIME}}}"#
+    );
+    let named = match by {
+        Some(_) => vec![],
+        None => vec![key],
+    };
+    store.put(record(&text, &named, by.unwrap_or(SERVER)))
+}
+
+/// The first commit of a repository that has an older root, with these grants.
+fn first_with(key: &Value, grants: &[&Value]) -> Value {
+    let mut commit = first_commit(key, &[ROOT]);
+    for grant in grants {
+        let text = format!(r#"{{"oid":"{}","kind":"grant"}}"#, oid_of(grant));
+        let Value::Arr(auth) = at(&mut commit, "auth") else {
+            panic!("no auth");
+        };
+        auth.push(Value::from_json(&text).unwrap());
+        map(at(&mut commit, "refs")).insert(oid_of(grant), digest_of(grant).into());
+    }
+    let text = inner_text(&commit, Inner::Founder).unwrap();
+    *at(&mut commit, "root.founderSig") = sign(COMPUTER, &text);
+    signed(commit, SERVER)
+}
+
 #[test]
 fn only_the_first_commit_has_grants_from_before() {
     let store = Store::default();
     let key = first_key(Some(ROOT));
     store.add(&key);
-    let key_oid = oid_of(&key);
-    let grant = |of: u8, by: Option<u8>| {
-        let (by_key, server) = match by {
-            Some(by) => (format!("\"KEY{by}\""), "null".to_owned()),
-            None => ("null".to_owned(), format!("\"{key_oid}\"")),
-        };
-        let text = format!(
-            r#"{{"type":"grant","key":"KEY{of}","can":{MOST},"parent":null,"by":{by_key},"serverKeyOid":{server},
-            "nonce":"$x","repoId":"$x",{TIME}}}"#
-        );
-        let named = match by {
-            Some(_) => vec![],
-            None => vec![&key],
-        };
-        store.put(record(&text, &named, by.unwrap_or(SERVER)))
-    };
-    let first = |grants: &[&Value]| {
-        let mut commit = first_commit(&key, &[ROOT]);
-        for grant in grants {
-            let text = format!(r#"{{"oid":"{}","kind":"grant"}}"#, oid_of(grant));
-            let Value::Arr(auth) = at(&mut commit, "auth") else {
-                panic!("no auth");
-            };
-            auth.push(Value::from_json(&text).unwrap());
-            map(at(&mut commit, "refs")).insert(oid_of(grant), digest_of(grant).into());
-        }
-        let text = inner_text(&commit, Inner::Founder).unwrap();
-        *at(&mut commit, "root.founderSig") = sign(COMPUTER, &text);
-        signed(commit, SERVER)
-    };
+    let grant = |of: u8, by: Option<u8>| grant_from_before(&store, &key, of, by);
+    let first = |grants: &[&Value]| first_with(&key, grants);
     let known = Known {
         rules: vec![Rule::LegacyHead],
         ..NEW_HERE
@@ -2124,6 +2155,44 @@ fn only_the_first_commit_has_grants_from_before() {
     assert_wrong_as(store.next(&mut chain, &one), "not under who made it");
     let one = store.commit(&begin, &key, &[&end("single")], &[]);
     assert_eq!(store.next(&mut chain, &one), Ok(()));
+}
+
+#[test]
+fn who_came_with_the_first_commit_names_its_own_grant_as_the_parent() {
+    let store = Store::default();
+    let key = first_key(Some(ROOT));
+    store.add(&key);
+    let a = grant_from_before(&store, &key, A, None);
+    let b = grant_from_before(&store, &key, B, Some(ROOT));
+    let last = first_with(&key, &[&a, &b]);
+    let known = Known {
+        rules: vec![Rule::LegacyHead],
+        ..NEW_HERE
+    };
+    let chain = store.begin(&last, &known).unwrap();
+    let mut on = Computers {
+        store,
+        key,
+        last,
+        chain,
+        made: 0,
+    };
+    for (by, of, its, other) in [(A, C, &a, &b), (B, D, &b, &a)] {
+        // Its own grant has no parent, but what it gives has one.
+        for parent in [None, Some(other)] {
+            let wrong = on.grant(by, of, MOST, parent, "");
+            on.wrong(&[&wrong], "the parent of");
+        }
+        let right = on.grant(by, of, MOST, Some(its), "");
+        on.ok(&[&right]);
+    }
+    assert_eq!(on.writers(), [COMPUTER, A, B, C, D]);
+    // Each is under who let it in.
+    let elsewhere = on.end(B, "below", C);
+    on.wrong(&[&elsewhere], "not under who made it");
+    let end = on.end(A, "below", C);
+    on.ok(&[&end]);
+    assert_eq!(on.writers(), [COMPUTER, A, B, D]);
 }
 
 #[test]
