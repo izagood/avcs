@@ -1,12 +1,26 @@
 //! What is in a file, and the blob for it.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use avcs_core::{Value, base64, compute_oid, sha256_hex};
 use avcs_objects::record::MOST_PARTS;
 use avcs_objects::tree::LONGEST_TARGET;
 
 use crate::{File, Folders, LandError};
+
+/// The contents that were read and are what their hashes say, by the numbers in the oid and the
+/// digest, with the oids of the parts if there are any.
+pub(crate) type Known = HashMap<[u128; 3], Option<Rc<[String]>>>;
+
+fn key_of(file: &File) -> Option<[u128; 3]> {
+    let number = |hex: Option<&str>| u128::from_str_radix(hex?, 16).ok();
+    Some([
+        number(file.oid.strip_prefix("blob_"))?,
+        number(file.digest.get(..32))?,
+        number(file.digest.get(32..))?,
+    ])
+}
 
 /// How many bytes a file has at most. A blob can have one part many times, so that few records make
 /// a content that does not fit in memory.
@@ -101,8 +115,30 @@ impl Folders<'_> {
     }
 
     /// The oids of the parts that `file` is stored in; none if it is in one blob.
-    pub(crate) fn parts(&self, file: &File) -> Result<Vec<String>, LandError> {
-        parts_of(&file.oid, &self.blob(&file.oid)?)
+    pub(crate) fn parts(&self, file: &File) -> Result<Rc<[String]>, LandError> {
+        let key = key_of(file);
+        if let Some(known) = key.and_then(|key| self.contents.borrow().get(&key).cloned()) {
+            return Ok(known.unwrap_or_default());
+        }
+        Ok(parts_of(&file.oid, &self.blob(&file.oid)?)?.into())
+    }
+
+    /// Read what is in `file`, down to the last part, unless that was done before.
+    pub(crate) fn look_at(&self, file: &File) -> Result<(), LandError> {
+        let key = key_of(file);
+        if key.is_some_and(|key| self.contents.borrow().contains_key(&key)) {
+            return Ok(());
+        }
+        let blob = self.blob(&file.oid)?;
+        if self.content_in(file, &blob, MOST_CONTENT)?.is_none() {
+            return Err(LandError::TooLarge(file.oid.clone()));
+        }
+        let parts = parts_of(&file.oid, &blob)?;
+        if let Some(key) = key {
+            let parts = (!parts.is_empty()).then(|| parts.into());
+            self.contents.borrow_mut().insert(key, parts);
+        }
+        Ok(())
     }
 
     /// What is in `file`, or where the link leads.
@@ -113,9 +149,10 @@ impl Folders<'_> {
 
     /// Where `link` leads, if it is stored as a link is: in one blob, however short it is.
     pub(crate) fn link_target(&self, link: &File) -> Result<Option<Vec<u8>>, LandError> {
-        match self.blob(&link.oid)?.get("chunks") {
+        let blob = self.blob(&link.oid)?;
+        match blob.get("chunks") {
             Some(_) => Ok(None),
-            None => self.content_up_to(link, LONGEST_TARGET),
+            None => self.content_in(link, &blob, LONGEST_TARGET),
         }
     }
 
@@ -124,6 +161,16 @@ impl Folders<'_> {
     pub(crate) fn content_up_to(
         &self,
         file: &File,
+        most: usize,
+    ) -> Result<Option<Vec<u8>>, LandError> {
+        self.content_in(file, &self.blob(&file.oid)?, most)
+    }
+
+    /// [`content_up_to`](Self::content_up_to) for a file whose blob was read.
+    fn content_in(
+        &self,
+        file: &File,
+        blob: &Value,
         most: usize,
     ) -> Result<Option<Vec<u8>>, LandError> {
         let data = |oid: &str, blob: &Value| {
@@ -136,9 +183,8 @@ impl Folders<'_> {
                 _ => Err(LandError::Damaged(oid.to_owned())),
             }
         };
-        let blob = self.blob(&file.oid)?;
-        let oids = parts_of(&file.oid, &blob)?;
-        let mut content = data(&file.oid, &blob)?;
+        let oids = parts_of(&file.oid, blob)?;
+        let mut content = data(&file.oid, blob)?;
         let mut parts: HashMap<&String, Vec<u8>> = HashMap::new();
         let mut length = content.len();
         for oid in &oids {

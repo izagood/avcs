@@ -48,6 +48,11 @@ pub enum LandError {
 }
 
 impl LandError {
+    /// The change has no file any more at `path`, and does not say that it deleted it.
+    pub(crate) fn gone(path: &str) -> Self {
+        Self::Change(format!("{path:?} is gone, but not deleted"))
+    }
+
     /// Whose fault it is, if this came of [`Batch::add`](crate::Batch::add).
     pub fn fault(&self) -> Fault {
         match self {
