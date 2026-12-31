@@ -17,7 +17,6 @@ use avcs_core::{Value, compute_digest, compute_oid};
 use crate::grants::{By, Grants};
 use crate::record::{RecordError, Rule, check_for_change, not_here, ops_digest};
 use crate::relations::{accepted_commit, check_relations, lists_since, moves, release_fits};
-use crate::signature::check_older_signature;
 use crate::verify::{
     Find, Record, check_signed, fields, is_null, items, look_up, oid_in, text, verify_record,
 };
@@ -204,7 +203,7 @@ pub struct Chain {
     /// As in [`Known`].
     first_head: Option<FirstHead>,
     /// The computers that are in, and what they may do.
-    grants: Rc<Grants>,
+    grants: Grants,
     /// How that came to be, for whoever asks which were in at a commit. In the order of these.
     turnovers: Vec<Turnover>,
     /// What was in the `auth` of any of them.
@@ -240,10 +239,10 @@ impl Chain {
             owner_keys: None,
             lists: Lists::default(),
             first_head: known.first_head.clone(),
-            grants: Rc::new(Grants::of_founder(
+            grants: Grants::of_founder(
                 text(root, "founder").unwrap_or_default(),
                 text(root, "founderAccount"),
-            )),
+            ),
             turnovers: Vec::new(),
             auth: HashSet::new(),
             changes: HashSet::new(),
@@ -311,9 +310,10 @@ impl Chain {
         // Not copied for each commit: they become large.
         let commits = take(&mut self.commits);
         let (auth, changes) = (take(&mut self.auth), take(&mut self.changes));
-        let turnovers = take(&mut self.turnovers);
+        let (grants, turnovers) = (take(&mut self.grants), take(&mut self.turnovers));
         let mut next = Self {
             commits,
+            grants,
             turnovers,
             auth,
             changes,
@@ -322,8 +322,10 @@ impl Chain {
         let done = next.follow(commit, map, digest, find, seen);
         match &done {
             Ok(()) => *self = next,
-            // These change only at the end of a commit that is right.
             Err(_) => {
+                next.grants.undo();
+                self.grants = next.grants;
+                // These change only at the end of a commit that is right.
                 self.commits = next.commits;
                 self.turnovers = next.turnovers;
                 (self.auth, self.changes) = (next.auth, next.changes);
@@ -375,7 +377,6 @@ impl Chain {
         // What this computer does not follow yet, and has to for this commit.
         let mut early = Vec::new();
         let mut new = HashSet::new();
-        let before = Rc::clone(&self.grants);
         let time = text(map, "createdAt").unwrap_or_default();
         for auth in items(map, "auth") {
             let (oid, kind) = (auth.str_field("oid"), auth.str_field("kind"));
@@ -434,16 +435,8 @@ impl Chain {
         self.auth.extend(new);
         self.changes.extend(changes);
         // The founder comes in with the first one.
-        let old = match self.turnovers.is_empty() {
-            true => BTreeSet::new(),
-            false => before.keys(),
-        };
-        let now = self.grants.keys();
-        let only = |of: &BTreeSet<&str>, not: &BTreeSet<&str>| -> Vec<String> {
-            of.difference(not).map(|key| (*key).to_owned()).collect()
-        };
-        if self.turnovers.is_empty() || !Rc::ptr_eq(&before, &self.grants) {
-            let (came, ended) = (only(&now, &old), only(&old, &now));
+        let (came, ended) = self.grants.settle();
+        if !came.is_empty() || !ended.is_empty() {
             self.turnovers.push(Turnover { seq, came, ended });
         }
         Ok(())
@@ -478,7 +471,7 @@ impl Chain {
             }
             _ => By::Before,
         };
-        let grants = Rc::make_mut(&mut self.grants);
+        let grants = &mut self.grants;
         match (kind, by) {
             ("grant", by) => grants.grant(oid, its, by, time),
             (_, By::Computer(by)) => {
@@ -685,6 +678,7 @@ impl Chain {
             refers_to(of, oid, digest)
         };
         let mut changes = HashSet::new();
+        let mut operations = HashMap::new();
         for oid in oids("changes") {
             if self.changes.contains(oid) || !changes.insert(oid.to_owned()) {
                 return wrong(format!("{oid} was in changes before"));
@@ -699,7 +693,7 @@ impl Chain {
             if !self.refers_to_commit(change, base) {
                 return wrong(format!("{oid} began with a commit that is not before this"));
             }
-            self.check_ops(oid, change, time, find)?;
+            self.check_ops(oid, change, time, find, &mut operations)?;
         }
         // The change that a record is about, which has to be one of these.
         let about = |oid: &str, found: &Map| match text(found, "changeOid") {
@@ -755,20 +749,29 @@ impl Chain {
     ///
     /// The oid of an operation says nothing about who signed it. So a copy with a signature that does
     /// not count is only that: another copy can have one that does.
-    fn check_ops(&self, of: &str, change: &Map, time: &str, find: Find) -> Checked {
+    ///
+    /// `checked` has the hashes of those that were right for another change of the same commit.
+    fn check_ops(
+        &self,
+        of: &str,
+        change: &Map,
+        time: &str,
+        find: Find,
+        checked: &mut HashMap<String, String>,
+    ) -> Checked {
         // A change with a proposal is for a newer avcs, whoever signed its operations: what the
         // proposal was approved for is not looked at here.
         if !is_null(change, "proposalOid") {
             return Err(Stop::Newer(vec!["proposalOid".to_owned()]));
         }
-        let oids = items(change, "ops").iter().filter_map(Value::as_str);
-        let found: Vec<_> = oids.map(|oid| (oid, find(oid))).collect();
+        let oids = || items(change, "ops").iter().filter_map(Value::as_str);
+        let new = oids().filter(|oid| !checked.contains_key(*oid));
+        let found: Vec<_> = new.map(|oid| (oid, find(oid))).collect();
         let missing = found.iter().filter(|(_, found)| found.is_none());
         let missing: Vec<String> = missing.map(|(oid, _)| (*oid).to_owned()).collect();
         if !missing.is_empty() {
             return Err(Stop::Missing(missing));
         }
-        let mut digests = Vec::new();
         for (oid, found) in &found {
             let Some(found) = found else { continue };
             let copy = |why: String| Stop::Copy {
@@ -783,17 +786,20 @@ impl Chain {
             if !is_it {
                 return Err(copy("it is another object".to_owned()));
             }
-            let key = check_older_signature(map, oid).map_err(|e| copy(e.to_string()))?;
-            if !self.grants.may(key, "write", time) {
+            let key = found.signer(oid).map_err(|e| copy(e.to_string()))?;
+            if !self.grants.may(&key, "write", time) {
                 return Err(copy("its key may not write".to_owned()));
             }
             check_for_change(found).map_err(|e| match its_own(e) {
                 Stop::Wrong(why) => Stop::Wrong(format!("{oid} in {of}: {why}")),
                 stop => stop,
             })?;
-            digests.push(digest);
+            checked.insert((*oid).to_owned(), digest);
         }
-        match text(change, "opsDigest") == Some(&ops_digest(digests.iter().map(String::as_str))) {
+        let digests = oids()
+            .filter_map(|oid| checked.get(oid))
+            .map(String::as_str);
+        match text(change, "opsDigest") == Some(&ops_digest(digests)) {
             true => Ok(()),
             false => wrong(format!("opsDigest of {of} is not that of its operations")),
         }

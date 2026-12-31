@@ -1615,6 +1615,17 @@ fn who_is_under_one_that_is_kept_is_kept_only_by_name() {
 
 /// `commit` with a change that has these operations instead.
 fn with_ops(store: &Store, commit: &Value, operations: &[&Value], also: &[(&str, Value)]) -> Value {
+    let (change, verified) = change_with_ops(store, commit, operations, also);
+    store.with_changes(commit, &[&change], &[&verified])
+}
+
+/// The change of `commit` with these operations instead, and with `also`, and what verifies that.
+fn change_with_ops(
+    store: &Store,
+    commit: &Value,
+    operations: &[&Value],
+    also: &[(&str, Value)],
+) -> (Value, Value) {
     let (ops, digest) = ops_of(operations);
     let ops = Value::from_json(&ops).unwrap();
     let fields = [("ops", ops), ("opsDigest", digest.into())];
@@ -1625,7 +1636,7 @@ fn with_ops(store: &Store, commit: &Value, operations: &[&Value], also: &[(&str,
     map(&mut refs).insert(oid_of(&change), digest_of(&change).into());
     let its = [("changeOid", oid_of(&change).into()), ("refs", refs)];
     let verified = edited(&verified, &its, COMPUTER);
-    store.with_changes(commit, &[&change], &[&verified])
+    (change, verified)
 }
 
 #[track_caller]
@@ -1706,6 +1717,41 @@ fn a_copy_of_an_operation_is_signed_with_the_key_that_it_has() {
     assert_eq!(store.next(&mut chain, &commit), missing);
     store.add(&its);
     assert_eq!(store.next(&mut chain, &commit), Ok(()));
+}
+
+#[test]
+fn an_operation_of_more_changes_is_looked_at_for_all_of_them() {
+    let (store, key, first, chain) = begun();
+    let [one, two, three] =
+        ["one", "two", "three"].map(|purpose| store.put(operation(COMPUTER, purpose)));
+    let base = store.commit(&first, &key, &[], &[]);
+    let nonce = |name: &str| ("nonce", Value::from(id(name)));
+    let (left, of_left) = change_with_ops(&store, &base, &[&one, &two], &[nonce("left")]);
+    // `next` for a commit with both changes, and how often it asked for `one`.
+    let both = |operations: &[&Value], also: &[(&str, Value)]| {
+        let also = [&[nonce("right")], also].concat();
+        let (right, of_right) = change_with_ops(&store, &base, operations, &also);
+        let commit = store.with_changes(&base, &[&left, &right], &[&of_left, &of_right]);
+        let asked = std::cell::Cell::new(0);
+        let find = |oid: &str| {
+            asked.set(asked.get() + u32::from(oid == oid_of(&one)));
+            store.find(oid)
+        };
+        (chain.clone().next(&commit, &find, LONG_AGO), asked.get())
+    };
+    assert_eq!(both(&[&three, &one], &[]), (Ok(()), 1));
+    assert_eq!(both(&[&one], &[]), (Ok(()), 1));
+    // Each change says itself which they are, and in which order.
+    let (_, digest) = ops_of(&[&one, &two]);
+    let (found, _) = both(&[&two, &one], &[("opsDigest", digest.into())]);
+    assert_wrong_as(found, "opsDigest of");
+    // And what is only in the second one is looked at as well.
+    store.add(&signed_as_older(three.clone(), OTHER));
+    let (found, _) = both(&[&one, &three], &[]);
+    assert_copy(found, &three, "may not write");
+    store.0.borrow_mut().remove(&oid_of(&three));
+    let (found, _) = both(&[&one, &three], &[]);
+    assert_eq!(found, Err(Stop::Missing(vec![oid_of(&three)])));
 }
 
 #[test]
@@ -1818,6 +1864,39 @@ fn only_who_is_above_changes_another() {
     let end = on.end(A, "below", B);
     on.ok(&[&end]);
     assert_eq!(on.writers(), [COMPUTER, A, D]);
+}
+
+#[test]
+fn a_commit_that_is_refused_changes_no_computer() {
+    let mut on = Computers::new();
+    let [a, b, _] = on.row();
+    let all = vec![COMPUTER, A, B, C];
+    assert_eq!(on.writers(), all);
+    let more = on.grant(A, D, MOST, Some(&a), "");
+    let less = on.change(A, &b, r#"["read"]"#, "");
+    let below = on.end(A, "below", B);
+    let single = on.end(B, "single", B);
+    for (auth, then) in [
+        (&more, vec![COMPUTER, A, B, C, D]),
+        (&less, vec![COMPUTER, A, C]),
+        (&below, vec![COMPUTER, A]),
+        (&single, vec![COMPUTER, A, C]),
+    ] {
+        // What is wrong comes after `auth`, and in it.
+        let of_nobody = quoted(&public(OTHER));
+        let found = on.try_with(&[auth], &[("verification.by", &of_nobody)]);
+        assert_wrong_as(found, "may not write");
+        assert_eq!(on.writers(), all);
+        let again = on.end(COMPUTER, "single", D);
+        on.wrong(&[auth, &again], "ends");
+        assert_eq!(on.writers(), all);
+
+        // So the same is right afterwards.
+        let (chain, last) = (on.chain.clone(), on.last.clone());
+        on.ok(&[auth]);
+        assert_eq!(on.writers(), then);
+        (on.chain, on.last) = (chain, last);
+    }
 }
 
 #[test]
