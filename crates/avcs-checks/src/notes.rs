@@ -114,13 +114,17 @@ fn merge_marks(text: &str) -> Option<usize> {
 
 /// How many bytes the frontmatter at the top of the file fills, with the lines around it: a first
 /// line of `---`, and the next one of `---` or `...`. Both can have blanks and tabs at the end. If
-/// one of them is missing, there is no frontmatter.
+/// one of them is missing, or the line after the first one is blank, there is no frontmatter.
 fn frontmatter(text: &str) -> usize {
     let mut lines = text.split_inclusive('\n').scan(0, |end, line| {
         *end += line.len();
         Some((*end, line.trim_end_matches([' ', '\t', '\r', '\n'])))
     });
     if !lines.next().is_some_and(|(_, first)| first == "---") {
+        return 0;
+    }
+    let mut lines = lines.peekable();
+    if lines.peek().is_some_and(|(_, second)| second.is_empty()) {
         return 0;
     }
     let last = lines.find(|(_, line)| matches!(*line, "---" | "..."));
@@ -188,7 +192,7 @@ fn ends_with(path: &str, end: &str) -> bool {
 /// Notes are the files that end with `.md`, `.markdown` or `.txt`, in small letters or not. Links
 /// are looked at in the first two only. Those in code, in HTML and in the frontmatter at the top, to
 /// addresses, to headings and with a `/` at the beginning are not. A carriage return without a line
-/// feed after it is a line break as well.
+/// feed after it is a line break as well. A byte order mark at the top is as if it were not there.
 pub fn check_notes<E>(
     files: &BTreeMap<String, Entry>,
     options: &Notes,
@@ -235,6 +239,8 @@ pub fn check_notes<E>(
                 continue;
             }
         };
+        // A byte order mark is no part of the first line.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         if let Some(line) = merge_marks(text) {
             problems.add(path, line, || ProblemKind::MergeMarks);
         }

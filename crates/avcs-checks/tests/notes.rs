@@ -232,6 +232,74 @@ fn a_frontmatter_at_the_top_is_not_looked_at_for_links() {
     // A pair of `---` in the middle is no frontmatter.
     let text = "a\n---\n[b](no.md)\n---\n";
     assert_eq!(wrong_in(text), [(3, missing("no.md"))]);
+    for around in ["---", "+++"] {
+        let text = format!("a\n\n{around}\n[b](no.md)\n{around}\n");
+        assert_eq!(wrong_in(&text), [(4, missing("no.md"))], "{around}");
+    }
+}
+
+#[test]
+fn a_line_at_the_top_with_a_blank_one_after_it_begins_no_frontmatter() {
+    for end in ["\n", "\r", "\r\n"] {
+        for blank in ["", " ", "\t "] {
+            for last in ["---", "..."] {
+                let lines = ["---", blank, "[a](no.md)", "", last, "[b](no2.md)", ""];
+                let expected = [(3, missing("no.md")), (6, missing("no2.md"))];
+                assert_eq!(wrong_in(&lines.join(end)), expected, "{lines:?} {end:?}");
+            }
+        }
+        // A blank line further down is a part of it.
+        let lines = [
+            "---",
+            "a: b",
+            "",
+            "c: '[a](no.md)'",
+            "---",
+            "[b](no2.md)",
+            "",
+        ];
+        let expected = [(6, missing("no2.md"))];
+        assert_eq!(wrong_in(&lines.join(end)), expected, "{end:?}");
+    }
+}
+
+#[test]
+fn a_byte_order_mark_at_the_top_is_as_if_it_were_not_there() {
+    for end in ["\n", "\r", "\r\n"] {
+        // The code that does not end in the frontmatter hides nothing after it.
+        let front = [
+            "---",
+            "a: '[a](no.md)'",
+            "b: |",
+            "  ```",
+            "---",
+            "[b](no2.md)",
+            "",
+        ];
+        let blank = ["---", "", "[a](no.md)", "---", "[b](no2.md)", ""];
+        let marks = ["<<<<<<< a", "[a](no.md)", "=======", ">>>>>>> b", ""];
+        let cases: [(&[&str], &[_]); 3] = [
+            (&front, &[(6, missing("no2.md"))]),
+            (&blank, &[(3, missing("no.md")), (5, missing("no2.md"))]),
+            (&marks, &[(1, MergeMarks), (2, missing("no.md"))]),
+        ];
+        for (lines, expected) in cases {
+            let text = lines.join(end);
+            assert_eq!(wrong_in(&text), expected, "{text:?}");
+            assert_eq!(wrong_in(&format!("\u{feff}{text}")), expected, "{text:?}");
+        }
+    }
+    // Only one is, and only at the top.
+    for text in [
+        "\u{feff}\u{feff}---\n[a](no.md)\n---\n",
+        "---\u{feff}\n[a](no.md)\n---\n",
+    ] {
+        assert_eq!(wrong_in(text), [(2, missing("no.md"))], "{text:?}");
+    }
+    assert_eq!(
+        check(&[("a.md", b"\xef\xbb\xbfa\n\0")]),
+        [("a.md".to_owned(), 2, NotText)]
+    );
 }
 
 #[test]
