@@ -680,7 +680,7 @@ MCP 서버(`avcs-mcp`): 도구의 이름·설명·입력과 답은 TS 와 같고
 | 설치된 판이 바뀜 | 알림 | 알리지 않는다 |
 | 쓰는 도구 | 바로 씀 | 먼저 여는 순서(위)를 거치고, 손상이 있으면 아무것도 쓰지 않고 오류로 답한다 |
 | `avcs.approval.record` | 서명 없이 적음 | `by` 의 키가 이 기기에 있고 reviewer 이상일 때만 서명해 적는다 |
-| `avcs.approval.record`·`avcs.sync.land` 의 `by` | 가리지 않음 | 멤버가 없는 저장소에서도 사람의 이름이면 오류로 답하고 아무것도 하지 않는다. 사람의 이름인지는 아래 「그 도구에 적는 이름」과 같은 규칙으로 본다. 사람은 `avcs approve` 와 `avcs land` 를 쓴다 |
+| `avcs.approval.record`·`avcs.sync.land` 의 `by` 와 `avcs.integration.submit` 의 `actor` | 가리지 않음 | 멤버가 없는 저장소에서도 사람의 이름이면 오류로 답하고 아무것도 하지 않는다. 사람의 이름인지는 아래 「그 도구에 적는 이름」과 같은 규칙으로 본다. `actor` 의 `kind` 는 보지 않는다. 사람은 `avcs approve`·`avcs land`·`avcs submit` 을 쓴다 |
 | `avcs.workspace.land` | 없는 이름도 받음 | 그 이름의 작업이 없으면 오류로 답한다 |
 | 멤버가 있는 저장소에서 `avcs.operation.propose`·`avcs.operation.backport`·`avcs.evidence.attach`·`avcs.validate.run` | 서명 없이 적고, 그 작업도 뷰에 들어감 | 적힌 이름의 키로 서명해 적는다. 이 기기에 키가 없거나 그 키가 proposer 이상의 멤버가 아니면 아무것도 쓰지 않고 오류로 답한다. 검사도 돌리지 않는다 |
 | 이 기기에 서명 키가 없을 때 쓰기(CLI, git 훅, MCP) | 이름 없이, 서명 없이 적음 | 키를 만들고 한 번 알린다. 만들지 않게 했거나 못 고르면 서명 없이 적거나(멤버가 없을 때) 멈추고, 못 고른 까닭을 알린다 |

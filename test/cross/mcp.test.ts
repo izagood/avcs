@@ -536,6 +536,51 @@ test("승인과 착지도 사람의 이름이면 멤버가 없어도 거절하�
   assert.equal(landed.value.landed, true, JSON.stringify(landed));
 });
 
+test("체크포인트를 내는 것도 에이전트와 CI 만 하고, 거절하면 허브에 묻지도 쓰지도 않는다", async () => {
+  const g = await governed("submit-person");
+  const [rust] = await g.start();
+  const free = join(scratch, "submit-person-free");
+  await mkdir(free);
+  const repo = await Repo.init(free);
+  const other = await start(RUST, ["mcp"], free, { AVCS_REPO: free, AVCS_CONFIG_HOME: join(scratch, "submit-person", "home-rust") });
+  let asked = 0;
+  const deaf = createServer((_, res) => { asked++; res.writeHead(500).end(); });
+  await new Promise<void>((done) => deaf.listen(0, "127.0.0.1", done));
+  const remote = `http://127.0.0.1:${(deaf.address() as AddressInfo).port}`;
+  const hubDir = join(scratch, "submit-person-hub");
+  await mkdir(hubDir);
+  await Repo.init(hubDir);
+  const hub = await startHub({ repoDir: hubDir, port: 0, gated: false });
+  try {
+    const counts = async (): Promise<number[]> => [await g.count(), (await repo.store.listOids()).length];
+    const before = await counts();
+    const refused = async (server: Client, id: string, why: RegExp): Promise<void> => {
+      for (const more of [{}, { checkpoint: "checkpoint_00000000000000000000000000000000" }]) {
+        const done = await told(server, "avcs.integration.submit", { actor: { kind: "ai_agent", id }, remote, ...more });
+        assert.equal(done.isError, true, id);
+        assert.match(done.value.error, why, id);
+      }
+    };
+    const person = /is a person or does not say otherwise.*`avcs submit`/;
+    for (const id of ["human:h", " human:h", "HUMAN:h", "", "bob"]) for (const server of [rust, other]) await refused(server, id, person);
+    for (const id of ["ai:listed", "ai_agent:listed"]) await refused(rust, id, person);
+    for (const id of ["ai:twin", "ai_agent:twin"]) await refused(rust, id, /also that of human:h/);
+    assert.deepEqual(await counts(), before);
+    assert.equal(asked, 0);
+
+    // 에이전트와 CI 의 이름은 허브까지 간다.
+    assert.equal((await told(rust, "avcs.integration.submit", { actor: { id: "ai:a" }, remote })).isError, true);
+    assert.ok(asked > 0);
+    for (const [server, id] of [[rust, "ai:a"], [rust, "ci:x"], [other, "ai:a"]] as const) {
+      const sent = await told(server, "avcs.integration.submit", { actor: { id }, remote: hub.url });
+      assert.equal(sent.value.verdict, "advanced", `${id}: ${JSON.stringify(sent)}`);
+    }
+  } finally {
+    await hub.close();
+    deaf.close();
+  }
+});
+
 test("키를 나누는 멤버가 모두 에이전트면 서명되어 뷰에 들어간다", async () => {
   const g = await governed("pair");
   const [rust] = await g.start();
@@ -650,7 +695,7 @@ test("허브와 주고받는 도구와 릴리스는 두 구현이 같게 답한�
     assert.deepEqual([there.landed, there.via], [true, "hub"]);
     assert.equal((await call("avcs.sync.pull"))[0].converged, true);
 
-    const given = await call("avcs.integration.submit", { actor: { kind: "human", id: "human:h" }, message: "보냄" });
+    const given = await call("avcs.integration.submit", { actor: alice, message: "보냄" });
     assert.equal(given[0].verdict, "advanced");
     // 바로 옮겨지면 답에 표의 이름이 없으니 허브의 ref 에서 찾는다.
     const tickets = await Promise.all(sides.map(async ({ hub }) => {

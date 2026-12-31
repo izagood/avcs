@@ -571,6 +571,9 @@ fn land_view(host: &dyn Host, repo: &mut Repo, i: &Json) -> Result<Json, Failure
 
 /// Have the hub make a checkpoint the head of a view.
 fn submit(host: &dyn Host, repo: &mut Repo, i: &Json) -> Result<Json, Failure> {
+    if let Some(by) = i["actor"]["id"].as_str() {
+        trusted::refuse_person(host, &repo.store, by)?;
+    }
     let mut answer = exchange(host, repo, "avcs.integration.submit", i)?;
     if answer["verdict"] == "advanced" {
         let by = string(&i["actor"]["id"]);
