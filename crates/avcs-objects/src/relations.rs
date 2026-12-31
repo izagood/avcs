@@ -534,6 +534,27 @@ pub(crate) fn release_fits(map: &Map, find: Find) -> Result<Rc<Record>, RecordEr
     Ok(found)
 }
 
+/// Whether the keys in `map`, which are right and not the first ones, move to a list elsewhere.
+pub(crate) fn moves(map: &Map, find: Find) -> Result<bool, RecordError> {
+    Ok(is_there(
+        asked_once_or_transfer(map, find)?.params()?,
+        "moveTo",
+    ))
+}
+
+/// The lists after `list` up to the one of the keys in `map`, which are right. The last one is first.
+pub(crate) fn lists_since(map: &Map, list: &str, find: Find) -> Result<Vec<String>, RecordError> {
+    let mut since = Vec::new();
+    let (oid, mut found) = follow(map, "listOid", "owner_list", find)?;
+    let mut oid = oid.to_owned();
+    while oid != list {
+        let (before, next) = follow(fields(&found)?, "prev", "owner_list", find)?;
+        since.push(std::mem::replace(&mut oid, before.to_owned()));
+        found = next;
+    }
+    Ok(since)
+}
+
 /// The repository of `map` is one of those that go to `to`.
 fn check_moved(map: &Map, to: &Map) -> Checked {
     let repo = text(map, "repoId");

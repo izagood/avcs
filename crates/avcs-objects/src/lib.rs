@@ -17,6 +17,7 @@ pub mod relations;
 pub mod signature;
 pub mod tree;
 pub mod verify;
+mod waits;
 
 use std::borrow::Borrow;
 use std::collections::BTreeMap;

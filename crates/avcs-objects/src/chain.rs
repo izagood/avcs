@@ -3,9 +3,9 @@
 //! This looks at what only the chain can tell: that each commit follows the one before, that it is
 //! signed by the key that the server has then, and that the records that it refers to are those of
 //! this repository, and that the computers that signed the changes and what was said about them may
-//! write then, as those that signed the operations in the changes. It does not look at what comes out
-//! of the changes, or at how long a computer has to wait before it follows a new key or a new list of
-//! owners.
+//! write then, as those that signed the operations in the changes. It also tells how long this computer
+//! waits before it follows a new key or a new list of the owner. It does not look at what comes out of
+//! the changes.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::mem::take;
@@ -16,11 +16,14 @@ use avcs_core::{Value, compute_digest, compute_oid};
 
 use crate::grants::{By, Grants};
 use crate::record::{RecordError, Rule, check_for_change, not_here, ops_digest};
-use crate::relations::{accepted_commit, check_relations, release_fits};
+use crate::relations::{accepted_commit, check_relations, lists_since, moves, release_fits};
 use crate::signature::check_older_signature;
 use crate::verify::{
     Find, Record, check_signed, fields, is_null, items, look_up, oid_in, text, verify_record,
 };
+use crate::waits::{DAY, Lists, Now, Owner};
+
+pub use crate::waits::Seen;
 
 /// What a computer has of the repository from before it had commits. It has to be told.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +54,18 @@ pub struct Known {
     pub older: Older,
     /// The rules that it follows itself. For others that a commit names, it needs a newer version.
     pub rules: Vec<Rule>,
+    /// The last commit that there was when it first got the repository. What is in the commits up to
+    /// this one is not waited for. It has to be kept: it is the same when all is looked at again.
+    pub first_head: Option<FirstHead>,
+}
+
+/// The last commit that there was when a computer first got a repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirstHead {
+    /// Its oid.
+    pub oid: String,
+    /// Its `seq`. No other commit can come there.
+    pub seq: i64,
 }
 
 /// Why a chain does not go on. What came before stays right.
@@ -79,6 +94,16 @@ pub enum Stop {
     /// Somebody has to confirm that this key made the first commit.
     #[error("it has to be confirmed who made the first commit")]
     ConfirmFounder(String),
+    /// The commit is right, and these records in it, or before it, were not here for long enough.
+    #[error("it is not long enough since {} came", .0.join(", "))]
+    Waiting(Vec<String>),
+    /// The commit is right, and it needs these records, which were taken back before this computer
+    /// followed them.
+    #[error("{} was taken back before it was followed here", .0.join(", "))]
+    Cancelled(Vec<String>),
+    /// It is not the commit that was the last one when this computer first got the repository.
+    #[error("another commit than {0} is in its place")]
+    OtherHead(String),
 }
 
 type Checked = Result<(), Stop>;
@@ -172,8 +197,10 @@ pub struct Chain {
     /// The last record about such a key, which can be one that only announces another.
     last_key: String,
     owner_keys: Option<String>,
-    /// The account of the owner, if it has one.
-    owner_account: Option<String>,
+    /// The lists of the owner, and which one this computer follows.
+    lists: Lists,
+    /// As in [`Known`].
+    first_head: Option<FirstHead>,
     /// The computers that are in, and what they may do.
     grants: Rc<Grants>,
     /// How that came to be, for whoever asks which were in at a commit. In the order of these.
@@ -186,7 +213,7 @@ pub struct Chain {
 
 impl Chain {
     /// Begin with the first commit, which came from a server.
-    pub fn begin(commit: &Value, find: Find, known: &Known) -> Result<Self, Stop> {
+    pub fn begin(commit: &Value, find: Find, known: &Known, seen: Seen) -> Result<Self, Stop> {
         check(commit, find, &known.rules)?;
         let map = fields(commit).map_err(its_own)?;
         let Some(root) = map.get("root").and_then(Value::as_obj) else {
@@ -209,7 +236,8 @@ impl Chain {
             server_key: key_oid.to_owned(),
             last_key: key_oid.to_owned(),
             owner_keys: None,
-            owner_account: None,
+            lists: Lists::default(),
+            first_head: known.first_head.clone(),
             grants: Rc::new(Grants::of_founder(
                 text(root, "founder").unwrap_or_default(),
                 text(root, "founderAccount"),
@@ -234,7 +262,7 @@ impl Chain {
             return wrong("not one of legacyRoots signed the first key, or there are none");
         }
         chain.check_known(signed, &digest, known)?;
-        chain.follow(commit, map, digest, find)?;
+        chain.follow(commit, map, digest, find, seen)?;
         Ok(chain)
     }
 
@@ -263,7 +291,7 @@ impl Chain {
     }
 
     /// Go on with the next commit. If it stops, the chain is as it was.
-    pub fn next(&mut self, commit: &Value, find: Find) -> Checked {
+    pub fn next(&mut self, commit: &Value, find: Find, seen: Seen) -> Checked {
         check(commit, find, &self.rules)?;
         let map = fields(commit).map_err(its_own)?;
         if text(map, "repoId") != Some(&self.repo_id) || text(map, "view") != Some(&self.view) {
@@ -289,7 +317,7 @@ impl Chain {
             changes,
             ..self.clone()
         };
-        let done = next.follow(commit, map, digest, find);
+        let done = next.follow(commit, map, digest, find, seen);
         match &done {
             Ok(()) => *self = next,
             // These change only at the end of a commit that is right.
@@ -321,7 +349,29 @@ impl Chain {
         }
     }
 
-    fn follow(&mut self, commit: &Value, map: &Map, digest: String, find: Find) -> Checked {
+    fn follow(
+        &mut self,
+        commit: &Value,
+        map: &Map,
+        digest: String,
+        find: Find,
+        seen: Seen,
+    ) -> Checked {
+        let head = oid_of(commit)?;
+        let seq = map.get("seq").and_then(Value::as_int).unwrap_or_default();
+        if let Some(first) = &self.first_head
+            && first.seq == seq
+            && first.oid != head
+        {
+            return Err(Stop::OtherHead(first.oid.clone()));
+        }
+        let now = Now {
+            seen,
+            was_there: self.first_head.as_ref().is_some_and(|its| seq <= its.seq),
+        };
+        self.lists.settle(now);
+        // What this computer does not follow yet, and has to for this commit.
+        let mut early = Vec::new();
         let mut new = HashSet::new();
         let before = Rc::clone(&self.grants);
         let time = text(map, "createdAt").unwrap_or_default();
@@ -336,8 +386,8 @@ impl Chain {
             let found = self.record(map, oid, kind, find)?;
             let its = fields(&found).map_err(its_own)?;
             match kind {
-                "server_key" => self.follow_key(oid, its, time, find)?,
-                "owner_keys" => self.follow_owner(oid, its, find)?,
+                "server_key" => self.follow_key(oid, its, time, find, now, &mut early)?,
+                "owner_keys" => self.follow_owner(oid, its, find, now)?,
                 _ => {
                     // One that a computer signed has none.
                     if !is_null(its, "serverKeyOid") {
@@ -345,6 +395,9 @@ impl Chain {
                     }
                     check_relations(&found, find).map_err(its_own)?;
                     self.follow_grant(oid, kind, its, map)?;
+                    if !self.is_followed_too(its) {
+                        early.extend(self.lists.waits_for(now));
+                    }
                 }
             }
         }
@@ -354,8 +407,18 @@ impl Chain {
         }
         self.check_use(map, "commit", find)?;
         let changes = self.check_changes(map, time, find)?;
-        let seq = map.get("seq").and_then(Value::as_int).unwrap_or_default();
-        self.head = oid_of(commit)?;
+        // Last, so that a commit that is wrong is that for everybody.
+        if !early.is_empty() {
+            early.sort();
+            early.dedup();
+            let is_cancelled = |oid: &String| (seen.is_cancelled)(oid);
+            let (cancelled, waiting): (Vec<_>, Vec<_>) = early.into_iter().partition(is_cancelled);
+            return Err(match cancelled.is_empty() {
+                true => Stop::Waiting(waiting),
+                false => Stop::Cancelled(cancelled),
+            });
+        }
+        self.head = head;
         self.head_digest.clone_from(&digest);
         let server_key = self.server_key.clone();
         self.commits.insert(
@@ -417,11 +480,24 @@ impl Chain {
         match (kind, by) {
             ("grant", by) => grants.grant(oid, its, by, time),
             (_, By::Computer(by)) => {
-                grants.revoke(oid, its, by, self.owner_account.as_deref(), time)
+                let owner = self.lists.last().and_then(|its| its.account.as_deref());
+                grants.revoke(oid, its, by, owner, time)
             }
             (_, By::Before) => Err(format!("{oid} ends a computer before there are any")),
         }
         .map_err(Stop::Wrong)
+    }
+
+    /// Whether a `grant` or a `revoke` that is right is that also with the list of the owner that this
+    /// computer follows. Only what ends a whole account depends on the owner.
+    fn is_followed_too(&self, its: &Map) -> bool {
+        if text(its, "type") != Some("revoke") || text(its, "mode") != Some("account") {
+            return true;
+        }
+        let target = its.get("target");
+        let ended = target.and_then(|target| target.str_field("account"));
+        let owner = self.lists.followed().and_then(|its| its.account.as_deref());
+        owner.is_some() && owner != ended
     }
 
     /// Whether the computer that signed `found` may do `what` in a commit that was made at `time`.
@@ -451,7 +527,16 @@ impl Chain {
         refers_to(map, oid, place.map(|place| place.digest.as_str()))
     }
 
-    fn follow_key(&mut self, oid: &str, key: &Map, time: &str, find: Find) -> Checked {
+    /// What it is too early for is added to `early`.
+    fn follow_key(
+        &mut self,
+        oid: &str,
+        key: &Map,
+        time: &str,
+        find: Find,
+        now: Now,
+        early: &mut Vec<String>,
+    ) -> Checked {
         let step = text(key, "step").unwrap_or_default();
         if step == "first" {
             return match oid == self.server_key && self.commits.is_empty() {
@@ -496,6 +581,11 @@ impl Chain {
                 if (of("oid"), of("digest")) != (Some(&self.head), Some(&self.head_digest)) {
                     return wrong(format!("{oid} does not come after the last commit"));
                 }
+                let wait = last.as_ref().and_then(|last| last.get("wait"));
+                let wait = wait.and_then(Value::as_int).unwrap_or(DAY);
+                if !now.may_follow(&self.last_key, wait) {
+                    early.push(self.last_key.clone());
+                }
                 self.server_key = oid.to_owned();
             }
             // A cut is newer already.
@@ -505,7 +595,8 @@ impl Chain {
         Ok(())
     }
 
-    fn follow_owner(&mut self, oid: &str, keys: &Map, find: Find) -> Checked {
+    /// That the keys are right does not depend on which list this computer follows.
+    fn follow_owner(&mut self, oid: &str, keys: &Map, find: Find, now: Now) -> Checked {
         if text(keys, "prev") != self.owner_keys.as_deref() {
             return wrong(format!("{oid} does not follow the last keys of the owner"));
         }
@@ -556,7 +647,27 @@ impl Chain {
         let account = list
             .get("scope")
             .and_then(|scope| scope.str_field("account"));
-        self.owner_account = account.map(str::to_owned);
+        let to = Owner {
+            list: list_oid.to_owned(),
+            account: account.map(str::to_owned),
+        };
+        let since = |list: &str| lists_since(keys, list, find).map_err(its_own);
+        match (self.owner_keys.as_deref(), self.lists.last()) {
+            (Some(prev), _) if !is_null(keys, "releaseOid") => {
+                let left = self.lists.before().map(|its| its.list.clone());
+                let after = since(&left.unwrap_or_default())?;
+                self.lists.go_back((prev, oid), to, after, now);
+            }
+            (Some(_), _) if moves(keys, find).map_err(its_own)? => {
+                self.lists.add(oid, to, vec![oid.to_owned()], now);
+            }
+            (Some(_), Some(last)) => {
+                let after = since(&last.list)?;
+                self.lists.add(oid, to, after, now);
+            }
+            // There is no list yet that could be followed instead.
+            _ => self.lists.add(oid, to, Vec::new(), now),
+        }
         self.owner_keys = Some(oid.to_owned());
         Ok(())
     }
@@ -643,6 +754,11 @@ impl Chain {
     /// The oid of an operation says nothing about who signed it. So a copy with a signature that does
     /// not count is only that: another copy can have one that does.
     fn check_ops(&self, of: &str, change: &Map, time: &str, find: Find) -> Checked {
+        // A change with a proposal is for a newer avcs, whoever signed its operations: what the
+        // proposal was approved for is not looked at here.
+        if !is_null(change, "proposalOid") {
+            return Err(Stop::Newer(vec!["proposalOid".to_owned()]));
+        }
         let oids = items(change, "ops").iter().filter_map(Value::as_str);
         let found: Vec<_> = oids.map(|oid| (oid, find(oid))).collect();
         let missing = found.iter().filter(|(_, found)| found.is_none());
@@ -667,11 +783,7 @@ impl Chain {
             }
             let key = check_older_signature(map, oid).map_err(|e| copy(e.to_string()))?;
             if !self.grants.may(key, "write", time) {
-                return Err(match is_null(change, "proposalOid") {
-                    true => copy("its key may not write".to_owned()),
-                    // Those of a proposal may be signed by who made that.
-                    false => Stop::Newer(vec!["proposalOid".to_owned()]),
-                });
+                return Err(copy("its key may not write".to_owned()));
             }
             check_for_change(found).map_err(|e| match its_own(e) {
                 Stop::Wrong(why) => Stop::Wrong(format!("{oid} in {of}: {why}")),
@@ -691,6 +803,23 @@ impl Chain {
             true => Ok(()),
             false => wrong(format!("another key than that of the server signed {oid}")),
         }
+    }
+
+    /// Follow the lists of the owner that were here for long enough, without another commit.
+    pub fn follow_lists(&mut self, seen: Seen) {
+        let was_there = false;
+        self.lists.settle(Now { seen, was_there });
+    }
+
+    /// The `owner_list` that this computer follows. The last one in the commits can be a newer one.
+    pub fn owner_list(&self) -> Option<&str> {
+        self.lists.followed().map(|its| its.list.as_str())
+    }
+
+    /// What it waits for before it follows the last list in the commits, also what was taken back.
+    pub fn waits_for(&self, seen: Seen) -> Vec<String> {
+        let was_there = false;
+        self.lists.waits_for(Now { seen, was_there })
     }
 
     /// The oid of the last commit.

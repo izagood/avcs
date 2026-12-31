@@ -7,7 +7,7 @@ use std::rc::Rc;
 use avcs_core::identity::{public_key_from_private, sign_message};
 use avcs_core::value::Map;
 use avcs_core::{Value, base64, compute_digest, compute_oid, sha256_hex};
-use avcs_objects::chain::{Chain, Known, Older, Stop};
+use avcs_objects::chain::{Chain, FirstHead, Known, Older, Seen, Stop};
 use avcs_objects::record::{Rule, ops_digest, signed_text};
 use avcs_objects::signature::{Inner, inner_text};
 
@@ -154,7 +154,23 @@ const NEW_HERE: Known = Known {
     own_key: None,
     older: Older::None,
     rules: Vec::new(),
+    first_head: None,
 };
+
+/// All was here for long enough.
+const LONG_AGO: Seen = Seen {
+    age: &|_| Some(DAY),
+    is_cancelled: &|_| false,
+};
+const DAY: i64 = 86_400;
+const HOUR: i64 = 3_600;
+
+/// What was here for `age`, without what is `cancelled`.
+fn now<'a>(age: &'a dyn Fn(&str) -> Option<i64>, cancelled: &'a [String]) -> Seen<'a> {
+    // It is there until the tests end.
+    let is_cancelled = Box::leak(Box::new(|oid: &str| cancelled.iter().any(|its| its == oid)));
+    Seen { age, is_cancelled }
+}
 
 /// A first key, signed by an older root if there is one.
 fn first_key(root: Option<u8>) -> Value {
@@ -206,11 +222,15 @@ impl Store {
     }
 
     fn begin(&self, commit: &Value, known: &Known) -> Result<Chain, Stop> {
-        Chain::begin(commit, &|oid| self.find(oid), known)
+        Chain::begin(commit, &|oid| self.find(oid), known, LONG_AGO)
     }
 
     fn next(&self, chain: &mut Chain, commit: &Value) -> Result<(), Stop> {
-        chain.next(commit, &|oid| self.find(oid))
+        self.next_seen(chain, commit, LONG_AGO)
+    }
+
+    fn next_seen(&self, chain: &mut Chain, commit: &Value, seen: Seen) -> Result<(), Stop> {
+        chain.next(commit, &|oid| self.find(oid), seen)
     }
 
     /// A commit after `prev` with a change that began with it, signed by `key`, and what `also`
@@ -462,9 +482,14 @@ fn what_needs_a_newer_version_stops_only_if_it_is_signed_right() {
 impl Store {
     /// The announcement of the key `NEW` after the record `prev`, by the server with `key`.
     fn announce(&self, prev: &Value, key: &Value) -> Value {
+        self.announce_for(DAY, prev, key)
+    }
+
+    /// As [`Self::announce`], to wait for `wait` seconds.
+    fn announce_for(&self, wait: i64, prev: &Value, key: &Value) -> Value {
         let text = format!(
             r#"{{"type":"server_key","step":"announce","prev":"{}","publicKey":"KEY5","uses":["commit","test"],
-            "wait":86400,"serverKeyOid":"{}","by":null,"nonce":"$x","repoId":"$x",{TIME}}}"#,
+            "wait":{wait},"serverKeyOid":"{}","by":null,"nonce":"$x","repoId":"$x",{TIME}}}"#,
             oid_of(prev),
             oid_of(key)
         );
@@ -1092,12 +1117,17 @@ impl Store {
 
     /// The first list of an owner with the keys `of`.
     fn list(&self, of: &[u8]) -> Value {
+        self.list_of(ACCOUNT, of)
+    }
+
+    /// As [`Self::list`], for the account in `scope`.
+    fn list_of(&self, scope: &str, of: &[u8]) -> Value {
         let keys = owner_keys_of(of);
         let params = format!(r#"{{"keys":{keys},"place":"separate"}}"#);
-        let request = self.request("register", ACCOUNT, None, &params);
+        let request = self.request("register", scope, None, &params);
         let approvals = self.approve(&request, of);
         let text = format!(
-            r#"{{"type":"owner_list","scope":{ACCOUNT},"seq":0,"prev":null,"keys":{keys},"place":"separate",
+            r#"{{"type":"owner_list","scope":{scope},"seq":0,"prev":null,"keys":{keys},"place":"separate",
             "approvals":{}}}"#,
             sorted_oids(&approvals)
         );
@@ -1215,6 +1245,7 @@ fn an_owner_goes_back_only_to_the_list_that_was_left() {
     let approvals = store.approve(&request, &[OTHER]);
     let left = store.owner_keys((Some(&begin), &key), (&there, &others), &approvals, "", &[]);
     let two = store.commit(&one, &key, &[&left], &[]);
+    let at_one = chain.clone();
     assert_eq!(store.next(&mut chain, &two), Ok(()));
 
     let server_record = |text: &str, named: &[&Value]| {
@@ -1270,6 +1301,35 @@ fn an_owner_goes_back_only_to_the_list_that_was_left() {
         &back(home, &[], &release(&other, &switch)),
         "approvals is not that",
     );
+    // It goes back at once, also if it did not follow the move yet, or never will.
+    let returned = back(home, &[], &release(&its, &key));
+    let three = store.commit(&two, &key, &[&returned], &[]);
+    assert_eq!(chain.owner_list(), Some(&*oid_of(&there)));
+    let mut back_here = chain.clone();
+    let found = store.next_seen(&mut back_here, &three, now(&|_| None, &[]));
+    assert_eq!(found, Ok(()));
+    assert_eq!(back_here.owner_list(), Some(&*oid_of(&list)));
+    let is_cancelled = [oid_of(&left)];
+    for seen in [now(&|_| None, &[]), now(&|_| Some(DAY), &is_cancelled)] {
+        let mut chain = at_one.clone();
+        assert_eq!(store.next_seen(&mut chain, &two, seen), Ok(()));
+        assert_eq!(chain.owner_list(), Some(&*oid_of(&list)));
+        assert_eq!(chain.waits_for(seen), [oid_of(&left)]);
+        assert_eq!(store.next_seen(&mut chain, &three, seen), Ok(()));
+        assert_eq!(chain.owner_list(), Some(&*oid_of(&list)));
+        assert_eq!(chain.waits_for(seen), [""; 0]);
+    }
+    // To a newer list than the one that was left: that one at once, and the newer one after a day.
+    let (newer, _) = store.list_after(&list, &of, &[OTHER, A]);
+    let returned = back((&newer, &[OTHER, A]), &[], &release(&its, &key));
+    let three = store.commit(&two, &key, &[&returned], &[]);
+    let mut back_here = chain.clone();
+    let seen = now(&|_| None, &[]);
+    assert_eq!(store.next_seen(&mut back_here, &three, seen), Ok(()));
+    assert_eq!(back_here.owner_list(), Some(&*oid_of(&list)));
+    assert_eq!(back_here.waits_for(seen), [oid_of(&newer)]);
+    back_here.follow_lists(LONG_AGO);
+    assert_eq!(back_here.owner_list(), Some(&*oid_of(&newer)));
     // It is not here.
     let keys = back(home, &[], &right);
     store.0.borrow_mut().remove(&oid_of(&right));
@@ -1678,7 +1738,7 @@ fn a_change_has_the_operations_that_it_says() {
     store.add(&signed_as_older(newer.clone(), OTHER));
     assert_copy(store.next(&mut chain, &commit), &newer, "may not write");
 
-    // Those of a proposal can be by who made that, which this version does not look at.
+    // Those of a proposal can be by who made that. This version does not look at proposals.
     let proposal = format!("proposal_{}", id("x"));
     let refs = store.of(&base, "changes.0").get("refs").unwrap().clone();
     let mut refs = refs;
@@ -1686,6 +1746,10 @@ fn a_change_has_the_operations_that_it_says() {
     let of_other = store.put(operation(OTHER, "one"));
     let also = [("proposalOid", proposal.into()), ("refs", refs)];
     let commit = with_ops(&store, &base, &[&of_other], &also);
+    let found = store.next(&mut chain, &commit);
+    assert_eq!(found, Err(Stop::Newer(vec!["proposalOid".into()])));
+    // Also if all of them may write.
+    let commit = with_ops(&store, &base, &[&one], &also);
     let found = store.next(&mut chain, &commit);
     assert_eq!(found, Err(Stop::Newer(vec!["proposalOid".into()])));
     assert_eq!(chain.head(), oid_of(&first), "the chain is as it was");
@@ -2006,4 +2070,295 @@ fn a_computer_withdraws_a_key_only_if_it_may_invite() {
             false => assert_wrong_as(found, "may not invite"),
         }
     }
+}
+
+#[test]
+fn a_new_key_of_the_server_is_followed_when_it_was_here_for_long_enough() {
+    let (store, key, first, chain) = begun();
+    let announce = store.announce_for(2 * DAY, &key, &key);
+    let its = oid_of(&announce);
+    let one = store.commit(&first, &key, &[&announce], &[]);
+    let mut chain = chain;
+    let not_yet = now(&|_| None, &[]);
+    // To announce it changes nothing yet.
+    assert_eq!(store.next_seen(&mut chain, &one, not_yet), Ok(()));
+    let switch = store.switch(&announce, &key, &one, "KEY5");
+    let two = store.commit(&one, &switch, &[&switch], &[]);
+    let young = |oid: &str| Some(if oid == its { 2 * DAY - 1 } else { 9 * DAY });
+    for seen in [not_yet, now(&young, &[]), now(&|_| Some(-DAY), &[])] {
+        let found = store.next_seen(&mut chain, &two, seen);
+        assert_eq!(found, Err(Stop::Waiting(vec![its.clone()])));
+        assert_eq!(chain.head(), oid_of(&one), "the chain is as it was");
+    }
+    // One that is wrong is that, and not only early.
+    let wrong = store.commit(&one, &switch, &[&switch], &[("run.scope", "\"zone:a\"")]);
+    assert_wrong(store.next_seen(&mut chain, &wrong, not_yet));
+    // It was withdrawn in no commit.
+    let cancelled = [its.clone()];
+    let found = store.next_seen(&mut chain, &two, now(&|_| Some(9 * DAY), &cancelled));
+    assert_eq!(found, Err(Stop::Cancelled(vec![its.clone()])));
+
+    let old = |oid: &str| (oid == its).then_some(2 * DAY);
+    assert_eq!(store.next_seen(&mut chain, &two, now(&old, &[])), Ok(()));
+    // From now on it is the key, whatever is known about it then.
+    let three = store.commit(&two, &switch, &[], &[]);
+    assert_eq!(store.next_seen(&mut chain, &three, not_yet), Ok(()));
+}
+
+impl Store {
+    /// The list after `prev`, which had the keys `old`, with the keys `of`. Approved by all of them.
+    fn list_after(&self, prev: &Value, old: &[u8], of: &[u8]) -> (Value, Vec<Value>) {
+        let keys = owner_keys_of(of);
+        let request = self.request(
+            "owner_keys",
+            ACCOUNT,
+            Some(prev),
+            &format!(r#"{{"keys":{keys}}}"#),
+        );
+        let mut by = [old, of].concat();
+        by.sort_unstable();
+        by.dedup();
+        let approvals = self.approve(&request, &by);
+        let seq = prev.get("seq").unwrap().as_int().unwrap() + 1;
+        let text = format!(
+            r#"{{"type":"owner_list","scope":{ACCOUNT},"seq":{seq},"prev":"{}","keys":{keys},"place":"separate",
+            "approvals":{}}}"#,
+            oid_of(prev),
+            sorted_oids(&approvals)
+        );
+        let named: Vec<&Value> = approvals.iter().chain([prev]).collect();
+        (self.put(unsigned(&text, &named)), approvals)
+    }
+}
+
+/// A chain with the first keys of an owner, three lists after each other, and the keys for the
+/// second and the third one, and right for the third one.
+struct Owned {
+    store: Store,
+    key: Value,
+    last: Value,
+    chain: Chain,
+    lists: [String; 3],
+    second: Value,
+    third: Value,
+    skips: Value,
+}
+
+fn owned() -> Owned {
+    let (store, key, first, mut chain) = begun();
+    let of: [&[u8]; 3] = [&[OTHER, ROOT], &[OTHER, NEW], &[OTHER, A]];
+    let list = store.list(of[0]);
+    let (next, by) = store.list_after(&list, of[0], of[1]);
+    let (after, also_by) = store.list_after(&next, of[1], of[2]);
+    let begin = store.accept(&first, &key, &key);
+    let last = store.commit(&first, &key, &[&begin], &[]);
+    // The first ones are followed at once, as there is nothing else to follow.
+    let found = store.next_seen(&mut chain, &last, now(&|_| None, &[]));
+    assert_eq!(found, Ok(()));
+    let second = store.owner_keys((Some(&begin), &key), (&next, of[1]), &by, "", &[]);
+    let third = store.owner_keys((Some(&second), &key), (&after, of[2]), &also_by, "", &[]);
+    let skips = store.owner_keys((Some(&begin), &key), (&after, of[2]), &also_by, "", &[]);
+    let lists = [&list, &next, &after].map(oid_of);
+    assert_eq!(chain.owner_list(), Some(&*lists[0]));
+    Owned {
+        store,
+        key,
+        last,
+        chain,
+        lists,
+        second,
+        third,
+        skips,
+    }
+}
+
+#[test]
+fn a_new_list_of_the_owner_is_followed_after_a_day_and_its_commit_at_once() {
+    let on = owned();
+    let mut chain = on.chain.clone();
+    let commit = on.store.commit(&on.last, &on.key, &[&on.second], &[]);
+    let young = |oid: &str| Some(if oid == on.lists[1] { 23 * HOUR } else { DAY });
+    let young = now(&young, &[]);
+    assert_eq!(on.store.next_seen(&mut chain, &commit, young), Ok(()));
+    assert_eq!(chain.head(), oid_of(&commit));
+    assert_eq!(chain.owner_list(), Some(&*on.lists[0]));
+    assert_eq!(chain.waits_for(young), [on.lists[1].clone()]);
+    // What comes next follows the last one in the commits, not the one that is followed here.
+    let next = on.store.commit(&commit, &on.key, &[&on.third], &[]);
+    let mut other = chain.clone();
+    assert_eq!(on.store.next_seen(&mut other, &next, young), Ok(()));
+    assert_eq!(other.owner_list(), Some(&*on.lists[0]), "each in its turn");
+    assert_wrong_as(
+        on.store.next_seen(
+            &mut chain,
+            &on.store.commit(&commit, &on.key, &[&on.skips], &[]),
+            young,
+        ),
+        "does not follow the last keys",
+    );
+    // A day later, with and without another commit.
+    other.follow_lists(LONG_AGO);
+    assert_eq!(other.owner_list(), Some(&*on.lists[2]));
+    assert_eq!(
+        on.store
+            .next(&mut chain, &on.store.commit(&commit, &on.key, &[], &[])),
+        Ok(())
+    );
+    assert_eq!(chain.owner_list(), Some(&*on.lists[1]));
+    assert_eq!(chain.waits_for(LONG_AGO), [""; 0]);
+    // It does not go back if nothing is known about it any more.
+    chain.follow_lists(now(&|_| None, &[]));
+    assert_eq!(chain.owner_list(), Some(&*on.lists[1]));
+    let mut chain = on.chain;
+    assert_eq!(on.store.next(&mut chain, &commit), Ok(()));
+    assert_eq!(chain.owner_list(), Some(&*on.lists[1]));
+}
+
+#[test]
+fn a_list_that_was_skipped_is_waited_for_too() {
+    let on = owned();
+    let commit = on.store.commit(&on.last, &on.key, &[&on.skips], &[]);
+    for of in 1..=2 {
+        let its = on.lists[of].clone();
+        let young = |oid: &str| Some(if oid == its { DAY - 1 } else { DAY });
+        let cancelled = [its.clone()];
+        for seen in [now(&young, &[]), now(&|_| Some(DAY), &cancelled)] {
+            let mut chain = on.chain.clone();
+            assert_eq!(on.store.next_seen(&mut chain, &commit, seen), Ok(()));
+            assert_eq!(chain.owner_list(), Some(&*on.lists[0]));
+            assert_eq!(chain.waits_for(seen), cancelled);
+        }
+    }
+    let mut chain = on.chain;
+    assert_eq!(on.store.next(&mut chain, &commit), Ok(()));
+    assert_eq!(chain.owner_list(), Some(&*on.lists[2]));
+}
+
+#[test]
+fn what_comes_after_a_list_that_was_taken_back_is_not_followed() {
+    let on = owned();
+    let commit = on
+        .store
+        .commit(&on.last, &on.key, &[&on.second, &on.third], &[]);
+    let cancelled = [on.lists[1].clone()];
+    let seen = now(&|_| Some(DAY), &cancelled);
+    let mut chain = on.chain;
+    assert_eq!(on.store.next_seen(&mut chain, &commit, seen), Ok(()));
+    assert_eq!(chain.owner_list(), Some(&*on.lists[0]));
+    let next = on.store.commit(&commit, &on.key, &[], &[]);
+    assert_eq!(on.store.next_seen(&mut chain, &next, seen), Ok(()));
+    assert_eq!(chain.owner_list(), Some(&*on.lists[0]));
+}
+
+#[test]
+fn what_needs_a_list_that_is_waited_for_waits_with_it() {
+    let mut on = Computers::new();
+    let account = |of: &str| format!(r#""account":"{}","#, id(of));
+    let a = on.grant(COMPUTER, A, MOST, None, &account("a"));
+    let b = on.grant(COMPUTER, B, MOST, None, &account("x"));
+    let c = on.grant(COMPUTER, C, MOST, None, &account("y"));
+    on.ok(&[&a, &b, &c]);
+    let mut are_in = [COMPUTER, A, B, C].map(public);
+    are_in.sort();
+    let are_in = are_in.map(|key| quoted(&key)).join(",");
+    let begin = on.store.accept_with(&on.last, &on.key, &on.key, &are_in);
+    on.ok(&[&begin]);
+
+    // The repository goes to an account that is not that of B any more, but that of C.
+    let (of, others) = ([OTHER, ROOT], [OTHER, NEW]);
+    let list = on.store.list(&of);
+    let scope = format!(r#"{{"serverId":"$x","account":"{}"}}"#, id("y"));
+    let there = on.store.list_of(&scope, &others);
+    let params = format!(
+        r#"{{"keys":{},"moveTo":{{"serverId":"$x","address":"https://b.example","publicKey":"KEY5",
+        "listOid":"{}","repos":["$x"]}}}}"#,
+        owner_keys_of(&of),
+        oid_of(&there)
+    );
+    let mut request = on
+        .store
+        .request("owner_keys", ACCOUNT, Some(&list), &params);
+    map(at(&mut request, "refs")).insert(oid_of(&there), digest_of(&there).into());
+    let request = on.store.put(request);
+    let approvals = on.store.approve(&request, &[OTHER]);
+    let keys = (Some(&begin), &on.key);
+    let moved = on
+        .store
+        .owner_keys(keys, (&there, &others), &approvals, "", &[]);
+
+    // The keys themselves are waited for, and not the list.
+    let its = oid_of(&moved);
+    let young = |oid: &str| Some(if oid == its { DAY - 1 } else { DAY });
+    let young = now(&young, &[]);
+    let commit = on.store.commit(&on.last, &on.key, &[&moved], &[]);
+    assert_eq!(on.store.next_seen(&mut on.chain, &commit, young), Ok(()));
+    on.last = commit;
+    assert_eq!(on.chain.owner_list(), Some(&*oid_of(&list)));
+    assert_eq!(on.chain.waits_for(young), std::slice::from_ref(&its));
+
+    let mut end = |of: u8, account: &str| {
+        let target = format!(r#"{{"keys":["KEY{of}"],"account":"{}"}}"#, id(account));
+        let revoke = on.revoke(A, "account", &target, "");
+        on.store.commit(&on.last, &on.key, &[&revoke], &[])
+    };
+    let (of_b, of_c) = (end(B, "x"), end(C, "y"));
+    let found = on.store.next_seen(&mut on.chain, &of_b, young);
+    assert_eq!(found, Err(Stop::Waiting(vec![its.clone()])));
+    let cancelled = [its.clone()];
+    let seen = now(&|_| Some(DAY), &cancelled);
+    let found = on.store.next_seen(&mut on.chain, &of_b, seen);
+    assert_eq!(found, Err(Stop::Cancelled(cancelled.to_vec())));
+    // This is wrong for everybody, also for who still follows the list before.
+    for seen in [young, LONG_AGO] {
+        let found = on.store.next_seen(&mut on.chain, &of_c, seen);
+        assert_wrong_as(found, "that of the owner");
+    }
+    assert_eq!(on.chain.head(), oid_of(&on.last), "the chain is as it was");
+    assert_eq!(on.store.next(&mut on.chain, &of_b), Ok(()));
+    assert_eq!(on.chain.owner_list(), Some(&*oid_of(&there)));
+}
+
+#[test]
+fn what_was_there_when_the_repository_came_is_not_waited_for() {
+    let (store, key, first, _) = begun();
+    let announce = store.announce(&key, &key);
+    let one = store.commit(&first, &key, &[&announce], &[]);
+    let switch = store.switch(&announce, &key, &one, "KEY5");
+    let two = store.commit(&one, &switch, &[&switch], &[]);
+    let known = |head: &Value| Known {
+        first_head: Some(FirstHead {
+            oid: oid_of(head),
+            seq: head.get("seq").unwrap().as_int().unwrap(),
+        }),
+        ..NEW_HERE
+    };
+    let not_yet = now(&|_| None, &[]);
+    let mut chain = store.begin(&first, &known(&two)).unwrap();
+    assert_eq!(store.next_seen(&mut chain, &one, not_yet), Ok(()));
+    assert_eq!(store.next_seen(&mut chain.clone(), &two, not_yet), Ok(()));
+    // Not even then if it was taken back.
+    let cancelled = [oid_of(&announce)];
+    let found = store.next_seen(&mut chain, &two, now(&|_| None, &cancelled));
+    assert_eq!(found, Err(Stop::Cancelled(cancelled.to_vec())));
+    // Another one in its place.
+    let other = store.commit(&one, &key, &[], &[]);
+    let found = store.next(&mut chain, &other);
+    assert_eq!(found, Err(Stop::OtherHead(oid_of(&two))));
+    assert_eq!(chain.head(), oid_of(&one), "the chain is as it was");
+
+    // The one after it is waited for.
+    let mut chain = store.begin(&first, &known(&one)).unwrap();
+    assert_eq!(store.next_seen(&mut chain, &one, not_yet), Ok(()));
+    let found = store.next_seen(&mut chain, &two, not_yet);
+    assert_eq!(found, Err(Stop::Waiting(vec![oid_of(&announce)])));
+
+    let elsewhere = Known {
+        first_head: Some(FirstHead {
+            oid: oid_of(&one),
+            seq: 0,
+        }),
+        ..NEW_HERE
+    };
+    let found = store.begin(&first, &elsewhere).map(drop);
+    assert_eq!(found, Err(Stop::OtherHead(oid_of(&one))));
 }
