@@ -180,11 +180,58 @@ fn links_that_lead_nowhere() {
 
 #[test]
 fn links_with_a_slash_and_html_are_not_looked_at() {
-    let text = "[a](/no.md) [b](/../x) ![c](/no.png) [d](/%FF) [e](%2Fno.md)
+    let text = "[a](/no.md) [b](/../x) ![c](/no.png) [d](/%FF) [e](%2Fno.md) [f](%2F%FF)
 <img src=\"no.png\"> <a href=\"../../x\">y</a>
 
 <p><a href=\"no.md\">z</a></p>";
     assert_eq!(wrong_in(text), []);
+}
+
+#[test]
+fn a_line_break_of_a_carriage_return_alone_is_one_as_well() {
+    // The marks are found, and told at the line they are shown at.
+    let marks = "a\r<<<<<<< ours\r=======\rc\r>>>>>>> theirs\r";
+    assert_eq!(
+        check(&[("a.txt", marks.as_bytes())]),
+        [("a.txt".to_owned(), 2, MergeMarks)]
+    );
+    // The lines of links are counted as they are shown.
+    let text = "[a](no.md)\r[b](no2.md)\r";
+    assert_eq!(
+        wrong_in(text),
+        [(1, missing("no.md")), (2, missing("no2.md"))]
+    );
+    // A NUL after such line breaks is told at its line.
+    assert_eq!(
+        check(&[("a.md", b"a\ra\n\rb\0")]),
+        [("a.md".to_owned(), 4, NotText)]
+    );
+}
+
+#[test]
+fn a_frontmatter_at_the_top_is_not_looked_at_for_links() {
+    // Nothing in it is a link, and the last line may be dots, with blanks and tabs at the ends.
+    let text = "---\ntitle: \"[a](no.md)\"\n---\n\n[b](no2.md)\n";
+    assert_eq!(wrong_in(text), [(5, missing("no2.md"))]);
+    let text = "--- \t\ntitle: '[a](no.md)'\n...\t \n\n[b](no2.md)\n";
+    assert_eq!(wrong_in(text), [(5, missing("no2.md"))]);
+    // Without the last line it is a note like any other.
+    let text = "---\ntitle: \"[a](no.md)\"\n";
+    assert_eq!(wrong_in(text), [(2, missing("no.md"))]);
+    // What it has does not change how the rest is read.
+    let text = "---\na: |\n  ```\n---\n[b](no.md)\n";
+    assert_eq!(wrong_in(text), [(5, missing("no.md"))]);
+    let text = "---\r\na: b\r\n---\r\n[b](no.md)\r\n";
+    assert_eq!(wrong_in(text), [(4, missing("no.md"))]);
+    let text = "---\ra: '[a](no.md)'\r---\r[b](no2.md)\r";
+    assert_eq!(wrong_in(text), [(4, missing("no2.md"))]);
+    for first in ["----", " ---", "--- a", "...", ""] {
+        let text = format!("{first}\n[a](no.md)\n---\n");
+        assert_eq!(wrong_in(&text), [(2, missing("no.md"))], "{first}");
+    }
+    // A pair of `---` in the middle is no frontmatter.
+    let text = "a\n---\n[b](no.md)\n---\n";
+    assert_eq!(wrong_in(text), [(3, missing("no.md"))]);
 }
 
 #[test]

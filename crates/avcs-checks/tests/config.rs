@@ -308,8 +308,15 @@ fn paths_name_files_and_only_tests_can_have_patterns() {
         assert_eq!(wrong(&job_with(&format!("inputs: ['{path}']"))).0, 4);
         wrong(&format!("uses: avcs:notes/1\nnotes: {{skip: ['{path}']}}"));
     }
-    let config = read("jobs: {a: {commands: [x]}}\ntests: ['*_test.*', test/]");
-    assert_eq!(config.tests.unwrap(), ["*_test.*", "test/"]);
+    for path in ["src/**/*.rs", "a?.rs", "[id].ts"] {
+        let (line, what) = wrong(&format!(
+            "jobs: {{a: {{commands: [x]}}}}\ntests: ['{path}']"
+        ));
+        assert_eq!(line, 2);
+        assert!(what.contains("without `?`, `[` and `**`"), "{what}");
+    }
+    let config = read("jobs: {a: {commands: [x]}}\ntests: ['*_test.*', 'src/*.rs', test/]");
+    assert_eq!(config.tests.unwrap(), ["*_test.*", "src/*.rs", "test/"]);
 }
 
 #[test]

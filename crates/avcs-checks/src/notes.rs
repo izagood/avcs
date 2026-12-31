@@ -112,16 +112,31 @@ fn merge_marks(text: &str) -> Option<usize> {
     Some(first)
 }
 
-/// The links and images of a Markdown file that do not lead anywhere, each with its line.
+/// How many bytes the frontmatter at the top of the file fills, with the lines around it: a first
+/// line of `---`, and the next one of `---` or `...`. Both can have blanks and tabs at the end. If
+/// one of them is missing, there is no frontmatter.
+fn frontmatter(text: &str) -> usize {
+    let mut lines = text.split_inclusive('\n').scan(0, |end, line| {
+        *end += line.len();
+        Some((*end, line.trim_end_matches([' ', '\t', '\r', '\n'])))
+    });
+    if !lines.next().is_some_and(|(_, first)| first == "---") {
+        return 0;
+    }
+    let last = lines.find(|(_, line)| matches!(*line, "---" | "..."));
+    last.map_or(0, |(end, _)| end)
+}
+
+/// The links and images of a Markdown file that do not lead anywhere, each with its line. What
+/// is in the frontmatter is not read as Markdown.
 fn wrong_targets<'t>(
     text: &'t str,
     mut lead: impl FnMut(&str) -> Lead,
 ) -> Vec<(usize, Lead, CowStr<'t>)> {
-    let options = Options::ENABLE_TABLES
-        | Options::ENABLE_FOOTNOTES
-        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
+    let front = frontmatter(text);
+    let options = Options::ENABLE_TABLES | Options::ENABLE_FOOTNOTES;
     let mut found = Vec::new();
-    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+    for (event, range) in Parser::new_ext(&text[front..], options).into_offset_iter() {
         let Event::Start(
             Tag::Link {
                 link_type,
@@ -142,7 +157,7 @@ fn wrong_targets<'t>(
         }
         match lead(&dest_url) {
             Lead::Fine => {}
-            wrong => found.push((range.start, wrong, dest_url)),
+            wrong => found.push((front + range.start, wrong, dest_url)),
         }
     }
     // Footnotes come last, wherever they are.
@@ -171,8 +186,9 @@ fn ends_with(path: &str, end: &str) -> bool {
 /// nothing is wrong. An error of `read` says nothing about the notes.
 ///
 /// Notes are the files that end with `.md`, `.markdown` or `.txt`, in small letters or not. Links
-/// are looked at in the first two only. Those in code and in HTML, to addresses, to headings and
-/// with a `/` at the beginning are not.
+/// are looked at in the first two only. Those in code, in HTML and in the frontmatter at the top, to
+/// addresses, to headings and with a `/` at the beginning are not. A carriage return without a line
+/// feed after it is a line break as well.
 pub fn check_notes<E>(
     files: &BTreeMap<String, Entry>,
     options: &Notes,
@@ -193,10 +209,19 @@ pub fn check_notes<E>(
             continue;
         }
         let content = read(path)?.filter(|c| c.len() <= MOST_NOTE_BYTES);
-        let Some(content) = content else {
+        let Some(mut content) = content else {
             problems.add(path, 1, || ProblemKind::TooLarge);
             continue;
         };
+        // As a line feed it takes the same room, so everything stays where it is.
+        let mut at = 0;
+        while let Some(cr) = content[at..].iter().position(|&b| b == b'\r') {
+            at += cr;
+            if content.get(at + 1) != Some(&b'\n') {
+                content[at] = b'\n';
+            }
+            at += 1;
+        }
         let valid = match std::str::from_utf8(&content) {
             Ok(text) => text.len(),
             Err(e) => e.valid_up_to(),
