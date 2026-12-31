@@ -64,6 +64,8 @@ pub struct Known {
 pub struct FirstHead {
     /// Its oid.
     pub oid: String,
+    /// The whole hash of it. The oid has only half of that.
+    pub digest: String,
     /// Its `seq`. No other commit can come there.
     pub seq: i64,
 }
@@ -361,7 +363,7 @@ impl Chain {
         let seq = map.get("seq").and_then(Value::as_int).unwrap_or_default();
         if let Some(first) = &self.first_head
             && first.seq == seq
-            && first.oid != head
+            && (&first.oid, &first.digest) != (&head, &digest)
         {
             return Err(Stop::OtherHead(first.oid.clone()));
         }

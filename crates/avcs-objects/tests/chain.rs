@@ -2328,6 +2328,7 @@ fn what_was_there_when_the_repository_came_is_not_waited_for() {
     let known = |head: &Value| Known {
         first_head: Some(FirstHead {
             oid: oid_of(head),
+            digest: digest_of(head),
             seq: head.get("seq").unwrap().as_int().unwrap(),
         }),
         ..NEW_HERE
@@ -2345,6 +2346,26 @@ fn what_was_there_when_the_repository_came_is_not_waited_for() {
     let found = store.next(&mut chain, &other);
     assert_eq!(found, Err(Stop::OtherHead(oid_of(&two))));
     assert_eq!(chain.head(), oid_of(&one), "the chain is as it was");
+    // The oid and the whole hash have to be the same, each of them.
+    let its = known(&two).first_head.unwrap();
+    let (oid, digest) = (oid_of(&other), digest_of(&other));
+    for not_it in [
+        FirstHead {
+            digest,
+            ..its.clone()
+        },
+        FirstHead { oid, ..its },
+    ] {
+        let stop = Err(Stop::OtherHead(not_it.oid.clone()));
+        let known = Known {
+            first_head: Some(not_it),
+            ..NEW_HERE
+        };
+        let mut chain = store.begin(&first, &known).unwrap();
+        assert_eq!(store.next_seen(&mut chain, &one, not_yet), Ok(()));
+        assert_eq!(store.next_seen(&mut chain, &two, not_yet), stop);
+        assert_eq!(chain.head(), oid_of(&one), "the chain is as it was");
+    }
 
     // The one after it is waited for.
     let mut chain = store.begin(&first, &known(&one)).unwrap();
@@ -2355,6 +2376,7 @@ fn what_was_there_when_the_repository_came_is_not_waited_for() {
     let elsewhere = Known {
         first_head: Some(FirstHead {
             oid: oid_of(&one),
+            digest: digest_of(&one),
             seq: 0,
         }),
         ..NEW_HERE
