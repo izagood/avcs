@@ -98,6 +98,8 @@ pub(crate) struct Summary {
     /// How long the longest path is from here.
     path_bytes: usize,
     pub links: Vec<Link>,
+    /// Whether a file in it stands for a content that could not be told.
+    has_unread: bool,
 }
 
 pub(crate) type Names = BTreeMap<String, TreeEntry>;
@@ -118,6 +120,8 @@ pub struct Folders<'r> {
     records: &'r dyn Records,
     /// What was built here and is not stored yet.
     built: RefCell<HashMap<String, Value>>,
+    /// The oids that stand for contents that could not be told. They are not stored.
+    unread: RefCell<HashSet<String>>,
     names: RefCell<HashMap<TreeRef, Rc<Names>>>,
     summaries: RefCell<HashMap<TreeRef, Rc<Summary>>>,
     looked_at: RefCell<LookedAt>,
@@ -148,9 +152,11 @@ struct Edit<'e> {
     below: Vec<(&'e str, Put<'e>)>,
 }
 
-/// What is known of a folder with these `entries`, given what is known of those in it.
+/// What is known of a folder with these `entries`, given what is known of those in it and the blobs
+/// that are `unread`.
 fn summarize(
     entries: &[TreeEntry],
+    unread: &HashSet<String>,
     inner_of: impl Fn(&TreeRef) -> Result<Result<Rc<Summary>, String>, LandError>,
 ) -> Result<Result<Summary, String>, LandError> {
     let too_many_links = || Err(format!("more than {MOST_LINKS} links"));
@@ -160,11 +166,13 @@ fn summarize(
         depth: 0,
         path_bytes: 0,
         links: Vec::new(),
+        has_unread: false,
     };
     for entry in entries {
         let name = entry.name.len();
         let Some(inner) = folder_of(entry) else {
             all.files += 1;
+            all.has_unread |= unread.contains(&entry.oid);
             all.path_bytes = all.path_bytes.max(name);
             if let (EntryKind::Link, Some(file)) = (entry.kind, file_of(entry)) {
                 all.links.push(Link {
@@ -183,6 +191,7 @@ fn summarize(
             return Ok(Err("a folder in it is empty".into()));
         }
         all.files += inner.files;
+        all.has_unread |= inner.has_unread;
         // Before the links of all of them are put together.
         if all.files > MOST_FILES {
             break;
@@ -217,6 +226,7 @@ impl<'r> Folders<'r> {
         Self {
             records,
             built: RefCell::default(),
+            unread: RefCell::default(),
             names: RefCell::default(),
             summaries: RefCell::default(),
             looked_at: RefCell::default(),
@@ -264,6 +274,18 @@ impl<'r> Folders<'r> {
 
     pub(crate) fn add(&self, records: impl IntoIterator<Item = (String, Value)>) {
         self.built.borrow_mut().extend(records);
+    }
+
+    /// Note that the blob at `oid` stands for a content that could not be told. This has to be done
+    /// before a folder is built with it.
+    pub(crate) fn set_unread(&self, oid: &str) {
+        self.unread.borrow_mut().insert(oid.to_owned());
+    }
+
+    /// Whether there is such a file anywhere in `folder`, which was looked at before.
+    pub(crate) fn has_unread(&self, folder: &TreeRef) -> bool {
+        let summaries = self.summaries.borrow();
+        summaries.get(folder).is_some_and(|all| all.has_unread)
     }
 
     /// Read trees with `read`, which can only fail as a tree does.
@@ -423,7 +445,9 @@ impl<'r> Folders<'r> {
         }
         // Not kept: only a few folders are looked at by name.
         let entries = self.reading(|read| read_folder(folder, read))?;
-        let all = match summarize(&entries, |inner| self.summary_at(inner, depth + 1))? {
+        let all = match summarize(&entries, &self.unread.borrow(), |inner| {
+            self.summary_at(inner, depth + 1)
+        })? {
             Ok(all) => Rc::new(all),
             Err(why) => return Ok(Err(why)),
         };
@@ -465,7 +489,7 @@ impl<'r> Folders<'r> {
             let known = self.summaries.borrow().get(inner).cloned();
             Ok(known.ok_or_else(String::new))
         };
-        let all = summarize(&entries, known)?;
+        let all = summarize(&entries, &self.unread.borrow(), known)?;
         let built = build_tree(entries)?;
         self.add(built.records);
         if let Ok(all) = all {

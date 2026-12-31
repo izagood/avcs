@@ -271,10 +271,6 @@ impl<'f, 'r> Batch<'f, 'r> {
         self.unread.contains(&file.oid)
     }
 
-    pub(crate) fn has_unread(&self) -> bool {
-        !self.unread.is_empty()
-    }
-
     /// Whether both sides put the same file somewhere, as far as that can be told.
     pub(crate) fn is_same(&self, there: &File, file: &File) -> bool {
         let is_unread = self.is_unread(there) && (there.kind, there.mode) == (file.kind, file.mode);
@@ -567,6 +563,7 @@ impl<'f, 'r> Batch<'f, 'r> {
     ) -> Result<(Option<File>, Option<Found>), LandError> {
         let clash = |kind, regions| Ok((None, Some(Found::Conflict(kind, regions))));
         let stands_for = |file: File| {
+            self.folders.set_unread(&file.oid);
             let found = Found::Unread(file.oid.clone());
             Ok((Some(file), Some(found)))
         };
