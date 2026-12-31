@@ -9,7 +9,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value as Json, json};
 
-use crate::HubError;
+use crate::{HubError, Origin};
 
 /// Who signs requests: an actor, with the key that signs their objects.
 #[derive(Clone)]
@@ -25,6 +25,21 @@ impl fmt::Debug for Signer {
             .field("key_id", &self.key_id)
             .finish_non_exhaustive()
     }
+}
+
+/// What a credential is for.
+pub(crate) struct Asks<'a> {
+    pub method: &'a str,
+    /// Below the repository.
+    pub path: &'a str,
+    /// With the `?`, or empty.
+    pub query: &'a str,
+    /// The SHA-256 of the body.
+    pub hash: &'a str,
+    /// The path of the repository on the hub, empty if it has none.
+    pub scope: &'a str,
+    /// Where the request is sent.
+    pub origin: &'a Origin,
 }
 
 impl Signer {
@@ -52,51 +67,42 @@ impl Signer {
         Ok(json!({ "keyId": self.key_id, "alg": "ed25519", "sig": sig }))
     }
 
-    /// The value of the `Authorization` header for one request. `hash` is the SHA-256 of the body
-    /// and `scope` the path of the repository on the hub, empty if it has none.
-    pub(crate) fn header(
-        &self,
-        method: &str,
-        path: &str,
-        hash: &str,
-        scope: &str,
-    ) -> Result<String, HubError> {
+    /// The value of the `Authorization` header for one request.
+    pub(crate) fn header(&self, asks: &Asks) -> Result<String, HubError> {
         let mut nonce = [0; 12];
         getrandom::fill(&mut nonce).map_err(|e| CoreError::Random(e.to_string()))?;
         let nonce = URL_SAFE_NO_PAD.encode(nonce);
-        self.header_at(
-            method,
-            path,
-            hash,
-            scope,
-            &timestamp(SystemTime::now()),
-            &nonce,
-        )
+        self.header_at(asks, &timestamp(SystemTime::now()), &nonce)
     }
 
-    fn header_at(
-        &self,
-        method: &str,
-        path: &str,
-        hash: &str,
-        scope: &str,
-        ts: &str,
-        nonce: &str,
-    ) -> Result<String, HubError> {
+    fn header_at(&self, asks: &Asks, ts: &str, nonce: &str) -> Result<String, HubError> {
+        let Asks {
+            method,
+            path,
+            query,
+            hash,
+            scope,
+            origin,
+        } = asks;
         let message = format!("{method}\n{path}\n{ts}\n{nonce}\n{hash}");
         let sig = sign_message(&self.private_key, &message)?;
-        let head = format!(
+        let mut header = format!(
             r#"AVCS-Sig keyId="{}", ts="{ts}", nonce="{nonce}""#,
             self.key_id
         );
+        // A hub checks those of the signatures that it knows.
         if scope.is_empty() {
-            return Ok(format!(r#"{head}, sig="{sig}""#));
+            header.push_str(&format!(r#", sig="{sig}""#));
+        } else {
+            let bsig = sign_message(&self.private_key, &format!("{message}\n{scope}"))?;
+            header.push_str(&format!(r#", scope="{scope}", sig="{sig}", bsig="{bsig}""#));
         }
-        // A hub that knows no scopes checks the first signature, and the others both.
-        let bsig = sign_message(&self.private_key, &format!("{message}\n{scope}"))?;
-        Ok(format!(
-            r#"{head}, scope="{scope}", sig="{sig}", bsig="{bsig}""#
-        ))
+        let whole = format!(
+            "avcs-request/1\n{origin}\n{scope}\n{method}\n{path}\n{query}\n{ts}\n{nonce}\n{hash}"
+        );
+        let osig = sign_message(&self.private_key, &whole)?;
+        header.push_str(&format!(r#", origin="{origin}", osig="{osig}""#));
+        Ok(header)
     }
 }
 
@@ -170,24 +176,49 @@ mod tests {
         }
     }
 
+    fn field<'a>(header: &'a str, name: &str) -> &'a str {
+        let (_, rest) = header.split_once(&format!(" {name}=\"")).unwrap();
+        rest.split_once('"').unwrap().0
+    }
+
     #[test]
     fn a_credential_covers_the_request_and_the_repository() {
         let key = generate_keypair().unwrap();
         let signer = Signer::new("human:a", key.private_key).unwrap();
         let hash = sha256_hex("{}");
-        let header = signer.header_at("POST", "/objects", &hash, "/a/b", "T", "N");
-        let header = header.unwrap();
-        let field = |name: &str| {
-            let (_, rest) = header.split_once(&format!(" {name}=\"")).unwrap();
-            rest.split_once('"').unwrap().0
+        let origin = Origin::parse("https://h:8420").unwrap();
+        let asks = Asks {
+            method: "POST",
+            path: "/objects",
+            query: "?q=1",
+            hash: &hash,
+            scope: "/a/b",
+            origin: &origin,
         };
+        let header = signer.header_at(&asks, "T", "N").unwrap();
+        let field = |name: &str| field(&header, name);
         assert_eq!((field("keyId"), field("scope")), ("human:a", "/a/b"));
         let message = format!("POST\n/objects\nT\nN\n{hash}");
         assert!(verify_message(&key.public_key, &message, field("sig")));
         let bound = format!("{message}\n/a/b");
         assert!(verify_message(&key.public_key, &bound, field("bsig")));
-        let bare = signer.header_at("GET", "/have", &hash, "", "T", "N");
-        assert!(!bare.unwrap().contains("scope"));
+        assert_eq!(field("origin"), "https://h:8420");
+        let whole =
+            format!("avcs-request/1\nhttps://h:8420\n/a/b\nPOST\n/objects\n?q=1\nT\nN\n{hash}");
+        assert!(verify_message(&key.public_key, &whole, field("osig")));
+
+        let bare = Asks {
+            method: "GET",
+            path: "/have",
+            query: "",
+            scope: "",
+            ..asks
+        };
+        let bare = signer.header_at(&bare, "T", "N").unwrap();
+        assert!(!bare.contains("scope") && !bare.contains("bsig"));
+        let whole = format!("avcs-request/1\nhttps://h:8420\n\nGET\n/have\n\nT\nN\n{hash}");
+        let osig = self::field(&bare, "osig");
+        assert!(verify_message(&key.public_key, &whole, osig));
     }
 
     #[test]

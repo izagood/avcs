@@ -46,7 +46,7 @@ pub fn integrate(
     asked: &Submission,
     output: &mut Output,
 ) -> Result<Map<String, Json>, CliError> {
-    if hub.has_queue() {
+    if hub.has_queue()? {
         push_to(store, hub, output)?;
         let answer = hub.integrate(asked)?;
         let lacks = lacking(store, &answer)?;
@@ -89,7 +89,7 @@ pub fn submit(args: &Args, output: &mut Output) -> Result<(), CliError> {
     let checkpoint = Writer::new(&store).checkpoint(view, summary, None)?;
     let url = url_of(&store, args.value("--remote").unwrap_or("origin"))?;
     let by = who(&store, args, "integrate")?;
-    let (hub, _) = connect(&store, &url, Some(&by))?;
+    let (hub, _) = connect(&store, &url, Some(&by), output)?;
     let asked = Submission {
         view,
         checkpoint: &checkpoint,
@@ -266,7 +266,7 @@ pub fn try_to_land(
         Writer::new(store).land(workspace)?;
     }
     let hub = match known_url(store, asked.remote)? {
-        Some(url) => Some(connect(store, &url, Some(asked.by))?.0),
+        Some(url) => Some(connect(store, &url, Some(asked.by), output)?.0),
         None => None,
     };
     let most = asked.attempts.max(1);

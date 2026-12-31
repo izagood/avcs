@@ -10,6 +10,7 @@ mod error;
 mod events;
 mod integrate;
 mod oids;
+mod origin;
 mod pull;
 mod push;
 
@@ -18,5 +19,6 @@ pub use client::{Address, Hub, Retry};
 pub use error::HubError;
 pub use events::News;
 pub use integrate::{Submission, lacking};
+pub use origin::{Origin, token_origin_from_env};
 pub use pull::{Copied, PullOptions, Pulled, apply_due, pull_from_store};
 pub use push::{PushOptions, Pushed, Refused};

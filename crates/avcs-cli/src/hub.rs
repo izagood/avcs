@@ -3,7 +3,10 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use avcs_hub::{Address, Hub, PullOptions, Pulled, PushOptions, Pushed, Signer, token_from_env};
+use avcs_hub::{
+    Address, Hub, PullOptions, Pulled, PushOptions, Pushed, Signer, token_from_env,
+    token_origin_from_env,
+};
 use avcs_repo::{Writer, iso};
 use avcs_store::redaction::Redactions;
 use avcs_store::{Listed, ObjectStore, is_repo};
@@ -81,13 +84,16 @@ fn add_remote(store: &ObjectStore, name: &str, url: &str, more: Json) -> Result<
 }
 
 /// A hub, with the key and the token that this device has for it. Also returns who signs. A key that
-/// avcs made by itself may not be known there, so what only reads has the token if there is one.
+/// avcs made by itself may not be known there, so what only reads has the token if there is one
+/// for this hub.
 pub fn connect(
     store: &ObjectStore,
     url: &str,
     named: Option<&str>,
+    output: &mut Output,
 ) -> Result<(Hub, Option<String>), CliError> {
     let address = Address::parse(url)?;
+    let token_origin = token_origin_from_env()?;
     let keys = Keys::of(store)?;
     let signer = match keys.worker(named)? {
         Some(id) => keys.signer(&id)?,
@@ -95,7 +101,14 @@ pub fn connect(
     };
     let id = signer.as_ref().map(|s| s.key_id.clone());
     let signer = signer.map(|s| Signer::new(s.key_id, s.private_key));
-    let mut hub = Hub::new(address, signer.transpose()?).with_token(token_from_env().as_deref());
+    let mut hub = Hub::new(address, signer.transpose()?)
+        .with_token_for(token_from_env().as_deref(), token_origin.as_ref());
+    if let Some(other) = hub.token_is_for() {
+        output.note(format!(
+            "the token in AVCS_HUB_TOKEN is not sent, as it is for {other} and this is {}",
+            hub.address().origin()
+        ));
+    }
     if let Some(id) = &id
         && keys.is_automatic(id)?
     {
@@ -236,7 +249,7 @@ pub fn pull(args: &Args, output: &mut Output) -> Result<(), CliError> {
     let from = args.word(1).filter(|w| !w.is_empty());
     let from = from.ok_or_else(|| CliError::told("usage: avcs pull <hub-url | other-repo-dir>"))?;
     if is_url(from) {
-        let (hub, _) = connect(&store, from, args.value("--as"))?;
+        let (hub, _) = connect(&store, from, args.value("--as"), output)?;
         let done = pull_from(&store, &hub, output)?;
         output.say(format!("pulled {} object(s) from hub {from}", done.pulled));
         return Ok(());
@@ -277,7 +290,7 @@ pub fn push(args: &Args, output: &mut Output) -> Result<(), CliError> {
     let url = args.word(1).filter(|w| is_url(w));
     let url = url.ok_or_else(|| CliError::told("usage: avcs push <hub-url> [--as <actorId>]"))?;
     let store = open_to_write(&dir, NOT_PUSHED, output)?;
-    let (hub, _) = connect(&store, url, args.value("--as"))?;
+    let (hub, _) = connect(&store, url, args.value("--as"), output)?;
     let done = push_to(&store, &hub, output)?;
     output.say(format!(
         "pushed {} object(s) to {url}{}",
@@ -310,7 +323,7 @@ pub fn sync(args: &Args, output: &mut Output) -> Result<(), CliError> {
         return watch(&store, remote, args.value("--as"), output);
     }
     let url = url_of(&store, remote)?;
-    let (hub, _) = connect(&store, &url, args.value("--as"))?;
+    let (hub, _) = connect(&store, &url, args.value("--as"), output)?;
     let (pulled, done) = sync_with(&store, remote, &hub, output)?;
     output.say(format!(
         "synced with {remote}: pulled {pulled}, pushed {}{}",
@@ -348,7 +361,7 @@ pub fn clone(args: &Args, output: &mut Output) -> Result<(), CliError> {
         let (id, _) = Keys::of(&store)?.take(key, named, false, false, output)?;
         signer = Some(id);
     }
-    let (hub, signs) = connect(&store, url, signer.as_deref())?;
+    let (hub, signs) = connect(&store, url, signer.as_deref(), output)?;
     let done = pull_from(&store, &hub, output)?;
     add_remote(&store, "origin", url, json!({}))?;
     let files = write_files(&store, &dir, args.value("--at"), output)?;
