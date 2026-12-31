@@ -12,7 +12,9 @@ use avcs_core::value::Map;
 use avcs_core::{Value, compute_digest};
 
 use crate::record::{RecordError, Rule, check_oid, check_record, check_signer, kind_of};
-use crate::signature::{Approved, Inner, check_approval, check_inner, check_signature};
+use crate::signature::{
+    Approved, Inner, check_approval, check_inner, check_older_signature, check_signature,
+};
 
 type Checked = Result<(), RecordError>;
 
@@ -36,6 +38,8 @@ pub struct Record {
     keys: OnceCell<OwnerKeys>,
     /// The keys that it brings as an `owner_request`.
     brought: OnceCell<OwnerKeys>,
+    /// The key that made its signature over an oid, as an object of an older kind, and that oid.
+    signer: OnceCell<(String, Result<String, RecordError>)>,
 }
 
 impl From<Value> for Record {
@@ -46,6 +50,7 @@ impl From<Value> for Record {
             checked: OnceCell::new(),
             keys: OnceCell::new(),
             brought: OnceCell::new(),
+            signer: OnceCell::new(),
         }
     }
 }
@@ -72,6 +77,16 @@ impl Record {
         self.checked
             .get_or_init(|| check_record(&self.value, &[]))
             .clone()
+    }
+
+    /// The key that made its signature over `oid`, as an object of an older kind.
+    pub(crate) fn signer(&self, oid: &str) -> Result<String, RecordError> {
+        let check = || check_older_signature(fields(&self.value)?, oid).map(str::to_owned);
+        let (of, signer) = self.signer.get_or_init(|| (oid.to_owned(), check()));
+        match of == oid {
+            true => signer.clone(),
+            false => check(),
+        }
     }
 
     fn keys(&self) -> &OwnerKeys {
@@ -361,4 +376,36 @@ pub(crate) fn approved_with(
     let approved = check_approval(approval, &keys)?;
     let is_new = !is_in_list(&Some(approved.public_key.clone()));
     Ok(ApprovedBy { approved, is_new })
+}
+
+#[cfg(test)]
+mod tests {
+    use avcs_core::identity::{generate_keypair, sign_message};
+
+    use super::*;
+
+    #[test]
+    fn a_signature_is_kept_only_for_the_oid_that_it_is_over() {
+        let pair = generate_keypair().unwrap();
+        let text = r#"{"type":"operation","sig":{"alg":"ed25519"}}"#;
+        let mut value = Value::from_json(text).unwrap();
+        if let Value::Obj(map) = &mut value
+            && let Some(Value::Obj(sig)) = map.get_mut("sig")
+        {
+            let made = sign_message(&pair.private_key, "operation_a").unwrap();
+            sig.insert("sig".to_owned(), made.into());
+            sig.insert("keyId".to_owned(), pair.public_key.clone().into());
+        }
+        // Whichever is asked for first, and again.
+        for first in ["operation_a", "operation_b"] {
+            let record = Record::from(value.clone());
+            for oid in [first, "operation_a", "operation_b", "operation_a"] {
+                let found = record.signer(oid);
+                match oid {
+                    "operation_a" => assert_eq!(found, Ok(pair.public_key.clone())),
+                    _ => assert!(found.is_err()),
+                }
+            }
+        }
+    }
 }
