@@ -521,7 +521,8 @@ test("같은 대화라도 이름을 다르게 준 에이전트의 예약과 작�
     assert.deepEqual([held, refused, again, unnamed].map((r) => r!.value.granted), [true, false, true, true]);
     assert.equal(refused!.value.conflicts[0].otherName, "ai:a");
     assert.equal(refused!.value.conflicts[0].otherConversation, undefined);
-    assert.match(refused!.told, /another agent on the same key \(such as ai:a\)/);
+    assert.match(refused!.told, /another agent on the same key, and not of this one/);
+    assert.doesNotMatch(refused!.told, /ai:a/);
 
     const write = (who: Json, content: string): Json => put({ sessionOid, path, content, warnContention: true, ...who });
     const wrote = await ask(dir, home, [write(a, "1\n"), write(a, "2\n"), write({}, "3\n"), write(b, "4\n")]);
@@ -588,4 +589,130 @@ test("키를 만들다 강제로 꺼져도 다음 commit 이 키를 만들고 �
   await writeFile(join(lock, "owner"), `1:${Date.now()}:0`);
   const id = MADE.exec(ok(avcs(["commit", "-m", "m"], dir, home)).err)![1]!;
   assert.deepEqual((await operations(dir)).map((o) => [o.actor.id, o.sig?.keyId]), [[id, id]]);
+});
+
+test("멤버가 있는 저장소에서 쓰기가 거절돼도 키를 만들었으면 알린다", async () => {
+  const [home, elsewhere] = [fresh(), fresh()];
+  const dir = await sample(home);
+  provision(elsewhere, dir, "ai:other");
+  const root = govern(dir, elsewhere, ["ai:other"]);
+  ok(avcs(["root", "add", `${root}.pub`], dir, home));
+  assert.deepEqual(await keysOf(home), []);
+  const [first, again] = await answers(dir, home, [put({}), put({})]);
+  for (const { value } of [first!, again!]) assert.match(value.error, /nothing was written/);
+  const id = MADE.exec(first!.told)![1]!;
+  assert.deepEqual(await keysOf(home), [`${id}.json`]);
+  assert.equal(again!.told, "");
+  assert.deepEqual(await operations(dir), []);
+});
+
+test("키를 읽을 권한이 없으면 멤버가 없는 저장소에서만 알리고 서명 없이 쓴다", { skip: process.platform === "win32" || isRoot }, async () => {
+  const home = fresh();
+  const dir = await sample(home);
+  const [mine, line] = await ask(dir, home, [put({}), call("avcs.line.create", { name: "rel" })]);
+  assert.ok(!line.error, line.error);
+  const id = (await operations(dir))[0]!.actor.id;
+  const { store } = await Repo.open(dir);
+  const actor = { id: "ai:a" };
+  const calls = [
+    put({ actor, path: "c.txt" }), put({ path: "d.txt" }),
+    call("avcs.operation.backport", { sourceOpOid: mine, targetLine: "rel" }),
+    call("avcs.evidence.attach", { forOps: [mine], kind: "lint", result: "pass", actor }),
+    call("avcs.session.start", { intentOid: "", actor }),
+    call("avcs.contention.check", { keys: ["file:b.txt"], actor: "ai:a" }),
+  ];
+  const closed = async <T>(path: string, work: () => Promise<T>): Promise<T> => {
+    await chmod(path, 0);
+    return work().finally(() => chmod(path, path.endsWith(".json") ? 0o600 : 0o700));
+  };
+  const places = [join(home, "private", `${id}.json`), join(home, "private")];
+  for (const path of places) {
+    const done = await closed(path, () => answers(dir, home, calls));
+    for (const { value } of done) assert.equal(value.error, undefined, path);
+    const wrote = await Promise.all(done.slice(0, 5).map(async ({ value }) => {
+      const { actor = undefined, producedBy = actor, sig } = await store.get(value) as Json;
+      return [producedBy.id, sig];
+    }));
+    assert.deepEqual(wrote, [["ai:a", undefined], ["ai:unknown", undefined], [id, undefined], ["ai:a", undefined], ["ai:a", undefined]]);
+    for (const { told } of done.slice(0, 4)) assert.match(told, /Permission denied.*see to it that you can read them, so what was written now is not signed/);
+    assert.match(done[4]!.told, /Permission denied.*so this is by ai:a/);
+  }
+  // 깨진 키 파일은 읽지 못한 것이 아니다. 전처럼 멈춘다.
+  provision(home, dir, "ai:broken");
+  await writeFile(join(home, "private", "ai:broken.json"), "{");
+  const [broken] = await ask(dir, home, [put({ actor: { id: "ai:broken" } })]);
+  assert.match(broken.error, /cannot be read as one/);
+  await rm(join(home, "private", "ai:broken.json"));
+
+  govern(dir, home, [id]);
+  const before = await store.listOids();
+  for (const path of places) {
+    for (const { error } of await closed(path, () => ask(dir, home, calls.slice(0, 5)))) assert.match(error, /Permission denied|no local signing key/, path);
+  }
+  assert.deepEqual(await store.listOids(), before);
+});
+
+test("다른 대화에서 돌려도 같은 키의 검사는 자기 작업의 규칙을 채우지 않는다", async () => {
+  const [home, elsewhere] = [fresh(), fresh()];
+  const dir = await sample(home);
+  const id = MADE.exec(ok(avcs(["commit", "-m", "m"], dir, home)).err)![1]!;
+  provision(elsewhere, dir, "ai:other");
+  const root = govern(dir, home, [id]);
+  const card = fresh();
+  await writeFile(card, ok(avcs(["key", "show", "ai:other"], dir, elsewhere)).out);
+  ok(avcs(["member", "add", "ai:other", "--role", "proposer", "--root-key", root, "--public-key", card], dir, home));
+  ok(avcs(["root", "add", `${root}.pub`], dir, elsewhere));
+  const [one, two] = await ask(dir, home, [call("avcs.session.start", { intentOid: "" }, "t-1"), call("avcs.session.start", { intentOid: "" }, "t-2")]);
+  assert.notEqual(one, two);
+  const [op] = await ask(dir, home, [{ ...put({ sessionOid: one, actor: { id: "ai:a" }, effects: { changesBehavior: true } }), _meta: { threadId: "t-1" } }]);
+  const check = (who: Json): Json => call("avcs.validate.run", { ops: [op], checks: [{ kind: "unit_test", command: "true" }], ...who }, "t-2");
+  const files = async (): Promise<string[]> => (await ask(dir, home, [call("avcs.view.materialize", {})]))[0].files;
+  // 다른 대화에서, 다른 이름으로 돌려도 같은 키다.
+  for (const who of [{}, { actor: { id: "ai:b" } }]) {
+    const [own] = await answers(dir, home, [check(who)]);
+    assert.equal(own!.value.error, undefined);
+    assert.match(own!.told, /Nobody vouches for their own work/);
+    assert.ok(!(await files()).includes("b.txt"));
+  }
+  const [other] = await answers(dir, elsewhere, [check({ actor: { id: "ai:other" } })]);
+  assert.equal(other!.value.error, undefined);
+  assert.doesNotMatch(other!.told, /Nobody vouches/);
+  assert.ok((await files()).includes("b.txt"));
+});
+
+test("`sync --watch` 는 같은 키라도 이름이 다른 에이전트의 작업이 오면 알린다", { skip: process.platform === "win32" }, async () => {
+  const [home, hubDir] = [fresh(), fresh()];
+  const [here, there] = [await sample(home), await sample(home)];
+  await Repo.init(hubDir);
+  const hub = await startHub({ repoDir: hubDir, port: 0, gated: false });
+  try {
+    /** `name` 이 대화 `t` 에서 `path` 를 쓴다. */
+    const write = async (dir: string, name: string, path: string, content: string): Promise<void> => {
+      const actor = { id: name };
+      const [sessionOid] = await ask(dir, home, [call("avcs.session.start", { intentOid: "", actor }, "t")]);
+      const [oid] = await ask(dir, home, [put({ sessionOid, actor, path, content })]);
+      assert.equal(typeof oid, "string", oid.error);
+    };
+    await write(here, "ai:a", "other.txt", "1\n");
+    await write(here, "ai:a", "same.txt", "1\n");
+    await write(there, "ai:b", "other.txt", "2\n");
+    await write(there, "ai:a", "same.txt", "2\n");
+    ok(avcs(["remote", "add", "origin", hub.url], here, home));
+    // 허브가 이 프로세스에 있어 기다리는 동안 답할 수 있어야 한다.
+    const live = (args: string[], cwd: string, until?: string): Promise<string> => new Promise((done, fail) => {
+      const child = spawn(RUST, args, { cwd, env: envOf(home), stdio: ["ignore", "ignore", "pipe"] });
+      let err = "";
+      child.stderr.on("data", (part) => {
+        err += part;
+        if (until && err.includes(until)) child.kill("SIGINT");
+      });
+      child.on("close", (code) => (code === 0 ? done(err) : fail(new Error(err))));
+    });
+    await live(["push", hub.url], there);
+    const said = await live(["sync", "--watch"], here, '"event":"watch.synced"');
+    const events = said.split("\n").filter((l) => l.startsWith("{")).map((l) => JSON.parse(l)).filter((e) => e.type === "contention");
+    assert.deepEqual(events.map((e) => [e.key, e.localOps.map((o: Json) => o.otherName)]), [["file:other.txt", ["ai:a"]]], said);
+  } finally {
+    await hub.close();
+  }
 });

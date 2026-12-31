@@ -39,10 +39,12 @@ pub enum CliError {
     /// Several lines for the person, none of which is empty.
     #[error("{}", .0.join("\n"))]
     Lines(Vec<String>),
-    /// Like [`Lines`](Self::Lines): it cannot be signed as it has to be, or the keys of this device
-    /// cannot be read.
+    /// Like [`Lines`](Self::Lines): it cannot be signed as it has to be.
     #[error("{}", .0.join("\n"))]
     Signer(Vec<String>),
+    /// Like [`Lines`](Self::Lines): the keys of this device cannot be read.
+    #[error("{}", .0.join("\n"))]
+    Unread(Vec<String>),
     /// Anything else, in words for the person.
     #[error("{0}")]
     Told(String),
@@ -63,7 +65,7 @@ impl CliError {
     /// If `self` is that a file or a directory cannot be read, says that it is one for keys.
     pub fn of_keys(self) -> Self {
         match self {
-            Self::Io { .. } | Self::Store(StoreError::Io { .. }) => Self::Signer(vec![
+            Self::Io { .. } | Self::Store(StoreError::Io { .. }) => Self::Unread(vec![
                 self.to_string(),
                 "  the keys of this computer are there: see to it that you can read them".into(),
             ]),

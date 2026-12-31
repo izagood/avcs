@@ -307,7 +307,8 @@ test("쓰는 도구는 두 구현이 같은 것을 쓰고 같게 답한다", asy
   await call("avcs.decision.record", { conflictId: "file:c.txt", reason: "r", actor });
   await call("avcs.decision.record", { conflictId: "file:c.txt", reason: "r", actor: { kind: "human", id: "human:none" } });
   await call("avcs.decision.record", { conflictId: "file:c.txt", chosenOps: [oids.c], rejectedOps: [oids.c2], reason: "r", actor: { kind: "human", id: "human:h" } });
-  await call("avcs.approval.record", { checkpointOid: "checkpoint_00000000000000000000000000000000", by: "human:h" });
+  await call("avcs.key.provision", { actor: { kind: "ai_agent", id: "ai:p" } });
+  await call("avcs.approval.record", { checkpointOid: "checkpoint_00000000000000000000000000000000", by: "ai:p" });
 
   const out = (n: number): string => outs[n]!;
   for (let i = 0; i < 2; i++) assert.equal((await call("avcs.workspace.project", (n: number) => ({ out: out(n), name: "topic" })))[0].shared.length, 1);
@@ -337,7 +338,7 @@ async function governed(name: string) {
   await mkdir(dirs[0], { recursive: true });
   const repo = await Repo.init(dirs[0]);
   const root = { keyId: "root", ...generateKeypair() };
-  const roles = { "ai:a": "proposer", "ai:b": "proposer", "ai:reader": "reader", "ai:nokey": "proposer", "ai:listed": "proposer", "ci:x": "proposer", "human:h": "admin", bob: "proposer", "ai:twin": "proposer",
+  const roles = { "ai:a": "proposer", "ai:b": "proposer", "ai:reader": "reader", "ai:nokey": "proposer", "ai:listed": "proposer", "ci:x": "proposer", "human:h": "admin", "ai:lead": "maintainer", bob: "proposer", "ai:twin": "proposer",
     "ai_agent:claude": "proposer", "ci_bot:runner": "proposer", "ai_agent:listed": "proposer", "ai_agent:twin": "proposer",
     "ai:same": "proposer", "ai_agent:same": "proposer", "ai:pair": "proposer", "ai_agent:pair": "proposer" } as const;
   /** 키가 앞의 다른 멤버와 같은 이름. */
@@ -510,6 +511,31 @@ test("효력이 없을 것과 사람 이름으로 쓰는 것은 거절하고 아
   await assert.rejects(readFile(marker), "검사도 돌리지 않는다");
 });
 
+test("승인과 착지도 사람의 이름이면 멤버가 없어도 거절하고 아무것도 하지 않는다", async () => {
+  const g = await governed("by-person");
+  const [rust] = await g.start();
+  const free = join(scratch, "by-person-free");
+  await mkdir(free);
+  const repo = await Repo.init(free);
+  const before = [await g.count(), (await repo.store.listOids()).length];
+  const checkpointOid = "checkpoint_00000000000000000000000000000000";
+  const both = async (by: string, server: Client, why: RegExp): Promise<void> => {
+    for (const [name, args] of [["avcs.approval.record", { checkpointOid, by }], ["avcs.sync.land", { by }]] as const) {
+      const done = await told(server, name, args);
+      assert.equal(done.isError, true, `${name}: ${by}`);
+      assert.match(done.value.error, why, `${name}: ${by}`);
+      assert.equal(done.value.hint, undefined, `${name}: ${by}`);
+    }
+  };
+  for (const by of ["human:h", "bob", "ai:listed", "ai_agent:listed"]) await both(by, rust, /is a person or does not say otherwise/);
+  for (const by of ["ai:twin", "ai_agent:twin"]) await both(by, rust, /also that of human:h/);
+  const other = await start(RUST, ["mcp"], free, { AVCS_REPO: free, AVCS_CONFIG_HOME: join(scratch, "by-person", "home-rust") });
+  for (const by of ["human:h", "human:nobody", "bob"]) await both(by, other, /is a person or does not say otherwise/);
+  assert.deepEqual([await g.count(), (await repo.store.listOids()).length], before);
+  const landed = await told(rust, "avcs.sync.land", { by: "ai:lead" });
+  assert.equal(landed.value.landed, true, JSON.stringify(landed));
+});
+
 test("키를 나누는 멤버가 모두 에이전트면 서명되어 뷰에 들어간다", async () => {
   const g = await governed("pair");
   const [rust] = await g.start();
@@ -607,9 +633,9 @@ test("허브와 주고받는 도구와 릴리스는 두 구현이 같게 답한�
   try {
     // 허브가 없을 때.
     for (const name of ["avcs.sync.pull", "avcs.sync.push"]) await call(name);
-    const [here] = await call("avcs.sync.land", { by: "human:h", summary: "여기" });
+    const [here] = await call("avcs.sync.land", { by: alice.id, summary: "여기" });
     assert.deepEqual([here.landed, here.via, here.attempts], [true, "local", 1]);
-    const [open] = await call("avcs.sync.land", (n: number) => ({ by: "human:h", cwd: bad(n) }));
+    const [open] = await call("avcs.sync.land", (n: number) => ({ by: alice.id, cwd: bad(n) }));
     assert.equal(open.reason, "conflict", JSON.stringify(open));
     assert.ok(open.packet && open.conflicts.length > 0);
 
@@ -620,7 +646,7 @@ test("허브와 주고받는 도구와 릴리스는 두 구현이 같게 답한�
     assert.equal((await call("avcs.sync.push", (n: number) => ({ hub: sides[n]!.hub.url })))[0].pushed, 0);
     // 허브에는 아직 head 가 없다.
     assert.equal((await call("avcs.sync.pull"))[0].converged, false);
-    const [there] = await call("avcs.sync.land", { by: "human:h", workspace: "topic", maxAttempts: 2 });
+    const [there] = await call("avcs.sync.land", { by: alice.id, workspace: "topic", maxAttempts: 2 });
     assert.deepEqual([there.landed, there.via], [true, "hub"]);
     assert.equal((await call("avcs.sync.pull"))[0].converged, true);
 
@@ -644,7 +670,7 @@ test("허브와 주고받는 도구와 릴리스는 두 구현이 같게 답한�
     const [would] = await call("avcs.sync.pull", { dryRun: true });
     assert.ok(would.pulled > 0 && would.dryRun);
     await call("avcs.sync.pull");
-    const [torn] = await call("avcs.sync.land", (n: number) => ({ by: "human:h", cwd: bad(n) }));
+    const [torn] = await call("avcs.sync.land", (n: number) => ({ by: alice.id, cwd: bad(n) }));
     assert.equal(torn.reason, "conflict");
     // 충돌이 난 저장소에서 만든 체크포인트는 허브가 판정한다.
     await call("avcs.integration.submit", (n: number) => ({ actor: alice, cwd: bad(n) }));
@@ -679,7 +705,7 @@ test("멤버가 서명하지 않은 작업이 head 나 릴리스에서 빠지면
   await g.op("others.txt", "ai:b", false);
   await g.op("none.txt", "ai:b", false, { workspace: "none" });
   const [rust] = await g.start();
-  const by = "human:h";
+  const by = "ai:lead";
 
   // 워크스페이스의 작업이 모두 세지 않으면 아무것도 착지시키지 않는다.
   const before = await g.count();
@@ -726,7 +752,7 @@ test("멤버가 서명하지 않은 작업이 head 나 릴리스에서 빠지면
 test("허브가 새로 만든 head 에 든 자기 작업은 빠졌다고 하지 않는다", async () => {
   const g = await governed("moved");
   const [rust] = await g.start();
-  const by = "human:h";
+  const by = "ai:a";
   const hubDir = join(scratch, "moved-hub");
   await mkdir(hubDir);
   await Repo.init(hubDir);

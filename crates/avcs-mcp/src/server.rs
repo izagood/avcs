@@ -252,10 +252,13 @@ impl Server<'_> {
         let write = |answer: &Json| json!([{ "type": "text", "text": text(answer, is_verbose) }]);
         let writes = WRITING.contains(&name.as_str());
         let conversation = self.conversations.of(&params["_meta"]);
+        let mut notes = Vec::new();
         let done = self.with(&dir, writes, |host, repo| {
             repo.conversation = conversation;
-            let answer = tools::call(host, repo, &name, args)?;
-            Ok((answer, std::mem::take(&mut repo.notes)))
+            let answer = tools::call(host, repo, &name, args);
+            // Also what is not done can leave something behind, such as a key.
+            notes = std::mem::take(&mut repo.notes);
+            answer
         });
         if name == "avcs.operation.propose"
             && let (Ok(_), Some(path)) = (&done, args["path"].as_str())
@@ -263,17 +266,18 @@ impl Server<'_> {
         {
             watcher.track(format!("file:{path}"));
         }
+        let mut content = match &done {
+            Ok(answer) => write(answer),
+            Err(why) => write(&envelope(why)),
+        };
+        if let Some(content) = content.as_array_mut().filter(|_| !notes.is_empty()) {
+            // Apart from the answer, which is the one of the reference.
+            let notes = json!({ "warnings": notes });
+            content.push(json!({ "type": "text", "text": text(&notes, is_verbose) }));
+        }
         Ok(match done {
-            Ok((answer, notes)) => {
-                let mut content = write(&answer);
-                if let Some(content) = content.as_array_mut().filter(|_| !notes.is_empty()) {
-                    // Apart from the answer, which is the one of the reference.
-                    let notes = json!({ "warnings": notes });
-                    content.push(json!({ "type": "text", "text": text(&notes, is_verbose) }));
-                }
-                json!({ "content": content })
-            }
-            Err(why) => json!({ "content": write(&envelope(&why)), "isError": true }),
+            Ok(_) => json!({ "content": content }),
+            Err(_) => json!({ "content": content, "isError": true }),
         })
     }
 
