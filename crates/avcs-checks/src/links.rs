@@ -54,7 +54,7 @@ fn has_scheme(target: &str) -> bool {
 }
 
 /// `%20` is a space, and so on. A `%` without two digits is itself.
-fn decode(text: &str) -> Option<String> {
+fn decode(text: &str) -> Vec<u8> {
     let digit = |b: Option<&u8>| char::from(*b?).to_digit(16);
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -67,7 +67,7 @@ fn decode(text: &str) -> Option<String> {
         out.push(code.unwrap_or(byte));
         at += if code.is_some() { 3 } else { 1 };
     }
-    String::from_utf8(out).ok()
+    out
 }
 
 pub(crate) fn is_folder(files: &BTreeMap<String, Entry>, path: &str) -> bool {
@@ -180,8 +180,9 @@ impl<'f> Links<'f> {
         }
     }
 
-    /// Where `target` leads that is written in the file `from`. What begins with `/` is the address
-    /// of a page on most sites, and not looked for.
+    /// Where `target` leads that is written in the file `from`. What begins with `/`, or with what
+    /// stands for one once it is decoded, is the address of a page on most sites, and not looked
+    /// for.
     pub(crate) fn lead(&mut self, from: &str, target: &str) -> Lead {
         if has_scheme(target) {
             return Lead::Fine;
@@ -190,19 +191,15 @@ impl<'f> Links<'f> {
         if path.is_empty() {
             return Lead::Fine;
         }
-        let Some(path) = decode(path) else {
-            // Whatever the rest is, it begins with it.
-            return if path.starts_with('/') {
-                Lead::Fine
-            } else {
-                Lead::Missing
-            };
-        };
-        if path.starts_with('/') {
+        let bytes = decode(path);
+        if bytes.starts_with(b"/") {
             return Lead::Fine;
         }
+        let Ok(path) = std::str::from_utf8(&bytes) else {
+            return Lead::Missing;
+        };
         let folder = from.rsplit_once('/').map_or("", |(folder, _)| folder);
-        match self.follow(folder.to_owned(), &path) {
+        match self.follow(folder.to_owned(), path) {
             End::Folder(_) | End::Entry => Lead::Fine,
             End::Missing => Lead::Missing,
             End::Outside => Lead::Outside,

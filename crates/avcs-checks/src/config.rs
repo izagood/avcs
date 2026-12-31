@@ -199,7 +199,8 @@ fn check_name(what: &str, line: usize, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Paths from the top of the repository, at least one. Only in `tests` a `*` stands for others.
+/// Paths from the top of the repository, at least one. Only in `tests` a `*` stands for others, and
+/// only one step: `?`, `[` and `**` are not in them.
 fn paths(key: &str, node: Node) -> Result<Vec<String>> {
     let at = node.line;
     let all = texts(key, node)?;
@@ -216,8 +217,14 @@ fn paths(key: &str, node: Node) -> Result<Vec<String>> {
             let what = format!("`{key}` has to have paths from the top of the repository");
             return error(*line, what);
         }
-        if key != "tests" && path.contains(['*', '?', '[']) {
-            let what = format!("`{key}` has to name files and folders, without `*`, `?` and `[`");
+        let what = if key == "tests" {
+            (path.contains(['?', '[']) || path.contains("**"))
+                .then(|| "`tests` has to have paths without `?`, `[` and `**`".to_owned())
+        } else {
+            path.contains(['*', '?', '['])
+                .then(|| format!("`{key}` has to name files and folders, without `*`, `?` and `[`"))
+        };
+        if let Some(what) = what {
             return error(*line, what);
         }
         if !seen.insert(names) {
