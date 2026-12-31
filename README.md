@@ -252,8 +252,9 @@ called `agent:` and the first 8 digits of the key's fingerprint, and lives with 
 with members does not take it. `git commit` goes on in any case, unless a conflict is open.
 
 The tools of `avcs mcp` do the same. An agent that gives a name without a key here writes with the key
-that was made like that, and its own name is kept as the one that is shown. No operations or evidence
-are signed for a person. Agents that share a key still count as different ones in leases and contention
+that was made like that, and its own name is kept as the one that is shown. The tools do not sign
+operations, evidence, approvals or landings for a person. If the keys cannot be read, a repo without
+members takes the work unsigned and says so. Agents that share a key still count as different ones in leases and contention
 warnings, if they work in different conversations or gave different names.
 
 What a person has to stand for (`decide`, `approve` and what changes the rules) is never signed with a

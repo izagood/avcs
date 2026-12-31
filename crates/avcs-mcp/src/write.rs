@@ -15,11 +15,11 @@ use avcs_store::ObjectStore;
 use serde::de::DeserializeOwned;
 use serde_json::{Value as Json, json};
 
-use crate::Host;
 use crate::answer::{Failure, json as to_json, string, strings, told};
 use crate::query::Repo;
 use crate::run;
 use crate::trusted::{self, Author};
+use crate::{Host, KeyError};
 
 /// The tools that write. The store has to be [opened for it](Host::open_to_write).
 pub const WRITING: [&str; 19] = [
@@ -73,7 +73,7 @@ pub fn call(host: &dyn Host, repo: &mut Repo, name: &str, i: &Json) -> Result<Js
         }
         "avcs.session.start" => {
             // Operations are by the same one, so that it can be told whose they are.
-            let by = author(host, repo, &i["actor"])?.actor;
+            let by = author(host, repo, &i["actor"])?.unsigning(repo);
             let mut session = Session::new(string(&i["intentOid"]), by);
             session.summary = text(&i["summary"]).unwrap_or_default();
             let conversation = repo.conversation.to_value();
@@ -119,15 +119,22 @@ pub fn call(host: &dyn Host, repo: &mut Repo, name: &str, i: &Json) -> Result<Js
                 }
                 // It stays by whoever wrote it: nobody else signs it unless they are named. If there
                 // are members, it is an error below if there is no key for that name.
-                if trusted::is_governed(store)? || !trusted::is_signed_here(host, store, &op)? {
-                    let why = format!(
-                        "{source} is not signed with a key of {} on this device: to sign the port, name \
-                         in `actor` the agent who does it",
-                        op.actor.id
-                    );
-                    Author::unsigned(op.actor, why)
-                } else {
-                    Author::of(host, repo, op.actor, true)?
+                let is_own = match trusted::is_governed(store)? {
+                    true => Ok(false),
+                    false => trusted::is_signed_here(host, store, &op),
+                };
+                match is_own {
+                    Ok(true) => Author::of(host, repo, op.actor, true)?,
+                    Ok(false) => {
+                        let why = format!(
+                            "{source} is not signed with a key of {} on this device: to sign the port, \
+                             name in `actor` the agent who does it",
+                            op.actor.id
+                        );
+                        Author::unsigned(op.actor, why)
+                    }
+                    Err(KeyError::Unread(why)) => Author::unsigned(op.actor, why),
+                    Err(why) => return Err(why.into()),
                 }
             } else {
                 author(host, repo, &i["actor"])?
@@ -318,7 +325,7 @@ fn propose(to: &mut Writer, i: &Json, by: Actor) -> Result<String, Failure> {
 }
 
 fn lease(host: &dyn Host, repo: &mut Repo, i: &Json) -> Result<Json, Failure> {
-    let by = author(host, repo, &i["actor"])?.actor;
+    let by = author(host, repo, &i["actor"])?.unsigning(repo);
     let (intent, session) = (string(&i["intentOid"]), string(&i["sessionOid"]));
     let mut lease = Lease::new(intent, session, by, strings(&i["writeScopes"]));
     if let Some(mode) = text(&i["mode"]) {
@@ -340,6 +347,7 @@ fn lease(host: &dyn Host, repo: &mut Repo, i: &Json) -> Result<Json, Failure> {
 
 fn approve(host: &dyn Host, repo: &Repo, i: &Json) -> Result<Json, Failure> {
     let by = string(&i["by"]);
+    trusted::refuse_person(host, &repo.store, &by)?;
     let signer = host.signer(&repo.store, &by)?;
     let signer = signer.ok_or_else(|| format!("no local signing key for {by}"))?;
     let verdict = text(&i["verdict"]).unwrap_or_else(|| "approve".to_owned());
@@ -518,6 +526,9 @@ fn exchange(host: &dyn Host, repo: &mut Repo, name: &str, i: &Json) -> Result<Js
 /// Make what a view is now its head. What is needed to decide a conflict that was found here is
 /// added to the answer.
 fn land_view(host: &dyn Host, repo: &mut Repo, i: &Json) -> Result<Json, Failure> {
+    if let Some(by) = i["by"].as_str() {
+        trusted::refuse_person(host, &repo.store, by)?;
+    }
     if let Some(workspace) = i["workspace"].as_str() {
         held_unless_all(repo, workspace)?;
     }

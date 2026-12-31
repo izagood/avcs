@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::Command;
 
 use avcs_hub::Submission;
-use avcs_mcp::{Agent, Host, Options, serve};
+use avcs_mcp::{Agent, Host, KeyError, Options, serve};
 use avcs_objects::Actor;
 use avcs_repo::{Signer, Writer};
 use avcs_store::ObjectStore;
@@ -24,6 +24,17 @@ use crate::views::ready_in;
 
 struct Device;
 
+/// `e` in one line, as what is wrong with a key.
+fn of_key(e: CliError) -> KeyError {
+    match e {
+        CliError::Unread(lines) => {
+            let lines: Vec<&str> = lines.iter().map(|line| line.trim()).collect();
+            KeyError::Unread(lines.join(" — "))
+        }
+        e => KeyError::Other(e.to_string()),
+    }
+}
+
 impl Host for Device {
     fn open(&self, dir: &Path) -> Result<ObjectStore, String> {
         let mut output = Output::default();
@@ -40,9 +51,9 @@ impl Host for Device {
         store.map_err(|e| e.to_string())
     }
 
-    fn signer(&self, store: &ObjectStore, id: &str) -> Result<Option<Signer>, String> {
-        let keys = Keys::of(store).map_err(|e| e.to_string())?;
-        keys.signer(id).map_err(|e| e.to_string())
+    fn signer(&self, store: &ObjectStore, id: &str) -> Result<Option<Signer>, KeyError> {
+        let keys = Keys::of(store).map_err(of_key)?;
+        keys.signer(id).map_err(of_key)
     }
 
     fn provision(&self, store: &ObjectStore, actor: &Actor) -> Result<bool, String> {
@@ -85,10 +96,10 @@ impl Host for Device {
         keys.worker(None).map_err(|e| e.to_string())
     }
 
-    fn agent(&self, store: &ObjectStore, makes: bool) -> Result<Agent, String> {
-        let keys = Keys::of(store).map_err(|e| e.to_string())?;
+    fn agent(&self, store: &ObjectStore, makes: bool) -> Result<Agent, KeyError> {
+        let keys = Keys::of(store).map_err(of_key)?;
         if !makes {
-            let id = keys.made().map_err(|e| e.to_string())?;
+            let id = keys.made().map_err(of_key)?;
             return Ok(Agent {
                 id,
                 ..Agent::default()
@@ -97,7 +108,7 @@ impl Host for Device {
         let mut output = Output::default();
         let worker = keys.agent(&mut output);
         eprint!("{}", output.err);
-        let (id, why_not) = match worker.map_err(|e| e.to_string())? {
+        let (id, why_not) = match worker.map_err(of_key)? {
             Worker::Known(id) => (Some(id), None),
             Worker::Nobody => (None, None),
             Worker::Unsure(why) => (None, Some(why.join(" — "))),
@@ -109,9 +120,9 @@ impl Host for Device {
         })
     }
 
-    fn is_automatic(&self, store: &ObjectStore, id: &str) -> Result<bool, String> {
-        let keys = Keys::of(store).map_err(|e| e.to_string())?;
-        keys.is_automatic(id).map_err(|e| e.to_string())
+    fn is_automatic(&self, store: &ObjectStore, id: &str) -> Result<bool, KeyError> {
+        let keys = Keys::of(store).map_err(of_key)?;
+        keys.is_automatic(id).map_err(of_key)
     }
 }
 

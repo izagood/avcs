@@ -298,7 +298,7 @@ fn partly(phase: &str, ms: f64, taken: usize, left: usize) -> String {
 fn unless_unsigned<T>(done: Result<T, CliError>) -> Result<Result<T, String>, CliError> {
     match done {
         Ok(done) => Ok(Ok(done)),
-        Err(e @ CliError::Signer(_)) => Ok(Err(e.to_string())),
+        Err(e @ (CliError::Signer(_) | CliError::Unread(_))) => Ok(Err(e.to_string())),
         Err(e) => Err(e),
     }
 }

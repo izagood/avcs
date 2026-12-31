@@ -17,6 +17,7 @@ mod trusted;
 mod watch;
 mod write;
 
+use std::fmt;
 use std::path::Path;
 
 use avcs_objects::Actor;
@@ -38,6 +39,34 @@ pub struct Agent {
     pub notes: Vec<String>,
 }
 
+/// Why nothing can be said of a key of this device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyError {
+    /// The keys are there, but this process may not read them, or reading them failed.
+    Unread(String),
+    /// Anything else, such as a file that is no key.
+    Other(String),
+}
+
+impl fmt::Display for KeyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (Self::Unread(why) | Self::Other(why)) = self;
+        f.write_str(why)
+    }
+}
+
+impl From<String> for KeyError {
+    fn from(why: String) -> Self {
+        Self::Other(why)
+    }
+}
+
+impl From<KeyError> for String {
+    fn from(why: KeyError) -> Self {
+        why.to_string()
+    }
+}
+
 /// What the server needs to know about the device it runs on.
 pub trait Host {
     /// The store of the repository at `dir`, ready to be read, with the root keys that this device
@@ -48,7 +77,7 @@ pub trait Host {
     fn open_to_write(&self, dir: &Path) -> Result<ObjectStore, String>;
 
     /// What to sign as `id` with, if this device has a key for them.
-    fn signer(&self, store: &ObjectStore, id: &str) -> Result<Option<Signer>, String>;
+    fn signer(&self, store: &ObjectStore, id: &str) -> Result<Option<Signer>, KeyError>;
 
     /// Make a key for `actor` on this device, unless it has one, and list its public half in the
     /// store. Returns whether it was made.
@@ -77,9 +106,9 @@ pub trait Host {
     /// Who an agent writes as that names nobody with a key on this device. If the device has no key at
     /// all and `makes`, one is made first and listed in the store, which was
     /// [opened to be written](Self::open_to_write) then.
-    fn agent(&self, store: &ObjectStore, makes: bool) -> Result<Agent, String>;
+    fn agent(&self, store: &ObjectStore, makes: bool) -> Result<Agent, KeyError>;
 
     /// Whether the key that this device has for `id` is one that avcs made by itself, and `id` the
     /// name that goes with it. No person is behind such a name.
-    fn is_automatic(&self, store: &ObjectStore, id: &str) -> Result<bool, String>;
+    fn is_automatic(&self, store: &ObjectStore, id: &str) -> Result<bool, KeyError>;
 }
