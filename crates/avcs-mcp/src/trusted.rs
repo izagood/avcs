@@ -268,16 +268,17 @@ fn person_with(
     Ok(None)
 }
 
-/// Fails if `id`, who is to approve or land something, may be a person or has the key of one: whoever
-/// calls a tool is an agent.
+/// Fails if `id`, who is to approve, land or submit something, may be a person or has the key of one:
+/// whoever calls a tool is an agent.
 pub fn refuse_person(host: &dyn Host, store: &ObjectStore, id: &str) -> Result<(), Failure> {
     // Only a name that does not tell depends on the key.
     let is_made = !is_automatic(id) && host.is_automatic(store, id)?;
     if may_be_person(store, id, is_made)? {
         return Err(format!(
-            "nothing was done: {id} is a person or does not say otherwise. Tools only approve and land \
-             for an agent (ai:… or ai_agent:…, or the agent:… of a key that avcs made on this device) \
-             or for CI (ci:… or ci_bot:…); a person uses `avcs approve` and `avcs land`"
+            "nothing was done: {id} is a person or does not say otherwise. Tools only approve, land and \
+             submit for an agent (ai:… or ai_agent:…, or the agent:… of a key that avcs made on this \
+             device) or for CI (ci:… or ci_bot:…); a person uses `avcs approve`, `avcs land` and \
+             `avcs submit`"
         ));
     }
     // A key that cannot be used does not sign for anybody, and is told of where it is needed.
