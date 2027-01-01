@@ -12,6 +12,7 @@ mod links;
 mod merge;
 mod step;
 mod text;
+mod whole;
 
 pub use avcs_objects::tree::LONGEST_TARGET;
 pub use check::{Checked, Commit};
@@ -22,6 +23,7 @@ pub use links::MOST_LINK_NAMES;
 pub use merge::{Batch, Change, Conflict, ConflictKind, Outcome, Removed, Returned};
 pub use step::Step;
 pub use text::{MOST_LINES, MOST_TEXT_BYTES, Region};
+pub use whole::MOST_MERGED_FOLDERS;
 
 /// The rules by which changes are merged. Whatever changes a result, down to how lines are compared
 /// and in what blob a merged file is, needs another one, and what was merged by these stays as it

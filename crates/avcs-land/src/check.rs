@@ -102,20 +102,21 @@ impl Folders<'_> {
         let mut unchecked = batch.unsure().clone();
         let mut told = BTreeMap::new();
         if batch.root() != &commit.root {
-            for (path, files) in self.differences(batch.root(), &commit.root)? {
+            let (ours, its) = (Some(batch.root()), &commit.root);
+            for (path, files) in self.first_differences(ours, its)? {
                 match files {
                     (Some(ours), Some(its))
                         if batch.is_unread(&ours)
-                            && (its.kind, its.mode) == (EntryKind::File, ours.mode) =>
-                    {
-                        unchecked.insert(path.clone());
-                        told.insert(path, Some(its));
-                    }
+                            && (its.kind, its.mode) == (EntryKind::File, ours.mode) => {}
                     _ => return wrong(format!("{path:?} is not what comes out")),
                 }
             }
+            for (path, (_, its)) in self.differences(ours, its)? {
+                unchecked.insert(path.clone());
+                told.insert(path, its);
+            }
         }
-        if self.with(batch.root(), &told)?.0 != commit.root {
+        if self.with(batch.root(), &told, &BTreeMap::new())?.0 != commit.root {
             return wrong("its folder is not what comes out");
         }
         self.check_contents(Some(before), &commit.root, removed, unchecked)
@@ -130,10 +131,7 @@ impl Folders<'_> {
         removed: &Removed,
         unchecked: BTreeSet<String>,
     ) -> Result<Checked, LandError> {
-        let files = match before {
-            Some(before) => self.differences(before, root)?,
-            None => self.files(root)?,
-        };
+        let files = self.first_differences(before, root)?;
         let key = |file: &File| (file.oid.clone(), file.digest.clone());
         let old = files.values().filter_map(|(old, _)| old.as_ref());
         let mut seen: HashSet<_> = old.map(key).collect();
@@ -144,8 +142,8 @@ impl Folders<'_> {
             if !seen.insert(key(file)) {
                 continue;
             }
-            match self.content(file) {
-                Ok(_) => {}
+            match self.look_at(file) {
+                Ok(()) => {}
                 Err(LandError::TooLarge(_)) => {
                     return wrong(format!(
                         "{path:?} has more than {MOST_CONTENT} bytes or {MOST_PARTS} parts"
