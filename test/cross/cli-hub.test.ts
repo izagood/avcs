@@ -184,7 +184,8 @@ test("멤버가 있는 허브는 키로 서명해 받고, root 키가 있어야 
 
 /** 두 구현이 따로 만든 오브젝트의 이름과 시각만 다르다. */
 const plainly = ({ out, err, code }: Ran): Ran => {
-  const same = (s: string): string => s.replace(/(checkpoint|operation)_[0-9a-f]+/g, "$1_…").replace(/^avcs: .*\n/gm, "");
+  // Rust 는 허브가 보낸 글을 그렇다고 적는다.
+  const same = (s: string): string => s.replace(/(checkpoint|operation)_[0-9a-f]+/g, "$1_…").replace(/^avcs: .*\n/gm, "").replace(/the hub sent this text: "([^"]*)"/g, "$1");
   return { out: same(out), err: same(err), code };
 };
 
