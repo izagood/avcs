@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use avcs_hub::Hub;
+use avcs_hub::{Hub, HubError};
 use avcs_objects::AnyObject;
 use avcs_reducer::keys_of;
 use avcs_repo::{Concern, contention, iso};
@@ -99,7 +99,7 @@ pub fn watch(
     ));
     output.flush();
     let url = url_of(store, remote)?;
-    let (hub, _) = connect(store, &url, named)?;
+    let (hub, _) = connect(store, &url, named, output)?;
     let options = LockOptions {
         max_wait: Duration::from_millis(100),
         stale: Duration::from_secs(60),
@@ -123,8 +123,7 @@ pub fn watch(
         // Taken before the first sync, so that what comes with it is looked at too.
         inspected: store.read_obj_log()?.len(),
     };
-    watcher.run();
-    Ok(())
+    watcher.run()
 }
 
 struct Watcher<'a> {
@@ -144,44 +143,49 @@ struct Watcher<'a> {
 }
 
 impl Watcher<'_> {
-    fn run(&mut self) {
+    /// Go on until the person wants to stop, or nothing more is to be asked of the hub.
+    fn run(&mut self) -> Result<(), CliError> {
         let hub = self.hub.clone();
         let live = self.stop.unless(move || hub.has_events());
-        let live = matches!(live, Some(Ok(true)));
+        let live = match live {
+            Some(Err(e)) if e.is_final() => return Err(e.into()),
+            live => matches!(live, Some(Ok(true))),
+        };
         self.emit(
             "started",
             json!({ "remote": self.remote, "url": self.hub.address().as_str(), "legacyPolling": !live }),
         );
-        self.sync_or_back_off();
+        self.sync_or_back_off()?;
         while !self.stop.is_set() {
             if !live {
                 self.stop.sleep(ROUND);
                 if self.stop.is_set() {
                     break;
                 }
-            } else if !self.has_news() {
+            } else if !self.has_news()? {
                 continue;
             }
-            self.sync_or_back_off();
+            self.sync_or_back_off()?;
         }
         self.emit("stopped", json!({ "reason": "aborted" }));
+        Ok(())
     }
 
     /// Wait for news. Also returns `false` after an error, or when it is time to stop.
-    fn has_news(&mut self) -> bool {
+    fn has_news(&mut self) -> Result<bool, CliError> {
         let since = match self.hub.cursor(self.store) {
             Ok(since) => since,
             Err(e) => {
-                self.back_off(&e.into());
-                return false;
+                self.back_off(e.into())?;
+                return Ok(false);
             }
         };
         let hub = self.hub.clone();
         let news = match self.stop.unless(move || hub.events(since, ROUND)) {
-            None => return false,
+            None => return Ok(false),
             Some(Err(e)) => {
-                self.back_off(&e.into());
-                return false;
+                self.back_off(e.into())?;
+                return Ok(false);
             }
             Some(Ok(news)) => news,
         };
@@ -191,21 +195,19 @@ impl Watcher<'_> {
             Some((view, oid))
         });
         if news.has_objects() || heads.any(|(view, oid)| self.heads.get(view) != Some(oid)) {
-            return true;
+            return Ok(true);
         }
         // Another command may have pulled what is new.
         if let Err(e) = self.tell_contention() {
-            self.back_off(&e);
-            return false;
+            self.back_off(e)?;
+            return Ok(false);
         }
         self.emit("heartbeat", json!({ "cursor": news.cursor }));
-        false
+        Ok(false)
     }
 
-    fn sync_or_back_off(&mut self) {
-        if let Err(e) = self.sync() {
-            self.back_off(&e);
-        }
+    fn sync_or_back_off(&mut self) -> Result<(), CliError> {
+        self.sync().or_else(|e| self.back_off(e))
     }
 
     fn sync(&mut self) -> Result<(), CliError> {
@@ -339,9 +341,13 @@ impl Watcher<'_> {
         Ok(())
     }
 
-    fn back_off(&mut self, e: &CliError) {
+    /// Wait after `e`, or return it if waiting does not help.
+    fn back_off(&mut self, e: CliError) -> Result<(), CliError> {
         if self.stop.is_set() {
-            return;
+            return Ok(());
+        }
+        if matches!(&e, CliError::Hub(e) if HubError::is_final(e)) {
+            return Err(e);
         }
         self.emit(
             "error",
@@ -352,6 +358,7 @@ impl Watcher<'_> {
         let random = f64::from(now.map_or(0, |t| t.subsec_micros()) % 1_000) / 1_000.0;
         self.stop.sleep(self.backoff + self.backoff.mul_f64(random));
         self.backoff = (self.backoff * 2).min(MAX_BACKOFF);
+        Ok(())
     }
 
     fn emit(&mut self, kind: &str, mut more: Json) {

@@ -122,6 +122,7 @@ impl Hub {
         Ok(match self.ask(&request) {
             Ok(answer) if answer.is_ok() || answer.is_unsupported() => None,
             Ok(answer) => Some(answer.failure(&request).to_string()),
+            Err(e) if e.is_final() => return Err(e),
             Err(e) => Some(e.to_string()),
         })
     }
@@ -412,7 +413,9 @@ impl Push<'_> {
         let answer = match self.hub.ask(&request) {
             Ok(answer) => answer,
             Err(e) => {
-                self.may_have([item]);
+                if !e.is_refusal() {
+                    self.may_have([item]);
+                }
                 return Err(e);
             }
         };
@@ -456,7 +459,9 @@ impl Push<'_> {
         let answer = match self.hub.ask(&request) {
             Ok(answer) => answer,
             Err(e) => {
-                self.may_have(items);
+                if !e.is_refusal() {
+                    self.may_have(items);
+                }
                 return Err(e);
             }
         };

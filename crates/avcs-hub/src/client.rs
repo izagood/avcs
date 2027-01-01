@@ -1,5 +1,6 @@
 //! Requests to a hub, and when they are made again.
 
+use std::fmt;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,9 +12,9 @@ use serde::de::DeserializeOwned;
 use ureq::Agent;
 use ureq::tls::{RootCerts, TlsConfig};
 
-use crate::auth::{Signer, is_quotable, usable_token};
+use crate::auth::{Asks, Signer, is_quotable, usable_token};
 use crate::error::one_line;
-use crate::{HubError, oids};
+use crate::{HubError, Origin, oids};
 
 /// The SHA-256 of the body of a write, for a hub that wants to know who sends a body before the
 /// body is there.
@@ -37,6 +38,8 @@ const RECONNECTS: u32 = 2;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Address {
     base: String,
+    /// The server, which is what is connected to.
+    origin: Origin,
     /// Where the path starts.
     path: usize,
 }
@@ -46,13 +49,14 @@ impl Address {
     /// the hub than here is refused, as the path is signed.
     pub fn parse(url: &str) -> Result<Self, HubError> {
         let base = url.strip_suffix('/').unwrap_or(url);
-        let start = ["https://", "http://"]
-            .into_iter()
-            .find(|scheme| base.starts_with(scheme))
-            .ok_or(HubError::Address(
-                "it has to start with https:// or http://",
-            ))?
-            .len();
+        let scheme = ["https", "http"].into_iter().find(|scheme| {
+            let rest = base.strip_prefix(scheme);
+            rest.is_some_and(|rest| rest.starts_with("://"))
+        });
+        let scheme = scheme.ok_or(HubError::Address(
+            "it has to start with https:// or http://",
+        ))?;
+        let start = scheme.len() + "://".len();
         let is_plain = |b| is_quotable(b) && !b" #<>?\\^`{|}".contains(&b);
         if !base.bytes().all(is_plain) {
             return Err(HubError::Address(
@@ -60,10 +64,7 @@ impl Address {
             ));
         }
         let path = base[start..].find('/').map_or(base.len(), |at| start + at);
-        let host = &base[start..path];
-        if host.is_empty() || host.contains('@') {
-            return Err(HubError::Address("it needs a host, and no name before it"));
-        }
+        let origin = Origin::of(scheme, &base[start..path])?;
         let is_dots = |s: &str| {
             let s = s.to_ascii_lowercase().replace("%2e", ".");
             s == "." || s == ".."
@@ -74,6 +75,7 @@ impl Address {
         }
         Ok(Self {
             base: base.to_owned(),
+            origin,
             path,
         })
     }
@@ -81,6 +83,11 @@ impl Address {
     /// The address without a slash at the end.
     pub fn as_str(&self) -> &str {
         &self.base
+    }
+
+    /// The server that it is on.
+    pub fn origin(&self) -> &Origin {
+        &self.origin
     }
 
     /// The path of the repository, which a credential is for. Empty if the hub has only one.
@@ -114,17 +121,30 @@ impl Default for Retry {
 }
 
 /// A repository on a hub.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Hub {
     address: Address,
     pub(crate) signer: Option<Signer>,
     token: Option<String>,
+    /// The server that the token is for, if it was left out because it is not this one.
+    token_origin: Option<Origin>,
     /// Whether to read with the token even if there is a signer.
     prefers_token: bool,
     /// Whether the hub answered the token with 401 and then took a signature. Clones share it.
     token_refused: Arc<AtomicBool>,
     retry: Retry,
     agent: Agent,
+}
+
+impl fmt::Debug for Hub {
+    /// Leaves the token out.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Hub")
+            .field("address", &self.address)
+            .field("signer", &self.signer)
+            .field("has_token", &self.token.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 /// What a request does. A token is enough for reading only.
@@ -206,17 +226,34 @@ impl Answer {
 
     /// The error that this is.
     pub fn failure(&self, request: &Request) -> HubError {
+        HubError::Status {
+            request: request.name(),
+            status: self.status,
+            reason: self.reason(),
+        }
+    }
+
+    /// What the hub says about a failure.
+    fn reason(&self) -> String {
         #[derive(serde::Deserialize)]
         struct Said {
             error: String,
         }
-        let said = self.text.as_deref();
-        let said = said.and_then(|t| serde_json::from_str::<Said>(t).ok());
-        HubError::Status {
-            request: request.name(),
-            status: self.status,
-            reason: said.map_or(String::new(), |s| one_line(&s.error)),
+        let said = self.said::<Said>();
+        said.map_or(String::new(), |s| one_line(&s.error))
+    }
+
+    fn said<T: DeserializeOwned>(&self) -> Option<T> {
+        serde_json::from_str(self.text.as_deref()?).ok()
+    }
+
+    /// Whether the hub says that the request was signed for another server.
+    fn is_wrong_origin(&self) -> bool {
+        #[derive(serde::Deserialize)]
+        struct Said {
+            code: String,
         }
+        self.said().is_some_and(|s: Said| s.code == "wrong_origin")
     }
 
     /// The text of a good answer.
@@ -277,6 +314,7 @@ impl Hub {
             address,
             signer,
             token: None,
+            token_origin: None,
             prefers_token: false,
             token_refused: Arc::default(),
             retry: Retry::default(),
@@ -289,9 +327,27 @@ impl Hub {
     #[must_use]
     pub fn with_token(mut self, token: Option<&str>) -> Self {
         self.token = token.and_then(usable_token);
+        self.token_origin = None;
         // What the hub said was about another one.
         self.token_refused = Arc::default();
         self
+    }
+
+    /// Like [`with_token`](Self::with_token), but if the token is for another server than this one,
+    /// go on as if there were none. See [`token_origin_from_env`](crate::token_origin_from_env).
+    #[must_use]
+    pub fn with_token_for(self, token: Option<&str>, origin: Option<&Origin>) -> Self {
+        let other = origin.filter(|o| *o != self.address.origin()).cloned();
+        let mut hub = self.with_token(token);
+        if other.is_some() && hub.token.take().is_some() {
+            hub.token_origin = other;
+        }
+        hub
+    }
+
+    /// The server that the token is for, if it was left out because it is not this one.
+    pub fn token_is_for(&self) -> Option<&Origin> {
+        self.token_origin.as_ref()
     }
 
     /// Read with the token also if there is a signer. That is for a key that the hub may not know,
@@ -332,7 +388,10 @@ impl Hub {
     /// that this and its clones read later. If it fails, the next read has the token again, as the
     /// hub may have refused that only for a while.
     ///
-    /// The last answer is returned as it is, so a hub that stays busy is told of and not waited
+    /// A hub that points elsewhere, does not know the address as its own, or wants a token that is for
+    /// another one is not asked again: that is an error, and [final](HubError::is_final).
+    ///
+    /// The last answer is returned as it is otherwise, so a hub that stays busy is told of and not waited
     /// for without end.
     pub(crate) fn ask(&self, request: &Request) -> Result<Answer, HubError> {
         let (mut again, mut cut_off, mut waited) = (0, 0, Duration::ZERO);
@@ -361,7 +420,7 @@ impl Hub {
                     if refused && answer.is_ok() {
                         self.token_refused.store(true, Ordering::Relaxed);
                     }
-                    return Ok(answer);
+                    return self.settled(answer, request);
                 }
                 // Without a time to come again, it is not because of too many requests.
                 Ok((answer, None)) if answer.status == 503 => return Ok(answer),
@@ -379,6 +438,29 @@ impl Hub {
             sleep(wait);
             waited += wait;
             again += 1;
+        }
+    }
+
+    /// `answer`, unless it says that this hub is not to be asked for more.
+    fn settled(&self, answer: Answer, request: &Request) -> Result<Answer, HubError> {
+        if answer.status != 401 {
+            return Ok(answer);
+        }
+        let (request_name, origin) = (request.name(), self.address.origin.clone());
+        if answer.is_wrong_origin() {
+            return Err(HubError::WrongOrigin {
+                request: request_name,
+                origin,
+            });
+        }
+        match &self.token_origin {
+            Some(token_origin) => Err(HubError::TokenForAnother {
+                request: request_name,
+                reason: answer.reason(),
+                origin,
+                token_origin: token_origin.clone(),
+            }),
+            None => Ok(answer),
         }
     }
 
@@ -400,14 +482,22 @@ impl Hub {
         with_token: bool,
     ) -> Result<(Answer, Option<Duration>), HubError> {
         let method = request.method();
-        let url = format!("{}{}{}", self.address.base, request.path, request.query);
+        let Address { origin, .. } = &self.address;
+        let scope = self.address.scope();
+        let url = format!("{origin}{scope}{}{}", request.path, request.query);
         let mut headers = Vec::new();
         if let Some(token) = self.token.as_ref().filter(|_| with_token) {
             headers.push(("authorization", format!("Bearer {token}")));
         } else if let Some(signer) = &self.signer {
             let hash = sha256_hex(request.body.unwrap_or_default());
-            let scope = self.address.scope();
-            let credential = signer.header(method, request.path, &hash, scope)?;
+            let credential = signer.header(&Asks {
+                method,
+                path: request.path,
+                query: request.query,
+                hash: &hash,
+                scope,
+                origin,
+            })?;
             headers.push(("authorization", credential));
             if request.does == Does::Write {
                 headers.push((BODY_HASH, hash));
@@ -435,6 +525,14 @@ impl Hub {
         };
         let mut answer = answer.map_err(unreachable)?;
         let status = answer.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let to = answer.headers().get("location");
+            return Err(HubError::Moved {
+                request: request.name(),
+                status,
+                to: to.and_then(|to| origin.pointed_to(to.as_bytes())),
+            });
+        }
         let after = answer.headers().get("retry-after");
         let after = after.and_then(|v| retry_after(v.to_str().ok()?, SystemTime::now()));
         let limit = match status {
@@ -531,6 +629,10 @@ mod tests {
             "https://h/a/../b",
             "https://h/%2E./b",
             "https://h\\a",
+            "https://h:/a",
+            "https://h:0/a",
+            "https://h:99999/a",
+            "https://h:80;x/a",
         ] {
             assert!(scope(url).is_err(), "{url:?}");
         }

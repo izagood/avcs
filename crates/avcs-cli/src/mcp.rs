@@ -84,7 +84,7 @@ impl Host for Device {
     fn pull(&self, store: &ObjectStore, remote: &str, by: &str) -> Result<Vec<String>, String> {
         let mut output = Output::default();
         let done = url_of(store, remote)
-            .and_then(|url| connect(store, &url, Some(by)))
+            .and_then(|url| connect(store, &url, Some(by), &mut output))
             .and_then(|(hub, _)| pull_from(store, &hub, &mut output));
         eprint!("{}", output.err);
         done.map_err(|e| e.to_string())?;
@@ -152,9 +152,12 @@ fn exchange(
     let at = |key: &str| url_of(store, word(key).unwrap_or("origin"));
     match name {
         "avcs.sync.pull" => {
-            let (hub, _) = connect(store, &at("hub")?, None)?;
+            let (hub, _) = connect(store, &at("hub")?, None, output)?;
             // An older hub does not tell its heads.
-            let there = hub.head("main").unwrap_or_default();
+            let there = match hub.head("main") {
+                Err(e) if e.is_final() => return Err(e.into()),
+                there => there.unwrap_or_default(),
+            };
             let mut answer = json!({});
             if i["dryRun"] == true {
                 answer["pulled"] = hub.count_new(store)?.into();
@@ -168,7 +171,7 @@ fn exchange(
             Ok(answer)
         }
         "avcs.sync.push" => {
-            let (hub, _) = connect(store, &at("hub")?, word("as"))?;
+            let (hub, _) = connect(store, &at("hub")?, word("as"), output)?;
             let done = push_to(store, &hub, output)?;
             Ok(json!({ "pushed": done.pushed, "rejected": done.refused.count }))
         }
@@ -226,7 +229,7 @@ fn exchange(
                     &made
                 }
             };
-            let (hub, _) = connect(store, &at("remote")?, Some(by))?;
+            let (hub, _) = connect(store, &at("remote")?, Some(by), output)?;
             let asked = Submission {
                 view,
                 checkpoint,
@@ -236,7 +239,7 @@ fn exchange(
             Ok(Json::Object(integrate(store, &hub, &asked, output)?))
         }
         "avcs.integration.status" => {
-            let (hub, _) = connect(store, &at("remote")?, None)?;
+            let (hub, _) = connect(store, &at("remote")?, None, output)?;
             Ok(hub.integration(view, word("ticketId").unwrap_or_default())?)
         }
         _ => Err(CliError::told(format!("unknown tool: {name}"))),
