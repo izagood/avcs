@@ -1,7 +1,8 @@
 use avcs_core::CoreError;
 use avcs_store::StoreError;
 
-use crate::Origin;
+use crate::said::is_about_tokens;
+use crate::{HubText, Origin};
 
 /// Why something with a hub failed.
 #[derive(Debug, thiserror::Error)]
@@ -26,14 +27,14 @@ pub enum HubError {
         source: Box<ureq::Error>,
     },
     /// The hub did not do it.
-    #[error("{request}: {status} {reason}")]
+    #[error("{request}: {status}{}", and(.reason))]
     Status {
         /// Method and path.
         request: String,
         /// The HTTP status.
         status: u16,
-        /// What the hub says about it: on one line, and cut off if it is long.
-        reason: String,
+        /// What the hub says about it.
+        reason: HubText,
     },
     /// The hub points to another address. Nothing is sent there.
     #[error("{request}: {status}: {}", pointing(.to.as_deref()))]
@@ -57,17 +58,31 @@ pub enum HubError {
     },
     /// The hub wants to know who asks, and the token is for another one.
     #[error(
-        "{request}: 401 {reason} — the token was not sent, as it is for {token_origin} and this is {origin}"
+        "{request}: 401: the hub does not let everybody read this — the token was not sent, as it is for {token_origin} and this is {origin}"
     )]
     TokenForAnother {
         /// Method and path.
         request: String,
-        /// What the hub says about it, like in [`Status`](Self::Status).
-        reason: String,
         /// Where the request was sent.
         origin: Origin,
         /// The server that the token is for.
         token_origin: Origin,
+    },
+    /// The hub wants to know who asks, and it is not known which server the token is for.
+    #[error(
+        "{request}: 401: the hub does not let everybody read this — the token was not sent, as AVCS_HUB_TOKEN_ORIGIN does not say which server it is for; set that to the address of the server that issued the token, such as https://host"
+    )]
+    TokenWithoutOrigin {
+        /// Method and path.
+        request: String,
+    },
+    /// The hub wants to know who asks, and there is nothing to tell it with.
+    #[error(
+        "{request}: 401: the hub does not let everybody read this, and avcs has neither a key nor a token for it"
+    )]
+    Unsigned {
+        /// Method and path.
+        request: String,
     },
     /// The answer is not what this client understands.
     #[error("{request}: {reason}")]
@@ -96,32 +111,42 @@ impl HubError {
         self.is_refusal() || matches!(self, Self::Moved { .. })
     }
 
+    /// Whether the hub wants to know who asks, or does not take what it was told about that.
+    pub fn is_unauthorized(&self) -> bool {
+        self.is_refusal()
+            || matches!(
+                self,
+                Self::Unsigned { .. } | Self::Status { status: 401, .. }
+            )
+    }
+
     /// Whether the hub refused the request before it did anything.
     pub(crate) fn is_refusal(&self) -> bool {
         matches!(
             self,
-            Self::WrongOrigin { .. } | Self::TokenForAnother { .. }
+            Self::WrongOrigin { .. }
+                | Self::TokenForAnother { .. }
+                | Self::TokenWithoutOrigin { .. }
         )
+    }
+}
+
+fn and(reason: &HubText) -> String {
+    match reason.is_empty() {
+        true => String::new(),
+        false => format!(", and {reason}"),
     }
 }
 
 fn pointing(to: Option<&str>) -> String {
     match to {
+        Some(to) if is_about_tokens(to) => {
+            "the hub points to another address, which is not shown, as it is about how the token is set"
+                .into()
+        }
         Some(to) => format!(
             "the hub points to {to}, and avcs does not go there by itself — if that is the right address, use it instead"
         ),
         None => "the hub points to another address, but does not say which".into(),
     }
-}
-
-/// Text from a hub on one line, without what would change how a terminal shows the rest.
-pub(crate) fn one_line(text: &str) -> String {
-    const MOST: usize = 300;
-    let is_plain = |c: &char| {
-        !c.is_control()
-            && !matches!(c, '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}' | '\u{feff}')
-    };
-    let shown = text.chars().take(MOST);
-    shown.map(|c| if is_plain(&c) { c } else { ' ' }).collect()
 }

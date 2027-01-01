@@ -518,9 +518,7 @@ fn linked(one: &Linked, is_copy: bool) -> Json {
 
 /// Call a tool that needs a hub, and pass on what there is to know besides its answer.
 fn exchange(host: &dyn Host, repo: &mut Repo, name: &str, i: &Json) -> Result<Json, Failure> {
-    let (answer, notes) = host.exchange(&repo.store, name, i)?;
-    repo.notes.extend(notes);
-    Ok(answer)
+    host.exchange(&repo.store, name, i, &mut repo.notes)
 }
 
 /// Make what a view is now its head. What is needed to decide a conflict that was found here is
@@ -617,9 +615,13 @@ fn tell_left_out(
         // The hub makes a new checkpoint if its head has moved, and that is not here yet.
         if !within.is_whole && !held.is_empty() {
             let remote = i[remote].as_str().unwrap_or("origin");
-            match host.pull(&repo.store, remote, by) {
-                Ok(notes) => repo.notes.extend(notes),
-                Err(why) => repo.notes.push(format!("the new head did not come: {why}")),
+            let mut told = Vec::new();
+            let pulled = host.pull(&repo.store, remote, by, &mut told);
+            // What is so for the hub was told when it was asked first.
+            told.retain(|note| !repo.notes.contains(note));
+            repo.notes.extend(told);
+            if let Err(why) = pulled {
+                repo.notes.push(format!("the new head did not come: {why}"));
             }
             within = trusted::behind(&repo.store, &head);
             held.retain(|op| !within.ops.contains(op));

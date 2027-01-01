@@ -5,6 +5,7 @@ use serde_json::{Map, Value as Json, json};
 
 use crate::client::{Does, LISTS, Request};
 use crate::oids::is_oid;
+use crate::said::{clean, passed_on};
 use crate::{Hub, HubError};
 
 /// A checkpoint that is to become the head of a view.
@@ -79,7 +80,7 @@ impl Hub {
     }
 
     /// `GET /integrations/<ticket>`: what the queue decided about `ticket`, as the hub says it. That
-    /// it does not know the ticket is an answer as well.
+    /// it does not know the ticket is an answer as well, but not that it does not know who asks.
     pub fn integration(&self, view: &str, ticket: &str) -> Result<Json, HubError> {
         let path = format!("/integrations/{}", quoted(ticket));
         let query = format!("?view={}", quoted(view));
@@ -89,15 +90,23 @@ impl Hub {
             ..Request::get(&path, LISTS)
         };
         let answer = self.ask(&request)?;
+        if answer.status == 401 {
+            return Err(answer.failure(&request));
+        }
         let said = answer.text.as_deref().unwrap_or_default();
-        serde_json::from_str(said).map_err(|_| match answer.text(&request) {
-            Ok(_) => request.misread("it is not JSON"),
-            Err(e) => e,
-        })
+        match serde_json::from_str(said) {
+            Ok(Json::Object(said)) => Ok(Json::Object(passed_on(said))),
+            Ok(said) => Ok(clean(said)),
+            Err(_) => Err(match answer.text(&request) {
+                Ok(_) => request.misread("it is not JSON"),
+                Err(e) => e,
+            }),
+        }
     }
 
     /// What the hub says to `body`. A refusal has a status of its own, so that does not make it an
-    /// error; one that judges nothing gets the status and what else the hub says.
+    /// error, unless the hub does not know who asks; one that judges nothing gets the status and what
+    /// else the hub says.
     fn judged(&self, path: &str, body: &Json) -> Result<(u16, Map<String, Json>), HubError> {
         let body = body.to_string();
         let request = Request {
@@ -106,10 +115,13 @@ impl Hub {
         };
         let answer = self.ask(&request)?;
         if answer.is_ok() {
-            return Ok((answer.status, answer.json(&request)?));
+            return Ok((answer.status, passed_on(answer.json(&request)?)));
+        }
+        if answer.status == 401 {
+            return Err(answer.failure(&request));
         }
         let said = answer.text.as_deref().unwrap_or_default();
-        let mut said: Map<String, Json> = serde_json::from_str(said).unwrap_or_default();
+        let mut said = passed_on(serde_json::from_str(said).unwrap_or_default());
         let is_judged = ["verdict", "finalized", "reason"].map(|key| said.contains_key(key));
         if !is_judged.contains(&true) {
             let why = answer.failure(&request).to_string();

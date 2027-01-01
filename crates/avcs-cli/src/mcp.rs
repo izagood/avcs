@@ -73,22 +73,29 @@ impl Host for Device {
         store: &ObjectStore,
         name: &str,
         i: &Json,
-    ) -> Result<(Json, Vec<String>), String> {
+        told: &mut Vec<String>,
+    ) -> Result<Json, String> {
         let mut output = Output::default();
         let answer = exchange(store, name, i, &mut output);
         eprint!("{}", output.err);
-        let answer = answer.map_err(|e| e.to_string())?;
-        Ok((answer, notes(&output.err)))
+        told.extend(notes(&output.err));
+        answer.map_err(|e| e.to_string())
     }
 
-    fn pull(&self, store: &ObjectStore, remote: &str, by: &str) -> Result<Vec<String>, String> {
+    fn pull(
+        &self,
+        store: &ObjectStore,
+        remote: &str,
+        by: &str,
+        told: &mut Vec<String>,
+    ) -> Result<(), String> {
         let mut output = Output::default();
         let done = url_of(store, remote)
             .and_then(|url| connect(store, &url, Some(by), &mut output))
             .and_then(|(hub, _)| pull_from(store, &hub, &mut output));
         eprint!("{}", output.err);
-        done.map_err(|e| e.to_string())?;
-        Ok(notes(&output.err))
+        told.extend(notes(&output.err));
+        done.map(|_| ()).map_err(|e| e.to_string())
     }
 
     fn actor(&self, store: &ObjectStore) -> Result<Option<String>, String> {
@@ -155,7 +162,7 @@ fn exchange(
             let (hub, _) = connect(store, &at("hub")?, None, output)?;
             // An older hub does not tell its heads.
             let there = match hub.head("main") {
-                Err(e) if e.is_final() => return Err(e.into()),
+                Err(e) if e.is_final() || e.is_unauthorized() => return Err(e.into()),
                 there => there.unwrap_or_default(),
             };
             let mut answer = json!({});

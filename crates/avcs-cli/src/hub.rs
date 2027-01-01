@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use avcs_hub::{
-    Address, Hub, PullOptions, Pulled, PushOptions, Pushed, Signer, token_from_env,
+    Address, Hub, PullOptions, Pulled, PushOptions, Pushed, Signer, Withheld, token_from_env,
     token_origin_from_env,
 };
 use avcs_repo::{Writer, iso};
@@ -103,11 +103,16 @@ pub fn connect(
     let signer = signer.map(|s| Signer::new(s.key_id, s.private_key));
     let mut hub = Hub::new(address, signer.transpose()?)
         .with_token_for(token_from_env().as_deref(), token_origin.as_ref());
-    if let Some(other) = hub.token_is_for() {
-        output.note(format!(
+    match hub.withheld_token() {
+        Some(Withheld::ForAnother(other)) => output.note(format!(
             "the token in AVCS_HUB_TOKEN is not sent, as it is for {other} and this is {}",
             hub.address().origin()
-        ));
+        )),
+        // Not which server this is: whoever set that would send the token there the next time.
+        Some(Withheld::WithoutOrigin) => output.note(
+            "the token in AVCS_HUB_TOKEN is not sent — set AVCS_HUB_TOKEN_ORIGIN to the address of the server that issued it, such as https://host",
+        ),
+        None => {}
     }
     if let Some(id) = &id
         && keys.is_automatic(id)?
@@ -248,7 +253,8 @@ pub fn pull(args: &Args, output: &mut Output) -> Result<(), CliError> {
     let store = open(&dir)?;
     let from = args.word(1).filter(|w| !w.is_empty());
     let from = from.ok_or_else(|| CliError::told("usage: avcs pull <hub-url | other-repo-dir>"))?;
-    if is_url(from) {
+    // One that is written in another way is no directory either, and is refused as an address.
+    if from.contains("://") {
         let (hub, _) = connect(&store, from, args.value("--as"), output)?;
         let done = pull_from(&store, &hub, output)?;
         output.say(format!("pulled {} object(s) from hub {from}", done.pulled));

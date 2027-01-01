@@ -160,6 +160,9 @@ mod tests {
             ("http://h:008420", "http://h:8420"),
             ("http://h:0000000080", "http://h"),
             ("http://h:65535", "http://h:65535"),
+            // With a dot at the end it is another name.
+            ("http://H.", "http://h."),
+            ("http://h.:80", "http://h."),
             ("http://127.0.0.1:1", "http://127.0.0.1:1"),
             ("http://[::1]", "http://[::1]"),
             (

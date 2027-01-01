@@ -659,7 +659,9 @@ test("허브와 주고받는 도구와 릴리스는 두 구현이 같게 답한�
   const seen = [new Map<string, string>(), new Map<string, string>()];
   const plain = (value: Json, n: number): Json => {
     if (typeof value === "string") {
-      return value.replaceAll(sides[n]!.hub.url, "<hub>").replace(/\b(?:[a-z]+_[0-9a-f]{32}|[0-9a-f]{64})\b/g, (oid) => {
+      // Rust 는 허브가 보낸 글을 그렇다고 적는다.
+      const said = /^the hub sent this text: (".*")$/s.exec(value);
+      return (said ? JSON.parse(said[1]!) as string : value).replaceAll(sides[n]!.hub.url, "<hub>").replace(/\b(?:[a-z]+_[0-9a-f]{32}|[0-9a-f]{64})\b/g, (oid) => {
         if (!seen[n]!.has(oid)) seen[n]!.set(oid, `#${seen[n]!.size}`);
         return seen[n]!.get(oid)!;
       });

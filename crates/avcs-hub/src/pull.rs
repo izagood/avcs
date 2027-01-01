@@ -254,7 +254,7 @@ impl Hub {
         let request = Request::get("/refs", SMALL);
         let said: Json = self.ask(&request)?.json(&request)?;
         let head = said["refs"][format!("head:{view}")].as_str();
-        Ok(head.map(str::to_owned))
+        Ok(head.filter(|oid| is_oid(oid)).map(str::to_owned))
     }
 
     /// Take over the refs that say how the repository is governed. The others are local.
@@ -771,7 +771,7 @@ impl<'a> Fetch<'a> {
                 // One object may be the reason, and the others are not to go without because of it.
                 None => None,
                 Some(Err(e)) if is_too_much(&e) => None,
-                Some(Err(e)) => return Err(request.misread(e.to_string())),
+                Some(Err(_)) => return Err(request.misread("it is not JSON")),
                 Some(Ok(read)) => Some(read),
             };
             let Some(Value::Obj(mut read)) = read else {
