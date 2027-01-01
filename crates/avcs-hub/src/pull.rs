@@ -130,7 +130,6 @@ impl Hub {
         // Until the redactions are applied, what they evict may be here.
         store.write_aux(DUE, b"")?;
         let mut fetch = Fetch::new(self, store, batch, options.at_once);
-        let new: HashSet<String> = wanted.iter().cloned().collect();
         fetch.get_all(wanted)?;
         // Of what is here already, only the copy is in question, so nothing is missing without it.
         let mut lacking = std::mem::take(&mut fetch.lacking);
@@ -153,7 +152,7 @@ impl Hub {
         if is_rooted {
             let look = Look {
                 held: held.into_iter().collect(),
-                new,
+                new: std::mem::take(&mut fetch.stored),
                 named_all: cursor.is_none(),
                 was_asked: asked_by.is_some(),
                 members_changed: asked_by != members,
@@ -462,7 +461,7 @@ pub(crate) fn landed(store: &ObjectStore) -> Result<BTreeSet<String>, StoreError
 struct Look {
     /// What was here before the pull, of what the hub names anew or of all it has.
     held: HashSet<String>,
-    /// What was not here. So the copy that is here now is that of the hub.
+    /// What this pull has stored. So the copy that is here now is that of the hub.
     new: HashSet<String>,
     /// Whether the hub names all it has each time.
     named_all: bool,
@@ -587,6 +586,8 @@ struct Fetch<'a> {
     at_once: usize,
     /// Whether a membership came that was not here, or a better copy of one.
     members_came: bool,
+    /// What was stored: it was not here, or a better copy came.
+    stored: HashSet<String>,
     /// The records that came since the last time [`get_all`](Self::get_all) asked, and that others
     /// are checked with.
     keys_came: HashSet<String>,
@@ -653,6 +654,7 @@ impl<'a> Fetch<'a> {
             batch,
             at_once: at_once.max(1),
             members_came: false,
+            stored: HashSet::new(),
             keys_came: HashSet::new(),
             key_replaced: false,
             waiting: BTreeMap::new(),
@@ -880,6 +882,9 @@ impl<'a> Fetch<'a> {
             let kind = type_of(&put.oid);
             let is_new = put.replaced || !put.existed;
             self.members_came |= kind == "membership" && is_new;
+            if is_new {
+                self.stored.insert(put.oid.clone());
+            }
             if is_used_to_check(kind) && is_new {
                 self.keys_came.insert(put.oid.clone());
                 self.key_replaced |= put.replaced;

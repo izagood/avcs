@@ -289,14 +289,15 @@ impl Hub {
     }
 
     /// Read with the token also if there is a signer. That is for a key that the hub may not know,
-    /// as it refuses such a request even where the token would do. What changes something is signed.
+    /// as it refuses such a request even where the token would do. What changes something is signed,
+    /// and so is what the hub answers with 401 if it has the token.
     #[must_use]
     pub fn preferring_token(mut self) -> Self {
         self.prefers_token = true;
         self
     }
 
-    /// Whether requests that only read have the token, and no signature.
+    /// Whether requests that only read have the token, and no signature unless the hub refuses it.
     pub fn reads_with_token(&self) -> bool {
         self.token.is_some() && (self.signer.is_none() || self.prefers_token)
     }
@@ -319,12 +320,16 @@ impl Hub {
     /// content, and names are added to a set. Each time the request is signed anew, as a hub takes
     /// a credential only once.
     ///
+    /// If the hub does not take the token, the request is made once more with a signature if there
+    /// is a signer. If that one has to be repeated, it is signed too.
+    ///
     /// The last answer is returned as it is, so a hub that stays busy is told of and not waited
     /// for without end.
     pub(crate) fn ask(&self, request: &Request) -> Result<Answer, HubError> {
         let (mut again, mut cut_off, mut waited) = (0, 0, Duration::ZERO);
+        let mut with_token = request.does == Does::Read && self.reads_with_token();
         loop {
-            let (answer, after) = match self.ask_once(request) {
+            let (answer, after) = match self.ask_once(request, with_token) {
                 Err(HubError::Unreachable { source, .. })
                     if is_cut_off(&source)
                         && cut_off < RECONNECTS
@@ -334,6 +339,11 @@ impl Hub {
                     (None, None)
                 }
                 Err(e) => return Err(e),
+                // Tokens are for one hub, but the same one may be set for all.
+                Ok((answer, _)) if answer.status == 401 && with_token && self.signer.is_some() => {
+                    with_token = false;
+                    continue;
+                }
                 Ok((answer, _)) if !matches!(answer.status, 408 | 429 | 503) => return Ok(answer),
                 // Without a time to come again, it is not because of too many requests.
                 Ok((answer, None)) if answer.status == 503 => return Ok(answer),
@@ -366,13 +376,15 @@ impl Hub {
     }
 
     /// Also returns the `Retry-After` of the answer.
-    fn ask_once(&self, request: &Request) -> Result<(Answer, Option<Duration>), HubError> {
+    fn ask_once(
+        &self,
+        request: &Request,
+        with_token: bool,
+    ) -> Result<(Answer, Option<Duration>), HubError> {
         let method = request.method();
         let url = format!("{}{}{}", self.address.base, request.path, request.query);
         let mut headers = Vec::new();
-        let token = self.token.as_ref();
-        let token = token.filter(|_| request.does == Does::Read && self.reads_with_token());
-        if let Some(token) = token {
+        if let Some(token) = self.token.as_ref().filter(|_| with_token) {
             headers.push(("authorization", format!("Bearer {token}")));
         } else if let Some(signer) = &self.signer {
             let hash = sha256_hex(request.body.unwrap_or_default());

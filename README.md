@@ -294,7 +294,8 @@ AVCS_HUB_TOKEN=… avcs clone https://your.server/acme/web .
 The token is read-only by construction: the write path takes no token parameter at all, so
 a leaked variable can clone but can never push, finalize, or rewrite policy. A signing key that
 you made or imported wins over the token, so a signed reader is never silently downgraded. One that
-avcs made by itself does not, as the server may not know it: with a token it only signs what writes.
+avcs made by itself does not, as the server may not know it: with a token it only signs what writes,
+and a read for which the server answers the token with `401`.
 The token's format, lifetime and scope belong to the server — see [docs/26](docs/26-hub-protocol.md).
 
 ### Run a server (avcs-server)
