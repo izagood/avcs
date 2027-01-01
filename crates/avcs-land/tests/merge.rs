@@ -1472,6 +1472,31 @@ fn only_the_file_whose_lines_cannot_be_read_is_left_unchecked() {
 }
 
 #[test]
+fn a_folder_that_nobody_touched_is_not_taken_for_one_that_cannot_be_read() {
+    let s = Store::default();
+    let f = s.file(lines(&[]));
+    let edit = |n: usize| s.file(lines(&[(n, "x")]));
+    let before = [("a/f", edit(1)), ("b/f", s.file("b"))];
+    let change = [s.change(&[("a/f", f)], &[("a/f", edit(90))], NONE)];
+    let its = commit(&s, &before, &change);
+    let both = s.file(lines(&[(1, "x"), (90, "x")]));
+    assert_eq!(
+        its.root,
+        s.folder(&[("a/f", both.clone()), before[1].clone()])
+    );
+    // Both folders are the same then, but only the first is what may have come out.
+    let root = s.folder(&[("a/f", both.clone()), ("b/f", both)]);
+    let other = Commit {
+        root,
+        ..its.clone()
+    };
+    let removed = remove(&s, &[&edit(90)]);
+    let look = |its: &Commit| check(&s, &before, &change, its, &removed).unwrap();
+    assert_eq!(look(&its), right(&["a/f"]));
+    assert!(matches!(look(&other), Checked::Wrong(_)));
+}
+
+#[test]
 fn later_changes_of_a_file_that_cannot_be_read_are_merged_too() {
     let s = Store::default();
     let f = s.file(lines(&[]));
@@ -1960,6 +1985,24 @@ fn what_was_prepared_is_not_read_again_unless_something_was_removed() {
 }
 
 #[test]
+fn each_new_file_that_is_not_there_is_told_until_all_are() {
+    let s = Store::default();
+    let [f, g] = ["f", "g"].map(|text| s.file(text));
+    let change = s.change(&[], &[("a/f", f.clone()), ("b/g", g.clone())], NONE);
+    let take = |file: &File| s.0.borrow_mut().remove(&file.oid).unwrap();
+    let records = [&f, &g].map(|file| (file.oid.clone(), take(file)));
+    let folders = Folders::new(&s);
+    let removed = Removed::default();
+    let prepare = || folders.prepare(&change, &removed);
+    for (oid, record) in records {
+        let found = prepare();
+        assert!(matches!(found, Err(LandError::Missing(is)) if is == oid));
+        s.add([(oid, record)]);
+    }
+    assert_eq!(prepare().unwrap(), Outcome::Merged);
+}
+
+#[test]
 fn a_part_that_was_removed_is_found_in_a_file_that_was_read_before() {
     let s = Store::default();
     let large = s.file(vec![b'x'; 300_000]);
@@ -1996,10 +2039,16 @@ fn the_target_of_a_link_is_read_once() {
     assert_eq!(counted.reads(&l), 1);
 }
 
-/// What comes of merging `count` different folders, each with up to a thousand others in one, and
-/// those in the topmost one.
-fn merge_folders(count: usize, its: Step) -> Outcome {
-    let s = Store::default();
+/// A change with `count` different folders to merge, each with up to a thousand others in one, and
+/// those in the topmost one. There the change has `more` as well.
+///
+/// With it comes what is in the head to merge it into.
+fn many_folders(
+    s: &Store,
+    count: usize,
+    its: Step,
+    more: Vec<TreeEntry>,
+) -> (Change, Vec<TreeEntry>) {
     let f = s.file("f");
     // Any two of these are another three with no folder in the base.
     let some = |side: &str| -> Vec<TreeRef> {
@@ -2021,7 +2070,7 @@ fn merge_folders(count: usize, its: Step) -> Outcome {
             .collect();
         // The same three again are not counted.
         let groups = groups.iter().chain([&groups[0]]).enumerate();
-        let groups = groups.map(|(n, group)| entry(&n.to_string(), EntryKind::Dir, group));
+        let groups = groups.map(|(n, group)| entry(&format!("g{n}"), EntryKind::Dir, group));
         let all = groups.chain([entry(name, EntryKind::File, &file)]);
         all.collect::<Vec<TreeEntry>>()
     };
@@ -2032,6 +2081,7 @@ fn merge_folders(count: usize, its: Step) -> Outcome {
     let only = s.build(vec![result[0].clone()]);
     let same = entry("same", EntryKind::Dir, &ours[0]);
     result.extend([entry("only", EntryKind::Dir, &only), same.clone()]);
+    result.extend(more);
     let change = Change {
         base: s.folder(&[("m", f.clone())]),
         result: s.build(result),
@@ -2039,6 +2089,12 @@ fn merge_folders(count: usize, its: Step) -> Outcome {
     };
     let mut head = root(count, &|n| theirs[n / 320].clone(), "m");
     head.push(same);
+    (change, head)
+}
+
+fn merge_folders(count: usize, its: Step) -> Outcome {
+    let s = Store::default();
+    let (change, head) = many_folders(&s, count, its, Vec::new());
     let head = s.build(head);
     let folders = Folders::new(&s);
     let removed = Removed::default();
@@ -2058,4 +2114,65 @@ fn so_many_folders_are_merged() {
 fn no_more_folders_are_merged_and_one_with_a_moved_file_counts() {
     let moved = step(&[("m", "n")], &[]);
     assert!(is_invalid(&merge_folders(MOST_INNERMOST + 1, moved)));
+}
+
+/// Look at a commit of two changes again, when a content was removed whose lines the first merged.
+/// The second has `count` folders to merge, as in [`many_folders`], and two that are the same if
+/// their files can be read.
+///
+/// With it comes what is expected, by what came of merging them the first time.
+fn check_many_folders(count: usize) -> (Checked, Checked) {
+    let s = Store::default();
+    let f = s.file(lines(&[]));
+    let edit = |n: usize| s.file(lines(&[(n, "x")]));
+    let at = |a: File, b: File| s.folder(&[("a/in/f", a), ("b/in/f", b)]);
+    // What comes out is the same, but not where it comes from.
+    let first = Change {
+        base: at(f.clone(), f.clone()),
+        result: at(edit(90), edit(1)),
+        step: NONE,
+    };
+    let [a, b] = [edit(1), edit(90)].map(|file| s.folder(&[("in/f", file)]));
+    let new = s.folder(&[("new", f)]);
+    let new = ["a", "b"].map(|name| entry(name, EntryKind::Dir, &new));
+    let (second, mut before) = many_folders(&s, count, NONE, new.to_vec());
+    before.extend([("a", a), ("b", b)].map(|(name, of)| entry(name, EntryKind::Dir, &of)));
+    let before = s.build(before);
+
+    let folders = Folders::new(&s);
+    let none = Removed::default();
+    let mut batch = Batch::new(&folders, &before, &none);
+    assert_eq!(batch.add(&first, &[]).unwrap(), Outcome::Merged);
+    let outcome = batch.add(&second, &[]).unwrap();
+    s.add(folders.built(batch.root()));
+    let commit = Commit {
+        merge_version: MERGE_VERSION.into(),
+        root: batch.root().clone(),
+        step: batch.step().unwrap(),
+        merged: batch.merged().clone(),
+    };
+    let expected = match outcome {
+        Outcome::Merged => right(&["a/in/f", "b/in/f"]),
+        Outcome::Returned(why) => Checked::Wrong(format!("its change 1 does not merge: {why:?}")),
+    };
+    let removed = remove(&s, &[&edit(90)]);
+    let changes = [first, second].map(|change| (change, Vec::new()));
+    let checked = Folders::new(&s).check_commit(&commit, &before, &changes, &removed);
+    (checked.unwrap(), expected)
+}
+
+#[test]
+fn so_many_folders_are_right_when_a_content_was_removed() {
+    // One is that of the two.
+    let (checked, expected) = check_many_folders(MOST_INNERMOST - 1);
+    assert_eq!(checked, right(&["a/in/f", "b/in/f"]));
+    assert_eq!(checked, expected);
+}
+
+#[test]
+fn more_folders_are_wrong_when_a_content_was_removed() {
+    // Without the topmost one and the two, which have files in them that cannot be read.
+    let (checked, expected) = check_many_folders(MOST_INNERMOST + 2);
+    assert!(matches!(checked, Checked::Wrong(_)));
+    assert_eq!(checked, expected);
 }
