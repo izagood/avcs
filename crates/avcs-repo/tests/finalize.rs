@@ -4087,6 +4087,48 @@ fn a_proposal_shows_the_files_that_the_head_had() {
 }
 
 #[test]
+fn a_proposal_shows_the_files_that_the_head_had_before_something_passed() {
+    for at in [
+        "2026-07-01T00:00:00.000Z",
+        "2999-01-01T00:00:00.000Z",
+        "zzzz",
+    ] {
+        let (t, risky, _) = without_a();
+        let finalize_at = |at: &str| {
+            let fold = fold_view(&t.r.store, "main", &FoldOptions::default()).unwrap();
+            let cp = json!({ "type": "checkpoint", "viewOid": "v", "policyOid": "p",
+                "headOps": fold.reduction.head_ops, "treeHash": fold.reduction.tree_hash,
+                "materializerVersion": "m", "evidence": { "unit_test": "pass" },
+                "status": "verified", "summary": "", "createdAt": at });
+            let cp = t.r.put(cp, None);
+            t.approve(&cp, "human:m", Some(&t.maintainer), "approve", "1");
+            assert_eq!(t.refusal(&cp), None);
+        };
+        let files = || {
+            let (_, files) = proposal(&t.r.store, "main", &t.now()).unwrap().unwrap();
+            let files = files.unwrap();
+            let changed = files.changed.into_iter();
+            let changed = changed.map(|(path, c)| (path, c.before.is_some(), c.after.is_some()));
+            (changed.collect::<Vec<_>>(), files.head_is_as_it_was)
+        };
+        let pass = |at: &str| {
+            let extra = json!({ "createdAt": at });
+            t.result(&risky, "ci:x", Some(&t.ci), extra);
+        };
+        finalize_at("2026-06-01T00:00:00.000Z");
+        assert_eq!(
+            (paths(&t), files()),
+            (vec!["b".into()], (vec![], true)),
+            "{at}"
+        );
+        // It was held back in the head, and what came later lets it in.
+        pass(at);
+        assert_eq!(paths(&t), ["a", "b"], "{at}");
+        assert_eq!(files(), (vec![("a".into(), false, true)], true), "{at}");
+    }
+}
+
+#[test]
 fn files_that_were_merged_and_moved_away_do_not_hold_up_the_head() {
     let t = Team::new(json!({}));
     let text = |n: usize, at: usize, to: &str| {
