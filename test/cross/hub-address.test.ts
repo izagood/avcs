@@ -300,6 +300,16 @@ test("MCP 는 도구를 부를 때마다, 실패해도 토큰을 보내지 않�
   } finally {
     await hub.close();
   }
+  // 그 가운데 하나만 거절해도 실패다.
+  const partly = await saying(() => [401, { error: "who" }], (path) => path === "/refs" ? undefined : path === "/have" ? { oids: [] } : {});
+  try {
+    ok(await avcs(["remote", "add", "partly", partly.url], dir, home));
+    const [answer] = await tools(dir, home, { AVCS_ACTOR: "ai:a" }, [["avcs.sync.pull", { hub: "partly", dryRun: true }]]);
+    assert.equal(answer!.isError, true, JSON.stringify(answer));
+    assert.match(answer!.content[0]!.text, /GET \/refs: 401/);
+  } finally {
+    partly.close();
+  }
 });
 
 test("지켜보기는 서명이 거절되어도 간격을 늘려 다시 묻고, 알림은 한 번만 한다", async () => {
@@ -333,16 +343,19 @@ test("지켜보기는 서명이 거절되어도 간격을 늘려 다시 묻고, 
 test("프록시를 정하는 환경 변수를 읽지 않는다", async () => {
   const home = fresh();
   const dir = await sample(home);
-  const proxy = await saying(() => [200, {}]);
+  // 프록시에는 요청보다 먼저 `CONNECT` 를 보내므로 접속을 센다.
+  let reached = 0;
+  const proxy = createServer().on("connection", (socket) => (reached++, void socket.destroy()));
+  const at = await listen(proxy);
   try {
-    // 없는 이름이라 바로 접속하면 닿지 않는다. 프록시를 읽는다면 프록시가 요청을 받는다.
+    // 없는 이름이라 바로 접속하면 닿지 않는다. 프록시를 읽는다면 프록시에 접속한다.
     const names = ["http_proxy", "https_proxy", "all_proxy", "no_proxy"].flatMap((name) => [name, name.toUpperCase()]);
-    const env = Object.fromEntries(names.map((name) => [name, name.toLowerCase() === "no_proxy" ? "" : proxy.url]));
+    const env = Object.fromEntries(names.map((name) => [name, name.toLowerCase() === "no_proxy" ? "" : at]));
     for (const url of ["http://nowhere.invalid/a/b", "http://nowhere.invalid:8420"]) {
       const { code, err } = await avcs(["pull", url], dir, home, { ...env, AVCS_HUB_TOKEN: TOKEN, AVCS_HUB_TOKEN_ORIGIN: url.replace("/a/b", "") });
       assert.equal(code, 1, err);
     }
-    assert.equal(proxy.seen.length, 0);
+    assert.equal(reached, 0);
   } finally {
     proxy.close();
   }
