@@ -7,8 +7,8 @@ use avcs_core::Value;
 use avcs_land::{
     Batch, Change, Checked, Commit, Conflict, ConflictKind, Fault, File, Folders, LONGEST_TARGET,
     LandError, MERGE_VERSION, MOST_CONTENT, MOST_DEPTH, MOST_FILES, MOST_LINES, MOST_LINK_NAMES,
-    MOST_LINKS, MOST_PATH_BYTES, MOST_TEXT_BYTES, Outcome, Records, Region, Removed, Returned,
-    Step, build_blob,
+    MOST_LINKS, MOST_MERGED_FOLDERS, MOST_PATH_BYTES, MOST_TEXT_BYTES, Outcome, Records, Region,
+    Removed, Returned, Step, build_blob,
 };
 use avcs_objects::record::MOST_PARTS;
 use avcs_objects::tree::{EntryKind, EntryMode, TreeEntry, TreeRef, build_tree};
@@ -1689,4 +1689,373 @@ fn an_error_says_whose_fault_it_is() {
     };
     assert_eq!(fault(&from_h), Fault::Here);
     s.add([(in_h.oid, tree)]);
+}
+
+/// A store that tells how often each record was read.
+struct Counted<'s>(&'s Store, RefCell<BTreeMap<String, usize>>);
+
+impl Records for Counted<'_> {
+    fn record(&self, oid: &str) -> Result<Option<Value>, LandError> {
+        *self.1.borrow_mut().entry(oid.to_owned()).or_default() += 1;
+        self.0.record(oid)
+    }
+}
+
+impl<'s> Counted<'s> {
+    fn new(store: &'s Store) -> Self {
+        Self(store, RefCell::default())
+    }
+
+    fn reads(&self, file: &File) -> usize {
+        self.1.borrow().get(&file.oid).copied().unwrap_or(0)
+    }
+}
+
+#[test]
+fn a_file_that_became_a_link_is_not_executable() {
+    let s = Store::default();
+    let (f, g, l) = (s.file("f"), s.file("g"), s.link("a"));
+    let a = ("a", s.file("a"));
+    let base = [a.clone(), ("l", f.clone())];
+    let link = [a.clone(), ("l", l.clone())];
+    let executable = [a.clone(), ("l", exec(&f))];
+    // Whoever does which.
+    let change = s.change(&base, &link, NONE);
+    assert_merges(&s, &executable, &[NONE], &change, &link, NONE);
+    let change = s.change(&base, &executable, NONE);
+    assert_merges(&s, &link, &[NONE], &change, &link, NONE);
+    let change = s.change(&executable, &link, NONE);
+    assert_merges(&s, &base, &[NONE], &change, &link, NONE);
+    // It moved as well, so that it is followed by itself.
+    let its = step(&[("l", "m")], &[]);
+    let result = [a.clone(), ("m", l.clone())];
+    let change = s.change(&base, &result, its.clone());
+    assert_merges(&s, &executable, &[NONE], &change, &result, its);
+
+    // The content changed too.
+    let edited = [a.clone(), ("l", exec(&g))];
+    let change = s.change(&base, &link, NONE);
+    assert_conflicts(&s, &edited, &[NONE], &change, &[("l", ConflictKind::Link)]);
+    // The link is a new file, and the one that was there has ended.
+    let change = s.change(&base, &link, step(&[], &["l"]));
+    let ended = [("l", ConflictKind::EditDelete)];
+    assert_conflicts(&s, &executable, &[NONE], &change, &ended);
+}
+
+#[test]
+fn only_the_topmost_folder_may_be_empty() {
+    let s = Store::default();
+    let f = s.file("f");
+    let empty = s.folder(&[]);
+    let file = TreeRef {
+        oid: f.oid.clone(),
+        digest: f.digest.clone(),
+    };
+    let with_empty = s.build(vec![
+        entry("d", EntryKind::Dir, &empty),
+        entry("f", EntryKind::File, &file),
+    ]);
+    let deeper = s.build(vec![entry("e", EntryKind::Dir, &with_empty)]);
+    let good = s.folder(&[("f", f)]);
+    let removed = Removed::default();
+    let add = |base: &TreeRef, result: &TreeRef, head: &TreeRef| {
+        let change = Change {
+            base: base.clone(),
+            result: result.clone(),
+            step: NONE,
+        };
+        let folders = Folders::new(&s);
+        let mut batch = Batch::new(&folders, head, &removed);
+        batch.add(&change, &[NONE]).unwrap()
+    };
+    assert_eq!(add(&empty, &good, &empty), Outcome::Merged);
+    for bad in [&with_empty, &deeper] {
+        assert!(is_invalid(&add(&empty, bad, &empty)));
+        assert!(is_invalid(&add(bad, &good, &good)));
+        assert!(is_invalid(&add(&empty, &good, bad)));
+    }
+}
+
+#[test]
+fn what_is_found_in_a_folder_is_told_wherever_the_folder_is() {
+    let s = Store::default();
+    let at = |file: &File| ["a/x/f", "b/x/f", "b/y/f"].map(|path| (path, file.clone()));
+    let [base, ours, theirs] =
+        [lines(&[]), lines(&[(1, "ours")]), lines(&[(90, "theirs")])].map(|text| s.file(text));
+    let change = s.change(&at(&base), &at(&ours), NONE);
+    let both = s.file(lines(&[(1, "ours"), (90, "theirs")]));
+    let commit = commit(&s, &at(&theirs), std::slice::from_ref(&change));
+    assert_eq!(commit.root, s.folder(&at(&both)));
+    assert_eq!(commit.merged, paths(&["a/x/f", "b/x/f", "b/y/f"]));
+    // Two of them can be looked at as one, but none is passed over.
+    let gone = remove(&s, &[&ours]);
+    let checked = check(
+        &s,
+        &at(&theirs),
+        std::slice::from_ref(&change),
+        &commit,
+        &gone,
+    );
+    assert_eq!(checked.unwrap(), right(&["a/x/f", "b/x/f", "b/y/f"]));
+
+    let s = Store::default();
+    let [base, ours, theirs] = ["base", "ours", "theirs"].map(|text| s.file(text));
+    let change = s.change(&at(&base), &at(&ours), NONE);
+    let all = ["a/x/f", "b/x/f", "b/y/f"].map(|path| (path, ConflictKind::Lines));
+    assert_conflicts(&s, &at(&theirs), &[NONE], &change, &all);
+    let removed = Removed {
+        blobs: paths(&[&ours.oid]),
+        digests: BTreeSet::new(),
+    };
+    for head in [&base, &theirs] {
+        let folders = Folders::new(&s);
+        let mut batch = Batch::new(&folders, &s.folder(&at(head)), &removed);
+        let all = ["a/x/f", "b/x/f", "b/y/f"].map(str::to_owned).to_vec();
+        let expected = Outcome::Returned(Returned::ContentRemoved(all));
+        assert_eq!(batch.add(&change, &[NONE]).unwrap(), expected);
+    }
+}
+
+#[test]
+fn a_folder_is_merged_as_a_whole_next_to_files_that_moved() {
+    let s = Store::default();
+    let [f, g, h] = ["f", "g", "h"].map(|text| s.file(text));
+    let base = [
+        ("d/a", f.clone()),
+        ("d/in/x", f.clone()),
+        ("e/y", f.clone()),
+    ];
+    let result = [
+        ("d/b", f.clone()),
+        ("d/in/x", g.clone()),
+        ("e/y", f.clone()),
+    ];
+    let its = step(&[("d/a", "d/b")], &[]);
+    let change = s.change(&base, &result, its.clone());
+    let head = [
+        ("d/a", h.clone()),
+        ("d/in/x", f.clone()),
+        ("d/in/z", h.clone()),
+        ("e/y", g.clone()),
+    ];
+    let merged = [
+        ("d/b", h.clone()),
+        ("d/in/x", g.clone()),
+        ("d/in/z", h.clone()),
+        ("e/y", g.clone()),
+    ];
+    assert_merges(&s, &head, &[NONE], &change, &merged, its.clone());
+    // The file goes to where the folder is now.
+    let result = [("d/in", f.clone()), ("e/y", f.clone())];
+    let its = Step {
+        deletes: paths(&["d/in/x"]),
+        ..step(&[("d/a", "d/in")], &[])
+    };
+    let change = s.change(&base, &result, its);
+    let file_dir = [("d/in", ConflictKind::FileDir)];
+    assert_conflicts(&s, &head, &[NONE], &change, &file_dir);
+}
+
+#[test]
+fn a_file_that_is_wrong_is_told_before_a_new_one_that_is_not_there() {
+    let s = Store::default();
+    let f = s.file("f");
+    let missing = File {
+        oid: format!("blob_{}", "0".repeat(32)),
+        ..f.clone()
+    };
+    let removed = Removed::default();
+    let add = |base: Files, result: Files, its: Step| {
+        let folders = Folders::new(&s);
+        let mut batch = Batch::new(&folders, &s.folder(base), &removed);
+        let change = s.change(base, result, its);
+        batch.add(&change, &[NONE]).unwrap_err().to_string()
+    };
+    let base = [("m", f.clone()), ("y/f", f.clone()), ("z/f", f.clone())];
+    let gone = "not a change: \"y/f\" is gone, but not deleted";
+    let new = [("b/f", missing.clone()), ("m", f.clone())];
+    assert_eq!(add(&base, &new, NONE), gone);
+    // The same where files are followed by themselves.
+    let new = [("b/f", missing.clone()), ("n", f.clone())];
+    assert_eq!(add(&base, &new, step(&[("m", "n")], &[])), gone);
+    // Of two that are not there it is the first.
+    let other = File {
+        oid: format!("blob_{}", "1".repeat(32)),
+        ..f.clone()
+    };
+    for (paths, its) in [
+        (["a", "b/f"], step(&[("m", "n")], &[])),
+        (["a/f", "b"], step(&[("m", "n")], &[])),
+        (["a/f", "b/f"], NONE),
+    ] {
+        let m = if its == NONE { "m" } else { "n" };
+        let new = [
+            (paths[0], missing.clone()),
+            (paths[1], other.clone()),
+            (m, f.clone()),
+        ];
+        let first = format!("{} is not there", missing.oid);
+        assert_eq!(add(&base[..1], &new, its), first);
+    }
+}
+
+#[test]
+fn what_was_prepared_is_not_read_again_unless_something_was_removed() {
+    let s = Store::default();
+    let counted = Counted::new(&s);
+    let folders = Folders::new(&counted);
+    let [f, g, h, x] = ["f", "g", "h", "x"].map(|text| s.file(text));
+    let base = [("m", f.clone()), ("o/f", f.clone())];
+    let result = [
+        ("d/g", g.clone()),
+        ("h", h.clone()),
+        ("n", f.clone()),
+        ("o/f", f.clone()),
+    ];
+    let its = step(&[("m", "n")], &[]);
+    let change = s.change(&base, &result, its.clone());
+    let none = Removed::default();
+    assert_eq!(folders.prepare(&change, &none).unwrap(), Outcome::Merged);
+    assert_eq!([&g, &h].map(|file| counted.reads(file)), [1, 1]);
+
+    let head = [("m", f.clone()), ("o/f", x.clone())];
+    let mut batch = Batch::new(&folders, &s.folder(&head), &none);
+    assert_eq!(batch.add(&change, &[NONE]).unwrap(), Outcome::Merged);
+    assert_eq!([&g, &h].map(|file| counted.reads(file)), [1, 1]);
+
+    // In a folder as a whole and at a path of its own.
+    for (file, path) in [(&g, "d/g"), (&h, "h")] {
+        let removed = Removed {
+            blobs: BTreeSet::new(),
+            digests: paths(&[&file.digest]),
+        };
+        let returned = Returned::ContentRemoved(vec![path.to_owned()]);
+        let returned = Outcome::Returned(returned);
+        // Also if it was found before.
+        for _ in 0..2 {
+            let mut batch = Batch::new(&folders, &s.folder(&head), &removed);
+            assert_eq!(batch.add(&change, &[NONE]).unwrap(), returned);
+        }
+    }
+    // At the path that the file has in the change.
+    let removed = Removed {
+        blobs: BTreeSet::new(),
+        digests: paths(&[&x.digest]),
+    };
+    let edited = s.change(&base[..1], &[("n", x)], step(&[("m", "n")], &[]));
+    let outcome = folders.prepare(&edited, &removed).unwrap();
+    let returned = Returned::ContentRemoved(vec!["n".into()]);
+    assert_eq!(outcome, Outcome::Returned(returned));
+    // Looking at a commit again asks for no content, so nothing is known from it.
+    let folders = Folders::new(&counted);
+    let missing = File {
+        oid: format!("blob_{}", "0".repeat(32)),
+        ..f.clone()
+    };
+    let change = s.change(&base, &[&base[..], &[("d/new", missing)]].concat(), NONE);
+    let mut batch = Batch::again(&folders, &change.base, &none);
+    assert_eq!(batch.add(&change, &[]).unwrap(), Outcome::Merged);
+    let mut batch = Batch::new(&folders, &change.base, &none);
+    assert_eq!(batch.add(&change, &[]).unwrap_err().fault(), Fault::NotHere);
+}
+
+#[test]
+fn a_part_that_was_removed_is_found_in_a_file_that_was_read_before() {
+    let s = Store::default();
+    let large = s.file(vec![b'x'; 300_000]);
+    let parts = s.0.borrow()[&large.oid].get("chunks").cloned();
+    let Some(Value::Arr(parts)) = parts else {
+        panic!("it is in parts");
+    };
+    let folders = Folders::new(&s);
+    let change = s.change(&[], &[("f", large)], NONE);
+    let none = Removed::default();
+    assert_eq!(folders.prepare(&change, &none).unwrap(), Outcome::Merged);
+    let removed = Removed {
+        blobs: paths(&[parts[0].as_str().unwrap()]),
+        digests: BTreeSet::new(),
+    };
+    let returned = Returned::ContentRemoved(vec!["f".into()]);
+    let outcome = folders.prepare(&change, &removed).unwrap();
+    assert_eq!(outcome, Outcome::Returned(returned));
+}
+
+#[test]
+fn the_target_of_a_link_is_read_once() {
+    let s = Store::default();
+    let counted = Counted::new(&s);
+    let folders = Folders::new(&counted);
+    let (f, g, l) = (s.file("f"), s.file("g"), s.link("f"));
+    let base = [("f", f.clone()), ("l", l.clone())];
+    let result = [("f", g.clone()), ("l", l.clone())];
+    let change = s.change(&base, &result, NONE);
+    let removed = Removed::default();
+    let head = [&base[..], &[("x/y", f)]].concat();
+    let mut batch = Batch::new(&folders, &s.folder(&head), &removed);
+    assert_eq!(batch.add(&change, &[NONE]).unwrap(), Outcome::Merged);
+    assert_eq!(counted.reads(&l), 1);
+}
+
+/// What comes of merging `count` different folders, each with up to a thousand others in one, and
+/// those in the topmost one.
+fn merge_folders(count: usize, its: Step) -> Outcome {
+    let s = Store::default();
+    let f = s.file("f");
+    // Any two of these are another three with no folder in the base.
+    let some = |side: &str| -> Vec<TreeRef> {
+        let one = |n| s.folder(&[(&format!("{side}{n}"), f.clone())]);
+        (0..320).map(one).collect()
+    };
+    let (ours, theirs) = (some("o"), some("t"));
+    let file = TreeRef {
+        oid: f.oid.clone(),
+        digest: f.digest.clone(),
+    };
+    let root = |count: usize, folder: &dyn Fn(usize) -> TreeRef, name: &str| {
+        let all: Vec<TreeEntry> = (0..count)
+            .map(|n| entry(&n.to_string(), EntryKind::Dir, &folder(n)))
+            .collect();
+        let groups: Vec<TreeRef> = all
+            .chunks(1000)
+            .map(|some| s.build(some.to_vec()))
+            .collect();
+        // The same three again are not counted.
+        let groups = groups.iter().chain([&groups[0]]).enumerate();
+        let groups = groups.map(|(n, group)| entry(&n.to_string(), EntryKind::Dir, group));
+        let all = groups.chain([entry(name, EntryKind::File, &file)]);
+        all.collect::<Vec<TreeEntry>>()
+    };
+    // If a file is moved there, the topmost folder is gone through file by file.
+    let name = if its == NONE { "m" } else { "n" };
+    // What only the change has is not merged with anything, nor what both have.
+    let mut result = root(count, &|n| ours[n % 320].clone(), name);
+    let only = s.build(vec![result[0].clone()]);
+    let same = entry("same", EntryKind::Dir, &ours[0]);
+    result.extend([entry("only", EntryKind::Dir, &only), same.clone()]);
+    let change = Change {
+        base: s.folder(&[("m", f.clone())]),
+        result: s.build(result),
+        step: its,
+    };
+    let mut head = root(count, &|n| theirs[n / 320].clone(), "m");
+    head.push(same);
+    let head = s.build(head);
+    let folders = Folders::new(&s);
+    let removed = Removed::default();
+    let mut batch = Batch::new(&folders, &head, &removed);
+    batch.add(&change, &[NONE]).unwrap()
+}
+
+/// So many are left for the innermost folders.
+const MOST_INNERMOST: usize = MOST_MERGED_FOLDERS - 1 - MOST_MERGED_FOLDERS / 1000;
+
+#[test]
+fn so_many_folders_are_merged() {
+    assert_eq!(merge_folders(MOST_INNERMOST, NONE), Outcome::Merged);
+}
+
+#[test]
+fn no_more_folders_are_merged_and_one_with_a_moved_file_counts() {
+    let moved = step(&[("m", "n")], &[]);
+    assert!(is_invalid(&merge_folders(MOST_INNERMOST + 1, moved)));
 }

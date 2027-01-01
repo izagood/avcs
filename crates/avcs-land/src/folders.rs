@@ -6,11 +6,14 @@ use std::rc::Rc;
 
 use avcs_core::Value;
 use avcs_objects::tree::{
-    EntryKind, EntryMode, TreeEntry, TreeError, TreeRef, build_tree, differing_names, read_folder,
+    Differing, EntryKind, EntryMode, TreeEntry, TreeError, TreeRef, build_tree, differing_names,
+    read_folder,
 };
 
-use crate::LandError;
-use crate::links::Link;
+use crate::content::Known;
+use crate::links::{Link, Targets};
+use crate::whole::Left;
+use crate::{Batch, Change, LandError, Outcome, Removed};
 
 /// How many files a repository has at most. Folders can have the same folder in them many times,
 /// so that few records make more files than can be gone through.
@@ -46,6 +49,26 @@ impl File {
     pub(crate) fn has_content_of(&self, other: &Self) -> bool {
         (self.kind, &self.oid, &self.digest) == (other.kind, &other.oid, &other.digest)
     }
+
+    pub(crate) fn entry(self, name: &str) -> TreeEntry {
+        TreeEntry {
+            name: name.to_owned(),
+            kind: self.kind,
+            oid: self.oid,
+            mode: self.mode,
+            digest: self.digest,
+        }
+    }
+}
+
+pub(crate) fn folder_entry(name: &str, folder: TreeRef) -> TreeEntry {
+    TreeEntry {
+        name: name.to_owned(),
+        kind: EntryKind::Dir,
+        oid: folder.oid,
+        mode: EntryMode::Normal,
+        digest: folder.digest,
+    }
 }
 
 pub(crate) fn file_of(entry: &TreeEntry) -> Option<File> {
@@ -67,6 +90,8 @@ pub(crate) fn folder_of(entry: &TreeEntry) -> Option<TreeRef> {
 /// What is known of a folder with all that is in it.
 #[derive(Debug)]
 pub(crate) struct Summary {
+    /// How many names there are in the folder itself.
+    names: usize,
     files: u64,
     /// How many folders are in each other below this one.
     depth: usize,
@@ -75,9 +100,17 @@ pub(crate) struct Summary {
     pub links: Vec<Link>,
 }
 
-type Names = BTreeMap<String, TreeEntry>;
+pub(crate) type Names = BTreeMap<String, TreeEntry>;
 /// The files that two folders do not have alike, by path.
 pub(crate) type Differences = BTreeMap<String, (Option<File>, Option<File>)>;
+
+/// The folders that a change began and ended with of which all new files were looked at, and what was
+/// removed then: with anything else removed they have to be looked at again.
+#[derive(Default)]
+struct LookedAt {
+    removed: Removed,
+    folders: HashSet<[Option<TreeRef>; 2]>,
+}
 
 /// The folders of a repository, with what was found out about them. Whoever merges more than once
 /// keeps it: then only the folders that changed are looked at again.
@@ -87,20 +120,95 @@ pub struct Folders<'r> {
     built: RefCell<HashMap<String, Value>>,
     names: RefCell<HashMap<TreeRef, Rc<Names>>>,
     summaries: RefCell<HashMap<TreeRef, Rc<Summary>>>,
+    looked_at: RefCell<LookedAt>,
+    /// The contents that were read as a whole.
+    pub(crate) contents: RefCell<Known>,
+    pub(crate) targets: RefCell<Targets>,
 }
 
-fn join(folder: &str, name: &str) -> String {
+pub(crate) fn join(folder: &str, name: &str) -> String {
     match folder {
         "" => name.to_owned(),
         _ => format!("{folder}/{name}"),
     }
 }
 
+/// What to put at a path, whatever else is there.
+#[derive(Clone, Copy)]
+enum Put<'e> {
+    File(Option<&'e File>),
+    Folder(&'e Left),
+}
+
 /// What to do in a folder: to the name itself, and to what is below it.
 #[derive(Default)]
 struct Edit<'e> {
-    here: Option<Option<&'e File>>,
-    below: Vec<(&'e str, Option<&'e File>)>,
+    file: Option<Option<&'e File>>,
+    folder: Option<&'e Left>,
+    below: Vec<(&'e str, Put<'e>)>,
+}
+
+/// What is known of a folder with these `entries`, given what is known of those in it.
+fn summarize(
+    entries: &[TreeEntry],
+    inner_of: impl Fn(&TreeRef) -> Result<Result<Rc<Summary>, String>, LandError>,
+) -> Result<Result<Summary, String>, LandError> {
+    let too_many_links = || Err(format!("more than {MOST_LINKS} links"));
+    let mut all = Summary {
+        names: entries.len(),
+        files: 0,
+        depth: 0,
+        path_bytes: 0,
+        links: Vec::new(),
+    };
+    for entry in entries {
+        let name = entry.name.len();
+        let Some(inner) = folder_of(entry) else {
+            all.files += 1;
+            all.path_bytes = all.path_bytes.max(name);
+            if let (EntryKind::Link, Some(file)) = (entry.kind, file_of(entry)) {
+                all.links.push(Link {
+                    path: entry.name.clone(),
+                    file,
+                });
+            }
+            continue;
+        };
+        let inner = match inner_of(&inner)? {
+            Ok(inner) => inner,
+            Err(why) => return Ok(Err(why)),
+        };
+        // Only the topmost folder may be.
+        if inner.files == 0 {
+            return Ok(Err("a folder in it is empty".into()));
+        }
+        all.files += inner.files;
+        // Before the links of all of them are put together.
+        if all.files > MOST_FILES {
+            break;
+        }
+        if all.links.len() + inner.links.len() > MOST_LINKS {
+            return Ok(too_many_links());
+        }
+        all.depth = all.depth.max(inner.depth + 1);
+        all.path_bytes = all.path_bytes.max(name + 1 + inner.path_bytes);
+        all.links.extend(inner.links.iter().map(|link| Link {
+            path: join(&entry.name, &link.path),
+            file: link.file.clone(),
+        }));
+    }
+    if all.files > MOST_FILES {
+        return Ok(Err(format!("more than {MOST_FILES} files")));
+    }
+    if all.links.len() > MOST_LINKS {
+        return Ok(too_many_links());
+    }
+    if all.path_bytes > MOST_PATH_BYTES {
+        return Ok(Err(format!(
+            "a path is longer than {MOST_PATH_BYTES} bytes"
+        )));
+    }
+    Ok(Ok(all))
 }
 
 impl<'r> Folders<'r> {
@@ -111,7 +219,40 @@ impl<'r> Folders<'r> {
             built: RefCell::default(),
             names: RefCell::default(),
             summaries: RefCell::default(),
+            looked_at: RefCell::default(),
+            contents: RefCell::default(),
+            targets: RefCell::default(),
         }
+    }
+
+    /// Merge `change` into the folder that it began with. What is read for this is kept, so that
+    /// merging it into another one does not have to do it again. This can be done while the change
+    /// waits for others; whether it merges, [`Batch::add`] tells.
+    pub fn prepare(&self, change: &Change, removed: &Removed) -> Result<Outcome, LandError> {
+        Batch::new(self, &change.base, removed).add(change, &[])
+    }
+
+    /// Keep only what holds if these are the contents that were removed.
+    pub(crate) fn hold_to(&self, removed: &Removed) {
+        let mut looked_at = self.looked_at.borrow_mut();
+        if looked_at.removed != *removed {
+            *looked_at = LookedAt {
+                removed: removed.clone(),
+                folders: HashSet::new(),
+            };
+        }
+    }
+
+    /// Whether the files in `to` that are not in `from` are known to be there, not to be removed,
+    /// and to replace none that is gone.
+    pub(crate) fn is_looked_at(&self, from: &Option<TreeRef>, to: &Option<TreeRef>) -> bool {
+        let looked_at = self.looked_at.borrow();
+        looked_at.folders.contains(&[from.clone(), to.clone()])
+    }
+
+    pub(crate) fn set_looked_at(&self, from: &Option<TreeRef>, to: &Option<TreeRef>) {
+        let mut looked_at = self.looked_at.borrow_mut();
+        looked_at.folders.insert([from.clone(), to.clone()]);
     }
 
     pub(crate) fn record(&self, oid: &str) -> Result<Option<Value>, LandError> {
@@ -149,13 +290,34 @@ impl<'r> Folders<'r> {
         if let Some(names) = self.names.borrow().get(folder) {
             return Ok(names.clone());
         }
-        let entries = self.reading(|read| read_folder(folder, read))?;
-        let names: Names = entries.into_iter().map(|e| (e.name.clone(), e)).collect();
-        let names = Rc::new(names);
+        let names = Rc::new(self.names_once(folder)?);
         self.names
             .borrow_mut()
             .insert(folder.clone(), names.clone());
         Ok(names)
+    }
+
+    /// How many names there are in `folder`, if it was looked at before.
+    pub(crate) fn count(&self, folder: &TreeRef) -> Option<usize> {
+        self.summaries.borrow().get(folder).map(|all| all.names)
+    }
+
+    /// What is in `folder`, for who does not need it again.
+    pub(crate) fn names_once(&self, folder: &TreeRef) -> Result<Names, LandError> {
+        if let Some(names) = self.names.borrow().get(folder) {
+            return Ok((**names).clone());
+        }
+        let entries = self.reading(|read| read_folder(folder, read))?;
+        Ok(entries.into_iter().map(|e| (e.name.clone(), e)).collect())
+    }
+
+    /// The names that two folders do not have alike.
+    pub(crate) fn differing(
+        &self,
+        a: Option<&TreeRef>,
+        b: Option<&TreeRef>,
+    ) -> Result<Vec<Differing>, LandError> {
+        self.reading(|read| differing_names(a, b, read))
     }
 
     /// What has this name in `folder`; nothing if that is no folder.
@@ -184,32 +346,50 @@ impl<'r> Folders<'r> {
         Ok(None)
     }
 
-    /// The files that differ between `a` and `b`.
-    pub(crate) fn differences(&self, a: &TreeRef, b: &TreeRef) -> Result<Differences, LandError> {
-        self.differences_of(Some(a), b)
+    /// The files that differ between `a` and `b`; all files in `b` if there is no `a`.
+    pub(crate) fn differences(
+        &self,
+        a: Option<&TreeRef>,
+        b: &TreeRef,
+    ) -> Result<Differences, LandError> {
+        self.differences_of(a, b, false)
     }
 
-    /// All files in `root`, as if they differed from nothing.
-    pub(crate) fn files(&self, root: &TreeRef) -> Result<Differences, LandError> {
-        self.differences_of(None, root)
+    /// As [`differences`](Self::differences), but where the same two folders are at several paths,
+    /// only those at the first.
+    pub(crate) fn first_differences(
+        &self,
+        a: Option<&TreeRef>,
+        b: &TreeRef,
+    ) -> Result<Differences, LandError> {
+        self.differences_of(a, b, true)
     }
 
-    fn differences_of(&self, a: Option<&TreeRef>, b: &TreeRef) -> Result<Differences, LandError> {
+    fn differences_of(
+        &self,
+        a: Option<&TreeRef>,
+        b: &TreeRef,
+        is_once: bool,
+    ) -> Result<Differences, LandError> {
         let mut found = Differences::new();
-        let mut left = vec![(String::new(), a.cloned(), Some(b.clone()))];
-        while let Some((path, a, b)) = left.pop() {
-            let names = self.reading(|read| differing_names(a.as_ref(), b.as_ref(), read))?;
-            for (a, b) in names {
+        let mut seen = HashSet::new();
+        // By what the paths in them begin with: the first two are at the first path.
+        let mut left = BTreeMap::from([(String::new(), (a.cloned(), Some(b.clone())))]);
+        while let Some((path, (a, b))) = left.pop_first() {
+            if is_once && !seen.insert((a.clone(), b.clone())) {
+                continue;
+            }
+            for (a, b) in self.differing(a.as_ref(), b.as_ref())? {
                 let Some(entry) = a.as_ref().or(b.as_ref()) else {
                     continue;
                 };
-                let path = join(&path, &entry.name);
+                let path = format!("{path}{}", entry.name);
                 let folders = (
                     a.as_ref().and_then(folder_of),
                     b.as_ref().and_then(folder_of),
                 );
                 if folders != (None, None) {
-                    left.push((path.clone(), folders.0, folders.1));
+                    left.insert(format!("{path}/"), folders);
                 }
                 let files = (a.as_ref().and_then(file_of), b.as_ref().and_then(file_of));
                 if files != (None, None) {
@@ -232,7 +412,6 @@ impl<'r> Folders<'r> {
         depth: usize,
     ) -> Result<Result<Rc<Summary>, String>, LandError> {
         let too_deep = || Err(format!("more than {MOST_DEPTH} folders are in each other"));
-        let too_many_links = || Err(format!("more than {MOST_LINKS} links"));
         if depth > MOST_DEPTH {
             return Ok(too_deep());
         }
@@ -242,138 +421,118 @@ impl<'r> Folders<'r> {
                 false => Ok(known.clone()),
             });
         }
-        let mut all = Summary {
-            files: 0,
-            depth: 0,
-            path_bytes: 0,
-            links: Vec::new(),
-        };
         // Not kept: only a few folders are looked at by name.
-        for entry in self.reading(|read| read_folder(folder, read))? {
-            let name = entry.name.len();
-            let Some(inner) = folder_of(&entry) else {
-                all.files += 1;
-                all.path_bytes = all.path_bytes.max(name);
-                if let (EntryKind::Link, Some(file)) = (entry.kind, file_of(&entry)) {
-                    all.links.push(Link {
-                        path: entry.name,
-                        file,
-                    });
-                }
-                continue;
-            };
-            let inner = match self.summary_at(&inner, depth + 1)? {
-                Ok(inner) => inner,
-                Err(why) => return Ok(Err(why)),
-            };
-            all.files += inner.files;
-            // Before the links of all of them are put together.
-            if all.files > MOST_FILES {
-                break;
-            }
-            if all.links.len() + inner.links.len() > MOST_LINKS {
-                return Ok(too_many_links());
-            }
-            all.depth = all.depth.max(inner.depth + 1);
-            all.path_bytes = all.path_bytes.max(name + 1 + inner.path_bytes);
-            all.links.extend(inner.links.iter().map(|link| Link {
-                path: join(&entry.name, &link.path),
-                file: link.file.clone(),
-            }));
-        }
-        if all.files > MOST_FILES {
-            return Ok(Err(format!("more than {MOST_FILES} files")));
-        }
-        if all.links.len() > MOST_LINKS {
-            return Ok(too_many_links());
-        }
-        if all.path_bytes > MOST_PATH_BYTES {
-            return Ok(Err(format!(
-                "a path is longer than {MOST_PATH_BYTES} bytes"
-            )));
-        }
-        let all = Rc::new(all);
+        let entries = self.reading(|read| read_folder(folder, read))?;
+        let all = match summarize(&entries, |inner| self.summary_at(inner, depth + 1))? {
+            Ok(all) => Rc::new(all),
+            Err(why) => return Ok(Err(why)),
+        };
         let mut summaries = self.summaries.borrow_mut();
         summaries.insert(folder.clone(), all.clone());
         Ok(Ok(all))
     }
 
-    /// The folder `root` with other files at some paths, and the paths at which there would be both
-    /// a file and a folder. If there are any, the folder is of no use.
+    /// The folder `root` with other files and folders at some paths, and the paths at which there
+    /// would be both a file and a folder. If there are any, the folder is of no use.
     pub(crate) fn with(
         &self,
         root: &TreeRef,
-        edits: &BTreeMap<String, Option<File>>,
+        files: &BTreeMap<String, Option<File>>,
+        folders: &BTreeMap<String, Left>,
     ) -> Result<(TreeRef, Vec<String>), LandError> {
-        let edits = edits.iter().map(|(path, file)| (&**path, file.as_ref()));
+        let files = files.iter();
+        let files = files.map(|(path, file)| (&**path, Put::File(file.as_ref())));
+        let folders = folders.iter();
+        let folders = folders.map(|(path, folder)| (&**path, Put::Folder(folder)));
         let mut both = Vec::new();
-        let new = self.with_below(Some(root), "", edits.collect(), &mut both)?;
+        let new = match folders.clone().next() {
+            Some(("", Put::Folder(new))) => new.clone(),
+            _ => self.with_below(Some(root), "", files.chain(folders).collect(), &mut both)?,
+        };
         let new = match new {
-            Some(new) => new,
-            None => self.build(Vec::new())?,
+            Left::Folder(new) => new,
+            Left::Nothing => self.build(Vec::new())?,
+            // It does not merge.
+            Left::Something => root.clone(),
         };
         Ok((new, both))
     }
 
-    fn build(&self, entries: Vec<TreeEntry>) -> Result<TreeRef, LandError> {
+    pub(crate) fn build(&self, entries: Vec<TreeEntry>) -> Result<TreeRef, LandError> {
+        // It does not have to be read again to be looked at, if all in it was. If something is wrong
+        // with it, `summary` tells in its own order.
+        let known = |inner: &TreeRef| {
+            let known = self.summaries.borrow().get(inner).cloned();
+            Ok(known.ok_or_else(String::new))
+        };
+        let all = summarize(&entries, known)?;
         let built = build_tree(entries)?;
         self.add(built.records);
+        if let Ok(all) = all {
+            let mut summaries = self.summaries.borrow_mut();
+            summaries.insert(built.root.clone(), Rc::new(all));
+        }
         Ok(built.root)
     }
 
-    /// [`with`](Self::with) for one folder at `path`; `None` if nothing is left in it. It calls
-    /// itself once for each name in a path.
+    /// [`with`](Self::with) for one folder at `path`. It calls itself once for each name in a path.
     fn with_below(
         &self,
         folder: Option<&TreeRef>,
         path: &str,
-        edits: Vec<(&str, Option<&File>)>,
+        edits: Vec<(&str, Put)>,
         both: &mut Vec<String>,
-    ) -> Result<Option<TreeRef>, LandError> {
+    ) -> Result<Left, LandError> {
         let mut names = match folder {
             Some(folder) => (*self.names(folder)?).clone(),
             None => Names::new(),
         };
         let mut by_name: BTreeMap<&str, Edit> = BTreeMap::new();
-        for (path, file) in edits {
+        for (path, put) in edits {
             match path.split_once('/') {
-                Some((name, rest)) => by_name.entry(name).or_default().below.push((rest, file)),
-                None => by_name.entry(path).or_default().here = Some(file),
+                Some((name, rest)) => by_name.entry(name).or_default().below.push((rest, put)),
+                None => {
+                    let edit = by_name.entry(path).or_default();
+                    match put {
+                        Put::File(file) => edit.file = Some(file),
+                        Put::Folder(folder) => edit.folder = Some(folder),
+                    }
+                }
             }
         }
+        let mut is_whole = true;
         for (name, edit) in by_name {
             let path = join(path, name);
             let now = names.remove(name);
             let folder = now.as_ref().and_then(folder_of);
-            let folder = match edit.below.is_empty() {
-                true => folder,
-                false => self.with_below(folder.as_ref(), &path, edit.below, both)?,
+            let folder = match edit.folder {
+                Some(folder) => folder.clone(),
+                None if edit.below.is_empty() => folder.into(),
+                None => self.with_below(folder.as_ref(), &path, edit.below, both)?,
             };
-            let file = match edit.here {
+            let file = match edit.file {
                 Some(file) => file.cloned(),
                 None => now.as_ref().and_then(file_of),
             };
-            let entry = |kind, mode, oid, digest| TreeEntry {
-                name: name.to_owned(),
-                kind,
-                oid,
-                mode,
-                digest,
-            };
             let entry = match (file, folder) {
-                (Some(_), Some(_)) => {
+                (Some(_), Left::Folder(_) | Left::Something) => {
                     both.push(path);
                     continue;
                 }
-                (Some(f), None) => entry(f.kind, f.mode, f.oid, f.digest),
-                (None, Some(f)) => entry(EntryKind::Dir, EntryMode::Normal, f.oid, f.digest),
-                (None, None) => continue,
+                (Some(file), Left::Nothing) => file.entry(name),
+                (None, Left::Folder(folder)) => folder_entry(name, folder),
+                (None, Left::Something) => {
+                    is_whole = false;
+                    continue;
+                }
+                (None, Left::Nothing) => continue,
             };
             names.insert(name.to_owned(), entry);
         }
-        match names.is_empty() {
-            true => Ok(None),
-            false => Ok(Some(self.build(names.into_values().collect())?)),
+        match (is_whole, names.is_empty()) {
+            (false, _) => Ok(Left::Something),
+            (true, true) => Ok(Left::Nothing),
+            (true, false) => Ok(Left::Folder(self.build(names.into_values().collect())?)),
         }
     }
 

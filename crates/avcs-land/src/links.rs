@@ -33,8 +33,11 @@ enum Wrong {
     Names,
 }
 
+/// The targets of links, by the oid and the digest; `None` if one is too long or stored in parts.
+pub(crate) type Targets = HashMap<(String, String), Option<Rc<Target>>>;
+
 /// The target of a link, wherever the link is.
-struct Target {
+pub(crate) struct Target {
     /// `None` if a link may not have it in any folder.
     path: Option<String>,
     /// How many folders the link has to be in for the target not to leave the repository.
@@ -70,8 +73,6 @@ struct Links<'a, 'r> {
     folders: &'a Folders<'r>,
     root: &'a TreeRef,
     removed: &'a Removed,
-    /// By the oid and the digest of the link; `None` if it is too long or stored in parts.
-    targets: HashMap<(String, String), Option<Rc<Target>>>,
     names: usize,
 }
 
@@ -90,7 +91,6 @@ impl Folders<'_> {
             folders: self,
             root,
             removed,
-            targets: HashMap::new(),
             names: 0,
         };
         for link in links {
@@ -121,12 +121,14 @@ impl Links<'_, '_> {
         depth: usize,
     ) -> Result<Result<Rc<Target>, Wrong>, LandError> {
         let key = (link.oid.clone(), link.digest.clone());
-        let target = match self.targets.get(&key) {
-            Some(known) => known.clone(),
+        let known = self.folders.targets.borrow().get(&key).cloned();
+        let target = match known {
+            Some(known) => known,
             None => {
                 let target = self.folders.link_target(link)?;
                 let target = target.map(|target| Rc::new(Target::new(target)));
-                self.targets.insert(key, target.clone());
+                let mut targets = self.folders.targets.borrow_mut();
+                targets.insert(key, target.clone());
                 target
             }
         };
