@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -420,7 +420,6 @@ fn an_answer_that_is_cut_short_is_continued() {
     assert_eq!(cursors(&store).unwrap()[&fake.url], 7);
 }
 
-/// A root, an admin that it appointed, and a blob that the admin redacted.
 /// How a hub was asked, in order: what for, and with what kind of credential.
 fn credentials(fake: &Fake) -> Vec<(String, String)> {
     let asked = fake.asked().into_iter().map(|asked| {
@@ -460,20 +459,16 @@ fn a_read_is_signed_if_the_hub_does_not_take_the_token() {
     both(&fake).pull(&Dir::new().store(), &options).unwrap();
     assert!(credentials(&fake).iter().all(|(_, kind)| kind == "Bearer"));
 
-    // Only the signature does: each request is made once with either.
+    // Only the signature does: the first request is made once with either, the others are signed.
     let fake = taking(&["AVCS-Sig"]);
     let dir = Dir::new();
     let store = dir.store();
     assert_eq!(both(&fake).pull(&store, &options).unwrap().pulled, 1);
     let asked = credentials(&fake);
     assert!(asked.iter().any(|(what, _)| what == "POST /objects/fetch"));
-    for pair in asked.chunks(2) {
-        let [(first, token), (second, signature)] = pair else {
-            panic!("{asked:?}");
-        };
-        assert_eq!(first, second);
-        assert_eq!((token.as_str(), signature.as_str()), ("Bearer", "AVCS-Sig"));
-    }
+    assert_eq!(asked[0].0, asked[1].0);
+    assert_eq!(asked[0].1, "Bearer");
+    assert!(asked[1..].iter().all(|(_, kind)| kind == "AVCS-Sig"));
     // What writes never has the token.
     store.put(&blob("b").into()).unwrap();
     both(&fake).push(&store, &PushOptions::default()).unwrap();
@@ -510,26 +505,140 @@ fn a_read_is_signed_if_the_hub_does_not_take_the_token() {
 #[test]
 fn a_read_stays_signed_when_the_hub_is_busy_after_it_refused_the_token() {
     let key = generate_keypair().unwrap().private_key;
-    let turns = Mutex::new(VecDeque::from([
-        Some((401, "", "{}".into())),
-        Some((429, "retry-after: 0\r\n", "{}".into())),
-    ]));
-    let good = holding(Vec::new());
-    let fake = Fake::new(move |asked| match asked.path.as_str() {
-        "/version" => {
+    // Too many requests, or the connection is cut off.
+    for busy in [Some((429, "retry-after: 0\r\n", "{}".into())), None] {
+        let turns = Mutex::new(VecDeque::from([Some((401, "", "{}".into())), busy]));
+        let good = holding(Vec::new());
+        let fake = Fake::new(move |asked| {
             let turn = turns.lock().unwrap().pop_front();
             turn.unwrap_or_else(|| good(asked))
-        }
-        _ => good(asked),
-    });
-    let hub = fake.hub(Some(Signer::new("agent:a", key).unwrap()));
-    let hub = hub.with_token(Some("t-1")).preferring_token();
-    let dir = Dir::new();
-    hub.pull(&dir.store(), &PullOptions::default()).unwrap();
-    let kinds: Vec<String> = credentials(&fake).into_iter().map(|(_, k)| k).collect();
-    assert_eq!(kinds[..4], ["Bearer", "AVCS-Sig", "AVCS-Sig", "Bearer"]);
+        });
+        let hub = fake.hub(Some(Signer::new("agent:a", key.clone()).unwrap()));
+        let hub = hub.with_token(Some("t-1")).preferring_token();
+        assert!(hub.has_events().is_ok());
+        let kinds = || -> Vec<String> {
+            let asked = credentials(&fake).into_iter();
+            asked.map(|(_, kind)| kind).collect()
+        };
+        assert_eq!(kinds(), ["Bearer", "AVCS-Sig", "AVCS-Sig"]);
+        // The signature did in the end, so the token is not tried again.
+        assert!(hub.has_events().is_ok());
+        assert_eq!(kinds()[3..], ["AVCS-Sig"]);
+    }
 }
 
+#[test]
+fn a_refused_token_is_sent_again_if_the_signature_fails_too() {
+    let key = generate_keypair().unwrap().private_key;
+    let failures = [302, 400, 401, 403, 404, 429, 500, 503].map(Some);
+    for failure in failures.into_iter().chain([None]) {
+        let well = Arc::new(AtomicBool::new(false));
+        let good = holding(Vec::new());
+        let fake = Fake::new({
+            let well = Arc::clone(&well);
+            move |asked| {
+                let signed = asked.headers["authorization"].starts_with("AVCS-Sig ");
+                match (well.load(Ordering::SeqCst), signed) {
+                    (true, false) => good(asked),
+                    (false, true) => failure.map(|status| (status, "", "{}".into())),
+                    _ => Some((401, "", "{}".into())),
+                }
+            }
+        });
+        let hub = fake.hub(Some(Signer::new("agent:a", key.clone()).unwrap()));
+        let hub = hub.with_token(Some("t-1")).preferring_token();
+        // Both are refused, each time beginning with the token.
+        for _ in 0..2 {
+            let before = credentials(&fake).len();
+            let _ = hub.has_events();
+            let asked = &credentials(&fake)[before..];
+            assert!(asked.len() > 1, "{failure:?}");
+            assert_eq!(asked[0].1, "Bearer", "{failure:?}");
+            let mut others = asked[1..].iter();
+            assert!(others.all(|(_, kind)| kind == "AVCS-Sig"), "{failure:?}");
+        }
+        // Now the hub takes the token, and only that.
+        well.store(true, Ordering::SeqCst);
+        let before = credentials(&fake).len();
+        hub.pull(&Dir::new().store(), &PullOptions::default())
+            .unwrap();
+        let asked = &credentials(&fake)[before..];
+        assert!(asked.iter().all(|(_, kind)| kind == "Bearer"), "{asked:?}");
+    }
+}
+
+#[test]
+fn a_signature_that_was_not_for_a_refused_token_changes_nothing() {
+    let key = generate_keypair().unwrap().private_key;
+    let fake = taking(&["Bearer", "AVCS-Sig"]);
+    let hub = fake.hub(Some(Signer::new("agent:a", key).unwrap()));
+    let hub = hub.with_token(Some("t-1")).preferring_token();
+    let store = Dir::new();
+    store.store().put(&blob("b").into()).unwrap();
+    hub.push(&store.store(), &PushOptions::default()).unwrap();
+    let asked = credentials(&fake);
+    assert!(asked.contains(&("POST /objects/batch".into(), "AVCS-Sig".into())));
+    hub.has_events().unwrap();
+    assert_eq!(credentials(&fake).last().unwrap().1, "Bearer");
+}
+
+#[test]
+fn a_hub_that_refused_the_token_is_not_sent_it_again() {
+    let key = generate_keypair().unwrap().private_key;
+    let with = |fake: &Fake, signer: bool| {
+        let signer = signer.then(|| Signer::new("agent:a", key.clone()).unwrap());
+        let hub = fake.hub(signer).with_token(Some("t-1"));
+        hub.preferring_token()
+    };
+    // Each of these is one read, whatever the hub answers.
+    let read = |hub: &Hub| assert!(hub.has_events().is_ok());
+    let kinds = |fake: &Fake| -> Vec<String> {
+        let asked = credentials(fake).into_iter();
+        asked.map(|(_, kind)| kind).collect()
+    };
+
+    let fake = taking(&["AVCS-Sig"]);
+    let hub = with(&fake, true);
+    let clone = hub.clone();
+    read(&hub);
+    read(&hub);
+    assert_eq!(kinds(&fake), ["Bearer", "AVCS-Sig", "AVCS-Sig"]);
+    // A clone made before that knows it too.
+    read(&clone);
+    assert_eq!(kinds(&fake)[3..], ["AVCS-Sig"]);
+    // It was about this token, and nothing else knows of it.
+    read(&hub.with_token(Some("t-2")));
+    assert_eq!(kinds(&fake)[4..], ["Bearer", "AVCS-Sig"]);
+    read(&clone);
+    assert_eq!(kinds(&fake)[6..], ["AVCS-Sig"]);
+    read(&with(&fake, true));
+    assert_eq!(kinds(&fake)[7..], ["Bearer", "AVCS-Sig"]);
+
+    // Without a key to sign with there is only the token.
+    let fake = taking(&["AVCS-Sig"]);
+    let hub = with(&fake, false);
+    read(&hub);
+    read(&hub);
+    assert_eq!(kinds(&fake), ["Bearer", "Bearer"]);
+}
+
+#[test]
+fn a_token_is_sent_again_after_any_other_failure() {
+    let key = generate_keypair().unwrap().private_key;
+    for status in [400, 403, 404, 429, 500] {
+        let fake = Fake::new(move |_| Some((status, "", "{}".into())));
+        let hub = fake.hub(Some(Signer::new("agent:a", key.clone()).unwrap()));
+        let hub = hub.with_token(Some("t-1")).preferring_token();
+        hub.has_events().unwrap();
+        let first = credentials(&fake).len();
+        hub.has_events().unwrap();
+        let asked = credentials(&fake);
+        assert_eq!(asked.len(), 2 * first, "{status}");
+        assert!(asked.iter().all(|(_, kind)| kind == "Bearer"), "{status}");
+    }
+}
+
+/// A root, an admin that it appointed, and a blob that the admin redacted.
 struct Governed {
     root: Keypair,
     admin: Keypair,

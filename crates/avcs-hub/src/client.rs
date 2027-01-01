@@ -2,6 +2,7 @@
 
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, SystemTime};
 
@@ -120,6 +121,8 @@ pub struct Hub {
     token: Option<String>,
     /// Whether to read with the token even if there is a signer.
     prefers_token: bool,
+    /// Whether the hub answered the token with 401 and then took a signature. Clones share it.
+    token_refused: Arc<AtomicBool>,
     retry: Retry,
     agent: Agent,
 }
@@ -275,6 +278,7 @@ impl Hub {
             signer,
             token: None,
             prefers_token: false,
+            token_refused: Arc::default(),
             retry: Retry::default(),
             agent: config.into(),
         }
@@ -285,12 +289,15 @@ impl Hub {
     #[must_use]
     pub fn with_token(mut self, token: Option<&str>) -> Self {
         self.token = token.and_then(usable_token);
+        // What the hub said was about another one.
+        self.token_refused = Arc::default();
         self
     }
 
     /// Read with the token also if there is a signer. That is for a key that the hub may not know,
     /// as it refuses such a request even where the token would do. What changes something is signed,
-    /// and so is what the hub answers with 401 if it has the token.
+    /// and so is what the hub answers with 401 if it has the token. Once it took such a signature,
+    /// all that is read after that is signed too.
     #[must_use]
     pub fn preferring_token(mut self) -> Self {
         self.prefers_token = true;
@@ -321,13 +328,18 @@ impl Hub {
     /// a credential only once.
     ///
     /// If the hub does not take the token, the request is made once more with a signature if there
-    /// is a signer. If that one has to be repeated, it is signed too.
+    /// is a signer. If that one has to be repeated, it is signed too. Once it succeeds, so is all
+    /// that this and its clones read later. If it fails, the next read has the token again, as the
+    /// hub may have refused that only for a while.
     ///
     /// The last answer is returned as it is, so a hub that stays busy is told of and not waited
     /// for without end.
     pub(crate) fn ask(&self, request: &Request) -> Result<Answer, HubError> {
         let (mut again, mut cut_off, mut waited) = (0, 0, Duration::ZERO);
-        let mut with_token = request.does == Does::Read && self.reads_with_token();
+        let mut with_token = request.does == Does::Read
+            && self.reads_with_token()
+            && !self.token_refused.load(Ordering::Relaxed);
+        let mut refused = false;
         loop {
             let (answer, after) = match self.ask_once(request, with_token) {
                 Err(HubError::Unreachable { source, .. })
@@ -341,10 +353,16 @@ impl Hub {
                 Err(e) => return Err(e),
                 // Tokens are for one hub, but the same one may be set for all.
                 Ok((answer, _)) if answer.status == 401 && with_token && self.signer.is_some() => {
+                    refused = true;
                     with_token = false;
                     continue;
                 }
-                Ok((answer, _)) if !matches!(answer.status, 408 | 429 | 503) => return Ok(answer),
+                Ok((answer, _)) if !matches!(answer.status, 408 | 429 | 503) => {
+                    if refused && answer.is_ok() {
+                        self.token_refused.store(true, Ordering::Relaxed);
+                    }
+                    return Ok(answer);
+                }
                 // Without a time to come again, it is not because of too many requests.
                 Ok((answer, None)) if answer.status == 503 => return Ok(answer),
                 Ok((answer, after)) => (Some(answer), after),
