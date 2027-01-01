@@ -3,14 +3,14 @@
 mod common;
 
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use avcs_core::identity::{Keypair, sign_message};
 use avcs_objects::OperationStatus::{Accepted, NeedsDecision, Quarantined, Rejected, Superseded};
 use avcs_reducer::{ReduceError, SynthBlob};
 use avcs_repo::{
     Finalize, FoldOptions, Leaving, Listed, Named, Refusal, RepoError, Verdict, finalize,
-    finalize_message, finalize_until, fold_view, leaving, proposal,
+    finalize_message, finalize_until, fold_view, iso, leaving, proposal,
 };
 use avcs_store::ObjectStore;
 use avcs_store::lock::LockOptions;
@@ -636,7 +636,7 @@ fn checks_have_to_have_passed_by_what_is_stored() {
         &op,
         "ci:x",
         ci,
-        json!({ "result": "fail", "createdAt": "3" }),
+        json!({ "result": "fail", "createdAt": "2.3" }),
     );
     t.r.revoke("ci:x", "proposer", &t.ci);
     assert_eq!(t.refusal(&cp), Some(refusal(None)));
@@ -648,7 +648,7 @@ fn evidence_for_this_very_tree_goes_before_the_rest() {
     let op = t.write("a");
     let hash = t.r.tree_hash();
     t.result(&op, "ci:x", Some(&t.ci), json!({ "treeHash": hash }));
-    let later = json!({ "result": "fail", "createdAt": "3" });
+    let later = json!({ "result": "fail", "createdAt": "2.3" });
     t.result(&op, "ci:x", Some(&t.ci), later);
     assert_eq!(t.refusal(&t.now()), None);
 }
@@ -2571,7 +2571,7 @@ fn a_failure_that_is_not_read_is_no_matter_if_it_would_not_count() {
     let (t, op) = tested();
     let agent = json!({ "producedBy": { "kind": "ai_agent", "id": "ci:x" } });
     unread_result(&t, &[&op], None, json!({}));
-    unread_result(&t, &[&op], Some(&keypair()), json!({ "createdAt": "3" }));
+    unread_result(&t, &[&op], Some(&keypair()), json!({ "createdAt": "2.3" }));
     unread_result(&t, &["operation_0"], Some(&t.ci), json!({}));
     unread_result(&t, &[&op], Some(&t.ci), json!({ "kind": "lint" }));
     unread_result(&t, &[&op], Some(&t.ci), json!({ "treeHash": "another" }));
@@ -2600,9 +2600,9 @@ fn a_failure_that_is_not_read_counts_if_a_member_reported_it() {
         };
         unread_result(&t, &ops, Some(&t.ci), at("2", "fail"));
         // One that is not read does not say that it passes.
-        unread_result(&t, &[&op], Some(&t.ci), at("3", "pass"));
+        unread_result(&t, &[&op], Some(&t.ci), at("2.3", "pass"));
         assert_eq!(t.code(&t.now()), "check", "{first} {bound}");
-        t.result(&op, "ci:x", Some(&t.ci), at("4", "pass"));
+        t.result(&op, "ci:x", Some(&t.ci), at("2.4", "pass"));
         assert_eq!(t.refusal(&t.now()), None, "{first} {bound}");
     }
 }
@@ -3107,7 +3107,8 @@ fn an_approval_says_which_head_it_replaces() {
             let maintainer = Some(&t.maintainer);
             // One that names the head of then, and one that names none.
             let named = t.approve(cp, "human:m", maintainer, "approve", "2");
-            let unnamed = t.r.put(approval(cp, "human:m", "approve", "3"), maintainer);
+            let unnamed =
+                t.r.put(approval(cp, "human:m", "approve", "2.3"), maintainer);
             was.borrow_mut().extend([named, unnamed]);
         });
         let none = Leaving {
@@ -3178,7 +3179,7 @@ fn an_approval_says_which_head_it_replaces() {
         };
         assert_eq!(t.refusal(&without), Some(refused), "{n}");
         // Whoever brought it about does not approve it with that either.
-        t.approve(&without, "human:r", Some(&t.reviewer), "approve", "4");
+        t.approve(&without, "human:r", Some(&t.reviewer), "approve", "2.4");
         assert_eq!(t.code(&without), "replaces", "{n}");
         t.approve(&without, "human:m", Some(&t.maintainer), "approve", "1");
         assert_eq!(t.refusal(&without), None, "{n}");
@@ -3260,7 +3261,7 @@ fn only_an_approval_that_names_the_head_counts_if_something_leaves() {
         assert_eq!(t.code(&cp), "replaces", "{odd}");
     }
     // One that says so only since it was signed.
-    let mut changed = approval_for(&cp, "human:m", "3", json!(null));
+    let mut changed = approval_for(&cp, "human:m", "2.3", json!(null));
     let signed = t.r.put(changed.clone(), maintainer);
     let sig = serde_json::to_value(t.r.store.get(&signed).unwrap()).unwrap();
     changed["replaces"] = json!(head);
@@ -3269,15 +3270,15 @@ fn only_an_approval_that_names_the_head_counts_if_something_leaves() {
     assert_eq!(t.code(&cp), "replaces");
 
     // A request for changes always counts, whatever it names, and only what counts takes it back.
-    let mut request = approval_for(&cp, "human:m", "4", json!(1));
+    let mut request = approval_for(&cp, "human:m", "2.4", json!(1));
     request["verdict"] = json!("request_changes");
     t.r.put(request, maintainer);
     assert_eq!(t.code(&cp), "changes_requested");
-    t.r.put(approval(&cp, "human:m", "approve", "5"), maintainer);
+    t.r.put(approval(&cp, "human:m", "approve", "2.5"), maintainer);
     assert_eq!(t.code(&cp), "changes_requested");
-    t.approve(&cp, "human:m", maintainer, "approve", "6");
+    t.approve(&cp, "human:m", maintainer, "approve", "2.6");
     // What does not count does not take back what does either.
-    t.r.put(approval(&cp, "human:m", "approve", "7"), maintainer);
+    t.r.put(approval(&cp, "human:m", "approve", "2.7"), maintainer);
     assert_eq!(t.refusal(&cp), None);
 }
 
@@ -3415,7 +3416,7 @@ fn an_approval_says_so_too_if_only_the_files_change() {
     assert!(!needs(&cp));
     rules(false);
     assert!(needs(&cp));
-    t.approve(&cp, "human:m", Some(&t.maintainer), "approve", "3");
+    t.approve(&cp, "human:m", Some(&t.maintainer), "approve", "2.3");
     assert_eq!(ask(), Verdict::Finalized);
     assert!(!needs(&cp));
 }
@@ -4125,4 +4126,196 @@ fn files_that_were_merged_and_moved_away_do_not_hold_up_the_head() {
         t.r.checkpoint(&[&last[0], &last[1]], &fold.reduction.tree_hash);
     assert_eq!(t.refusal(&cp), None);
     assert_eq!(content(&t, "a").matches("new").count(), 2);
+}
+
+/// The time in `seconds`.
+fn from_now(seconds: i64) -> String {
+    let (now, by) = (
+        SystemTime::now(),
+        Duration::from_secs(seconds.unsigned_abs()),
+    );
+    iso(if seconds < 0 { now - by } else { now + by })
+}
+
+const YEAR: i64 = 365 * 24 * 60 * 60;
+
+/// The code of why `checkpoint` is refused, if it is, and what was left out as too late.
+fn left_out(t: &Team, checkpoint: &str) -> (&'static str, Vec<(String, String)>) {
+    let refusal = t.refusal(checkpoint);
+    let code = refusal.as_ref().map_or("finalized", Refusal::code);
+    let Some(why @ Refusal::Early { left_out, .. }) = &refusal else {
+        return (code, Vec::new());
+    };
+    assert_eq!(left_out.count, left_out.first.len());
+    for early in &left_out.first {
+        let told = format!("{} ({:?})", early.oid, early.created_at);
+        assert!(why.to_string().contains(&told), "{why}");
+    }
+    let each = left_out.first.iter();
+    let each = each.map(|e| (e.oid.clone(), e.created_at.clone()));
+    (code, each.collect())
+}
+
+/// Who reports what when, and whether for this very tree. `ci:y` has the key of `ci:x`.
+type Report<'a> = (&'a str, String, &'a str, bool);
+
+/// Checks what becomes of `reports`, and that those at `told` are what was left out.
+#[track_caller]
+fn check_reports(reports: &[Report], unread: bool, code: &str, told: &[usize]) {
+    let t = Team::new(json!({ "requiredChecks": ["unit_test"] }));
+    let other = t.r.member("ci:z", "proposer");
+    t.r.put(t.r.membership("ci:y", "proposer", &t.ci), Some(&t.r.root));
+    let op = t.write("a");
+    let given: Vec<(String, String)> = reports
+        .iter()
+        .map(|(by, at, result, bound)| {
+            let key = if *by == "ci:z" { &other } else { &t.ci };
+            let mut fields = json!({ "createdAt": at, "result": result,
+                "producedBy": { "kind": "ci_bot", "id": by } });
+            if *bound {
+                fields["treeHash"] = json!(t.r.tree_hash());
+            }
+            let oid = match unread && *result == "fail" {
+                true => unread_result(&t, &[&op], Some(key), fields),
+                false => t.result(&op, by, Some(key), fields),
+            };
+            (oid, at.clone())
+        })
+        .collect();
+    let told: Vec<_> = told.iter().map(|i| given[*i].clone()).collect();
+    assert_eq!(left_out(&t, &t.now()), (code, told), "{reports:?}");
+}
+
+/// Times that are later than now, or come after it as a text.
+fn later() -> [String; 3] {
+    [from_now(600), from_now(YEAR), "zzzz".to_owned()]
+}
+
+#[test]
+fn a_pass_that_is_dated_later_than_now_does_not_count() {
+    for late in later() {
+        let pass = ("ci:z", late.clone(), "pass", false);
+        let fail = ("ci:x", from_now(0), "fail", false);
+        check_reports(&[pass, fail], false, "check", &[0]);
+        for bound in [false, true] {
+            let alone = ("ci:x", late.clone(), "pass", bound);
+            check_reports(&[alone], false, "check", &[0]);
+        }
+    }
+    // The clock of somebody else may be a little ahead.
+    let pass = ("ci:z", from_now(240), "pass", false);
+    let fail = ("ci:x", from_now(0), "fail", false);
+    check_reports(&[pass, fail], false, "finalized", &[]);
+}
+
+#[test]
+fn a_failure_that_is_dated_later_than_now_takes_back_what_the_same_person_passed() {
+    for late in later() {
+        for unread in [false, true] {
+            let check = |by: &str, pass_bound, fail_bound, code: &str, told: &[usize]| {
+                let pass = ("ci:x", from_now(-60), "pass", pass_bound);
+                let fail = (by, late.clone(), "fail", fail_bound);
+                check_reports(&[pass, fail], unread, code, told);
+            };
+            check("ci:x", false, false, "check", &[1]);
+            check("ci:x", false, true, "check", &[1]);
+            check("ci:x", true, true, "check", &[1]);
+            // The same person under another name.
+            check("ci:y", false, false, "check", &[1]);
+            // Not what passed for this very tree if the failure is not about it.
+            check("ci:x", true, false, "finalized", &[]);
+            // Not what somebody else passed.
+            check("ci:z", false, false, "finalized", &[]);
+            check("ci:z", true, true, "finalized", &[]);
+        }
+        let passes = ["ci:x", "ci:z"].map(|by| (by, from_now(-60), "pass", false));
+        let fail = ("ci:x", late.clone(), "fail", false);
+        let [one, two] = passes;
+        check_reports(&[one, two, fail], false, "finalized", &[]);
+    }
+}
+
+#[test]
+fn a_failure_that_is_dated_later_than_now_is_about_its_own_check() {
+    let t = Team::new(json!({ "requiredChecks": ["unit_test"] }));
+    let op = t.write("a");
+    t.result(&op, "ci:x", Some(&t.ci), json!({}));
+    let fail = json!({ "kind": "lint", "result": "fail", "createdAt": from_now(600) });
+    t.result(&op, "ci:x", Some(&t.ci), fail);
+    // What would not count anyway is not told.
+    let own = json!({ "createdAt": from_now(600) });
+    t.result(&op, "ai:a", Some(&t.ai), own.clone());
+    assert_eq!(left_out(&t, &t.now()), ("finalized", vec![]));
+    let op = t.write("b");
+    t.result(&op, "ai:a", Some(&t.ai), own);
+    t.r.revoke("ci:x", "proposer", &t.ci);
+    assert_eq!(left_out(&t, &t.now()), ("check", vec![]));
+}
+
+#[test]
+fn only_what_is_dated_later_than_now_for_this_very_tree_is_told_if_nothing_else_counts() {
+    let t = Team::new(json!({ "requiredChecks": ["unit_test"], "requireBoundEvidence": true }));
+    let op = t.write("a");
+    let late = from_now(600);
+    t.result(&op, "ci:x", Some(&t.ci), json!({ "createdAt": late }));
+    t.result(&op, "ci:x", Some(&t.ci), json!({}));
+    assert_eq!(left_out(&t, &t.now()), ("unbound", vec![]));
+    let bound = json!({ "createdAt": late, "treeHash": t.r.tree_hash() });
+    let bound = t.result(&op, "ci:x", Some(&t.ci), bound);
+    assert_eq!(left_out(&t, &t.now()), ("unbound", vec![(bound, late)]));
+}
+
+#[test]
+fn an_approval_that_is_dated_later_than_now_does_not_count() {
+    // `told` are the approvals that were left out.
+    let check = |said: &[(&str, &str, &str)], code: &str, told: &[usize]| {
+        let t = Team::new(json!({ "requiredApprovals": 1 }));
+        let other = t.r.member("human:q", "reviewer");
+        t.write("a");
+        let cp = t.now();
+        let given: Vec<(String, String)> = said
+            .iter()
+            .map(|(by, at, verdict)| {
+                let key = if *by == "human:q" {
+                    &other
+                } else {
+                    &t.reviewer
+                };
+                let oid = t.approve(&cp, by, Some(key), verdict, at);
+                (oid, at.to_string())
+            })
+            .collect();
+        let told: Vec<_> = told.iter().map(|i| given[*i].clone()).collect();
+        assert_eq!(left_out(&t, &cp), (code, told), "{said:?}");
+    };
+    let (r, q) = ("human:r", "human:q");
+    let (yes, no, other) = ("approve", "request_changes", "withdrawn");
+    let (before, now) = (&*from_now(-60), &*from_now(0));
+    for late in &later() {
+        check(&[(r, late, yes)], "approvals", &[0]);
+        check(&[(r, late, yes), (r, now, no)], "changes_requested", &[0]);
+        check(&[(r, late, yes), (r, now, other)], "approvals", &[0]);
+        check(&[(r, late, yes), (q, now, no)], "changes_requested", &[]);
+        check(&[(r, late, yes), (q, now, yes)], "finalized", &[]);
+        // Whatever else is said counts as ever.
+        check(&[(r, before, yes), (r, late, no)], "changes_requested", &[]);
+        check(&[(r, before, yes), (r, late, other)], "approvals", &[]);
+        check(&[(q, before, yes), (r, late, no)], "changes_requested", &[]);
+    }
+    check(&[(r, &from_now(240), yes)], "finalized", &[]);
+}
+
+#[test]
+fn an_approval_of_a_maintainer_that_is_dated_later_than_now_is_told() {
+    let t = Team::new(json!({ "requiredApprovals": 1, "requireOwnerApproval": true }));
+    t.write("a");
+    let cp = t.now();
+    let late = from_now(600);
+    t.approve(&cp, "human:r", Some(&t.reviewer), "approve", "1");
+    let early = t.approve(&cp, "human:m", Some(&t.maintainer), "approve", &late);
+    let Some(Refusal::Early { why, left_out }) = t.refusal(&cp) else {
+        panic!()
+    };
+    assert_eq!((*why, left_out.count), (Refusal::OwnerApproval, 1));
+    assert_eq!(left_out.first[0].oid, early);
 }

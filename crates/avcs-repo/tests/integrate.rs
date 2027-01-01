@@ -2,11 +2,13 @@
 
 mod common;
 
+use std::time::{Duration, SystemTime};
+
 use avcs_core::identity::{Keypair, sign_message};
 use avcs_objects::{Checkpoint, EvidenceKind, EvidenceResult, Integration};
 use avcs_repo::{
     FoldOptions, Integrate, Integrated, Refusal, RepoError, fold_view, integrate,
-    integrate_message, integrate_until, ticket_of,
+    integrate_message, integrate_until, iso, ticket_of,
 };
 use common::{Repo, keypair};
 use serde_json::{Value as Json, json};
@@ -148,7 +150,7 @@ impl Team {
 
     fn approve(&self, checkpoint: &str, by: &str, key: &Keypair, replaces: Option<&str>) {
         let mut a = json!({ "type": "approval", "checkpointOid": checkpoint, "by": by,
-            "verdict": "approve", "createdAt": "t" });
+            "verdict": "approve", "createdAt": "1" });
         if let Some(head) = replaces {
             a["replaces"] = json!(head);
         }
@@ -567,4 +569,70 @@ fn without_members_anybody_may_ask() {
     let now = fold_view(&store, "main", &FoldOptions::default()).unwrap();
     assert_eq!(made.tree_hash, now.reduction.tree_hash);
     assert_eq!(made.head_ops.len(), 2);
+}
+
+#[test]
+fn evidence_that_is_dated_later_than_now_is_waited_for() {
+    let t = Team::new(json!({ "requiredChecks": ["unit_test"],
+        "integration": { "evidenceMode": "fresh" } }));
+    let (_, _, b, cp) = beside(&t);
+    let late = iso(SystemTime::now() + Duration::from_secs(600));
+    let report = |result: &str, at: &str, tree: Option<&str>| {
+        let mut e = json!({ "type": "evidence", "forOps": [b], "kind": "unit_test",
+            "result": result, "producedBy": { "kind": "ci_bot", "id": "ci:x" }, "createdAt": at });
+        if let Some(tree) = tree {
+            e["treeHash"] = json!(tree);
+        }
+        t.r.put(e, Some(&t.ci))
+    };
+    let wait = || match t.ask(&cp) {
+        Integrated::NeedsEvidence {
+            tree_hash,
+            left_out,
+            integration,
+            ..
+        } => {
+            let reason = t.record(&integration.unwrap()).reason;
+            assert_eq!(reason.is_some(), !left_out.is_empty());
+            for early in &left_out.first {
+                let reason = reason.as_ref().unwrap();
+                assert!(reason.contains(&early.oid) && reason.contains(&early.created_at));
+            }
+            let oids: Vec<String> = left_out.first.into_iter().map(|e| e.oid).collect();
+            (tree_hash, oids)
+        }
+        other => panic!("{other:?}"),
+    };
+    let (tree, left_out) = wait();
+    assert!(left_out.is_empty());
+    // One that is not for the tree would not do anyway.
+    report("pass", &late, None);
+    assert!(wait().1.is_empty());
+    let early = report("pass", &late, Some(&tree));
+    assert_eq!(wait().1, std::slice::from_ref(&early));
+    // A failure takes back what passed.
+    report("pass", "1", Some(&tree));
+    let fail = report("fail", &late, Some(&tree));
+    let (mut told, mut both) = (wait().1, [early, fail.clone()]);
+    told.sort();
+    both.sort();
+    assert_eq!(told, both);
+    t.r.store.delete_object(&fail).unwrap();
+    t.advance(&cp);
+}
+
+#[test]
+fn checks_that_are_carried_are_not_dated_later_than_now() {
+    let t = Team::new(json!({ "requiredChecks": ["unit_test"] }));
+    let (_, _, b, cp) = beside(&t);
+    let late = iso(SystemTime::now() + Duration::from_secs(600));
+    let pass = json!({ "type": "evidence", "forOps": [b], "kind": "unit_test", "result": "pass",
+        "producedBy": { "kind": "ci_bot", "id": "ci:x" }, "createdAt": late });
+    let early = t.r.put(pass, Some(&t.ci));
+    let Refusal::Early { why, left_out } = t.refusal(&cp) else {
+        panic!()
+    };
+    assert_eq!((why.code(), &left_out.first[0].oid), ("check", &early));
+    t.pass(&[&b], None, "ci:x", &t.ci);
+    t.advance(&cp);
 }

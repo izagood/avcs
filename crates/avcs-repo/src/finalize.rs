@@ -64,6 +64,15 @@ pub struct Named {
     pub oid: String,
 }
 
+/// Something that is dated later than now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Early {
+    /// Its oid.
+    pub oid: String,
+    /// The time it gives.
+    pub created_at: String,
+}
+
 /// Why a checkpoint does not become the head. Oids are listed as far as [`Listed`] keeps them.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Refusal {
@@ -229,9 +238,42 @@ pub enum Refusal {
         /// Those that may not count.
         others: Listed<String>,
     },
+    /// What `why` says, and results of that check or approvals were left out because they are dated
+    /// later than now; see [`finalize`]. Correct the clock of whoever gave them and ask for them
+    /// again, or wait until then.
+    #[error("{why}; {} dated later than now: {}", left_out.count, tell_early(left_out))]
+    Early {
+        /// What is missing without them.
+        why: Box<Refusal>,
+        /// What was left out.
+        left_out: Listed<Early>,
+    },
+}
+
+/// The first of `early`, for a message.
+pub(crate) fn tell_early(early: &Listed<Early>) -> String {
+    const SHOWN: usize = 3;
+    let each = early.first.iter().take(SHOWN).map(|e| {
+        // Somebody else wrote the time, so it can be any text.
+        let at: String = e.created_at.chars().take(40).collect();
+        format!("{} ({at:?})", e.oid)
+    });
+    let more = if early.count > SHOWN { ", …" } else { "" };
+    each.collect::<Vec<_>>().join(", ") + more
 }
 
 impl Refusal {
+    /// This, because `left_out` was left out, if there is anything.
+    fn without(self, left_out: Listed<Early>) -> Self {
+        match left_out.is_empty() {
+            true => self,
+            false => Refusal::Early {
+                why: Box::new(self),
+                left_out,
+            },
+        }
+    }
+
     /// If `fold` is without something of the history `within` because there is too much to merge.
     /// `replaced` are the operations of the head: a file that is not merged is as they left it.
     pub(crate) fn unmerged(
@@ -262,6 +304,7 @@ impl Refusal {
     /// A name for programs to go by.
     pub fn code(&self) -> &'static str {
         match self {
+            Refusal::Early { why, .. } => why.code(),
             Refusal::HeadMoved { .. } => "head_moved",
             Refusal::Role { .. } => "role",
             Refusal::Workspace(_) => "workspace",
@@ -300,6 +343,8 @@ const LOCK: LockOptions = LockOptions {
 const PATIENCE: Duration = Duration::from_secs(10);
 /// How often to judge again when the members or the rules have changed meanwhile.
 pub(crate) const ATTEMPTS: usize = 5;
+/// How far the clock of somebody else may be ahead of the one here.
+const AHEAD: Duration = Duration::from_secs(5 * 60);
 
 /// Make a checkpoint the protected head of a view, if the rules of the repository allow it.
 ///
@@ -330,6 +375,11 @@ pub(crate) const ATTEMPTS: usize = 5;
 ///     without whose evidence they would give yet another tree do not approve it either, but the
 ///     checks that they report count. Somebody who said different things
 ///     answers for what of it counts now.
+/// - What is dated more than five minutes later than now by the clock here counts only against the
+///   checkpoint. An approval or a result that passes does not count. Any other result only takes
+///   back what the same person passed in the same check, and if it is not for this very tree, not what
+///   passed for it. A request for changes, or whatever else a reviewer says instead of approving,
+///   counts as ever. If the checkpoint is refused, [`Refusal::Early`] tells what was left out.
 /// - As many people as the approvals that it takes can agree to approve what one of them did. If no
 ///   approval is required, a maintainer finalizes alone.
 /// - The state that the checkpoint stands for has to be [complete](Refusal::Unmerged). If operations of
@@ -647,6 +697,7 @@ pub(crate) fn weigh(
         passers: BTreeSet::new(),
         unclear: BTreeMap::new(),
         replaces: None,
+        latest: timestamp(SystemTime::now() + AHEAD),
     });
     let said = match case.as_ref().map(|case| case.said()) {
         Some(Err(e)) if e.is_stopped() => return Err(e),
@@ -1330,6 +1381,23 @@ pub(crate) struct Checked {
     pub bound: bool,
 }
 
+/// What the checks said.
+pub(crate) struct Results {
+    /// The result of each that counts.
+    pub counted: Vec<Checked>,
+    /// What is dated later than now, in order, and whether it was obtained for this very tree.
+    early: Vec<(EvidenceKind, bool, Early)>,
+}
+
+impl Results {
+    /// Only those that were obtained for this very tree.
+    pub fn bound(mut self) -> Self {
+        self.counted.retain(|r| r.bound);
+        self.early.retain(|(_, bound, _)| *bound);
+        self
+    }
+}
+
 /// A checkpoint that is to become the head of a protected view.
 pub(crate) struct Case<'a> {
     store: Source<'a>,
@@ -1349,9 +1417,17 @@ pub(crate) struct Case<'a> {
     /// The head, if operations of it leave or do not give its tree any more: then an approval has to
     /// name it.
     replaces: Option<&'a str>,
+    /// What is dated later than this is not from now.
+    latest: String,
 }
 
 impl Case<'_> {
+    /// Whether `at`, when something was said, is later than now. It is compared as what is said is
+    /// put in order, so what is not a time can be, too.
+    fn is_early(&self, at: &str) -> bool {
+        cmp_utf16(at, &self.latest).is_gt()
+    }
+
     /// Whether `actor` is among the authors of what is new.
     fn is_author(&self, actor: &str) -> bool {
         self.is_one_of(&self.authors, actor)
@@ -1373,7 +1449,9 @@ impl Case<'_> {
 
     /// What the checks of the state `fold` said, which `history` gives. Of several results of one
     /// kind the last one counts, but one that was obtained for this very tree goes before the others.
-    pub fn results(&self, history: &History, fold: &Fold) -> Result<Vec<Checked>, RepoError> {
+    /// One that is dated later than now does not, but if it did not pass, it takes back what the same
+    /// person passed.
+    pub fn results(&self, history: &History, fold: &Fold) -> Result<Results, RepoError> {
         let mut records = Records::new(self.store, self.trust, self.view);
         let signed = active_policy(&self.store)?.require_signed_evidence == Some(true);
         let tree = &fold.reduction.tree_hash;
@@ -1397,18 +1475,41 @@ impl Case<'_> {
         evidence.extend(self.failures_in(&records.unread, &oids, tree)?);
         evidence.sort_by(|a, b| in_order(a, b, |e| &e.created_at));
         let deciders = || self.unclear.iter().filter(|(_, d)| **d).map(|(who, _)| who);
-        let mut results: HashMap<&EvidenceKind, (bool, &Said<Evidence>)> = HashMap::new();
-        for said in &evidence {
+        let counts = |said: &&Said<Evidence>| {
             let e = &said.what;
-            let bound = e.tree_hash.is_some();
             if e.produced_by.kind == ActorKind::AiAgent || !e.for_ops.iter().any(accepted) {
-                continue;
+                return false;
             }
             // A failure counts whoever reports it.
             let partial = e.from_untrusted_runner == Some(true)
                 || self.is_author(&e.produced_by.id)
                 || self.is_one_of(deciders(), &e.produced_by.id);
-            if e.result == EvidenceResult::Pass && partial {
+            e.result != EvidenceResult::Pass || !partial
+        };
+        let (early, evidence): (Vec<_>, Vec<_>) = evidence
+            .iter()
+            .filter(counts)
+            .partition(|said| self.is_early(&said.what.created_at));
+        // Who did not pass which check, and whether that was for this very tree.
+        let mut taken_back: HashMap<&EvidenceKind, BTreeMap<&str, bool>> = HashMap::new();
+        for said in &early {
+            let e = &said.what;
+            if e.result != EvidenceResult::Pass {
+                let by = taken_back.entry(&e.kind).or_default();
+                *by.entry(&e.produced_by.id).or_default() |= e.tree_hash.is_some();
+            }
+        }
+        let mut results: HashMap<&EvidenceKind, (bool, &Said<Evidence>)> = HashMap::new();
+        for said in evidence {
+            let e = &said.what;
+            let bound = e.tree_hash.is_some();
+            let is_taken_back = || {
+                let mut by = taken_back.get(&e.kind).into_iter().flatten();
+                by.any(|(who, for_it)| {
+                    (*for_it || !bound) && self.trust.same_person(who, &e.produced_by.id)
+                })
+            };
+            if e.result == EvidenceResult::Pass && is_taken_back() {
                 continue;
             }
             if bound || results.get(&e.kind).is_none_or(|(bound, _)| !bound) {
@@ -1422,7 +1523,18 @@ impl Case<'_> {
             evidence: said.oid.clone(),
             bound,
         });
-        Ok(results.collect())
+        let early = early.into_iter().map(|said| {
+            let e = &said.what;
+            (
+                e.kind.clone(),
+                e.tree_hash.is_some(),
+                said.early(&e.created_at),
+            )
+        });
+        Ok(Results {
+            counted: results.collect(),
+            early: early.collect(),
+        })
     }
 
     /// The checks that the view requires and nobody waived.
@@ -1436,22 +1548,29 @@ impl Case<'_> {
     }
 
     /// The first of the checks `required` that did not pass by these `results`.
-    pub fn unmet(&self, required: &[EvidenceKind], results: &[Checked]) -> Option<Refusal> {
+    pub fn unmet(&self, required: &[EvidenceKind], results: &Results) -> Option<Refusal> {
+        let only_bound = self.protection.require_bound_evidence == Some(true);
         for check in required {
-            let found = results.iter().find(|r| r.check == *check);
-            let check = check.clone();
-            match found {
+            let found = results.counted.iter().find(|r| r.check == *check);
+            let refusal = match found {
                 Some(r) if r.result == EvidenceResult::Pass => {
-                    if !r.bound && self.protection.require_bound_evidence == Some(true) {
-                        let evidence = r.evidence.clone();
-                        return Some(Refusal::Unbound { check, evidence });
+                    if r.bound || !only_bound {
+                        continue;
+                    }
+                    Refusal::Unbound {
+                        check: check.clone(),
+                        evidence: r.evidence.clone(),
                     }
                 }
-                other => {
-                    let evidence = other.map(|r| r.evidence.clone());
-                    return Some(Refusal::Check { check, evidence });
-                }
-            }
+                other => Refusal::Check {
+                    check: check.clone(),
+                    evidence: other.map(|r| r.evidence.clone()),
+                },
+            };
+            let early = results.early.iter();
+            let early = early.filter(|(of, bound, _)| of == check && (*bound || !only_bound));
+            let early = early.map(|(_, _, early)| early.clone()).collect();
+            return Some(refusal.without(early));
         }
         None
     }
@@ -1561,7 +1680,8 @@ impl Case<'_> {
     }
 
     /// Whether enough people approved the checkpoint and nobody asks for changes, by what was
-    /// `said`. The last word of each reviewer counts.
+    /// `said`. The last word of each reviewer counts, except for approvals that are dated later than
+    /// now.
     fn approvals(&self, said: &[Said<Approval>]) -> Result<Option<Refusal>, RepoError> {
         let needs = self.protection.required_approvals;
         let by_owner = self.protection.require_owner_approval;
@@ -1571,20 +1691,26 @@ impl Case<'_> {
         let mut last: BTreeMap<&str, &Said<Approval>> = BTreeMap::new();
         // Those that were given without a look at what leaves the head now.
         let mut others: BTreeMap<&str, &Said<Approval>> = BTreeMap::new();
+        let mut early: Vec<&Said<Approval>> = Vec::new();
         for approval in said {
             let what = &approval.what;
+            if what.verdict == "approve" && self.is_early(&what.created_at) {
+                early.push(approval);
+                continue;
+            }
             let named = self.replaces.is_none() || what.replaces.as_deref() == self.replaces;
             let counts = what.verdict != "approve" || named;
             let place = if counts { &mut last } else { &mut others };
             place.insert(&what.by, approval);
         }
 
-        let requests = last
-            .values()
-            .filter(|a| a.what.verdict == "request_changes");
-        let requests: Listed<String> = requests.map(|a| a.oid.clone()).collect();
+        let asks = |a: &&&Said<Approval>| a.what.verdict == "request_changes";
+        let requests: Listed<String> = last.values().filter(asks).map(|a| a.oid.clone()).collect();
         if !requests.is_empty() {
-            return Ok(Some(Refusal::ChangesRequested(requests)));
+            let instead = |a: &&&Said<Approval>| last.get(&*a.what.by).as_ref().is_some_and(asks);
+            let early = early.iter().filter(instead);
+            let early = early.map(|a| a.early(&a.what.created_at)).collect();
+            return Ok(Some(Refusal::ChangesRequested(requests).without(early)));
         }
         let unclear = |by: &String| self.is_one_of(self.unclear.keys(), by);
         let is_other = |by: &String| !self.is_author(by) && !self.is_one_of(&self.passers, by);
@@ -1615,6 +1741,8 @@ impl Case<'_> {
             people.any(|p| self.trust.same_person(&p.what.by, by))
         };
         let helps = |a: &Said<Approval>| short && !known(&a.what.by) || no_owner && is_owner(a);
+        let early = early.iter().filter(|a| is_other(&a.what.by) && helps(a));
+        let early = early.map(|a| a.early(&a.what.created_at)).collect();
         let others = others.values().filter(|a| may(&a.what.by) && helps(a));
         let others: Listed<String> = others.map(|a| a.oid.clone()).collect();
         let given = last.values().filter(|a| a.what.verdict == "approve");
@@ -1622,7 +1750,7 @@ impl Case<'_> {
         let doubtful = given.filter(doubtful).filter(|a| helps(a));
         let doubtful: Listed<String> = doubtful.map(|a| a.oid.clone()).collect();
         let approvals = people.iter().map(|a| a.oid.clone()).collect();
-        Ok(Some(match self.replaces {
+        let refusal = match self.replaces {
             Some(head) if !others.is_empty() => Refusal::Replaces {
                 head: head.to_owned(),
                 needs,
@@ -1636,7 +1764,18 @@ impl Case<'_> {
             },
             _ if short => Refusal::Approvals { needs, approvals },
             _ => Refusal::OwnerApproval,
-        }))
+        };
+        Ok(Some(refusal.without(early)))
+    }
+}
+
+impl<T> Said<T> {
+    /// This, which was said at `at`.
+    fn early(&self, at: &str) -> Early {
+        Early {
+            oid: self.oid.clone(),
+            created_at: at.to_owned(),
+        }
     }
 }
 

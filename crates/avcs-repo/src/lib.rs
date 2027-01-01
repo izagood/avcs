@@ -41,8 +41,8 @@ pub use conversation::{Conversation, ConversationSource};
 pub use error::{Absent, RepoError, SettledShare, Share};
 pub use file::{FileLimits, checkpoint_file, checkpoint_file_until};
 pub use finalize::{
-    FileChange, Files, Finalize, Leaving, Named, Refusal, Verdict, finalize, finalize_message,
-    finalize_until, leaving, leaving_until, proposal,
+    Early, FileChange, Files, Finalize, Leaving, Named, Refusal, Verdict, finalize,
+    finalize_message, finalize_until, leaving, leaving_until, proposal,
 };
 pub use gc::{Unused, remove_unused};
 pub use govern::{
