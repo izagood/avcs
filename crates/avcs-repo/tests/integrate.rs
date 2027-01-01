@@ -322,6 +322,35 @@ fn one_waits_for_the_checks_of_the_common_tree_and_the_others_for_it() {
 }
 
 #[test]
+fn checks_of_what_is_not_in_the_history_do_not_count_for_its_tree() {
+    for failed in [false, true] {
+        let t = Team::new(json!({ "requiredChecks": ["unit_test"],
+            "integration": { "evidenceMode": "fresh" } }));
+        let (_, _, b, cp) = beside(&t);
+        let Integrated::NeedsEvidence { tree_hash, .. } = t.ask(&cp) else {
+            panic!()
+        };
+        let check = |op: &str, result: &str, at: &str| {
+            let e = json!({ "type": "evidence", "forOps": [op], "kind": "unit_test",
+                "result": result, "producedBy": { "kind": "ci_bot", "id": "ci:x" },
+                "treeHash": tree_hash, "createdAt": at });
+            t.r.put(e, Some(&t.ci));
+        };
+        // The same change again, which nobody asked to integrate.
+        let other = t.put("b", "2", true, &[]);
+        if failed {
+            check(&b, "fail", "1");
+        }
+        check(&other, "pass", "2");
+        assert!(matches!(t.ask(&cp), Integrated::NeedsEvidence { .. }));
+        check(&b, "pass", "3");
+        let made = t.read(&t.advance(&cp));
+        assert_eq!(made.tree_hash, tree_hash);
+        assert_eq!(made.evidence_binding.unwrap()["unit_test"], "bound");
+    }
+}
+
+#[test]
 fn whoever_waits_for_too_long_makes_room() {
     let t = Team::new(json!({ "requiredChecks": ["unit_test"],
         "integration": { "evidenceMode": "fresh", "reserveTtlMs": 0 } }));

@@ -7,8 +7,8 @@
 //   AVCS_CROSS_RUNS=<n>    npm run cross        묶음마다 n 개 (여기서는 그 1/20)
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { randomInt } from "node:crypto";
-import { cp, mkdtemp, rm } from "node:fs/promises";
+import { createHash, randomInt } from "node:crypto";
+import { cp, mkdtemp, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { computeOid } from "../../reference/src/core/canonical.ts";
@@ -20,7 +20,7 @@ import { mulberry32, rust } from "./_xcheck.ts";
 
 const ONE = process.env.AVCS_CROSS_SEED;
 const RUNS = Math.ceil(Number(process.env.AVCS_CROSS_RUNS ?? 400) / 20);
-const SEEDS = ONE !== undefined ? [Number(ONE)] : [...Array(RUNS).keys(), ...Array.from({ length: RUNS }, () => randomInt(2 ** 32))];
+const SEEDS = ONE !== undefined ? [Number(ONE)] : [1124522669, ...Array(RUNS).keys(), ...Array.from({ length: RUNS }, () => randomInt(2 ** 32))];
 
 const scratch = await mkdtemp(join(tmpdir(), "avcs-cross-integrate-"));
 after(() => rm(scratch, { recursive: true, force: true }));
@@ -62,6 +62,23 @@ const plain = ({ verdict, packet, treeHash, requiredChecks, missingLocally, tick
   missingLocally: Array.isArray(missingLocally) ? [...new Set(missingLocally)].sort() : undefined,
   packet: JSON.parse(JSON.stringify(packet ?? null)),
 });
+
+/**
+ * 기다리던 트리의 증거 가운데, 합친 이력에서 `accepted` 인 작업에 대한 것이 아닌 것. TS 는 트리만 보고 이것도 세지만
+ * Rust 는 세지 않는다(crates/README.md). Rust 의 답을 보지 않고, 저장된 것과 TS 의 접기로만 고른다.
+ */
+const outside = async (dir: string, checkpoint: string, ticketId: string): Promise<string[]> => {
+  const repo = await Repo.open(dir);
+  const raw = await repo.store.readAux(join("queue", "main.json"));
+  const held = raw ? (JSON.parse(raw.toString("utf8")) as { ticketId: string; treeHash: string } | null) : null;
+  if (held?.ticketId !== ticketId) return []; // TS 는 기다리던 요청에만 트리의 증거를 본다
+  const heads: string[] = [];
+  for (const oid of [await repo.protectedHead("main"), checkpoint]) if (oid) heads.push(...(await repo.store.get<Checkpoint>(oid)).headOps);
+  const { treeHash, statuses, conflicts } = await repo.materializeAt([...new Set(heads)]);
+  if (conflicts.length || held.treeHash !== treeHash) return [];
+  const all = await repo.store.collect<Evidence>("evidence");
+  return all.filter((e) => e.treeHash === treeHash && !e.forOps.some((o) => statuses.get(o) === "accepted")).map((e) => e.oid!);
+};
 
 test("같은 요청에 같은 답을 하고 같은 기록을 남긴다", async () => {
   const seen: Record<string, number> = {};
@@ -158,7 +175,22 @@ test("같은 요청에 같은 답을 하고 같은 기록을 남긴다", async (
       const got = await rust<Answer>("integrate", {
         dir: copy, view: "main", checkpoint, by: by.actor.id, ticketId, dryRun, signature: governed ? signMessage(by.key.privateKey, message) : undefined, roots: governed ? [root.publicKey] : [],
       });
-      const want = (await (await Repo.open(dir)).submitIntegration({ view: "main", checkpoint, by: by.actor.id, ...(ticketId ? { ticketId } : {}), dryRun })) as Answer;
+      const ticket = ticketId ?? createHash("sha256").update(`main:${checkpoint}`).digest("hex");
+      // 세지 않을 증거가 있으면 그것을 뺀 사본에 묻는다. 그 사본에 뺀 것을 도로 넣어 다음 차례를 잇는다.
+      const without = await outside(dir, checkpoint, ticket);
+      const asks = without.length ? `${dir}-without` : dir;
+      if (without.length) {
+        count("증거를 뺌");
+        await cp(dir, asks, { recursive: true });
+        const { store } = await Repo.open(asks);
+        for (const oid of without) await store.deleteObject(oid);
+      }
+      const want = (await (await Repo.open(asks)).submitIntegration({ view: "main", checkpoint, by: by.actor.id, ...(ticketId ? { ticketId } : {}), dryRun })) as Answer;
+      if (without.length) {
+        await cp(join(dir, ".avcs", "objects"), join(asks, ".avcs", "objects"), { recursive: true, force: false });
+        await rm(dir, { recursive: true, force: true });
+        await rename(asks, dir);
+      }
       const code = got.code ?? got.verdict;
       count(dryRun ? `dry:${code}` : code);
       if (got.verdict !== want.verdict && STRICTER.has(got.code ?? "")) {
@@ -167,7 +199,6 @@ test("같은 요청에 같은 답을 하고 같은 기록을 남긴다", async (
         break;
       }
       assert.deepEqual(plain(got), plain(want), what({ got, want }));
-      const ticket = ticketId ?? (await import("node:crypto")).createHash("sha256").update(`main:${checkpoint}`).digest("hex");
       assert.deepEqual(await traces(copy, got, ticket), await traces(dir, want, ticket), what({ got, want }));
       if (got.verdict === "advanced" && !dryRun) {
         const { evidenceBinding, resultCheckpoint } = await repo.store.get<Integration>(want.integration as string);
