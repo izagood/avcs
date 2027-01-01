@@ -1170,14 +1170,23 @@ impl Heard {
 }
 
 /// The evidence that counts for `ops`, and how much does not for lack of a signature. If `signed`,
-/// none counts without a member's.
+/// none counts without a member's. When it was made is left only if [`Records::until`] asks for it.
 fn evidence_for(
     records: &mut Records,
     ops: &[Operation],
     signed: bool,
 ) -> Result<(Vec<Said<Evidence>>, usize), RepoError> {
     let reduced: HashSet<&str> = ops.iter().filter_map(|op| op.oid.as_deref()).collect();
-    let cut = |_: &Value, e: &mut Evidence| cut(e, |op| reduced.contains(op));
+    let dated = records.until.is_some();
+    let cut = |_: &Value, e: &mut Evidence| {
+        let at = std::mem::take(&mut e.created_at);
+        let bytes = cut(e, |op| reduced.contains(op))?;
+        if !dated {
+            return Some(bytes);
+        }
+        e.created_at = at;
+        Some(bytes + e.created_at.len() as u64)
+    };
     records.read_parts("evidence", &RoleName::Proposer, signed, cut)
 }
 
@@ -1308,14 +1317,15 @@ mod tests {
             e.as_object_mut().unwrap().extend(more);
             r.put(e, Some(key));
         };
-        let read = |max| {
+        let read_until = |until, max| {
             let trust = Trust::load(&r.store).unwrap();
             let mut records = Records::new(Source::new(&r.store), &trust, "main");
             let ops = [read_operation(records.store, &op).unwrap()];
             let ops = ops.map(|o| records.operation(&op, &o).unwrap().unwrap());
-            records.held.max = max;
+            (records.held.max, records.until) = (max, until);
             evidence_for(&mut records, &ops, false)
         };
+        let read = |max| read_until(None, max);
         let long = "x".repeat(20_000);
         for n in 0..40 {
             let by = json!({ "kind": "ci_bot", "id": "ci:x", "name": long, "more": [n] });
@@ -1337,6 +1347,13 @@ mod tests {
         let (kept, dropped) = read(100_000).unwrap();
         assert_eq!((kept.len(), dropped), (40, 0));
         assert!(kept.iter().all(|e| e.what.for_ops == [op.clone()]));
+        assert!(kept.iter().all(|e| e.what.created_at.is_empty()));
+
+        // When it was made is needed to leave out what is newer, and counts then.
+        let (kept, _) = read_until(Some("t"), 1_000_000).unwrap();
+        assert!(kept.iter().all(|e| e.what.created_at == long));
+        let err = read_until(Some("t"), 40 * 20_000).err().unwrap();
+        assert_eq!(err.limit(), Some(Limit::ObjectBytes));
 
         // What is needed counts, and it shows whose it is.
         let key = r.member("ci:x", "proposer");
