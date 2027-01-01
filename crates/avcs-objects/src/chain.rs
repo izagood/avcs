@@ -188,6 +188,8 @@ pub struct Chain {
     repo_id: String,
     view: String,
     founder: String,
+    /// The older root that signed the first key, if there was one.
+    older_root: Option<String>,
     /// As in [`Known`].
     rules: Vec<Rule>,
     commits: HashMap<String, Place>,
@@ -230,6 +232,7 @@ impl Chain {
             repo_id: of("repoId"),
             view: of("view"),
             founder: text(root, "founder").unwrap_or_default().to_owned(),
+            older_root: None,
             rules: known.rules.clone(),
             commits: HashMap::new(),
             head: String::new(),
@@ -263,6 +266,7 @@ impl Chain {
             return wrong("not one of legacyRoots signed the first key, or there are none");
         }
         chain.check_known(signed, &digest, known)?;
+        chain.older_root = signed.map(str::to_owned);
         chain.follow(commit, map, digest, find, seen)?;
         Ok(chain)
     }
@@ -466,6 +470,12 @@ impl Chain {
         let older = root.map_or(&[][..], |root| items(root, "legacyRoots"));
         let by = match text(its, "by") {
             Some(by) if !older.iter().any(|root| root.as_str() == Some(by)) => By::Computer(by),
+            // That it is among them does not say that it is the one of this repository.
+            Some(by) if self.older_root.as_deref() != Some(by) => {
+                return wrong(format!(
+                    "{oid} is by an older root that did not sign the first key"
+                ));
+            }
             None if root.is_none() => {
                 return wrong(format!("{oid} is by the server, and no owner approved it"));
             }
