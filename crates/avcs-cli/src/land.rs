@@ -6,7 +6,6 @@ use std::time::Duration;
 use avcs_core::identity::sign_message;
 use avcs_hub::{Hub, Submission, lacking};
 use avcs_objects::OperationStatus;
-use avcs_reducer::conflict_id_for;
 use avcs_repo::{Finalize, Fold, Refusal, Trust, Verdict, Writer, finalize, finalize_message};
 use avcs_store::ObjectStore;
 use serde_json::{Map, Value as Json, json};
@@ -24,9 +23,12 @@ fn text<'a>(from: &'a Json, key: &str) -> &'a str {
     from[key].as_str().unwrap_or_default()
 }
 
-/// The start of an oid.
+/// The start of an oid. What stands for one that is not shown is a text, and not cut off.
 fn short(oid: &str, length: usize) -> &str {
-    oid.get(..length).unwrap_or(oid)
+    match oid.contains(' ') {
+        true => oid,
+        false => oid.get(..length).unwrap_or(oid),
+    }
 }
 
 fn who(store: &ObjectStore, args: &Args, what: &str) -> Result<String, CliError> {
@@ -103,8 +105,11 @@ pub fn submit(args: &Args, output: &mut Output) -> Result<(), CliError> {
                 true => "  [legacy hub fallback]",
                 false => "",
             };
-            let head = short(text(&answer, "head"), 24);
-            output.say(format!("✓ advanced — head is now {head}…{legacy}"));
+            let head = match short(text(&answer, "head"), 24) {
+                "" => "the hub does not say what the head is now".to_owned(),
+                head => format!("head is now {head}…"),
+            };
+            output.say(format!("✓ advanced — {head}{legacy}"));
         }
         "conflict" => {
             tell_packet(&answer["packet"], output);
@@ -134,11 +139,17 @@ pub fn submit(args: &Args, output: &mut Output) -> Result<(), CliError> {
                 output.say(format!("  {what} : {value}"));
             }
         }
-        "queued" => output.say(format!(
-            "… queued behind ticket {}… — retry after {}ms",
-            short(text(&answer, "behindTicket"), 16),
-            answer["retryAfterMs"]
-        )),
+        "queued" => {
+            let behind = match short(text(&answer, "behindTicket"), 16) {
+                "" => "another ticket".to_owned(),
+                ticket => format!("ticket {ticket}…"),
+            };
+            let after = match answer["retryAfterMs"].as_u64() {
+                Some(after) => format!("after {after}ms"),
+                None => "later".to_owned(),
+            };
+            output.say(format!("… queued behind {behind} — retry {after}"));
+        }
         _ => {
             output.warn(format!("✗ rejected — {}", text(&answer, "reason")));
             output.failed = true;
@@ -155,7 +166,7 @@ fn tell_packet(packet: &Json, output: &mut Output) {
         conflicts.len()
     ));
     for c in conflicts {
-        output.warn(format!("  ● {} — {}", text(c, "key"), text(c, "reason")));
+        tell_conflict(c, output);
         for o in list(c, "options") {
             let (op, actor) = (short(text(o, "op"), 24), text(o, "actor"));
             output.warn(format!("     - {op}… {actor} :: {}", text(o, "purpose")));
@@ -165,13 +176,26 @@ fn tell_packet(packet: &Json, output: &mut Output) {
             output.warn(format!("     ↩ precedent ({by}): {reason}"));
         }
     }
-    for c in conflicts {
+    for id in conflicts.iter().filter_map(id_of) {
         output.warn(format!(
-            "  decide: avcs decide {} --choose <op-oid> --reason \"…\"",
-            conflict_id_for(text(c, "key"))
+            "  decide: avcs decide {id} --choose <op-oid> --reason \"…\""
         ));
     }
     output.warn("  …then resubmit.");
+}
+
+fn tell_conflict(conflict: &Json, output: &mut Output) {
+    let key = match text(conflict, "key") {
+        "" => "(the hub does not say what this is about)",
+        key => key,
+    };
+    output.warn(format!("  ● {key} — {}", text(conflict, "reason")));
+}
+
+/// The id to decide a conflict by. It was made here, also if the hub found the conflict: what the
+/// hub says never gets into a command that avcs recommends. One that the hub says no key of has none.
+fn id_of(conflict: &Json) -> Option<&str> {
+    conflict["id"].as_str()
 }
 
 fn list<'a>(from: &'a Json, key: &str) -> &'a [Json] {
@@ -186,7 +210,8 @@ pub enum Landing {
         via: &'static str,
         left_out: LeftOut,
     },
-    /// The conflicts to decide, and what the hub says about them if it was the one to find them.
+    /// The conflicts to decide, and what the hub says about them if it was the one to find them. Then
+    /// the texts in both are marked as its own.
     Conflict {
         conflicts: Json,
         packet: Option<Json>,
@@ -369,14 +394,12 @@ pub fn land(args: &Args, output: &mut Output) -> Result<(), CliError> {
             let open = open.or(packet.as_ref().map(|packet| list(packet, "conflicts")));
             let open = open.unwrap_or_default();
             for c in open {
-                output.warn(format!("  ● {} — {}", text(c, "key"), text(c, "reason")));
+                tell_conflict(c, output);
             }
             output.warn("  next:");
             output
                 .warn("    - avcs conflicts    (the options on each conflict, and who wrote them)");
-            for c in open {
-                let id = c["id"].as_str().map(str::to_owned);
-                let id = id.unwrap_or_else(|| conflict_id_for(text(c, "key")));
+            for id in open.iter().filter_map(id_of) {
                 output.warn(format!(
                     "    - avcs decide {id} --choose <op-oid> --reason \"…\""
                 ));

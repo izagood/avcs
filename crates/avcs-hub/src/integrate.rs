@@ -3,9 +3,9 @@
 use avcs_store::ObjectStore;
 use serde_json::{Map, Value as Json, json};
 
+use crate::answer::{FINALIZED, Fields, INTEGRATED, INTEGRATION, known};
 use crate::client::{Does, LISTS, Request};
 use crate::oids::is_oid;
-use crate::said::{clean, passed_on};
 use crate::{Hub, HubError};
 
 /// A checkpoint that is to become the head of a view.
@@ -32,8 +32,13 @@ impl Hub {
         }
     }
 
-    /// `POST /integrate`: the answer of the queue, whose `verdict` is always there. A hub that only
-    /// says why it did not look at the request has rejected it.
+    /// `POST /integrate`: the answer of the queue, whose `verdict` is always there, with the HTTP
+    /// `status`. A hub that only says why it did not look at the request has rejected it, and so has
+    /// one whose verdict is none that avcs knows.
+    ///
+    /// Of this and the other answers here, only the fields that avcs knows are passed on. Texts in
+    /// them are marked as [text of the hub](crate::HubText), and the `id` of a conflict is not what
+    /// the hub says but what its key gives.
     pub fn integrate(&self, asked: &Submission) -> Result<Map<String, Json>, HubError> {
         let Submission {
             view,
@@ -49,11 +54,9 @@ impl Hub {
         if let Some(signer) = &self.signer {
             body["sig"] = signer.sig(&format!("integrate:{view}:{checkpoint}:{ticket}"))?;
         }
-        let (status, mut answer) = self.judged("/integrate", &body)?;
-        answer.entry("status").or_insert(status.into());
-        if !answer.get("verdict").is_some_and(Json::is_string) {
-            answer.insert("verdict".into(), "rejected".into());
-        }
+        let (status, mut answer) = self.judged("/integrate", &body, INTEGRATED)?;
+        answer.insert("status".into(), status.into());
+        answer.entry("verdict").or_insert_with(|| "rejected".into());
         Ok(answer)
     }
 
@@ -76,7 +79,7 @@ impl Hub {
             let parent = parent.unwrap_or_default();
             body["sig"] = signer.sig(&format!("finalize:{view}:{checkpoint}:{parent}"))?;
         }
-        Ok(self.judged("/finalize", &body)?.1)
+        Ok(self.judged("/finalize", &body, FINALIZED)?.1)
     }
 
     /// `GET /integrations/<ticket>`: what the queue decided about `ticket`, as the hub says it. That
@@ -95,8 +98,8 @@ impl Hub {
         }
         let said = answer.text.as_deref().unwrap_or_default();
         match serde_json::from_str(said) {
-            Ok(Json::Object(said)) => Ok(Json::Object(passed_on(said))),
-            Ok(said) => Ok(clean(said)),
+            Ok(Json::Object(said)) => Ok(known(INTEGRATION, said).into()),
+            Ok(_) => Err(request.misread("it is not a JSON object")),
             Err(_) => Err(match answer.text(&request) {
                 Ok(_) => request.misread("it is not JSON"),
                 Err(e) => e,
@@ -107,25 +110,39 @@ impl Hub {
     /// What the hub says to `body`. A refusal has a status of its own, so that does not make it an
     /// error, unless the hub does not know who asks; one that judges nothing gets the status and what
     /// else the hub says.
-    fn judged(&self, path: &str, body: &Json) -> Result<(u16, Map<String, Json>), HubError> {
+    fn judged(
+        &self,
+        path: &str,
+        body: &Json,
+        fields: Fields,
+    ) -> Result<(u16, Map<String, Json>), HubError> {
         let body = body.to_string();
         let request = Request {
             limit_failed: LISTS,
             ..Request::post(Does::Write, path, &body, LISTS)
         };
         let answer = self.ask(&request)?;
-        if answer.is_ok() {
-            return Ok((answer.status, passed_on(answer.json(&request)?)));
-        }
         if answer.status == 401 {
             return Err(answer.failure(&request));
         }
-        let said = answer.text.as_deref().unwrap_or_default();
-        let mut said = passed_on(serde_json::from_str(said).unwrap_or_default());
-        let is_judged = ["verdict", "finalized", "reason"].map(|key| said.contains_key(key));
-        if !is_judged.contains(&true) {
-            let why = answer.failure(&request).to_string();
-            said.insert("reason".into(), why.into());
+        let sent: Map<String, Json> = match answer.is_ok() {
+            true => answer.json(&request)?,
+            false => {
+                serde_json::from_str(answer.text.as_deref().unwrap_or_default()).unwrap_or_default()
+            }
+        };
+        let has_verdict = sent.get("verdict").is_some_and(Json::is_string);
+        let mut said = known(fields, sent);
+        let is_there = |key: &str| said.contains_key(key);
+        if !["verdict", "finalized", "reason"].into_iter().any(is_there) {
+            let why = match answer.is_ok() {
+                false => Some(answer.failure(&request).to_string()),
+                true if has_verdict => {
+                    Some("the hub sent a verdict that avcs does not know".into())
+                }
+                true => None,
+            };
+            said.extend(why.map(|why| ("reason".into(), why.into())));
         }
         Ok((answer.status, said))
     }

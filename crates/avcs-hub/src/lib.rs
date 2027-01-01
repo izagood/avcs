@@ -4,6 +4,7 @@
 //! What a hub sends is checked before it is stored, and how much of it is read has a limit. The
 //! reference is `src/hub/hubClient.ts`; `test/cross/hub.test.ts` compares the two.
 
+mod answer;
 mod auth;
 mod client;
 mod error;

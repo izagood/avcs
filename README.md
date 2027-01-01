@@ -300,8 +300,9 @@ not set, avcs goes on as if there were no token and says so: it signs if there i
 reads what the server lets everybody read. A value that it cannot read stops the command before
 anything is sent. It is read from the environment only, never from a repo.
 
-What a server says, for example why it refused something, is shown in quotes after `the hub sent this
-text:`. It is not advice of avcs. A text about `AVCS_HUB_TOKEN` is not shown: take the address for
+What a server says, for example why it refused something or which file a conflict is about, is shown in
+quotes after `the hub sent this text:`. It is not advice of avcs, and no command that avcs recommends has
+any of it. A text about `AVCS_HUB_TOKEN` is not shown: take the address for
 `AVCS_HUB_TOKEN_ORIGIN` from whoever gave you the token.
 
 avcs sends the token only when it reads; what writes is always signed. What the token itself may do is

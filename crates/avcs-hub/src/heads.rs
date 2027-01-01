@@ -1,7 +1,7 @@
 //! What a hub sent before the body of an answer, if that could not be read.
 //!
-//! An answer with a control character in its head is an error for `ureq`, which then does not say
-//! what the status was. A redirect has to be known as one also then.
+//! An answer whose head `ureq` cannot read is an error that does not say what the status was. A
+//! redirect has to be known as one also then, whatever is wrong with its head.
 
 use std::cell::RefCell;
 
@@ -12,25 +12,33 @@ use ureq::unversioned::transport::{Buffers, ConnectionDetails, Connector, NextTi
 const MOST: usize = 128 << 10;
 
 thread_local! {
-    /// The last head with a control character that came in this thread. A request is made in the
-    /// thread that asks for it.
-    static LAST: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+    /// The last head that came in this thread, as far as it came. A request is made in the thread
+    /// that asks for it.
+    static LAST: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Forget what came before.
 pub fn forget() {
-    LAST.set(None);
+    LAST.set(Vec::new());
 }
 
-/// The status and the `Location` of the last head that could not be read, if it is that of a redirect.
-pub fn broken_redirect() -> Option<(u16, Option<Vec<u8>>)> {
-    read(&LAST.take()?)
+/// The status and the `Location` of the last head, if it is that of a redirect. For when the answer
+/// was an error.
+pub fn unread_redirect() -> Option<(u16, Option<Vec<u8>>)> {
+    read(&LAST.take())
 }
 
 fn read(head: &[u8]) -> Option<(u16, Option<Vec<u8>>)> {
     let mut lines = head.split(|b| *b == b'\n');
-    let mut words = lines.next()?.split(|b| *b == b' ');
-    let status = str::from_utf8(words.nth(1)?).ok()?.trim().parse().ok()?;
+    let status = loop {
+        match status(lines.next()?)? {
+            // Another head comes after this one.
+            100..200 => {
+                lines.find(|line| line.trim_ascii().is_empty())?;
+            }
+            status => break status,
+        }
+    };
     if !is_redirect(status) {
         return None;
     }
@@ -46,12 +54,20 @@ fn read(head: &[u8]) -> Option<(u16, Option<Vec<u8>>)> {
     Some((status, to))
 }
 
+/// The status in the first line of a head, whatever comes after it.
+fn status(line: &[u8]) -> Option<u16> {
+    let rest = line.strip_prefix(b"HTTP/")?;
+    let rest = &rest[rest.iter().position(|b| *b == b' ')? + 1..];
+    let length = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    (length == 3).then(|| str::from_utf8(&rest[..length]).ok()?.parse().ok())?
+}
+
 /// Whether an answer with this status points to another address.
 pub fn is_redirect(status: u16) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
 }
 
-/// Keeps the heads that cannot be read of all that comes over the connections of another connector.
+/// Keeps the last head of what comes over the connections of another connector.
 #[derive(Debug)]
 pub struct Heads;
 
@@ -84,10 +100,10 @@ impl<T: Transport> Transport for Watched<T> {
         let input = self.0.buffers().input();
         if input.starts_with(b"HTTP/") {
             let head = &input[..input.len().min(MOST)];
-            let is_known = |b: &u8| !b.is_ascii_control() || b"\r\n\t".contains(b);
-            if !head.iter().all(is_known) {
-                LAST.set(Some(head.to_vec()));
-            }
+            LAST.with_borrow_mut(|last| {
+                last.clear();
+                last.extend_from_slice(head);
+            });
         }
         Ok(came)
     }
@@ -123,5 +139,13 @@ mod tests {
         );
         assert_eq!(to(b"HTTP/1.1 200 OK\r\nlocation: \x01\r\n\r\n"), None);
         assert_eq!(to(b"HTTP/1.1\x01"), None);
+        assert_eq!(to(b"HTTP/1.1 3022 X\r\n"), None);
+        assert_eq!(to(b"HTTP/1.1 302\rX\r\n\r\n"), Some((302, None)));
+        // One that is not the last comes before it.
+        assert_eq!(
+            to(b"HTTP/1.1 100 X\r\nlocation: b\r\n\r\nHTTP/1.1 302 X\r\nlocation: a\rc\r\n\r\n"),
+            Some((302, Some(b" a\rc".to_vec())))
+        );
+        assert_eq!(to(b"HTTP/1.1 100 X\r\n\r\n"), None);
     }
 }

@@ -668,7 +668,9 @@ test("허브와 주고받는 도구와 릴리스는 두 구현이 같게 답한�
     }
     if (Array.isArray(value)) return value.map((v) => plain(v, n));
     if (value === null || typeof value !== "object") return value;
-    return Object.fromEntries(Object.keys(value).sort().filter((k) => !["createdAt", "decidedAt"].includes(k)).map((k) => [plain(k, n), plain(value[k], n)]));
+    // 허브가 찾은 충돌의 번호는 Rust 만 적는다. 표의 이름이 아닌 것은 Rust 가 넘기지 않는다.
+    const added = ["createdAt", "decidedAt", ...("priorDecisions" in value ? ["id"] : []), ...(/^[\w.-]{1,128}$/.test(value.ticketId ?? "t") ? [] : ["ticketId"])];
+    return Object.fromEntries(Object.keys(value).sort().filter((k) => !added.includes(k)).map((k) => [plain(k, n), plain(value[k], n)]));
   };
   const call = async (name: string, args: Json | ((n: number) => Json) = {}): Promise<Json> => {
     const answers = await Promise.all(sides.map(async ({ server }, n) => opened(await server.ask("tools/call", { name, arguments: typeof args === "function" ? args(n) : args }))));

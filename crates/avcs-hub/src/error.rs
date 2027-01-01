@@ -1,7 +1,6 @@
 use avcs_core::CoreError;
 use avcs_store::StoreError;
 
-use crate::said::is_about_tokens;
 use crate::{HubText, Origin};
 
 /// Why something with a hub failed.
@@ -37,7 +36,7 @@ pub enum HubError {
         reason: HubText,
     },
     /// The hub points to another address. Nothing is sent there.
-    #[error("{request}: {status}: {}", pointing(.to.as_deref()))]
+    #[error("{request}: {status}: {}", pointing(.to.as_deref(), *.is_hidden))]
     Moved {
         /// Method and path.
         request: String,
@@ -45,6 +44,8 @@ pub enum HubError {
         status: u16,
         /// The server that it points to, in plain text, if it says which.
         to: Option<String>,
+        /// Whether that is left out because it is about how the token is set.
+        is_hidden: bool,
     },
     /// The hub says that the address which a request was signed for is not one of its own.
     #[error(
@@ -138,9 +139,9 @@ fn and(reason: &HubText) -> String {
     }
 }
 
-fn pointing(to: Option<&str>) -> String {
+fn pointing(to: Option<&str>, is_hidden: bool) -> String {
     match to {
-        Some(to) if is_about_tokens(to) => {
+        _ if is_hidden => {
             "the hub points to another address, which is not shown, as it is about how the token is set"
                 .into()
         }

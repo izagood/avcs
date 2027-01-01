@@ -5,6 +5,7 @@ use std::fmt;
 use std::net::Ipv6Addr;
 
 use crate::HubError;
+use crate::said::is_about_tokens;
 
 /// A server as `scheme://host[:port]`, in the one way to write it: in lower case, without the port
 /// that the scheme has anyway, and an IPv6 address in its short form.
@@ -51,7 +52,7 @@ impl Origin {
     /// The server that a redirect of `self` points to, to be shown to a person. What is no server
     /// is shown as it is, but without a name before it and with everything unusual spelled out.
     /// `None` if it does not say.
-    pub(crate) fn pointed_to(&self, location: &[u8]) -> Option<String> {
+    pub(crate) fn pointed_to(&self, location: &[u8]) -> Option<Pointed> {
         let text = String::from_utf8_lossy(location);
         let text = text.trim_matches([' ', '\t']);
         if text.is_empty() {
@@ -64,14 +65,19 @@ impl Origin {
         };
         let Some(rest) = rest.strip_prefix("//") else {
             // Only a path, which is on the same server.
-            return (rest.len() == text.len()).then(|| self.0.clone());
+            return (rest.len() == text.len()).then(|| Pointed::To(self.0.clone()));
         };
         let server = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
         let server = server.rsplit('@').next().unwrap_or_default();
-        Some(match Self::of(scheme, server) {
+        let all = format!("{scheme}://{server}");
+        // That has to be looked for before anything is spelled out or cut off.
+        if is_about_tokens(&all) {
+            return Some(Pointed::AboutTokens);
+        }
+        Some(Pointed::To(match Self::of(scheme, server) {
             Ok(origin) => origin.0,
-            Err(_) => spelled_out(&format!("{scheme}://{server}")),
-        })
+            Err(_) => spelled_out(&all),
+        }))
     }
 
     /// As text.
@@ -83,6 +89,25 @@ impl Origin {
 impl fmt::Display for Origin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+/// Where a redirect points to.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Pointed {
+    /// This server, in plain text.
+    To(String),
+    /// Something that is not to be shown, as it is about how the token is set.
+    AboutTokens,
+}
+
+impl Pointed {
+    /// What may be shown of it.
+    pub fn shown(self) -> Option<String> {
+        match self {
+            Self::To(server) => Some(server),
+            Self::AboutTokens => None,
+        }
     }
 }
 
@@ -247,7 +272,8 @@ mod tests {
     #[test]
     fn a_redirect_is_shown_as_a_server_in_plain_text() {
         let from = Origin::parse("http://here:8420").unwrap();
-        let to = |location: &str| from.pointed_to(location.as_bytes());
+        let shown = |location: &[u8]| from.pointed_to(location).and_then(Pointed::shown);
+        let to = |location: &str| shown(location.as_bytes());
         for (location, shown) in [
             ("https://There:443/a?b#c", "https://there"),
             ("https://u:p@there/a", "https://there"),
@@ -269,7 +295,18 @@ mod tests {
         }
         assert_eq!(to(""), None);
         assert_eq!(to("mailto:a"), None);
-        assert!(from.pointed_to(b"https://a\xffb/").unwrap().is_ascii());
+        assert!(shown(b"https://a\xffb/").unwrap().is_ascii());
+        // Also if the name is broken up, or beyond what is shown.
+        for hidden in [
+            "avcs_hub_\u{200b}token",
+            &format!("{}avcs_hub_token", "a!".repeat(999)),
+        ] {
+            let location = format!("https://{hidden}/");
+            assert_eq!(
+                from.pointed_to(location.as_bytes()),
+                Some(Pointed::AboutTokens)
+            );
+        }
         let long = to(&format!("https://{}!", "a".repeat(999))).unwrap();
         assert!(long.len() < 310 && long.ends_with("..."), "{long}");
     }

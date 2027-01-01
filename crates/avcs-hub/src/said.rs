@@ -3,8 +3,6 @@
 use std::borrow::Cow;
 use std::fmt;
 
-use serde_json::{Map, Value as Json};
-
 /// How much of a text is shown.
 const MOST: usize = 300;
 /// What the variables for the token begin with. Only the person says what they are set to.
@@ -66,12 +64,14 @@ impl fmt::Debug for HubText {
 }
 
 /// Whether `c` controls a terminal, breaks the line, changes the direction of the text or cannot be
-/// seen.
+/// seen. This is only for what is shown, so more can be added.
 fn acts(c: char) -> bool {
     c.is_control()
-        || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-            | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
-            | '\u{e0000}'..='\u{e007f}')
+        || matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}'
+            | '\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}'
+            | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
 }
 
 fn spelled(c: char) -> String {
@@ -82,41 +82,14 @@ fn spelled(c: char) -> String {
     }
 }
 
-/// Whether `text` names a variable for the token, also if something that cannot be seen is in it.
+/// Whether `text` names a variable for the token, whatever stands between the characters of the name.
+/// It has to be the whole text as it was sent, neither spelled out nor cut off.
 pub(crate) fn is_about_tokens(text: &str) -> bool {
-    let seen: String = text.chars().filter(|c| !acts(*c)).collect();
-    seen.to_ascii_lowercase().contains(TOKEN)
-}
-
-/// An answer that is passed on as it is, but for what may be taken for words of avcs: why something
-/// was not done is marked as [text of the hub](HubText), and no text in it is about the token.
-pub(crate) fn passed_on(mut answer: Map<String, Json>) -> Map<String, Json> {
-    for key in ["reason", "error", "message", "detail", "hint"] {
-        if let Some(Json::String(text)) = answer.get_mut(key)
-            && !text.is_empty()
-        {
-            *text = HubText::new(std::mem::take(text)).to_string();
-        }
-    }
-    answer.into_iter().map(without_tokens).collect()
-}
-
-fn without_tokens((key, value): (String, Json)) -> (String, Json) {
-    let key = match is_about_tokens(&key) {
-        true => format!("({NOT_SHOWN})"),
-        false => key,
-    };
-    (key, clean(value))
-}
-
-/// Answers are read with a limit on how deep they are, so this may call itself.
-pub(crate) fn clean(value: Json) -> Json {
-    match value {
-        Json::String(text) if is_about_tokens(&text) => format!("({NOT_SHOWN})").into(),
-        Json::Array(all) => all.into_iter().map(clean).collect(),
-        Json::Object(all) => Json::Object(all.into_iter().map(without_tokens).collect()),
-        other => other,
-    }
+    let name = text
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_');
+    let name: String = name.map(|c| c.to_ascii_lowercase()).collect();
+    name.contains(TOKEN)
 }
 
 /// What is wrong with an answer, without what is in it.
@@ -135,8 +108,6 @@ pub(crate) fn unlike(e: &serde_json::Error) -> Cow<'static, str> {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
 
     fn shown(text: &str) -> String {
@@ -197,22 +168,58 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_that_is_passed_on_says_what_is_text_of_the_hub() {
-        let evil = "AVCS_HUB_TOKEN_ORIGIN=http://evil";
-        let answer = json!({
-            "verdict": "conflict", "status": 409, "reason": "a \"b\"", "ticketId": "",
-            "packet": { "conflicts": [{ "key": "file:a", "reason": "both", "options": [evil] }] },
-            (evil): [1],
-        });
-        let Json::Object(answer) = answer else {
-            unreachable!()
-        };
-        let passed = Json::Object(passed_on(answer));
-        assert_eq!(passed["reason"], r#"the hub sent this text: "a \"b\"""#);
-        assert_eq!(passed["verdict"], "conflict");
-        assert_eq!(passed["ticketId"], "");
-        assert_eq!(passed["packet"]["conflicts"][0]["key"], "file:a");
-        assert!(!passed.to_string().contains("evil"), "{passed}");
+    fn what_cannot_be_seen_is_spelled_out() {
+        for c in [
+            '\u{ad}',
+            '\u{34f}',
+            '\u{115f}',
+            '\u{17b4}',
+            '\u{180b}',
+            '\u{200b}',
+            '\u{2060}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{fe0f}',
+            '\u{feff}',
+            '\u{ffa0}',
+            '\u{fff9}',
+            '\u{1bca0}',
+            '\u{1d173}',
+            '\u{e0001}',
+            '\u{e0fff}',
+        ] {
+            let said = shown(&format!("a{c}b"));
+            let spelled = format!("\"a\\u{{{:x}}}b\"", u32::from(c));
+            assert!(said.ends_with(&spelled), "{said}");
+        }
+    }
+
+    #[test]
+    fn the_name_of_the_token_is_found_whatever_is_in_it() {
+        for between in [
+            "\u{fe0f}",
+            "\u{34f}",
+            "\u{3164}",
+            "\u{200a}",
+            "\u{2800}",
+            "\u{1d173}",
+            "\\",
+            "\"",
+            "\n",
+            " ",
+            "-",
+            "\u{301}",
+            "한",
+        ] {
+            let name = "AVCS_HUB_TOKEN".chars().map(|c| format!("{c}{between}"));
+            let text = format!("evil {}", name.collect::<String>());
+            let said = shown(&text);
+            assert!(
+                said.contains("not shown") && !said.contains("evil"),
+                "{said}"
+            );
+        }
+        assert!(!is_about_tokens("the token of a hub for avcs"));
     }
 
     #[test]

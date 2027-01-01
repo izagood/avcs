@@ -2311,6 +2311,42 @@ fn what_a_hub_says_is_told_as_its_text() {
 }
 
 #[test]
+fn only_what_is_known_of_an_answer_is_passed_on() {
+    let evil = json!({
+        "verdict": "evil", "nextActions": ["evil"], "warnings": ["evil"], "legacy": true,
+        "ticketId": "evil; x", "status": "evil", "x": "evil",
+    });
+    let asked = Submission {
+        view: "main",
+        checkpoint: "c",
+        by: "human:a",
+        ticket: None,
+    };
+    for status in [200, 422] {
+        let body = evil.clone();
+        let fake = Fake::new(move |_| Some((status, "", body.to_string())));
+        let hub = fake.hub(None);
+        let answer = Json::Object(hub.integrate(&asked).unwrap());
+        assert_eq!(answer["verdict"], "rejected");
+        assert_eq!(answer["status"], status);
+        let why = answer["reason"].as_str().unwrap();
+        let expected = match status {
+            200 => "the hub sent a verdict that avcs does not know",
+            _ => "POST /integrate: 422",
+        };
+        assert_eq!(why, expected);
+        assert_eq!(answer.as_object().unwrap().len(), 3, "{answer}");
+        let answer = Json::Object(hub.finalize(&asked, None).unwrap());
+        assert!(!answer.to_string().contains("evil"), "{answer}");
+        assert_eq!(hub.integration("main", "t").unwrap(), json!({}));
+    }
+    // What is no object says nothing that avcs knows.
+    let fake = Fake::new(|_| ok(json!(["evil"])));
+    let e = fake.hub(None).integration("main", "t").unwrap_err();
+    assert!(!e.to_string().contains("evil"), "{e}");
+}
+
+#[test]
 fn a_hub_that_does_not_know_who_tells_of_landed_workspaces_makes_the_push_fail() {
     let base = holding(Vec::new());
     let fake = Fake::new(move |asked| match asked.path.as_str() {
@@ -2341,6 +2377,20 @@ fn a_redirect_with_control_characters_is_one_too() {
             assert_eq!(to.as_deref(), Some(r"https://a\u{1b}[2J\u{7}b"));
             assert_eq!(fake.asked().len(), before + 1);
         }
+    }
+    // A `\r` that does not end a line, there or in another line, or more than is read of a head.
+    let other = "x: a\rb\r\nlocation: https://there/x";
+    let long = format!("https://there/x\r\nx: {}", "a".repeat(100_000));
+    for (to, shown) in [
+        ("https://a\rb/x", r"https://a\u{d}b"),
+        (&format!("https://there/x\r\n{other}"), "https://there"),
+        (&long, "https://there"),
+    ] {
+        let fake = pointing(302, &[], to);
+        let pulled = pull(&fake, &Dir::new().store()).unwrap_err();
+        assert!(pulled.is_final(), "{pulled}");
+        assert!(pulled.to_string().contains(shown), "{pulled}");
+        assert_eq!(fake.asked().len(), 1);
     }
     // The same in an answer that is no redirect is only an answer that cannot be read.
     let fake = pointing(200, &[], "https://a\u{1b}b");

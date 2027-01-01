@@ -16,6 +16,7 @@ use ureq::unversioned::transport::{Connector, DefaultConnector};
 
 use crate::auth::{Asks, Signer, is_quotable, usable_token};
 use crate::heads::{self, Heads, is_redirect};
+use crate::origin::Pointed;
 use crate::said::unlike;
 use crate::{HubError, HubText, Origin, oids};
 
@@ -553,12 +554,16 @@ impl Hub {
                 get.call()
             }
         };
-        let moved = |status: u16, to: Option<&[u8]>| HubError::Moved {
-            request: request.name(),
-            status,
-            to: to.and_then(|to| origin.pointed_to(to)),
+        let moved = |status: u16, to: Option<&[u8]>| {
+            let to = to.and_then(|to| origin.pointed_to(to));
+            HubError::Moved {
+                request: request.name(),
+                status,
+                is_hidden: matches!(to, Some(Pointed::AboutTokens)),
+                to: to.and_then(Pointed::shown),
+            }
         };
-        let mut answer = answer.map_err(|e| match heads::broken_redirect() {
+        let mut answer = answer.map_err(|e| match heads::unread_redirect() {
             Some((status, to)) => moved(status, to.as_deref()),
             None => unreachable(e),
         })?;
