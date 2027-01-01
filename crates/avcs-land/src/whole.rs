@@ -131,9 +131,17 @@ impl<'b, 'f, 'r> Wholes<'b, 'f, 'r> {
 
     /// Note that `three` are put together, and tell whether those are too many.
     fn is_too_many(&mut self, three: &Three) -> bool {
+        // With files that stand for others, folders differ that did not when the change came in. All
+        // others are the same as they were then.
+        let [_, _, theirs] = three;
+        if theirs
+            .as_ref()
+            .is_some_and(|theirs| self.batch.folders.has_unread(theirs))
+        {
+            return false;
+        }
         self.anew.insert(three.clone());
-        // With files that stand for others, folders differ that did not when the change came in.
-        self.anew.len() > MOST_MERGED_FOLDERS && !self.batch.has_unread()
+        self.anew.len() > MOST_MERGED_FOLDERS
     }
 
     /// Whether to keep what is in `folder`. One that is split is better compared part by part.
