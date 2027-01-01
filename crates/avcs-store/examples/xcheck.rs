@@ -380,6 +380,7 @@ fn run(req: &Json) -> Res<Json> {
                     required_checks,
                     missing_locally,
                     integration,
+                    ..
                 } => json!({ "verdict": "needs_evidence", "integratedCheckpoint": checkpoint,
                     "treeHash": tree_hash, "requiredChecks": required_checks,
                     "missingLocally": missing_locally, "ticketId": ticket, "integration": integration }),

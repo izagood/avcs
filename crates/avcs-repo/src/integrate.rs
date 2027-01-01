@@ -15,13 +15,13 @@ use avcs_store::{ObjectStore, StoreError};
 use serde::{Deserialize, Serialize};
 
 use crate::finalize::{
-    ATTEMPTS, Basis, Case, Change, Checked, Folds, Proposal, history, is_timestamp, lock,
-    timestamp, weigh,
+    ATTEMPTS, Basis, Case, Change, Checked, Early, Folds, Proposal, history, is_timestamp, lock,
+    tell_early, timestamp, weigh,
 };
 use crate::memo::Memo;
 use crate::read::{Source, active_policy, checkpoint, closure, if_present, read_typed};
 use crate::trust::{Records, Said};
-use crate::{Fold, Refusal, RepoError, Trust};
+use crate::{Fold, Listed, Refusal, RepoError, Trust};
 
 /// A request to join a checkpoint with the protected head of a view.
 #[derive(Debug, Clone, Copy)]
@@ -89,6 +89,9 @@ pub enum Integrated {
         /// The operations of the head that the checkpoint was not built on, and the contents they
         /// name. Whoever has the checkpoint needs these to get the tree.
         missing_locally: Vec<String>,
+        /// Evidence for that tree that was left out because it is dated later than now; see
+        /// [`finalize`](crate::finalize).
+        left_out: Listed<Early>,
         /// The record.
         integration: Option<String>,
     },
@@ -285,6 +288,7 @@ enum Answer {
         checkpoint: Box<Checkpoint>,
         required: Vec<EvidenceKind>,
         missing: Vec<String>,
+        left_out: Listed<Early>,
         /// For how long.
         time: Duration,
     },
@@ -422,11 +426,11 @@ fn answer(
         }
         let required = case.required()?;
         if reserved {
-            let mut results = case.results(&change.history, &change.fold)?;
-            results.retain(|r| r.bound);
+            let results = case.results(&change.history, &change.fold)?.bound();
             proof = match case.unmet(&required, &results) {
-                None => Proof::Fresh(results),
-                Some(_) => Proof::Missing(required),
+                None => Proof::Fresh(results.counted),
+                Some(Refusal::Early { left_out, .. }) => Proof::Missing(required, left_out),
+                Some(_) => Proof::Missing(required, Listed::default()),
             };
             return Ok(None);
         }
@@ -434,7 +438,7 @@ fn answer(
             return Ok(None);
         }
         if rules.require_bound_evidence == Some(true) || !carries(store, rules, &ours, &theirs)? {
-            proof = Proof::Missing(required);
+            proof = Proof::Missing(required, Listed::default());
             return Ok(None);
         }
         let (history, fold) = match looked_at {
@@ -446,7 +450,7 @@ fn answer(
         };
         let results = case.results(&history, &fold)?;
         let unmet = case.unmet(&required, &results);
-        proof = Proof::Carried(results);
+        proof = Proof::Carried(results.counted);
         Ok(unmet)
     };
     if let Some(refusal) = weigh(store, &proposal, basis, rules, Some(&mut checks))? {
@@ -461,7 +465,7 @@ fn answer(
             joined.summary += " (carried evidence)";
             tell(&mut joined, results, "carried");
         }
-        Proof::Missing(required) => {
+        Proof::Missing(required, left_out) => {
             joined.summary += " (awaiting evidence)";
             let time = rules.and_then(|p| p.integration.as_ref()?.reserve_ttl_ms);
             let time = time.map_or(RESERVED, |ms| Duration::from_millis(ms.max(0) as u64));
@@ -469,6 +473,7 @@ fn answer(
                 checkpoint: Box::new(joined),
                 required,
                 missing: not_in(store, &theirs, &ours)?,
+                left_out,
                 time: time.min(RESERVED_MOST),
             });
         }
@@ -493,8 +498,8 @@ enum Proof {
     Fresh(Vec<Checked>),
     /// They passed for the checkpoint of the request.
     Carried(Vec<Checked>),
-    /// It does not yet: these are required.
-    Missing(Vec<EvidenceKind>),
+    /// It does not yet: these are required. What is dated later than now was left out.
+    Missing(Vec<EvidenceKind>, Listed<Early>),
 }
 
 /// The name of the ref to the last answer to `ticket`.
@@ -749,6 +754,7 @@ fn carry_out(
             checkpoint,
             required,
             missing,
+            left_out,
             time,
         } => {
             let tree_hash = checkpoint.tree_hash.clone();
@@ -766,8 +772,10 @@ fn carry_out(
                 by: request.by.to_owned(),
                 expires_at: timestamp(SystemTime::now() + time),
             }))?;
+            let why = || format!("dated later than now: {}", tell_early(&left_out));
             let integration = record(Integration {
                 result_checkpoint: Some(checkpoint.clone()),
+                reason: (!left_out.is_empty()).then(why),
                 ..new("needs_evidence")
             })?;
             Integrated::NeedsEvidence {
@@ -776,6 +784,7 @@ fn carry_out(
                 tree_hash,
                 required_checks: required,
                 missing_locally: missing,
+                left_out,
                 integration,
             }
         }
