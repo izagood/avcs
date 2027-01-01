@@ -22,7 +22,8 @@ const ONE = process.env.AVCS_CROSS_SEED;
 const RUNS = Math.ceil(Number(process.env.AVCS_CROSS_RUNS ?? 400) / 10);
 // 2355452959: 거절된 작업이 체크포인트에 든 작업 위에 있어 `sameWithoutRejected` 까지 가는 seed
 // 1665327263, 799049441: 뒤에 온 작업이 없으면 `replaces` 라고 하는 seed
-const SEEDS = ONE !== undefined ? [Number(ONE)] : [2355452959, 1665327263, 799049441, ...Array(RUNS).keys(), ...Array.from({ length: RUNS }, () => randomInt(2 ** 32))];
+// 1063372020: `rollback` 이고, 지금 뷰로 만든 체크포인트의 이력이 아직 오지 않은 작업을 가리키는 seed
+const SEEDS = ONE !== undefined ? [Number(ONE)] : [2355452959, 1665327263, 799049441, 1063372020, ...Array(RUNS).keys(), ...Array.from({ length: RUNS }, () => randomInt(2 ** 32))];
 
 const scratch = await mkdtemp(join(tmpdir(), "avcs-cross-finalize-"));
 after(() => rm(scratch, { recursive: true, force: true }));
@@ -38,12 +39,15 @@ const PROMOTER = person("human", "human:p", "reviewer"); // 승격만 한다
 const PEOPLE = [...AUTHORS, CI, OUTSIDER, ...REVIEWERS];
 const at = (n: number): string => new Date(Date.UTC(2026, 0, 1) + n * 1000).toISOString();
 
-/** 체크포인트에서 거슬러 올라간 모든 작업. */
+/** 아직 오지 않은 작업의 oid. 저장소에 없는 작업은 이것뿐이다. */
+const NOT_YET = Array.from({ length: 10 }, (_, n) => `operation_${"0".repeat(31)}${n}`);
+
+/** 체크포인트에서 거슬러 올라간 모든 작업. 아직 오지 않은 작업은 세지 않고, 그 밖의 작업을 읽지 못하면 던진다. */
 const historyOf = async (repo: Repo, checkpoint: string): Promise<Set<string>> => {
   const history = new Set<string>();
   for (const todo = [...(await repo.store.get<Checkpoint>(checkpoint)).headOps]; todo.length; ) {
     const oid = todo.pop()!;
-    if (history.has(oid)) continue;
+    if (history.has(oid) || NOT_YET.includes(oid)) continue;
     history.add(oid);
     todo.push(...(await repo.store.get<Operation>(oid)).causalDeps);
   }
@@ -137,7 +141,7 @@ test("같은 요청에 같은 답을 한다", async () => {
       for (; n > 0; n--) {
         const path = pick(["a.ts", "b.ts", "c.ts"]);
         const deps = some(ops, 0.4);
-        if (chance(0.03)) deps.push(`operation_${"0".repeat(31)}${int(10)}`); // 아직 오지 않은 작업
+        if (chance(0.03)) deps.push(NOT_YET[int(10)]!);
         const by = pick(AUTHORS);
         ops.push(await put({
           type: "operation", sessionOid: "session_1", intentOid: intent, actor: by.actor, target: { entityKind: "file", entityId: path },
