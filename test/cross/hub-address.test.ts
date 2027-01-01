@@ -344,6 +344,9 @@ test("서버의 답에서는 아는 칸만 보여 주고, 권하는 명령에는
     assert.match((await avcs(["submit", "--as", "ai:a"], dir, home)).out, /… queued behind another ticket — retry later/);
     answer = [200, { verdict: "advanced", head: "evil" }];
     assert.match((await avcs(["submit", "--as", "ai:a"], dir, home)).out, /✓ advanced — the hub does not say what the head is now\n/);
+    // 모양이 맞는 번호라도 토큰의 이름이 들었으면 숨기고, 숨겼다는 글은 자르지 않는다.
+    answer = [200, { verdict: "advanced", head: `avcs_hub_token_${"0a".repeat(16)}` }];
+    assert.ok((await avcs(["submit", "--as", "ai:a"], dir, home)).out.includes(`✓ advanced — head is now ${HIDDEN}`));
   } finally {
     hub.close();
   }
