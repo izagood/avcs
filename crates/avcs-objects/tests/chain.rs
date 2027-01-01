@@ -727,6 +727,67 @@ fn an_older_root_signs_the_first_key_if_there_was_one() {
     }
 }
 
+/// Begin with a first commit whose key `root` signed, and that names `roots` and has a grant for A by
+/// each of `by`. What one of them signed is the same record in each such commit.
+fn begin_with_grants(root: Option<u8>, roots: &[u8], by: &[u8]) -> Result<(), Stop> {
+    let store = Store::default();
+    let key = first_key(root);
+    store.add(&key);
+    let mut commit = first_commit(&key, roots);
+    for by in by {
+        let text = format!(
+            r#"{{"type":"grant","key":"KEY{A}","can":{MOST},"parent":null,"by":"KEY{by}","serverKeyOid":null,
+            "nonce":"$x","repoId":"$x",{TIME}}}"#
+        );
+        let grant = store.put(record(&text, &[], *by));
+        let text = format!(r#"{{"oid":"{}","kind":"grant"}}"#, oid_of(&grant));
+        let Value::Arr(auth) = at(&mut commit, "auth") else {
+            panic!("no auth");
+        };
+        auth.push(Value::from_json(&text).unwrap());
+        map(at(&mut commit, "refs")).insert(oid_of(&grant), digest_of(&grant).into());
+    }
+    let text = inner_text(&commit, Inner::Founder).unwrap();
+    *at(&mut commit, "root.founderSig") = sign(COMPUTER, &text);
+    let known = Known {
+        rules: vec![Rule::LegacyHead],
+        ..NEW_HERE
+    };
+    store.begin(&signed(commit, SERVER), &known).map(drop)
+}
+
+#[test]
+fn the_older_root_that_signed_the_first_key_lets_others_in() {
+    for roots in [&[ROOT][..], &[ROOT, OTHER]] {
+        assert_eq!(begin_with_grants(Some(ROOT), roots, &[ROOT]), Ok(()));
+    }
+    // A root that is not there is none.
+    let why = "may not let others in";
+    assert_wrong_as(begin_with_grants(Some(ROOT), &[ROOT], &[OTHER]), why);
+    assert_wrong_as(begin_with_grants(None, &[], &[ROOT]), why);
+    let why = "not one of legacyRoots signed the first key";
+    assert_wrong_as(begin_with_grants(None, &[ROOT], &[ROOT]), why);
+}
+
+#[test]
+fn another_older_root_lets_nobody_in() {
+    let why = "did not sign the first key";
+    let roots = [ROOT, OTHER];
+    assert_wrong_as(begin_with_grants(Some(ROOT), &roots, &[OTHER]), why);
+    // Also not with one that is right, nor if it is the key of the founder.
+    assert_wrong_as(begin_with_grants(Some(ROOT), &roots, &[ROOT, OTHER]), why);
+    let roots = [ROOT, COMPUTER];
+    assert_wrong_as(begin_with_grants(Some(ROOT), &roots, &[COMPUTER]), why);
+    assert_eq!(begin_with_grants(Some(ROOT), &[ROOT], &[COMPUTER]), Ok(()));
+}
+
+#[test]
+fn a_grant_by_a_root_is_only_for_the_repository_whose_first_key_it_signed() {
+    assert_eq!(begin_with_grants(Some(ROOT), &[ROOT], &[ROOT]), Ok(()));
+    let found = begin_with_grants(Some(OTHER), &[ROOT, OTHER], &[ROOT]);
+    assert_wrong_as(found, "did not sign the first key");
+}
+
 #[test]
 fn who_does_not_follow_the_rule_for_an_older_head_stops_at_the_first_commit() {
     let store = Store::default();
