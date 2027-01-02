@@ -8,13 +8,15 @@ use avcs_reducer::keys_of;
 use avcs_store::lock::LockOptions;
 use avcs_store::membership::{Admins, Governance, Roster};
 use avcs_store::redaction::{Redactions, apply_redactions};
-use avcs_store::{Listed, ObjectStore, Refusal, StoreError, is_used_to_check};
+use avcs_store::{Listed, ObjectStore, Reader, Refusal, StoreError, Stored, is_used_to_check};
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
 use crate::client::{Does, LISTS, OBJECTS, Request, SMALL, is_too_much};
 use crate::oids::{Oids, is_oid, type_of};
-use crate::push::{Staying, arrange, keys_in_refs, places_of_keys, read, staying};
+use crate::push::{
+    Staying, arrange, keys_in_refs, keys_of_next, places_of_keys, read, read_next, staying,
+};
 use crate::{Hub, HubError};
 
 /// How far each hub was read, by address. The reference implementation uses the same file.
@@ -360,13 +362,14 @@ pub struct Copied {
     /// How many blobs were not taken because an operation there cannot be read; see
     /// [`Pushed::unclear`](crate::Pushed::unclear).
     pub unclear: usize,
-    /// Objects that cannot be read there or are not what their oid stands for.
+    /// Objects that cannot be read there or are not what their oid stands for, and records that are
+    /// not right.
     pub damaged: Listed<String>,
     /// Records that were not taken because it takes a newer version of avcs to check them, or a
     /// record that they are checked with. With that version, pull again.
     pub needs_newer: Listed<String>,
-    /// Records that were not taken because the one that it takes to check them is not here, such as
-    /// the one with the key.
+    /// Records that were not taken because no right copy of the one that it takes to check them, such
+    /// as the one with the key, is here or there.
     pub unchecked: Listed<String>,
     /// Objects whose copy here cannot be read and was not replaced; see
     /// [`Put::unreadable`](avcs_store::Put::unreadable).
@@ -538,19 +541,64 @@ impl Copying<'_> {
             return Ok(staying);
         }
         // So each part has all that it takes to check it, or that is here already.
-        arrange(self.other, &mut oids)?;
+        let mut reader = self.other.reader();
+        let places = self.places(&mut reader, &oids)?;
+        arrange(self.other, places, &mut oids)?;
         for part in oids.chunks(128) {
-            self.take_part(part)?;
+            self.take_part(&mut reader, part)?;
         }
         Ok(staying)
     }
 
-    fn take_part(&mut self, part: &[String]) -> Result<(), HubError> {
+    /// The [places](places_of_keys) of `oids`, of which `reader` reads the copies there. One can need
+    /// another by way of a record that is not right there and will be here, so these count, too.
+    fn places(
+        &self,
+        reader: &mut Reader,
+        oids: &[String],
+    ) -> Result<HashMap<String, usize>, HubError> {
+        let is_key = |oid: &String| is_used_to_check(type_of(oid));
+        let mut keys: Vec<String> = oids.iter().filter(|oid| is_key(oid)).cloned().collect();
+        if keys.is_empty() {
+            return Ok(HashMap::new());
+        }
+        for oid in self.store.list_oids(None)?.into_iter().filter(is_key) {
+            if !self.other.has(&oid)? {
+                keys.push(oid);
+            }
+        }
+        let mut here = self.store.reader();
+        Ok(places_of_keys(&keys, |oid| {
+            Ok(match keys_of_next(reader, oid)? {
+                Some(needs) => needs,
+                None => keys_of_next(&mut here, oid)?.unwrap_or_default(),
+            })
+        })?)
+    }
+
+    /// Whether the record `oid` came and could not be stored for want of another one or of a newer
+    /// version.
+    fn waits(&self, oid: &str) -> bool {
+        self.waiting.contains_key(oid) || self.needs_newer.contains(oid)
+    }
+
+    fn take_part(&mut self, reader: &mut Reader, part: &[String]) -> Result<(), HubError> {
         let mut good = Vec::with_capacity(part.len());
         for oid in part {
-            let object = read(self.other, oid)?;
+            // What cannot be checked there may be right with what is here: storing it tells.
+            let (object, key) = match read_next(reader, oid)? {
+                Some(Stored::Whole(object)) => (Some(object), None),
+                Some(Stored::Unchecked(object, key)) => (Some(object), Some(key)),
+                None => (None, None),
+            };
             match object.as_ref().map(identify) {
-                Some(Is::Object(actual)) if actual == *oid => good.extend(object),
+                Some(Is::Object(actual)) if actual == *oid => match key {
+                    // No right copy of that one is here either, so this is not looked at again.
+                    Some(key) if self.waits(&key) => {
+                        self.waiting.insert(actual, key);
+                    }
+                    _ => good.extend(object),
+                },
                 // Only the mark of its eviction is there.
                 Some(Is::Evicted(_)) => {}
                 _ => self.damaged.push(oid.clone()),

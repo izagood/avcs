@@ -101,8 +101,8 @@ enum Found {
     /// None of those, but one that needs a newer version for the parts that are named before
     /// anybody can tell.
     Unsure(Value, Vec<String>),
-    /// What is wrong with the last one, or which record it takes to check one of them.
-    Not(Refusal),
+    /// What is wrong with the last one, or which record it takes to check one of them, with that one.
+    Not(Refusal, Option<Value>),
 }
 
 /// The copies that were found to be right, by the hash of all of it.
@@ -121,6 +121,8 @@ struct Open {
     /// Why the others do not count: a record that is missing, if there is one that may be right with
     /// it, or else what is wrong with the last one.
     refusal: Refusal,
+    /// The one that may be right with the record that is missing.
+    unchecked: Option<Value>,
 }
 
 /// The records in one call that others in it may need, by oid.
@@ -199,6 +201,7 @@ impl ObjectStore {
             needs: Vec::new(),
             unsure: None,
             refusal: Refusal::Wrong("no copy of it can be read".to_owned()),
+            unchecked: None,
         };
         // Those in the stack.
         let mut waiting = HashSet::from([oid.to_owned()]);
@@ -237,7 +240,9 @@ impl ObjectStore {
                         continue;
                     }
                     Verdict::Not(refusal) => {
-                        if !matches!(top.refusal, Refusal::Missing(_)) {
+                        if top.unchecked.is_none() {
+                            let may_be_right = matches!(refusal, Refusal::Missing(_));
+                            top.unchecked = may_be_right.then_some(copy);
                             top.refusal = refusal;
                         }
                         continue;
@@ -246,7 +251,7 @@ impl ObjectStore {
             } else if let Some((copy, names)) = top.unsure.take() {
                 Found::Unsure(copy, names)
             } else {
-                Found::Not(top.refusal.clone())
+                Found::Not(top.refusal.clone(), top.unchecked.take())
             };
             let Some(done) = stack.pop() else { break };
             waiting.remove(&done.oid);
@@ -267,12 +272,12 @@ impl ObjectStore {
                     known.unsure.insert(done.oid.clone(), names);
                     None
                 }
-                Found::Not(_) => None,
+                Found::Not(..) => None,
             };
             known.settled.insert(done.oid, copy);
         }
         let reason = "it was not looked at".to_owned();
-        Ok(Found::Not(Refusal::Wrong(reason)))
+        Ok(Found::Not(Refusal::Wrong(reason), None))
     }
 
     /// What is to be said of `copy`, which is to be the record `oid`, or the oid of a record that
@@ -348,7 +353,7 @@ impl ObjectStore {
             let refusal = match self.first_right(&p.oid, copy, &batch, &mut known)? {
                 Found::Right(_) => continue,
                 Found::Unsure(_, names) => Refusal::Newer(names),
-                Found::Not(refusal) => refusal,
+                Found::Not(refusal, _) => refusal,
             };
             refused.insert(at, refusal);
         }
@@ -368,7 +373,9 @@ impl ObjectStore {
             if copies.is_empty() {
                 continue;
             }
-            if let Found::Not(refusal) = self.first_right(oid, copies, &Batch::new(), &mut known)? {
+            if let Found::Not(refusal, _) =
+                self.first_right(oid, copies, &Batch::new(), &mut known)?
+            {
                 found.push((oid.clone(), refusal));
             }
         }
@@ -394,20 +401,72 @@ impl ObjectStore {
     /// is an error as for a damaged object: another copy takes their place. One that only a newer
     /// version can check is not damaged, and is given if there is no right one.
     pub(crate) fn get_checked(&self, oid: &str) -> Result<Option<Value>, StoreError> {
+        match self.look_for(oid, &mut Known::default())? {
+            None => Ok(None),
+            Some(Found::Right(copy) | Found::Unsure(copy, _)) => Ok(Some(copy)),
+            Some(Found::Not(refusal, _)) => Err(not_right(oid, &refusal)),
+        }
+    }
+
+    /// What comes of the copies of `oid`, if that is a record that is checked and one can be read. If
+    /// not, whoever reads it says whether it is damaged or not there.
+    fn look_for(&self, oid: &str, known: &mut Known) -> Result<Option<Found>, StoreError> {
         if !is_record(oid) {
             return Ok(None);
         }
         let copies = self.copies_of(oid)?;
         if copies.is_empty() {
-            // Not there, or damaged: whoever reads it says which.
             return Ok(None);
         }
-        match self.first_right(oid, copies, &Batch::new(), &mut Known::default())? {
-            Found::Right(copy) | Found::Unsure(copy, _) => Ok(Some(copy)),
-            Found::Not(refusal) => Err(StoreError::Corrupt {
-                oid: oid.to_owned(),
-                reason: refusal.to_string(),
-            }),
+        self.first_right(oid, copies, &Batch::new(), known)
+            .map(Some)
+    }
+
+    /// Start reading many objects.
+    pub fn reader(&self) -> Reader<'_> {
+        Reader {
+            store: self,
+            known: Known::default(),
+        }
+    }
+}
+
+fn not_right(oid: &str, refusal: &Refusal) -> StoreError {
+    StoreError::Corrupt {
+        oid: oid.to_owned(),
+        reason: refusal.to_string(),
+    }
+}
+
+/// Reads objects as [`ObjectStore::get`] does, and looks only once at the records that others are
+/// checked with.
+///
+/// What it found out about them it does not look at again, so use it only while nothing is stored
+/// that matters here, and start another one after that.
+pub struct Reader<'a> {
+    store: &'a ObjectStore,
+    known: Known,
+}
+
+/// An object that was read.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Stored {
+    /// What [`ObjectStore::get`] gives.
+    Whole(Value),
+    /// A record that cannot be checked here, as there is no right copy of the one with this oid. It
+    /// has the content that its oid stands for, but **nothing tells who signed it**. A store that
+    /// has the other one can tell when this is stored there.
+    Unchecked(Value, String),
+}
+
+impl Reader<'_> {
+    /// Read an object, also a record that cannot be checked here.
+    pub fn read(&mut self, oid: &str) -> Result<Stored, StoreError> {
+        match self.store.look_for(oid, &mut self.known)? {
+            None => self.store.get_unchecked(oid).map(Stored::Whole),
+            Some(Found::Right(copy) | Found::Unsure(copy, _)) => Ok(Stored::Whole(copy)),
+            Some(Found::Not(Refusal::Missing(key), Some(copy))) => Ok(Stored::Unchecked(copy, key)),
+            Some(Found::Not(refusal, _)) => Err(not_right(oid, &refusal)),
         }
     }
 }

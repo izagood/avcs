@@ -157,7 +157,7 @@ pub fn pull_with(
         ),
         (
             &done.needs_newer,
-            "record(s) from the hub were not stored: it takes a newer avcs to check them — update avcs, then pull again",
+            "record(s) from the hub were not stored: it takes a newer avcs to check them — update avcs, then pull again; if this is the newest one already, ask an admin of the hub",
         ),
         (
             &done.unchecked,
@@ -276,7 +276,7 @@ pub fn pull(args: &Args, output: &mut Output) -> Result<(), CliError> {
     }
     if !done.needs_newer.is_empty() {
         output.note(format!(
-            "{} record(s) in {from} were not taken: it takes a newer avcs to check them — update avcs, then pull again",
+            "{} record(s) in {from} were not taken: it takes a newer avcs to check them — update avcs, then pull again; if this is the newest one already, ask an admin of the hub that they came from",
             done.needs_newer.count
         ));
         output.failed = true;

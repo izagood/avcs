@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use avcs_core::{CoreError, Value, compute_oid};
 use avcs_store::lock::LockOptions;
-use avcs_store::{Listed, ObjectStore, StoreError, is_used_to_check};
+use avcs_store::{Listed, ObjectStore, Reader, StoreError, Stored, is_used_to_check};
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
@@ -159,6 +159,15 @@ pub(crate) fn read(store: &ObjectStore, oid: &str) -> Result<Option<Value>, Stor
     }
 }
 
+/// An object as [`Reader::read`] gives it, or `None` if it is damaged or gone.
+pub(crate) fn read_next(reader: &mut Reader, oid: &str) -> Result<Option<Stored>, StoreError> {
+    match reader.read(oid) {
+        Ok(copy) => Ok(Some(copy)),
+        Err(StoreError::Corrupt { .. } | StoreError::NotFound(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Whether `obj` is what `oid` stands for. One that is not may have lost that it is private.
 fn is_what_it_says(obj: &Value, oid: &str) -> bool {
     let map = obj.as_obj();
@@ -234,9 +243,10 @@ pub(crate) fn staying(store: &ObjectStore, lacks: &[String]) -> Result<Staying, 
     let only_secret = blobs().filter(|oid| secret.contains(*oid) && !public.contains(*oid));
     stay.private.extend(only_secret.cloned());
     if is_unread {
+        let mut reader = store.reader();
         for oid in store.list_oids(None)? {
             if !matches!(type_of(&oid), "blob" | "operation")
-                && let Some(object) = read(store, &oid)?
+                && let Some(Stored::Whole(object)) = read_next(&mut reader, &oid)?
             {
                 name_all(&object, &mut public);
             }
@@ -290,16 +300,29 @@ pub(crate) fn keys_in_refs(object: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Bring objects into an order in which a hub can take them one after the other: who is a member
-/// comes first, then the records that others are checked with, content before the operations with
-/// it, and operations after those they were built on.
-pub(crate) fn arrange(store: &ObjectStore, oids: &mut [String]) -> Result<(), StoreError> {
+/// The [`keys_in_refs`] of the object `oid`, or `None` if it is damaged or gone.
+pub(crate) fn keys_of_next(
+    reader: &mut Reader,
+    oid: &str,
+) -> Result<Option<Vec<String>>, StoreError> {
+    let read = read_next(reader, oid)?;
+    Ok(read.map(|read| match read {
+        Stored::Whole(object) | Stored::Unchecked(object, _) => keys_in_refs(&object),
+    }))
+}
+
+/// Bring objects of `store` into an order in which a hub can take them one after the other: who is a
+/// member comes first, then the records that others are checked with, by their
+/// [places](places_of_keys), content before the operations with it, and operations after those they
+/// were built on.
+pub(crate) fn arrange(
+    store: &ObjectStore,
+    places: HashMap<String, usize>,
+    oids: &mut [String],
+) -> Result<(), StoreError> {
     let log = store.read_op_log()?;
     let mut place: HashMap<String, usize> = log.into_iter().map(|e| e.oid).zip(1..).collect();
-    place.extend(places_of_keys(oids, |oid| {
-        let object = read(store, oid)?;
-        Ok(object.as_ref().map(keys_in_refs).unwrap_or_default())
-    })?);
+    place.extend(places);
     oids.sort_by_cached_key(|oid| {
         let rank = match type_of(oid) {
             "membership" => 0,
@@ -333,10 +356,13 @@ impl Push<'_> {
         self.done.private = private.filter(|oid| type_of(oid) == "blob").count();
         self.done.unclear = staying.unclear.len();
         lacks.retain(|oid| !staying.has(oid));
-        arrange(store, &mut lacks)?;
+        let mut reader = store.reader();
+        let needs = |oid: &str| Ok(keys_of_next(&mut reader, oid)?.unwrap_or_default());
+        let places = places_of_keys(&lacks, needs)?;
+        arrange(store, places, &mut lacks)?;
         let (mut items, mut bytes) = (Vec::new(), 0);
         for oid in lacks {
-            let Some(obj) = read(store, &oid)? else {
+            let Some(Stored::Whole(obj)) = read_next(&mut reader, &oid)? else {
                 self.done.damaged.push(oid);
                 continue;
             };

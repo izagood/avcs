@@ -1028,6 +1028,11 @@ impl ObjectStore {
         if let Some(record) = self.get_checked(oid)? {
             return Ok(record);
         }
+        self.get_unchecked(oid)
+    }
+
+    /// Read an object that is not a record that is checked, or of which no copy can be read.
+    pub(crate) fn get_unchecked(&self, oid: &str) -> Result<Value, StoreError> {
         decode_object(&self.read_raw(oid)?, oid)
     }
 

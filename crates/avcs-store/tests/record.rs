@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use avcs_core::identity::{public_key_from_private, sign_message};
 use avcs_core::{Value, base64, compute_digest, compute_oid, encode_cbor, sha256_hex};
 use avcs_objects::record::signed_text;
-use avcs_store::{ObjectStore, Refusal, StoreError};
+use avcs_store::{ObjectStore, Refusal, StoreError, Stored};
 
 struct Scratch(PathBuf);
 
@@ -334,6 +334,66 @@ fn what_only_a_newer_version_can_check_is_not_believed() {
     for store in [store, dir.store()] {
         assert_eq!(sig(&store.get(&oid).unwrap()), sig(&next));
     }
+}
+
+#[test]
+fn a_reader_gives_what_cannot_be_checked_as_such() {
+    let key = server_key();
+    let next = switch(&key);
+    let last = withdraw(&next);
+    let whole = |value: &Value| Some(Stored::Whole(with(value, "oid", oid_of(value).into())));
+    let unchecked = |value: &Value, key: &Value| {
+        let copy = with(value, "oid", oid_of(value).into());
+        Some(Stored::Unchecked(copy, oid_of(key)))
+    };
+    let (newer, forged_key, forged_next) = (needs_newer(&key, 2), forged(&key), forged(&next));
+    let after_newer = switch(&newer);
+    // What is stored, and what comes of it.
+    let cases = [
+        (
+            vec![&key, &next, &last],
+            vec![whole(&key), whole(&next), whole(&last)],
+        ),
+        (
+            vec![&next, &last],
+            vec![unchecked(&next, &key), unchecked(&last, &next)],
+        ),
+        (
+            vec![&forged_key, &next, &last],
+            vec![None, unchecked(&next, &key), unchecked(&last, &next)],
+        ),
+        (
+            vec![&key, &forged_next, &last],
+            vec![whole(&key), None, unchecked(&last, &next)],
+        ),
+        (
+            vec![&newer, &after_newer],
+            vec![whole(&newer), whole(&after_newer)],
+        ),
+    ];
+    for (stored, expected) in cases {
+        let dir = Scratch::new();
+        for value in &stored {
+            dir.plant(value, false);
+        }
+        // In either order, and once more.
+        let mut order: Vec<usize> = (0..stored.len()).collect();
+        for _ in 0..2 {
+            let store = dir.store();
+            let mut reader = store.reader();
+            for &at in order.iter().chain(&order) {
+                let oid = oid_of(stored[at]);
+                let read = reader.read(&oid);
+                assert_eq!(read.as_ref().ok(), expected[at].as_ref());
+                let is_whole = matches!(read, Ok(Stored::Whole(_)));
+                assert_eq!(store.get(&oid).is_ok(), is_whole);
+            }
+            order.reverse();
+        }
+    }
+    let dir = Scratch::new();
+    let gone = dir.store().reader().read(&oid_of(&key));
+    assert!(matches!(gone, Err(StoreError::NotFound(_))));
 }
 
 /// The keys of owners, by the byte that they are made of.
