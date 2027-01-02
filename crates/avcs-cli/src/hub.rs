@@ -277,6 +277,13 @@ pub fn pull(args: &Args, output: &mut Output) -> Result<(), CliError> {
         ));
         output.failed = true;
     }
+    if !done.unreadable.is_empty() {
+        output.note(format!(
+            "{} object(s) here cannot be read and were not replaced — run `avcs fsck`",
+            done.unreadable.count
+        ));
+        output.failed = true;
+    }
     tell_applied(&done.redactions, output);
     tell_no_root(&store, output)?;
     output.say(format!("pulled {} object(s)", done.copied));
