@@ -2420,3 +2420,23 @@ fn a_hub_is_described_without_its_token() {
         assert!(text.contains("https://h/a/b"), "{text}");
     }
 }
+
+#[test]
+fn a_redaction_that_an_admin_signed_is_taken_from_a_store_for_one_of_another_member() {
+    let g = Governed::new();
+    let key = generate_keypair().unwrap();
+    // The same person, with a key that does not go with the role of an admin.
+    let member = membership("human:a", &key, "proposer", Some(&g.root));
+    let weaker = redaction(&g.blob, Some(&key));
+    for (here, there) in [(&weaker, &g.redaction()), (&g.redaction(), &weaker)] {
+        let (from, to) = (Dir::new(), Dir::new());
+        let (other, store) = (from.store(), g.store(&to));
+        for obj in [&g.member(), &member, &g.blob, here] {
+            store.put(&obj.clone().into()).unwrap();
+        }
+        other.put(&there.clone().into()).unwrap();
+        pull_from_store(&store, &other).unwrap();
+        assert_eq!(store.get(oid(here)).unwrap(), g.redaction().into());
+        assert!(g.is_evicted(&store));
+    }
+}
