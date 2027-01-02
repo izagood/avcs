@@ -160,6 +160,7 @@ AVCS_CROSS_SEED=<seed> npm run cross   # 차분 시험이 어긋났을 때 그 s
 - `pull` 과 `push`, 체크포인트를 head 로 만들어 달라는 `integrate` 와 `finalize`, 그 아래의 요청 서명과 재시도가 있다. `integrate` 의 답이 대는 없는 오브젝트는 `lacking` 으로 찾아 `pull` 로 받는다.
 - 비공개 작업과, 그 작업만 가리키는 내용은 보내지 않는다. 읽지 못하는 작업이
   있으면 공개된 오브젝트가 가리키지 않는 내용도 보내지 않고 `Pushed::unclear` 로 알린다. `pull_from_store` 도 같고, 지워진 내용의 표시는 옮기지 않는다.
+- `pull_from_store` 는 저쪽에 확인할 키가 없는 기록도 이쪽의 키로 확인해 맞으면 받는다. 어느 쪽에도 맞는 키가 없으면 `unchecked` 로 알린다.
 - `pull` 은 받기 전에 `.avcs/redactions-due` 를 만들고 redaction 을 적용한 뒤 지운다. 내용을 보여 주거나 쓰기 전에 `apply_due` 를
   부르면 남은 redaction 을 적용한다. 적용하지 못하면 오류이고, 그때는 내용을 내지 않는다.
 - 부르는 쪽이 할 일:

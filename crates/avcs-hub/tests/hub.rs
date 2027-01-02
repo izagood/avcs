@@ -2132,6 +2132,113 @@ fn a_key_that_is_wrong_in_both_stores_is_told_of() {
     }
 }
 
+#[test]
+fn a_long_row_of_records_after_a_wrong_key_is_looked_at_once() {
+    let row = row_of_keys(1000);
+    // Whether the same is here already.
+    for is_here in [false, true] {
+        let (from, to) = (Dir::new(), Dir::new());
+        for store in [from.store(), to.store()]
+            .iter()
+            .take(1 + usize::from(is_here))
+        {
+            for record in &row[1..] {
+                write_copy(store, record);
+            }
+            write_wrong_copy(store, &row[0]);
+        }
+        let done = pull_from_store(&to.store().without_fsync(), &from.store()).unwrap();
+        assert_eq!((done.copied, done.replaced), (0, 0));
+        assert_eq!(done.damaged.first, [oid(&row[0])]);
+        assert_eq!(done.unchecked.count, row.len() - 1);
+    }
+}
+
+#[test]
+fn a_wrong_key_in_the_middle_keeps_only_what_comes_after_it_out() {
+    let row = row_of_keys(300);
+    for wrong in [1, 127, 128, 200] {
+        let (from, to) = (Dir::new(), Dir::new());
+        for record in &row {
+            write_copy(&from.store(), record);
+        }
+        write_wrong_copy(&from.store(), &row[wrong]);
+        let store = to.store().without_fsync();
+        let done = pull_from_store(&store, &from.store()).unwrap();
+        assert_eq!((done.copied, done.replaced), (wrong, 0));
+        assert_eq!(done.damaged.first, [oid(&row[wrong])]);
+        assert_eq!(done.unchecked.count, row.len() - wrong - 1);
+        for (at, record) in row.iter().enumerate() {
+            assert_eq!(store.has(oid(record)).unwrap(), at < wrong);
+        }
+    }
+}
+
+#[test]
+fn a_record_from_a_store_is_checked_with_a_key_that_is_only_here() {
+    let row = row_of_keys(200);
+    let (needs_newer, after_newer) = row_for_a_newer_version(200);
+    // What the other store has in place of the key.
+    for is_wrong_there in [false, true] {
+        let pull = |key: &Json, rest: &[Json], is_right_here: bool| {
+            let (from, to) = (Dir::new(), Dir::new());
+            for record in rest {
+                write_copy(&from.store(), record);
+            }
+            if is_wrong_there {
+                write_wrong_copy(&from.store(), key);
+            }
+            match is_right_here {
+                true => write_copy(&to.store(), key),
+                false => write_wrong_copy(&to.store(), key),
+            }
+            let store = to.store().without_fsync();
+            let done = pull_from_store(&store, &from.store()).unwrap();
+            let new = rest.iter().filter(|r| store.has(oid(r)).unwrap()).count();
+            assert_eq!((done.copied, done.replaced), (new, 0));
+            assert_eq!(store.get(oid(key)).is_ok(), is_right_here);
+            let is_told = is_wrong_there && !is_right_here;
+            assert_eq!(done.damaged.count, usize::from(is_told));
+            (new, done.unchecked.count, done.needs_newer.count)
+        };
+        let rest = &row[1..];
+        assert_eq!(pull(&row[0], rest, true), (rest.len(), 0, 0));
+        assert_eq!(pull(&row[0], rest, false), (0, rest.len(), 0));
+        let rest = &after_newer[..];
+        assert_eq!(pull(&needs_newer, rest, true), (0, 0, rest.len()));
+        assert_eq!(pull(&needs_newer, rest, false), (0, rest.len(), 0));
+    }
+    // One that needs a key that is replaced, by way of one that is only right here, comes after it.
+    for is_gone in [false, true] {
+        let (from, to) = (Dir::new(), Dir::new());
+        for (at, record) in row.iter().enumerate() {
+            match at {
+                100 if is_gone => {}
+                100 => write_wrong_copy(&from.store(), record),
+                _ => write_copy(&from.store(), record),
+            }
+            if at <= 100 {
+                write_copy(&to.store(), record);
+            }
+        }
+        write_wrong_copy(&to.store(), &row[0]);
+        let store = to.store().without_fsync();
+        let done = pull_from_store(&store, &from.store()).unwrap();
+        assert_eq!((done.copied, done.replaced), (row.len() - 101, 1));
+        assert!(done.unchecked.is_empty());
+        for record in &row {
+            assert_eq!(store.get(oid(record)).unwrap(), record.clone().into());
+        }
+    }
+    // One that the key did not sign is not right with it either.
+    let (from, to) = (Dir::new(), Dir::new());
+    write_wrong_copy(&from.store(), &row[1]);
+    write_copy(&to.store(), &row[0]);
+    let done = pull_from_store(&to.store(), &from.store()).unwrap();
+    assert_eq!((done.copied, done.unchecked.count), (0, 0));
+    assert_eq!(done.damaged.first, [oid(&row[1])]);
+}
+
 /// An object of each kind that somebody has to sign, or may: without a signature, with that of an
 /// unknown key, and with the right one.
 fn copies_of_each_kind(g: &Governed) -> Vec<[Json; 3]> {

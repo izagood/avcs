@@ -78,7 +78,7 @@ test("더 새 avcs 가 필요한 기록은 허브에서 받을 때마다 알리�
     for (const pulled of [2, 0]) {
       const ran = await avcs(["pull", url], dir);
       assert.equal(ran.out, `pulled ${pulled} object(s) from hub ${url}\n`);
-      assert.match(ran.err, /^avcs: 1 record\(s\) from the hub were not stored: it takes a newer avcs .* update avcs, then pull again\n$/);
+      assert.match(ran.err, /^avcs: 1 record\(s\) from the hub were not stored: it takes a newer avcs .* update avcs, then pull again; if this is the newest one already, ask an admin of the hub\n$/);
       assert.equal(ran.code, 0);
     }
     assert.deepEqual(asked.at(-1), [newer.oid]);
@@ -93,7 +93,7 @@ test("더 새 avcs 가 필요한 기록은 다른 저장소에서 받을 때도 
   for (const pulled of [/^pulled [1-9]\d* object\(s\)\n$/, /^pulled 0 object\(s\)\n$/]) {
     const ran = await avcs(["pull", from], to);
     assert.match(ran.out, pulled);
-    assert.match(ran.err, /^avcs: 1 record\(s\) in .* were not taken: it takes a newer avcs .* update avcs, then pull again\n$/);
+    assert.match(ran.err, /^avcs: 1 record\(s\) in .* were not taken: it takes a newer avcs .* update avcs, then pull again; if this is the newest one already, ask an admin of the hub that they came from\n$/);
     assert.equal(ran.code, 1);
   }
 });
