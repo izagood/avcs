@@ -1948,29 +1948,205 @@ fn a_long_row_of_records_is_taken_from_a_store_at_once() {
 }
 
 #[test]
-fn a_record_from_a_store_whose_key_is_wrong_here_is_told_of() {
+fn a_wrong_key_is_replaced_from_a_store_and_what_it_signed_is_taken() {
+    let key = generate_keypair().unwrap();
+    let first = server_key(None, &key);
+    let last = withdraw(&first, &key);
+    // Whether what the key signed is here already.
+    for is_here in [false, true] {
+        let (from, to) = (Dir::new(), Dir::new());
+        let (other, store) = (from.store(), to.store());
+        let all: Vec<Value> = vec![first.clone().into(), last.clone().into()];
+        other.put_many(&all).unwrap();
+        if is_here {
+            store.put_many(&all).unwrap();
+        }
+        write_wrong_copy(&store, &first);
+        // Opened anew, as what was right once is kept in mind.
+        let store = to.store();
+        assert!(store.get(oid(&last)).is_err());
+        let done = pull_from_store(&store, &other).unwrap();
+        assert_eq!(done.copied, usize::from(!is_here));
+        assert!(done.unchecked.is_empty() && done.damaged.is_empty());
+        for (store, record) in [(&store, &first), (&to.store(), &last)] {
+            assert_eq!(store.get(oid(record)).unwrap(), record.clone().into());
+        }
+        let done = pull_from_store(&store, &other).unwrap();
+        assert_eq!((done.copied, done.replaced), (0, 0));
+    }
+}
+
+#[test]
+fn a_long_row_of_records_is_right_again_after_its_first_key_is_replaced() {
+    let row = row_of_keys(300);
+    let (from, to) = (Dir::new(), Dir::new());
+    let (other, store) = (from.store().without_fsync(), to.store().without_fsync());
+    let all: Vec<Value> = row.iter().cloned().map(Value::from).collect();
+    other.put_many(&all).unwrap();
+    store.put_many(&all[..200]).unwrap();
+    write_wrong_copy(&store, &row[0]);
+    let done = pull_from_store(&to.store().without_fsync(), &other).unwrap();
+    assert_eq!(done.copied, all.len() - 200);
+    assert!(done.unchecked.is_empty() && done.damaged.is_empty());
+    let store = to.store();
+    for record in all {
+        let oid = record.str_field("oid").unwrap();
+        assert_eq!(store.get(oid).unwrap(), record);
+    }
+}
+
+#[test]
+fn a_key_that_is_wrong_in_both_stores_is_told_of() {
     let key = generate_keypair().unwrap();
     let first = server_key(None, &key);
     let last = withdraw(&first, &key);
     let (from, to) = (Dir::new(), Dir::new());
+    let all: Vec<Value> = vec![first.clone().into(), last.clone().into()];
+    from.store().put_many(&all).unwrap();
+    write_wrong_copy(&from.store(), &first);
+    write_wrong_copy(&to.store(), &first);
     let (other, store) = (from.store(), to.store());
-    other
-        .put_many(&[first.clone().into(), last.clone().into()])
-        .unwrap();
-    write_wrong_copy(&store, &first);
     let done = pull_from_store(&store, &other).unwrap();
-    assert_eq!(done.unchecked.first, [oid(&last)]);
-    assert!(done.copied == 0 && done.damaged.is_empty());
-    // A hub is asked for the right copy if it is said which one.
-    let fake = Fake::new(holding(vec![last.clone(), first.clone()]));
-    let options = PullOptions {
-        again: vec![oid(&first).to_owned()],
-        ..PullOptions::default()
-    };
-    let done = fake.hub(None).pull(&store, &options).unwrap();
-    assert_eq!((done.pulled, done.replaced), (1, 1));
-    assert!(done.unchecked.is_empty());
-    assert!(store.get(oid(&last)).is_ok());
+    assert_eq!((done.copied, done.replaced), (0, 0));
+    assert!(done.damaged.first.contains(&oid(&first).to_owned()));
+    assert!(store.get(oid(&first)).is_err() && !store.has(oid(&last)).unwrap());
+    // The right one here is not given up for it.
+    let dir = Dir::new();
+    dir.store().put_many(&all).unwrap();
+    let store = dir.store();
+    let done = pull_from_store(&store, &other).unwrap();
+    assert_eq!((done.copied, done.replaced), (0, 0));
+    for record in all {
+        let oid = record.str_field("oid").unwrap();
+        assert_eq!(dir.store().get(oid).unwrap(), record);
+    }
+}
+
+/// An object of each kind that somebody has to sign, or may: without a signature, with that of an
+/// unknown key, and with the right one.
+fn copies_of_each_kind(g: &Governed) -> Vec<[Json; 3]> {
+    let other = generate_keypair().unwrap();
+    let actor = json!({ "kind": "human", "id": "human:a" });
+    let op = operation("a", &blob("x"), json!({}));
+    let mut all: Vec<[Json; 3]> = [
+        op,
+        json!({ "type": "evidence", "producedBy": actor }),
+        json!({ "type": "decision", "decidedBy": actor }),
+        json!({ "type": "approval", "by": "human:a" }),
+        json!({ "type": "release", "signedBy": ["human:a"] }),
+        json!({ "type": "override", "by": "human:a" }),
+        json!({ "type": "promotion", "by": "human:a" }),
+        redaction(&blob("gone"), None),
+    ]
+    .map(|mut body| {
+        body.as_object_mut().unwrap().remove("oid");
+        [None, Some(&other), Some(&g.admin)]
+            .map(|key| object(body.clone(), key.map(|key| ("human:a", key))))
+    })
+    .into();
+    all.extend(older_copies(&g.admin));
+    let member = generate_keypair().unwrap();
+    all.push(
+        [None, Some(&other), Some(&g.root)]
+            .map(|root| membership("human:b", &member, "admin", root)),
+    );
+    all
+}
+
+#[test]
+fn a_store_gives_the_same_copies_as_a_hub() {
+    let g = Governed::new();
+    for copies in copies_of_each_kind(&g) {
+        let kind = copies[0]["type"].as_str().unwrap();
+        for (i, here) in copies.iter().enumerate() {
+            for (j, there) in copies.iter().enumerate() {
+                let what = format!("{kind}, {j} for {i}");
+                let dirs = [(); 3].map(|()| Dir::new());
+                let other = dirs[0].store().without_fsync();
+                let [store, from_hub] = [&dirs[1], &dirs[2]].map(|dir| {
+                    let store = g.store(dir).without_fsync();
+                    store.put(&g.member().into()).unwrap();
+                    store.put(&here.clone().into()).unwrap();
+                    store
+                });
+                for obj in [&g.member(), there] {
+                    other.put(&obj.clone().into()).unwrap();
+                }
+                let done = pull_from_store(&store, &other).unwrap();
+                let kept = store.get(oid(here)).unwrap();
+                match (i, j) {
+                    (2, _) => assert_eq!(kept, here.clone().into(), "{what}"),
+                    (_, 2) => assert_eq!(kept, there.clone().into(), "{what}"),
+                    _ => {}
+                }
+                let replaced = usize::from(kept != Value::from(here.clone()));
+                assert_eq!((done.copied, done.replaced), (0, replaced), "{what}");
+                assert!(done.damaged.is_empty() && done.unreadable.is_empty());
+
+                let fake = Fake::new(holding(vec![g.member(), there.clone()]));
+                let pulled = pull(&fake, &from_hub).unwrap();
+                assert_eq!(from_hub.get(oid(here)).unwrap(), kept, "{what}");
+                assert_eq!(pulled.replaced, done.replaced, "{what}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_better_copy_is_taken_from_a_store_together_with_who_signed_it() {
+    let g = Governed::new();
+    for [none, unknown, right] in copies_of_each_kind(&g) {
+        for (here, bare) in [(&none, false), (&unknown, false), (&unknown, true)] {
+            let (from, to) = (Dir::new(), Dir::new());
+            let (other, store) = (from.store().without_fsync(), g.store(&to).without_fsync());
+            if bare {
+                let member = membership("human:a", &g.admin, "admin", None);
+                store.put(&member.into()).unwrap();
+            }
+            store.put(&here.clone().into()).unwrap();
+            for obj in [&right, &g.member()] {
+                other.put(&obj.clone().into()).unwrap();
+            }
+            pull_from_store(&store, &other).unwrap();
+            assert_eq!(store.get(oid(&right)).unwrap(), right.clone().into());
+        }
+    }
+}
+
+#[test]
+fn what_needs_a_signature_stays_as_it_is_without_a_root() {
+    let g = Governed::new();
+    for copies in copies_of_each_kind(&g) {
+        if ["intent", "session"].contains(&copies[0]["type"].as_str().unwrap()) {
+            continue;
+        }
+        for (here, there) in [(0, 1), (0, 2), (1, 2), (2, 0), (2, 1)] {
+            let (from, to) = (Dir::new(), Dir::new());
+            let (other, store) = (from.store().without_fsync(), to.store().without_fsync());
+            store.put(&copies[here].clone().into()).unwrap();
+            other.put(&copies[there].clone().into()).unwrap();
+            assert_eq!(pull_from_store(&store, &other).unwrap().replaced, 0);
+            let kept = store.get(oid(&copies[here])).unwrap();
+            assert_eq!(kept, copies[here].clone().into());
+        }
+    }
+}
+
+#[test]
+fn a_better_copy_of_a_private_operation_stays_there() {
+    let g = Governed::new();
+    let other_key = generate_keypair().unwrap();
+    let mut op = operation("a", &blob("secret"), json!({ "private": true }));
+    op.as_object_mut().unwrap().remove("oid");
+    let [unknown, right] =
+        [&other_key, &g.admin].map(|key| object(op.clone(), Some(("human:a", key))));
+    let (from, to) = (Dir::new(), Dir::new());
+    let (other, store) = (from.store().without_fsync(), g.store(&to).without_fsync());
+    store.put(&g.member().into()).unwrap();
+    store.put(&unknown.clone().into()).unwrap();
+    other.put(&right.into()).unwrap();
+    assert_eq!(pull_from_store(&store, &other).unwrap().replaced, 0);
+    assert_eq!(store.get(oid(&unknown)).unwrap(), unknown.into());
 }
 
 /// A signer, and the key that its signatures are checked with.
@@ -2242,5 +2418,25 @@ fn a_hub_is_described_without_its_token() {
             "{text}"
         );
         assert!(text.contains("https://h/a/b"), "{text}");
+    }
+}
+
+#[test]
+fn a_redaction_that_an_admin_signed_is_taken_from_a_store_for_one_of_another_member() {
+    let g = Governed::new();
+    let key = generate_keypair().unwrap();
+    // The same person, with a key that does not go with the role of an admin.
+    let member = membership("human:a", &key, "proposer", Some(&g.root));
+    let weaker = redaction(&g.blob, Some(&key));
+    for (here, there) in [(&weaker, &g.redaction()), (&g.redaction(), &weaker)] {
+        let (from, to) = (Dir::new(), Dir::new());
+        let (other, store) = (from.store(), g.store(&to));
+        for obj in [&g.member(), &member, &g.blob, here] {
+            store.put(&obj.clone().into()).unwrap();
+        }
+        other.put(&there.clone().into()).unwrap();
+        pull_from_store(&store, &other).unwrap();
+        assert_eq!(store.get(oid(here)).unwrap(), g.redaction().into());
+        assert!(g.is_evicted(&store));
     }
 }

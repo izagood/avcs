@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use avcs_core::{CoreError, Value, assert_interop_safe, base64, compute_oid};
-use avcs_objects::{AnyObject, Operation};
+use avcs_objects::{AnyObject, Operation, RoleName};
 use avcs_reducer::keys_of;
 use avcs_store::lock::LockOptions;
 use avcs_store::membership::{Admins, Governance, Roster};
@@ -14,7 +14,7 @@ use serde_json::{Value as Json, json};
 
 use crate::client::{Does, LISTS, OBJECTS, Request, SMALL, is_too_much};
 use crate::oids::{Oids, is_oid, type_of};
-use crate::push::{arrange, keys_in_refs, places_of_keys, read, staying};
+use crate::push::{Staying, arrange, keys_in_refs, places_of_keys, read, staying};
 use crate::{Hub, HubError};
 
 /// How far each hub was read, by address. The reference implementation uses the same file.
@@ -343,6 +343,8 @@ pub fn apply_due(store: &ObjectStore) -> Result<(), StoreError> {
 pub struct Copied {
     /// How many objects are new here.
     pub copied: usize,
+    /// How many were here already, and now are a better copy.
+    pub replaced: usize,
     /// How many blobs belong only to private operations there, so they were not taken.
     pub private: usize,
     /// How many blobs were not taken because an operation there cannot be read; see
@@ -353,94 +355,189 @@ pub struct Copied {
     /// Records that were not taken because the one that it takes to check them is not here, such as
     /// the one with the key.
     pub unchecked: Listed<String>,
+    /// Objects whose copy here cannot be read and was not replaced; see
+    /// [`Put::unreadable`](avcs_store::Put::unreadable).
+    pub unreadable: Listed<String>,
     /// What came of the redactions in the store.
     pub redactions: Redactions,
 }
 
-/// Whether `other` may have a better copy of `oid`, which is in both stores, if that is an intent or
-/// a session. Storing it tells.
+/// Who is an admin of `store`, or `None` if a membership cannot be read.
+fn admins_of(store: &ObjectStore) -> Result<Option<Admins>, StoreError> {
+    match Admins::load(store) {
+        Err(StoreError::Corrupt { .. }) => Ok(None),
+        admins => admins.map(Some),
+    }
+}
+
+/// Of `held`, which are in both stores, those that decide which copies of the others count and do not
+/// count themselves as they are here: memberships without the signature of a root, and records that
+/// are not right.
+fn doubtful(store: &ObjectStore, held: &[String]) -> Result<Vec<String>, HubError> {
+    let mut doubtful = BTreeSet::new();
+    // All at once, as one can be needed for many.
+    for (oid, _) in store.not_right(held.iter())? {
+        doubtful.insert(oid);
+    }
+    // Without a root nobody can tell which copy is the better one.
+    let admins = match store.has_roots() {
+        true => admins_of(store)?,
+        false => return Ok(doubtful.into_iter().collect()),
+    };
+    match admins {
+        Some(admins) => {
+            let unverified: HashSet<String> = admins.unverified.into_iter().collect();
+            doubtful.extend(held.iter().filter(|o| unverified.contains(*o)).cloned());
+        }
+        None => {
+            let members = held.iter().filter(|oid| type_of(oid) == "membership");
+            doubtful.extend(members.cloned());
+        }
+    }
+    Ok(doubtful.into_iter().collect())
+}
+
+/// Whether `other` may have a better copy of `oid`, which is in both stores, by who signed it: the
+/// same that a hub is asked for again, see [`uncounted`]. Storing it tells.
 fn may_be_better(
     store: &ObjectStore,
     other: &ObjectStore,
     admins: Option<&Admins>,
     oid: &str,
 ) -> Result<bool, HubError> {
-    if !MAY_BE_SIGNED.contains(&type_of(oid)) {
+    let kind = type_of(oid);
+    let is_rooted = admins.is_some_and(|admins| admins.governance == Governance::Rooted);
+    let needs_one = kind == "redaction" || SIGNED.contains(&kind);
+    if !MAY_BE_SIGNED.contains(&kind) && !(needs_one && is_rooted) {
         return Ok(false);
     }
     let here = read(store, oid)?;
-    if let (Some(obj), Some(admins)) = (&here, admins)
-        && admins.is_settled(oid, obj)
+    if let (Some(here), Some(admins)) = (&here, admins)
+        && match kind {
+            "redaction" => admins.vouched(oid, here, &RoleName::Admin),
+            _ => admins.is_settled(oid, here),
+        }
     {
+        // So the other store is not read for most of them.
         return Ok(false);
     }
     let there = read(other, oid)?.filter(|obj| obj.get("sig").is_some());
     Ok(there.is_some() && there != here)
 }
 
-/// Get what `store` lacks from the store `other`, and the signatures of intents and sessions that are
-/// better there, then apply the redactions. Private operations stay
-/// there, with the content that nothing else names, and so do refs.
+/// Get what `store` lacks from the store `other`, and the copies that are better there, then apply
+/// the redactions. Which copy is the better one is told as for a [hub](Hub::pull), so give `store`
+/// its root keys first. Private operations stay there, with the content that nothing else names, and
+/// so do refs.
 pub fn pull_from_store(store: &ObjectStore, other: &ObjectStore) -> Result<Copied, HubError> {
-    let mut lacks = Vec::new();
-    let admins = match Admins::load(store) {
-        Err(StoreError::Corrupt { .. }) => None,
-        admins => Some(admins?),
-    };
+    let (mut lacks, mut held) = (Vec::new(), Vec::new());
     for oid in other.list_oids(None)? {
-        if !store.has(&oid)? || may_be_better(store, other, admins.as_ref(), &oid)? {
-            lacks.push(oid);
+        match store.has(&oid)? {
+            true if type_of(&oid) != "blob" => held.push(oid),
+            true => {}
+            false => lacks.push(oid),
         }
     }
-    let staying = staying(other, &lacks)?;
-    lacks.retain(|oid| !staying.has(oid));
-    // So each part has all that it takes to check it, or that is here already.
-    arrange(other, &mut lacks)?;
     store.write_aux(DUE, b"")?;
-    let mut copied = 0;
-    let (mut damaged, mut unchecked) = (Listed::default(), Listed::default());
-    for part in lacks.chunks(128) {
-        let mut good = Vec::with_capacity(part.len());
-        for oid in part {
-            let object = read(other, oid)?;
-            match object.as_ref().map(identify) {
-                Some(Is::Object(actual)) if actual == *oid => good.extend(object),
-                // Only the mark of its eviction is there.
-                Some(Is::Evicted(_)) => {}
-                _ => damaged.push(oid.clone()),
-            }
+    lacks.extend(doubtful(store, &held)?);
+    let mut copying = Copying {
+        store,
+        other,
+        copied: 0,
+        replaced: 0,
+        damaged: Listed::default(),
+        unchecked: Listed::default(),
+        unreadable: Listed::default(),
+    };
+    let staying = copying.take(lacks)?;
+    // Only now it is known who the members are.
+    let admins = admins_of(store)?;
+    let mut better = Vec::new();
+    for oid in held {
+        if may_be_better(store, other, admins.as_ref(), &oid)? {
+            better.push(oid);
         }
-        let mut index = Vec::new();
-        for (obj, put) in good.iter().zip(store.put_many(&good)?) {
-            match put.refused {
-                None => {}
-                Some(Refusal::Missing(_)) => {
-                    unchecked.push(put.oid);
-                    continue;
-                }
-                Some(Refusal::Wrong(_) | Refusal::Newer(_)) => {
-                    damaged.push(put.oid);
-                    continue;
-                }
-            }
-            copied += usize::from(!put.existed);
-            if !put.existed && type_of(&put.oid) == "operation" {
-                index.extend(keys(obj).into_iter().map(|key| (key, put.oid.clone())));
-            }
-        }
-        store.append_entity_index_many(&index)?;
     }
+    copying.take(better)?;
     let redactions = apply_redactions(store).map_err(HubError::Redactions)?;
     settled(store, &redactions)?;
     let private = staying.private.iter();
     Ok(Copied {
-        copied,
+        copied: copying.copied,
+        replaced: copying.replaced,
         private: private.filter(|oid| type_of(oid) == "blob").count(),
         unclear: staying.unclear.len(),
-        damaged,
-        unchecked,
+        damaged: copying.damaged,
+        unchecked: copying.unchecked,
+        unreadable: copying.unreadable,
         redactions,
     })
+}
+
+/// Takes objects from one store to another.
+struct Copying<'a> {
+    store: &'a ObjectStore,
+    other: &'a ObjectStore,
+    copied: usize,
+    replaced: usize,
+    damaged: Listed<String>,
+    unchecked: Listed<String>,
+    unreadable: Listed<String>,
+}
+
+impl Copying<'_> {
+    /// Store the copies that the other store has of `oids`, without those that stay there. Returns
+    /// which these are.
+    fn take(&mut self, mut oids: Vec<String>) -> Result<Staying, HubError> {
+        let staying = staying(self.other, &oids)?;
+        oids.retain(|oid| !staying.has(oid));
+        if oids.is_empty() {
+            return Ok(staying);
+        }
+        // So each part has all that it takes to check it, or that is here already.
+        arrange(self.other, &mut oids)?;
+        for part in oids.chunks(128) {
+            self.take_part(part)?;
+        }
+        Ok(staying)
+    }
+
+    fn take_part(&mut self, part: &[String]) -> Result<(), HubError> {
+        let mut good = Vec::with_capacity(part.len());
+        for oid in part {
+            let object = read(self.other, oid)?;
+            match object.as_ref().map(identify) {
+                Some(Is::Object(actual)) if actual == *oid => good.extend(object),
+                // Only the mark of its eviction is there.
+                Some(Is::Evicted(_)) => {}
+                _ => self.damaged.push(oid.clone()),
+            }
+        }
+        let mut index = Vec::new();
+        for (obj, put) in good.iter().zip(self.store.put_many(&good)?) {
+            match put.refused {
+                None => {}
+                Some(Refusal::Missing(_)) => {
+                    self.unchecked.push(put.oid);
+                    continue;
+                }
+                Some(Refusal::Wrong(_) | Refusal::Newer(_)) => {
+                    self.damaged.push(put.oid);
+                    continue;
+                }
+            }
+            if put.unreadable {
+                self.unreadable.push(put.oid);
+                continue;
+            }
+            self.replaced += usize::from(put.replaced);
+            self.copied += usize::from(!put.existed);
+            if !put.existed && type_of(&put.oid) == "operation" {
+                index.extend(keys(obj).into_iter().map(|key| (key, put.oid.clone())));
+            }
+        }
+        Ok(self.store.append_entity_index_many(&index)?)
+    }
 }
 
 /// The names of the landed workspaces. If they cannot be read that is an error and no empty set,

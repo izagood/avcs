@@ -356,7 +356,8 @@ impl ObjectStore {
     }
 
     /// Those of `oids` that are records of which every copy that can be read is not right, and why.
-    pub(crate) fn not_right<'o>(
+    /// Other objects, and records of which no copy can be read, are not among them.
+    pub fn not_right<'o>(
         &self,
         oids: impl Iterator<Item = &'o String>,
     ) -> Result<Vec<(String, Refusal)>, StoreError> {
