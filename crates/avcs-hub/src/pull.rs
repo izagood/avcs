@@ -84,6 +84,11 @@ pub struct Pulled {
     /// Objects that are not what their oid stands for, or that this implementation cannot read.
     /// They are not stored, and are asked for again the next time.
     pub unusable: Listed<String>,
+    /// Records that were not stored because it takes a newer version of avcs to check them, or a
+    /// record that they are checked with. Nothing is known to be wrong with them, and nothing that
+    /// they are right. They are asked for again the next time, so **tell the user** to update avcs
+    /// and pull again.
+    pub needs_newer: Listed<String>,
     /// Records that were not stored because the one that it takes to check them is not here, such as
     /// the one with the key. They are asked for again the next time.
     pub unchecked: Listed<String>,
@@ -195,18 +200,23 @@ impl Hub {
         let Fetch {
             mut came, waiting, ..
         } = fetch;
-        came.missing = lacking
-            .into_iter()
-            .filter(|oid| !came.is_unusable.contains(oid) && !waiting.contains_key(oid))
-            .collect();
+        let waiting = waiting.into_iter().map(|(oid, waits)| (oid, waits.key));
+        let waiting = without_newer(waiting.collect(), &mut came.needs_newer);
+        let is_told = |oid: &String| {
+            came.is_unusable.contains(oid)
+                || came.needs_newer.contains(oid)
+                || waiting.contains_key(oid)
+        };
+        let missing = lacking.into_iter().filter(|oid| !is_told(oid)).collect();
         Ok(Pulled {
             pulled: came.pulled,
             replaced: came.replaced,
             max_lamport: came.max_lamport,
             withheld: came.withheld.into_iter().collect(),
             unusable: came.is_unusable.into_iter().collect(),
+            needs_newer: came.needs_newer.into_iter().collect(),
             unchecked: waiting.into_keys().collect(),
-            missing: came.missing,
+            missing,
             unreadable: came.unreadable,
             redactions,
         })
@@ -352,6 +362,9 @@ pub struct Copied {
     pub unclear: usize,
     /// Objects that cannot be read there or are not what their oid stands for.
     pub damaged: Listed<String>,
+    /// Records that were not taken because it takes a newer version of avcs to check them, or a
+    /// record that they are checked with. With that version, pull again.
+    pub needs_newer: Listed<String>,
     /// Records that were not taken because the one that it takes to check them is not here, such as
     /// the one with the key.
     pub unchecked: Listed<String>,
@@ -446,7 +459,8 @@ pub fn pull_from_store(store: &ObjectStore, other: &ObjectStore) -> Result<Copie
         copied: 0,
         replaced: 0,
         damaged: Listed::default(),
-        unchecked: Listed::default(),
+        needs_newer: BTreeSet::new(),
+        waiting: BTreeMap::new(),
         unreadable: Listed::default(),
     };
     let staying = copying.take(lacks)?;
@@ -461,6 +475,7 @@ pub fn pull_from_store(store: &ObjectStore, other: &ObjectStore) -> Result<Copie
     copying.take(better)?;
     let redactions = apply_redactions(store).map_err(HubError::Redactions)?;
     settled(store, &redactions)?;
+    let unchecked = without_newer(copying.waiting, &mut copying.needs_newer);
     let private = staying.private.iter();
     Ok(Copied {
         copied: copying.copied,
@@ -468,10 +483,36 @@ pub fn pull_from_store(store: &ObjectStore, other: &ObjectStore) -> Result<Copie
         private: private.filter(|oid| type_of(oid) == "blob").count(),
         unclear: staying.unclear.len(),
         damaged: copying.damaged,
-        unchecked: copying.unchecked,
+        needs_newer: copying.needs_newer.into_iter().collect(),
+        unchecked: unchecked.into_keys().collect(),
         unreadable: copying.unreadable,
         redactions,
     })
+}
+
+/// Move to `needs_newer` those of `waiting` that wait for one of these, itself or by way of others.
+/// Each is given with the record that it waits for. Returns the rest.
+///
+/// A record that comes together with the one that it needs is told to need a newer version, too. So
+/// this makes it the same for one that comes later.
+fn without_newer(
+    mut waiting: BTreeMap<String, String>,
+    needs_newer: &mut BTreeSet<String>,
+) -> BTreeMap<String, String> {
+    let mut waiters: HashMap<String, Vec<String>> = HashMap::new();
+    for (oid, key) in &waiting {
+        waiters.entry(key.clone()).or_default().push(oid.clone());
+    }
+    let mut keys: Vec<String> = needs_newer.iter().cloned().collect();
+    while let Some(key) = keys.pop() {
+        // Each waits for one, so none is found twice.
+        for oid in waiters.remove(&key).unwrap_or_default() {
+            waiting.remove(&oid);
+            needs_newer.insert(oid.clone());
+            keys.push(oid);
+        }
+    }
+    waiting
 }
 
 /// Takes objects from one store to another.
@@ -481,7 +522,9 @@ struct Copying<'a> {
     copied: usize,
     replaced: usize,
     damaged: Listed<String>,
-    unchecked: Listed<String>,
+    needs_newer: BTreeSet<String>,
+    /// The records that could not be checked, each with the one that was found to be missing.
+    waiting: BTreeMap<String, String>,
     unreadable: Listed<String>,
 }
 
@@ -517,11 +560,15 @@ impl Copying<'_> {
         for (obj, put) in good.iter().zip(self.store.put_many(&good)?) {
             match put.refused {
                 None => {}
-                Some(Refusal::Missing(_)) => {
-                    self.unchecked.push(put.oid);
+                Some(Refusal::Missing(key)) => {
+                    self.waiting.insert(put.oid, key);
                     continue;
                 }
-                Some(Refusal::Wrong(_) | Refusal::Newer(_)) => {
+                Some(Refusal::Newer(_)) => {
+                    self.needs_newer.insert(put.oid);
+                    continue;
+                }
+                Some(Refusal::Wrong(_)) => {
                     self.damaged.push(put.oid);
                     continue;
                 }
@@ -670,7 +717,7 @@ struct Came {
     max_lamport: i64,
     withheld: BTreeSet<String>,
     is_unusable: BTreeSet<String>,
-    missing: Listed<String>,
+    needs_newer: BTreeSet<String>,
     unreadable: Listed<String>,
 }
 
@@ -964,8 +1011,15 @@ impl<'a> Fetch<'a> {
                     self.waiting.insert(put.oid.clone(), Waits { key, needs });
                     continue;
                 }
+                // Once the cursor is past it the hub does not name it again, but a newer version is
+                // to get it.
+                Some(Refusal::Newer(_)) => {
+                    self.lacking.insert(put.oid.clone());
+                    self.came.needs_newer.insert(put.oid.clone());
+                    continue;
+                }
                 // Not what its name says, as far as can be told here.
-                Some(Refusal::Wrong(_) | Refusal::Newer(_)) => {
+                Some(Refusal::Wrong(_)) => {
                     self.lacking.insert(put.oid.clone());
                     self.came.is_unusable.insert(put.oid.clone());
                     continue;

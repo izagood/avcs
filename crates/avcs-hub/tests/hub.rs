@@ -1530,12 +1530,17 @@ fn row_of_keys(n: usize) -> Vec<Json> {
 /// Put a copy of `record` with a wrong signature in its place, as earlier versions stored it,
 /// without a look.
 fn write_wrong_copy(store: &ObjectStore, record: &Json) {
-    let mut wrong = Value::from(record.clone()).as_obj().unwrap().clone();
-    wrong.insert("sig".into(), "x".into());
+    let mut wrong = record.clone();
+    wrong["sig"] = json!("x");
+    write_copy(store, &wrong);
+}
+
+/// Put `record` in its place without a look.
+fn write_copy(store: &ObjectStore, record: &Json) {
     let hex = oid(record).rsplit_once('_').unwrap().1;
     let shard = store.root().join("objects").join(&hex[..2]);
     std::fs::create_dir_all(&shard).unwrap();
-    let raw = avcs_core::encode_cbor(&Value::Obj(wrong)).unwrap();
+    let raw = avcs_core::encode_cbor(&record.clone().into()).unwrap();
     std::fs::write(shard.join(format!("{}.json", oid(record))), raw).unwrap();
 }
 
@@ -1908,6 +1913,111 @@ fn a_record_whose_key_does_not_come_is_asked_for_again() {
     let done = pull(&fake, &store).unwrap();
     assert_eq!((done.pulled, done.unchecked.count), (rest.len(), 0));
     assert_eq!(pending(), None);
+}
+
+/// A key of a server that needs a newer version but is signed right, so it is stored, and `n`
+/// records after it, each of which needs the one before it. Only a newer version can check those.
+fn row_for_a_newer_version(n: usize) -> (Json, Vec<Json>) {
+    let key = generate_keypair().unwrap();
+    let mut first = server_key(None, &key);
+    first["must"] = json!(["x"]);
+    let first = signed_record(first, &key);
+    let mut rest = vec![server_key(Some(&first), &key)];
+    while rest.len() < n {
+        rest.push(server_key(rest.last(), &key));
+    }
+    (first, rest)
+}
+
+fn sorted_oids(objects: &[Json]) -> Vec<String> {
+    let mut oids: Vec<String> = objects.iter().map(|o| oid(o).to_owned()).collect();
+    oids.sort();
+    oids
+}
+
+#[test]
+fn what_needs_a_newer_version_is_told_of_and_asked_for_again_from_a_hub() {
+    let (first, rest) = row_for_a_newer_version(3);
+    let all = [vec![first.clone()], rest.clone()].concat();
+    // However many come at once, and in either order.
+    for at_once in [1, 2, 512] {
+        for backwards in [false, true] {
+            let mut all = all.clone();
+            if backwards {
+                all.reverse();
+            }
+            let base = holding(all.clone());
+            // After the first time the hub names nothing, as nothing is new there.
+            let fake = Fake::new(move |asked| match asked.path.as_str() {
+                "/sync?since=4" => ok(json!({ "oids": [], "cursor": 4 })),
+                _ => base(asked),
+            });
+            let dir = Dir::new();
+            let options = PullOptions {
+                at_once,
+                ..PullOptions::default()
+            };
+            for pulled in [1, 0, 0] {
+                let before = fetched(&fake).len();
+                let store = dir.store();
+                let done = fake.hub(None).pull(&store, &options).unwrap();
+                assert_eq!(done.pulled, pulled);
+                assert_eq!(done.needs_newer.first, sorted_oids(&rest), "{at_once}");
+                assert!(done.unusable.is_empty() && done.unchecked.is_empty());
+                assert!(done.missing.is_empty());
+                assert_eq!(cursors(&store).unwrap().as_object().unwrap().len(), 1);
+                let asked = fetched(&fake).split_off(before).concat();
+                assert!(rest.iter().all(|r| asked.iter().any(|o| o == oid(r))));
+            }
+        }
+    }
+}
+
+#[test]
+fn what_needs_a_newer_version_is_told_of_when_it_is_in_another_store() {
+    let (first, rest) = row_for_a_newer_version(150);
+    let (from, to) = (Dir::new(), Dir::new());
+    from.store().put(&first.clone().into()).unwrap();
+    for record in &rest {
+        write_copy(&from.store(), record);
+    }
+    // These are more than are taken at once, so some come after what they need.
+    let (other, store) = (from.store(), to.store().without_fsync());
+    for copied in [1, 0] {
+        let done = pull_from_store(&store, &other).unwrap();
+        assert_eq!((done.copied, done.replaced), (copied, 0));
+        assert_eq!(done.needs_newer.count, rest.len());
+        assert!(done.damaged.is_empty() && done.unchecked.is_empty());
+    }
+}
+
+#[test]
+fn what_is_wrong_or_waits_is_not_said_to_need_a_newer_version() {
+    let key = generate_keypair().unwrap();
+    let first = server_key(None, &key);
+    let mut wrong = server_key(Some(&first), &key);
+    // It names something that is not known here, but the key is, and did not sign it.
+    wrong["must"] = json!(["x"]);
+    let wrong = signed_record(wrong, &generate_keypair().unwrap());
+    let waits = row_of_keys(2).split_off(1);
+    let all = [vec![first.clone(), wrong.clone()], waits.clone()].concat();
+    let dir = Dir::new();
+    let done = pull(&Fake::new(holding(all.clone())), &dir.store()).unwrap();
+    assert_eq!((done.pulled, done.needs_newer.count), (1, 0));
+    assert_eq!(done.unusable.first, [oid(&wrong)]);
+    assert_eq!(done.unchecked.first, sorted_oids(&waits));
+
+    let (from, to) = (Dir::new(), Dir::new());
+    for record in &all {
+        write_copy(&from.store(), record);
+    }
+    let done = pull_from_store(&to.store(), &from.store()).unwrap();
+    assert_eq!((done.copied, done.needs_newer.count), (1, 0));
+    assert_eq!(done.damaged.count + done.unchecked.count, all.len() - 1);
+    // What is right needs nothing.
+    let right: Vec<Json> = row_of_keys(5);
+    let done = pull(&Fake::new(holding(right.clone())), &Dir::new().store()).unwrap();
+    assert_eq!((done.pulled, done.needs_newer.count), (right.len(), 0));
 }
 
 #[test]

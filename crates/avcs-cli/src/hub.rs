@@ -153,7 +153,11 @@ pub fn pull_with(
         ),
         (
             &done.unusable,
-            "object(s) from the hub are not what their name says, or are not known to this version, and were not stored",
+            "object(s) from the hub are not what their name says, or cannot be read by this version, and were not stored",
+        ),
+        (
+            &done.needs_newer,
+            "record(s) from the hub were not stored: it takes a newer avcs to check them — update avcs, then pull again",
         ),
         (
             &done.unchecked,
@@ -270,6 +274,13 @@ pub fn pull(args: &Args, output: &mut Output) -> Result<(), CliError> {
         ));
         output.failed = true;
     }
+    if !done.needs_newer.is_empty() {
+        output.note(format!(
+            "{} record(s) in {from} were not taken: it takes a newer avcs to check them — update avcs, then pull again",
+            done.needs_newer.count
+        ));
+        output.failed = true;
+    }
     if !done.unchecked.is_empty() {
         output.note(format!(
             "{} record(s) in {from} were not taken: what it takes to check them is not here",
@@ -286,7 +297,11 @@ pub fn pull(args: &Args, output: &mut Output) -> Result<(), CliError> {
     }
     tell_applied(&done.redactions, output);
     tell_no_root(&store, output)?;
-    output.say(format!("pulled {} object(s)", done.copied));
+    let replaced = match done.replaced {
+        0 => String::new(),
+        n => format!(", replaced {n} with a better copy"),
+    };
+    output.say(format!("pulled {} object(s){replaced}", done.copied));
     Ok(())
 }
 
