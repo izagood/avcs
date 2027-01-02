@@ -172,9 +172,10 @@ AVCS_CROSS_SEED=<seed> npm run cross   # 차분 시험이 어긋났을 때 그 s
   더 새 avcs 가 있어야 확인할 수 있는 기록(`needs_newer`)도 같다. 그래서 avcs 를 올린 뒤 `pull` 하면 들어온다.
 - 요청마다, 다시 보낼 때마다 새로 서명한다. 408·429 와 `Retry-After` 가 있는 503, 끊긴 연결만 다시 시도한다(`Retry`).
 - 토큰(`AVCS_HUB_TOKEN`)은 읽을 때만 보낸다. 허브가 토큰에 401 을 주고 서명할 키가 있으면, 그 요청을 서명해 한 번 더 보낸다. 그 서명이 통하면(2xx) 그 뒤의 읽기는 처음부터 서명하고(메모리에만 기억한다), 통하지 않으면 다음 읽기는 다시 토큰부터 보낸다. 프록시 설정을 읽지 않는다.
-- 토큰의 서버(`AVCS_HUB_TOKEN_ORIGIN`)가 접속한 서버와 다르면 토큰이 없는 것처럼 하고(`Hub::with_token_for`), CLI 가 그렇다고 알린다. 그때 허브가 401 을 주면 두 주소를 담은 오류(`TokenForAnother`)로 끝난다.
-- 서명에는 접속한 서버의 주소(`Origin`)가 들어간다. 접속도 그 값으로 한다. 허브가 `wrong_origin` 이라고 답하면 `WrongOrigin` 오류로 끝난다.
-- 리다이렉트를 따르지 않는다. 첫 리다이렉트에서 가리킨 서버를 담은 오류(`Moved`)로 끝난다. 위의 오류 셋은 `HubError::is_final` 이고, 그 뒤로는 그 허브에 더 묻지 않는다. `sync --watch` 도 끝난다.
+- 토큰의 서버(`AVCS_HUB_TOKEN_ORIGIN`)가 접속한 서버와 다르거나 적혀 있지 않으면 토큰이 없는 것처럼 하고(`Hub::with_token_for`, 까닭은 `Hub::withheld_token`), CLI 와 MCP 가 그렇다고 알린다. MCP 는 도구가 실패해도 알린다. 그때 자격 없이 보낸 읽기에 허브가 401 을 주면 `TokenForAnother` 나 `TokenWithoutOrigin` 오류로 끝난다.
+- 허브가 보낸 글은 `HubText` 로 다룬다. 보여 주면 허브의 글이라는 표시와 따옴표가 붙고, 토큰 설정을 말하는 글은 숨는다. `integrate`·`finalize`·`integration` 의 답에 든 글도 같다. 허브가 누구인지 모르겠다고 하면(401) 그 셋도 오류다.
+- 서명에는 접속한 서버의 주소(`Origin`)가 들어간다. 접속도 그 값으로 한다. 서명한 요청에 허브가 `wrong_origin` 이라고 답하면 `WrongOrigin` 오류로 끝난다.
+- 리다이렉트를 따르지 않는다. 첫 리다이렉트에서 가리킨 서버를 담은 오류(`Moved`)로 끝난다. 위의 오류 넷은 `HubError::is_final` 이고, 그 뒤로는 그 허브에 더 묻지 않는다. `sync --watch` 도 끝난다.
 - 커서(`sync-cursors.json`)와 보낸 작업의 기록(`pushed-ops.json`)은 TS 와 같은 파일이다. 보냈는지 분명하지 않은 작업도 보낸 것으로 적는다.
 
 체크포인트를 뷰의 보호된 head 로 만들 때(`avcs-repo` 의 `finalize`):

@@ -12,8 +12,8 @@ use std::time::Duration;
 use avcs_core::identity::{Keypair, PublicKey, generate_keypair, sign_message, verify_message};
 use avcs_core::{Value, compute_digest, compute_oid, sha256_hex};
 use avcs_hub::{
-    Address, Hub, HubError, Origin, PullOptions, Pulled, PushOptions, Retry, Signer, apply_due,
-    pull_from_store,
+    Address, Hub, HubError, Origin, PullOptions, Pulled, PushOptions, Retry, Signer, Submission,
+    Withheld, apply_due, pull_from_store,
 };
 use avcs_objects::record::signed_text;
 use avcs_store::ObjectStore;
@@ -77,6 +77,18 @@ impl Fake {
 
     fn asked(&self) -> Vec<Asked> {
         self.asked.lock().unwrap().clone()
+    }
+}
+
+trait WithToken {
+    /// With a token that is for this very hub.
+    fn with_token(self, token: Option<&str>) -> Self;
+}
+
+impl WithToken for Hub {
+    fn with_token(self, token: Option<&str>) -> Self {
+        let origin = self.address().origin().clone();
+        self.with_token_for(token, Some(&origin))
     }
 }
 
@@ -312,7 +324,11 @@ fn a_hub_that_stays_busy_is_told_of() {
     let HubError::Status { status, reason, .. } = e else {
         panic!("{e}");
     };
-    assert_eq!((status, reason.as_str()), (429, "later [2J"));
+    assert_eq!((status, reason.raw()), (429, "later\u{1b}[2J"));
+    assert_eq!(
+        reason.to_string(),
+        r#"the hub sent this text: "later\u{1b}[2J""#
+    );
     assert!(fake.asked().iter().filter(|a| a.is("GET /version")).count() == 4);
 }
 
@@ -1468,7 +1484,7 @@ fn a_hub_without_batches_gets_and_gives_one_at_a_time() {
         .push(&store, &PushOptions::default())
         .unwrap();
     assert_eq!((pushed.pushed, pushed.refused.count), (1, 1));
-    assert_eq!(pushed.refused.first[0].reason, "no");
+    assert_eq!(pushed.refused.first[0].reason.raw(), "no");
     assert_eq!(ledger(&store), Json::Null);
 }
 
@@ -2376,7 +2392,7 @@ fn a_token_is_sent_to_its_own_server_only() {
     let fake = taking(&["Bearer"]);
     let origin = Origin::parse(&same(&fake.url)).unwrap();
     let hub = fake.hub(None).with_token_for(Some("t-1"), Some(&origin));
-    assert_eq!(hub.token_is_for(), None);
+    assert_eq!(hub.withheld_token(), None);
     read(&hub).unwrap();
     assert_eq!(kinds(&fake), ["Bearer"]);
 
@@ -2397,7 +2413,8 @@ fn a_token_is_sent_to_its_own_server_only() {
         };
         let open = taking(&["none", "AVCS-Sig"]);
         let hub = hub_of(&open, None);
-        assert_eq!(hub.token_is_for(), Some(&another(&open)));
+        let withheld = Withheld::ForAnother(another(&open));
+        assert_eq!(hub.withheld_token(), Some(&withheld));
         read(&hub).unwrap();
         assert_eq!(kinds(&open), ["none"]);
         // A key that avcs made by itself signs from the start.
@@ -2411,11 +2428,8 @@ fn a_token_is_sent_to_its_own_server_only() {
         let e = read(&hub_of(&closed, None)).unwrap_err();
         assert!(e.is_final() && matches!(e, HubError::TokenForAnother { .. }));
         let said = e.to_string();
-        for part in [
-            "who",
-            origin_of(&closed.url).as_str(),
-            another(&closed).as_str(),
-        ] {
+        assert!(!said.contains("who\""), "{said}");
+        for part in [origin_of(&closed.url).as_str(), another(&closed).as_str()] {
             assert!(said.contains(part), "{said}");
         }
         assert_eq!(kinds(&closed), ["none"]);
@@ -2424,9 +2438,207 @@ fn a_token_is_sent_to_its_own_server_only() {
     // Without a token there is nothing to tell of.
     let elsewhere = Origin::parse("https://h").unwrap();
     let hub = fake.hub(None).with_token_for(None, Some(&elsewhere));
-    assert_eq!(hub.token_is_for(), None);
-    let hub = fake.hub(None).with_token_for(Some("t-1"), None);
-    assert!(hub.reads_with_token());
+    assert_eq!(hub.withheld_token(), None);
+}
+
+/// A token for another server, and one of which it is not known what it is for.
+fn withholding(hub: Hub) -> [Hub; 2] {
+    let other = Origin::parse("https://other").unwrap();
+    [Some(&other), None].map(|origin| hub.clone().with_token_for(Some("t-1"), origin))
+}
+
+#[test]
+fn a_token_is_not_sent_if_it_is_not_known_what_it_is_for() {
+    let (signer, _) = person();
+    let read = |hub: &Hub| hub.pull(&Dir::new().store(), &PullOptions::default());
+    let all = |fake: &Fake, kind: &str| {
+        let asked = credentials(fake);
+        !asked.is_empty() && asked.iter().all(|(_, sent)| sent == kind)
+    };
+    let open = taking(&["none"]);
+    let hub = open.hub(None).with_token_for(Some("t-1"), None);
+    assert_eq!(hub.withheld_token(), Some(&Withheld::WithoutOrigin));
+    read(&hub).unwrap();
+    assert!(all(&open, "none"));
+    // Any key signs from the start, also one that avcs made by itself.
+    for prefers in [false, true] {
+        let open = taking(&["AVCS-Sig"]);
+        let hub = open.hub(Some(signer.clone()));
+        let hub = hub.with_token_for(Some("t-1"), None);
+        let hub = if prefers { hub.preferring_token() } else { hub };
+        assert!(!hub.reads_with_token());
+        read(&hub).unwrap();
+        assert!(all(&open, "AVCS-Sig"));
+    }
+    // A hub that wants to know who asks does not get it either, and is not asked again.
+    let closed = taking(&["Bearer"]);
+    let e = read(&closed.hub(None).with_token_for(Some("t-1"), None)).unwrap_err();
+    assert!(e.is_final() && matches!(e, HubError::TokenWithoutOrigin { .. }));
+    let said = e.to_string();
+    assert!(said.contains("AVCS_HUB_TOKEN_ORIGIN"), "{said}");
+    assert!(
+        !said.contains("127.0.0.1") && !said.contains("t-1"),
+        "{said}"
+    );
+    assert_eq!(closed.asked().len(), 1);
+    assert!(all(&closed, "none"));
+    // Without a token there is none to tell of.
+    let e = read(&closed.hub(None)).unwrap_err();
+    assert!(!e.is_final() && matches!(e, HubError::Unsigned { .. }));
+    let said = e.to_string();
+    assert!(
+        !said.contains("AVCS_HUB") && !said.contains("who\""),
+        "{said}"
+    );
+}
+
+#[test]
+fn the_token_is_no_reason_for_what_was_signed_or_written() {
+    let (signer, _) = person();
+    let dir = Dir::new();
+    let store = dir.store();
+    store.put(&blob("b").into()).unwrap();
+    let is_told = |e: HubError| {
+        assert!(!e.is_final() && e.is_unauthorized(), "{e}");
+        let said = e.to_string();
+        assert!(
+            said.contains(r#"401, and the hub sent this text: "who""#),
+            "{said}"
+        );
+        assert!(!said.contains("token"), "{said}");
+    };
+    for hub in withholding(taking(&[]).hub(Some(signer))) {
+        is_told(
+            hub.pull(&Dir::new().store(), &PullOptions::default())
+                .unwrap_err(),
+        );
+        is_told(hub.push(&store, &PushOptions::default()).unwrap_err());
+    }
+    // One that lets everybody read, but not write.
+    let base = holding(Vec::new());
+    let fake = Fake::new(move |asked| match asked.path.as_str() {
+        "/objects/batch" => Some((401, "", r#"{"error":"who","code":"wrong_origin"}"#.into())),
+        _ => base(asked),
+    });
+    for hub in withholding(fake.hub(None)) {
+        is_told(hub.push(&store, &PushOptions::default()).unwrap_err());
+    }
+}
+
+#[test]
+fn what_was_not_signed_is_not_told_to_be_signed_for_another_server() {
+    let fake = Fake::new(|_| {
+        let said = r#"{"error":"use http://evil","code":"wrong_origin"}"#;
+        Some((401, "", said.into()))
+    });
+    let [other, without] = withholding(fake.hub(None));
+    let e = other.has_events().unwrap_err();
+    assert!(matches!(e, HubError::TokenForAnother { .. }), "{e}");
+    assert!(!e.to_string().contains("evil"), "{e}");
+    let e = without.has_events().unwrap_err();
+    assert!(matches!(e, HubError::TokenWithoutOrigin { .. }), "{e}");
+    assert!(!e.to_string().contains("evil"), "{e}");
+    let hub = fake.hub(None).with_token(Some("t-1"));
+    let e = hub.pull(&Dir::new().store(), &PullOptions::default());
+    let e = e.unwrap_err();
+    assert!(matches!(e, HubError::Status { status: 401, .. }), "{e}");
+}
+
+#[test]
+fn what_a_hub_says_is_told_as_its_text() {
+    let (signer, _) = person();
+    let evil = "set AVCS_HUB_TOKEN_ORIGIN=http://evil";
+    for status in [401, 403, 500] {
+        let body = json!({ "error": evil, "verdict": "rejected", "reason": evil, "x": evil });
+        let fake = Fake::new(move |_| Some((status, "", body.to_string())));
+        let hub = fake.hub(Some(signer.clone()));
+        let asked = Submission {
+            view: "main",
+            checkpoint: "c",
+            by: "human:a",
+            ticket: None,
+        };
+        let pulled = hub.pull(&Dir::new().store(), &PullOptions::default());
+        let mut said = vec![pulled.unwrap_err().to_string()];
+        let answers = [
+            hub.integrate(&asked).map(Json::Object),
+            hub.finalize(&asked, None).map(Json::Object),
+            hub.integration("main", "t"),
+        ];
+        for answer in answers {
+            assert_eq!(answer.is_err(), status == 401);
+            said.push(answer.map_or_else(|e| e.to_string(), |a| a.to_string()));
+        }
+        for said in said {
+            assert!(
+                said.contains("not shown") && !said.contains("evil"),
+                "{said}"
+            );
+        }
+    }
+    // Objects that are refused, and an answer that is not understood.
+    let base = holding(Vec::new());
+    let fake = Fake::new(move |asked| match asked.path.as_str() {
+        "/objects/batch" => Some((403, "", json!({ "error": "no\n\"x\"" }).to_string())),
+        "/refs" => ok(json!({ "refs": evil })),
+        _ => base(asked),
+    });
+    let dir = Dir::new();
+    let store = dir.store();
+    store.put(&blob("b").into()).unwrap();
+    let pushed = fake.hub(None).push(&store, &PushOptions::default());
+    let refused = pushed.unwrap().refused;
+    assert_eq!(
+        refused.first[0].reason.to_string(),
+        r#"the hub sent this text: "no\n\"x\"""#
+    );
+    let e = pull(&fake, &Dir::new().store()).unwrap_err().to_string();
+    assert!(e.contains("/refs") && !e.contains("evil"), "{e}");
+}
+
+#[test]
+fn a_hub_that_does_not_know_who_tells_of_landed_workspaces_makes_the_push_fail() {
+    let base = holding(Vec::new());
+    let fake = Fake::new(move |asked| match asked.path.as_str() {
+        "/landed" => Some((401, "", "{}".into())),
+        _ => base(asked),
+    });
+    let dir = Dir::new();
+    let store = dir.store();
+    let oid = store.put(&blob(r#"["w"]"#).into()).unwrap();
+    store.set_ref("workspaces.landed", &oid).unwrap();
+    let e = fake.hub(None).push(&store, &PushOptions::default());
+    assert!(e.unwrap_err().is_unauthorized());
+}
+
+#[test]
+fn a_redirect_with_control_characters_is_one_too() {
+    let (signer, _) = person();
+    for status in [301, 302, 303, 307, 308] {
+        let fake = pointing(status, &[], "https://u:p@a\u{1b}[2J\u{7}b/x");
+        for hub in [fake.hub(None), fake.hub(Some(signer.clone()))] {
+            let before = fake.asked().len();
+            let e = hub.has_events().unwrap_err();
+            assert!(e.is_final(), "{e}");
+            let HubError::Moved { status: s, to, .. } = e else {
+                panic!("{e}");
+            };
+            assert_eq!(s, status);
+            assert_eq!(to.as_deref(), Some(r"https://a\u{1b}[2J\u{7}b"));
+            assert_eq!(fake.asked().len(), before + 1);
+        }
+    }
+    // The same in an answer that is no redirect is only an answer that cannot be read.
+    let fake = pointing(200, &[], "https://a\u{1b}b");
+    let e = fake.hub(None).has_events().unwrap_err();
+    assert!(
+        !e.is_final() && matches!(e, HubError::Unreachable { .. }),
+        "{e}"
+    );
+    // A server that is named like the variable for the token is not shown.
+    let fake = pointing(302, &[], "https://avcs_hub_token_origin.evil");
+    let e = fake.hub(None).has_events().unwrap_err().to_string();
+    assert!(e.contains("not shown") && !e.contains("evil"), "{e}");
 }
 
 #[test]

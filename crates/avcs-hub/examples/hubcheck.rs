@@ -20,7 +20,9 @@ fn main() -> Res<()> {
         _ => None,
     };
     let address = Address::parse(text("url").ok_or("no url")?)?;
-    let hub = Hub::new(address, signer).with_token(text("token"));
+    // Whoever calls this names the hub that the token is for.
+    let origin = address.origin().clone();
+    let hub = Hub::new(address, signer).with_token_for(text("token"), Some(&origin));
     let roots = list("roots");
     let roots = roots.iter().map(|pem| PublicKey::from_pem(pem));
     let roots = roots.collect::<Result<Vec<_>, _>>()?;
@@ -50,7 +52,7 @@ fn main() -> Res<()> {
             )
             .map(|p| {
                 json!({ "pushed": p.pushed, "refused": p.refused.count, "private": p.private,
-                    "reasons": p.refused.first.iter().map(|r| &r.reason).collect::<Vec<_>>(),
+                    "reasons": p.refused.first.iter().map(|r| r.reason.raw()).collect::<Vec<_>>(),
                     "evicted": p.evicted, "landed": p.landed })
             }),
         _ => return Err("pull or push?".into()),

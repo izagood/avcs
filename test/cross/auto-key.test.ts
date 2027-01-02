@@ -174,7 +174,7 @@ test("토큰이 있으면 저절로 만든 키로는 읽지 않는다", async ()
     return [...new Set(seen.map((s) => `${s.does} ${s.how}`))].sort();
   };
   try {
-    const token = { AVCS_HUB_TOKEN: "t" };
+    const token = { AVCS_HUB_TOKEN: "t", AVCS_HUB_TOKEN_ORIGIN: url };
     assert.deepEqual(await how(["pull", url], token), ["read Bearer"]);
     ok(avcs(["commit", "-m", "m"], dir, home));
     assert.deepEqual(await how(["pull", url], token), ["read Bearer"]);

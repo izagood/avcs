@@ -366,15 +366,15 @@ async function governed(name: string) {
     body: { kind: "put_file", path, blobOid: await repo.putBlob(`${path}\n`) }, ...(signs ? { signWith: { keyId: by, privateKey: keys[by]!.privateKey } } : {}), ...more,
   });
   const oids = { base: await op("base.txt", "ai:b", true) };
-  const start2 = async (): Promise<[Client, Client]> => {
+  const start2 = async (more: Record<string, string> = {}): Promise<[Client, Client]> => {
     await cp(dirs[0], dirs[1], { recursive: true });
     const file = join(at, "root.pub");
     await writeFile(file, root.publicKey);
     const added = spawnSync(RUST, ["root", "add", file], { cwd: dirs[0], env: { ...process.env, AVCS_CONFIG_HOME: homes[0] }, encoding: "utf8" });
     assert.equal(added.status, 0, added.stderr);
     return Promise.all([
-      start(RUST, ["mcp"], dirs[0], { AVCS_REPO: dirs[0], AVCS_CONFIG_HOME: homes[0] }),
-      start(process.execPath, ["--experimental-strip-types", TS, "mcp"], dirs[1], { AVCS_REPO: dirs[1], AVCS_CONFIG_HOME: homes[1] }),
+      start(RUST, ["mcp"], dirs[0], { AVCS_REPO: dirs[0], AVCS_CONFIG_HOME: homes[0], ...more }),
+      start(process.execPath, ["--experimental-strip-types", TS, "mcp"], dirs[1], { AVCS_REPO: dirs[1], AVCS_CONFIG_HOME: homes[1], ...more }),
     ]);
   };
   const files = async (s: Client, view = "main"): Promise<string[]> => (await told(s, "avcs.view.materialize", { view })).value.files;
@@ -659,7 +659,9 @@ test("허브와 주고받는 도구와 릴리스는 두 구현이 같게 답한�
   const seen = [new Map<string, string>(), new Map<string, string>()];
   const plain = (value: Json, n: number): Json => {
     if (typeof value === "string") {
-      return value.replaceAll(sides[n]!.hub.url, "<hub>").replace(/\b(?:[a-z]+_[0-9a-f]{32}|[0-9a-f]{64})\b/g, (oid) => {
+      // Rust 는 허브가 보낸 글을 그렇다고 적는다.
+      const said = /^the hub sent this text: (".*")$/s.exec(value);
+      return (said ? JSON.parse(said[1]!) as string : value).replaceAll(sides[n]!.hub.url, "<hub>").replace(/\b(?:[a-z]+_[0-9a-f]{32}|[0-9a-f]{64})\b/g, (oid) => {
         if (!seen[n]!.has(oid)) seen[n]!.set(oid, `#${seen[n]!.size}`);
         return seen[n]!.get(oid)!;
       });
@@ -796,7 +798,9 @@ test("멤버가 서명하지 않은 작업이 head 나 릴리스에서 빠지면
 
 test("허브가 새로 만든 head 에 든 자기 작업은 빠졌다고 하지 않는다", async () => {
   const g = await governed("moved");
-  const [rust] = await g.start();
+  const [rust] = await g.start({ AVCS_HUB_TOKEN: "secret-token", AVCS_HUB_TOKEN_ORIGIN: "" });
+  /** 허브에 여러 번 접속해도 토큰을 보내지 않았다는 알림은 답마다 한 번이다. */
+  const isToldOnce = (warnings: string[]): void => assert.equal(warnings.filter((w) => w.startsWith("the token in AVCS_HUB_TOKEN is not sent")).length, 1, warnings.join());
   const by = "ai:a";
   const hubDir = join(scratch, "moved-hub");
   await mkdir(hubDir);
@@ -847,6 +851,7 @@ test("허브가 새로 만든 head 에 든 자기 작업은 빠졌다고 하지 
     assert.deepEqual([sent.value.verdict, sent.value.leftOut], ["advanced", undefined], JSON.stringify(sent));
     assert.deepEqual(sent.warnings.filter((w) => /do not count/.test(w)), []);
     assert.ok(await isHere(sent.value.head));
+    isToldOnce(sent.warnings);
 
     // 맞춘 뒤 착지하기 전에 head 가 옮겨져도 같다.
     await g.op("second.txt", by, false);
@@ -878,6 +883,8 @@ test("허브가 새로 만든 head 에 든 자기 작업은 빠졌다고 하지 
     assert.deepEqual([unknown.isError, unknown.value.landed, unknown.value.reason], [false, false, "unknown"], JSON.stringify(unknown));
     assert.deepEqual(Object.keys(unknown.value.leftOut), ["unknown"], JSON.stringify(unknown));
     assert.ok(unknown.warnings.some((w) => /is not known/.test(w)), unknown.warnings.join());
+    assert.ok(unknown.warnings.some((w) => w.startsWith("the new head did not come: ")), unknown.warnings.join());
+    isToldOnce(unknown.warnings);
   } finally {
     await new Promise((done) => {
       front.close(done);

@@ -87,18 +87,26 @@ pub trait Host {
     fn ignore_caches(&self, store: &ObjectStore) -> Result<(), String>;
 
     /// Call the tool `name`, one that needs a hub, with the arguments `i`. The store was
-    /// [opened to be written](Self::open_to_write). Returns the answer, and what whoever asked should
-    /// know besides it.
+    /// [opened to be written](Self::open_to_write). Adds to `told` what whoever asked should know
+    /// besides the answer, also if there is none.
     fn exchange(
         &self,
         store: &ObjectStore,
         name: &str,
         i: &Json,
-    ) -> Result<(Json, Vec<String>), String>;
+        told: &mut Vec<String>,
+    ) -> Result<Json, String>;
 
     /// Get what the hub `remote` has and the store lacks, asking as `by`. The store was
-    /// [opened to be written](Self::open_to_write). Returns what whoever asked should know.
-    fn pull(&self, store: &ObjectStore, remote: &str, by: &str) -> Result<Vec<String>, String>;
+    /// [opened to be written](Self::open_to_write). Adds to `told` what whoever asked should
+    /// know, also if this fails.
+    fn pull(
+        &self,
+        store: &ObjectStore,
+        remote: &str,
+        by: &str,
+        told: &mut Vec<String>,
+    ) -> Result<(), String>;
 
     /// Who works in this repository, if that is known.
     fn actor(&self, store: &ObjectStore) -> Result<Option<String>, String>;

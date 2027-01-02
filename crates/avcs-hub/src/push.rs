@@ -9,10 +9,9 @@ use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
 use crate::client::{Does, Request, SMALL};
-use crate::error::one_line;
 use crate::oids::{is_oid, type_of};
 use crate::pull::landed;
-use crate::{Hub, HubError};
+use crate::{Hub, HubError, HubText};
 
 /// Which operations other replicas may have: by oid, the hubs that they were sent to. An undo
 /// goes by this, so it must never lack one. The reference implementation uses the same file.
@@ -44,8 +43,8 @@ impl Default for PushOptions {
 pub struct Refused {
     /// Which one.
     pub oid: String,
-    /// What the hub says, on one line.
-    pub reason: String,
+    /// What the hub says.
+    pub reason: HubText,
 }
 
 /// What came of a push.
@@ -121,6 +120,8 @@ impl Hub {
         // The objects are there either way.
         Ok(match self.ask(&request) {
             Ok(answer) if answer.is_ok() || answer.is_unsupported() => None,
+            // Whoever asks has to be told that they are not known, whatever was sent before.
+            Ok(answer) if answer.status == 401 => return Err(answer.failure(&request)),
             Ok(answer) => Some(answer.failure(&request).to_string()),
             Err(e) if e.is_final() => return Err(e),
             Err(e) => Some(e.to_string()),
@@ -401,10 +402,10 @@ impl Push<'_> {
         self.sent.extend(ops.map(|i| i.oid.clone()));
     }
 
-    fn refuse(&mut self, item: &Item, reason: &str) {
+    fn refuse(&mut self, item: &Item, reason: HubText) {
         self.done.refused.push(Refused {
             oid: item.oid.clone(),
-            reason: one_line(reason),
+            reason,
         });
     }
 
@@ -426,7 +427,7 @@ impl Push<'_> {
                 Ok(())
             }
             403 => {
-                self.refuse(item, &reason(answer.failure(&request)));
+                self.refuse(item, answer.reason());
                 Ok(())
             }
             // Refused before anything was done.
@@ -472,8 +473,8 @@ impl Push<'_> {
             // Refused before anything was done.
             401 | 413 => return Err(answer.failure(&request)),
             403 => {
-                let why = reason(answer.failure(&request));
-                items.iter().for_each(|item| self.refuse(item, &why));
+                let why = answer.reason();
+                items.iter().for_each(|item| self.refuse(item, why.clone()));
                 return Ok(Sent::Done);
             }
             _ => {
@@ -502,7 +503,7 @@ impl Push<'_> {
                     self.done.pushed += 1;
                 }
                 "rejected" if !is_other => {
-                    self.refuse(item, &verdict.reason.unwrap_or_default());
+                    self.refuse(item, HubText::new(verdict.reason.unwrap_or_default()));
                 }
                 _ => {
                     self.may_have([item]);
@@ -529,14 +530,6 @@ enum Sent {
     Done,
     Unsupported,
     TooLarge,
-}
-
-/// What the hub said with a failure.
-fn reason(e: HubError) -> String {
-    match e {
-        HubError::Status { reason, .. } => reason,
-        e => e.to_string(),
-    }
 }
 
 type Ledger = BTreeMap<String, Vec<String>>;

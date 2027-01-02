@@ -293,10 +293,16 @@ export AVCS_HUB_TOKEN_ORIGIN=https://your.server   # the server the token is for
 avcs clone https://your.server/acme/web .
 ```
 
-Set `AVCS_HUB_TOKEN_ORIGIN` wherever you set the token: avcs then sends the token to that server only.
-It is `https://host` or `https://host:port`, with nothing after it. For any other server avcs goes on
-as if there were no token and says so. A value that it cannot read stops the command before anything
-is sent. It is read from the environment only, never from a repo.
+Set `AVCS_HUB_TOKEN_ORIGIN` wherever you set the token, to the address of the server that issued it:
+avcs sends the token to that server only. **Without it the token is not sent to any server.**
+It is `https://host` or `https://host:port`, with nothing after it. For any other server, or if it is
+not set, avcs goes on as if there were no token and says so: it signs if there is a key, and otherwise
+reads what the server lets everybody read. A value that it cannot read stops the command before
+anything is sent. It is read from the environment only, never from a repo.
+
+What a server says, for example why it refused something, is shown in quotes after `the hub sent this
+text:`. It is not advice of avcs. A text about `AVCS_HUB_TOKEN` is not shown: take the address for
+`AVCS_HUB_TOKEN_ORIGIN` from whoever gave you the token.
 
 avcs sends the token only when it reads; what writes is always signed. What the token itself may do is
 up to the server that issued it, so use one that can only read: on avcshub, one made with
