@@ -2209,6 +2209,8 @@ fn a_record_from_a_store_is_checked_with_a_key_that_is_only_here() {
         assert_eq!(pull(&needs_newer, rest, false), (0, rest.len(), 0));
     }
     // One that needs a key that is replaced, by way of one that is only right here, comes after it.
+    // These are more than are taken at once.
+    let row = row_of_keys(1000);
     for is_gone in [false, true] {
         let (from, to) = (Dir::new(), Dir::new());
         for (at, record) in row.iter().enumerate() {
